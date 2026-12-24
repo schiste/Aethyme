@@ -3,7 +3,7 @@
 The [M0 coverage registry](knowledge-coverage.md) defines the optional local
 `knowledge_coverage` v1 field for command metrics and Explore observability.
 
-Last Updated: 2026-12-23
+Last Updated: 2026-12-24
 
 When code outside the `packages/aethyme/` Rust source tree invokes an
 Aethyme command, it crosses a process boundary. Static
@@ -57,7 +57,9 @@ Contract decision: introduce
 
 `aethyme knowledge coverage --json` prints `schema_version` 1, `ok`, `status`
 and `result`: `reading_enabled`, `catalogue` (`records`,
-`records_with_paths`), `source_files`, `covered_files`, `percent`,
+`records_with_paths`), `documents` (`used`: the
+documents `selection.json` lists, or the catalogue records without it;
+`allowed`: what one publish takes), `source_files`, `covered_files`, `percent`,
 `source_lines`, `covered_lines`, `percent_lines`, `directories`, `left_out`
 (`tests`, `fixtures`, `generated`, `vendored`, `not_code`), `history`
 (`available`, `unit` `merges` or `commits`, `limit`, `examined`,
@@ -83,6 +85,10 @@ Spans: `knowledge_coverage`, `knowledge_coverage_files`,
 `knowledge_publish_drift`, `knowledge_publish_sweep` and the existing
 `knowledge_curate`. Command rows are `knowledge.coverage` and
 `knowledge.publish`.
+
+An `invalid` reply of any knowledge command or request may add `detail`, a
+sentence naming the size limit that was hit, the number found and what to do.
+Branch on `status`, never on the text of `detail`.
 
 ## K5 scope advice
 

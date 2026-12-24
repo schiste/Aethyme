@@ -26,6 +26,7 @@ pub fn install(scratch: fn(&Path) -> Option<PathBuf>) {
 type Refusal = (&'static str, &'static str);
 
 pub(super) fn command(args: &[String]) -> Value {
+    drop(limits::take());
     let (mut allowed, mut text, mut confirm) = (false, true, None);
     let mut refresh = std::collections::BTreeSet::new();
     let mut rest = args[1..].iter();
@@ -65,7 +66,10 @@ pub(super) fn command(args: &[String]) -> Value {
         }
         Err((status, detail)) => {
             let mut reply = error(status);
-            reply["detail"] = json!(detail);
+            // A named limit says more than the step that met it.
+            if reply["detail"].is_null() {
+                reply["detail"] = json!(detail);
+            }
             reply
         }
     }

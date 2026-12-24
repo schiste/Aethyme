@@ -188,7 +188,9 @@ fn reading_operations_are_pinned_paged_and_bounded() {
     assert_eq!(missing["status"], "partial");
     assert_eq!(missing["result"]["status"], "missing");
 
-    assert_eq!(handle(&root, &" ".repeat(65537), false), error("invalid"));
+    let long = handle(&root, &" ".repeat(65537), false);
+    assert_eq!(long["status"], "invalid");
+    assert!(long["detail"].as_str().unwrap().contains("limit of 65536"));
     std::fs::write(root.join(".aethyme/knowledge/manifest.json"), "torn").unwrap();
     for (op, fields) in [
         ("capabilities", json!({})),

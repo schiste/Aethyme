@@ -18,7 +18,9 @@ Work in a broker session worktree when the repository uses the broker.
    fields, or directories to report only those). It counts files and lines of
    tracked source that no record governs, by directory, most changed first.
 2. **Write an area note.** One Markdown file per area, for example
-   `docs/knowledge/<area>.md`. Commit it: quotes come from the commit.
+   `docs/knowledge/<area>.md`. Any committed docs folder works, as long as no
+   part of the path starts with a dot: use the one the repository already has.
+   Commit it: quotes come from the commit.
 3. **Select the passages** in `.aethyme/knowledge/selection.json`:
 
    ```json
@@ -31,11 +33,17 @@ Work in a broker session worktree when the repository uses the broker.
 
    - `domain` and `slug` are short lowercase names joined with hyphens.
    - `kind`: `document` (default), `concept`, `capability`, `component`,
-     `decision` or `requirement`. Only the last two can be approved.
+     `decision` or `requirement`. Only the last two can be approved. Use
+     `requirement` for a rule the product must keep, which the owner may make
+     binding, and `document` for a description of how something works.
+     Choose first: a published record's kind cannot change.
    - A passage is 1 to 80 lines and at most 4096 bytes of a tracked `.md`
      file of at most 256 KiB, outside dot directories. Comments in Rust or
      other source code cannot be cited: write the rule in Markdown. One
-     selection holds at most 64.
+     selection holds at most 512 documents in at most 512 KiB, counting the
+     ids that publishing adds, and 16 subdomains. `aethyme knowledge coverage`
+     shows how many documents are used. A request to `curate` or over MCP
+     stays at 64 documents and 64 KiB.
    - Omit `id` for a new record. Publishing fills it in. Keep the ids and
      every existing entry afterwards: a removed entry stays published and is
      no longer refreshed.

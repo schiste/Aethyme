@@ -15,10 +15,13 @@ impl Pending {
         let file = root.join(".aethyme/knowledge/selection.json");
         let unreadable = (
             "invalid",
-            "Write .aethyme/knowledge/selection.json first: a JSON file of at most 64 KiB.",
+            "Write .aethyme/knowledge/selection.json first: a JSON file.",
         );
         let meta = std::fs::symlink_metadata(&file).map_err(|_| unreadable)?;
-        if !meta.is_file() || meta.len() > 65536 {
+        let size = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+        let what = "bytes in .aethyme/knowledge/selection.json";
+        let action = "Select fewer passages or shorten titles.";
+        if !meta.is_file() || limits::check(what, size, limits::PUBLISH_BYTES, action).is_err() {
             return Err(unreadable);
         }
         let input = std::fs::read(&file).map_err(|_| unreadable)?;

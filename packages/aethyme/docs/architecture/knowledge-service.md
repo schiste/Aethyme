@@ -399,7 +399,10 @@ A mismatched candidate or base refuses the operation. An unchanged selection
 returns `unchanged`. Existing records outside the selection remain in place.
 Omission cannot retract prior publication or remove Git history.
 
-Each request accepts up to 64 records and 64 KiB of input. Each selection
+Each request accepts up to 64 records and 64 KiB of input. `publish`, which
+reads a file in the user's own checkout instead of a request, accepts 512
+records and 512 KiB; the [operating guide](../guides/knowledge-operations.md#size-limits)
+lists every limit. Each selected passage
 covers 1–80 inclusive lines and up to 4 KiB in one regular committed Markdown
 file of at most 256 KiB. Hidden components, symlinks, traversal, missing lines,
 binary control characters and unresolved references are refused. The command

@@ -48,6 +48,11 @@ pub(super) fn text(report: &Value) -> String {
             }
         ),
         format!(
+            "Documents: {} of the {} one publish takes.",
+            n(&report["documents"]["used"]),
+            n(&report["documents"]["allowed"])
+        ),
+        format!(
             "Left out: {} tests, {} fixtures, {} generated, {} vendored, {} not code.",
             n(&left["tests"]),
             n(&left["fixtures"]),
