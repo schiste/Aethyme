@@ -17,9 +17,9 @@ Work in a broker session worktree when the repository uses the broker.
 1. **See what is missing.** `aethyme knowledge coverage` (add `--json` for
    fields, or directories to report only those). It counts files and lines of
    tracked source that no record governs, by directory, most changed first.
-2. **Write an area note.** One Markdown file per area, for example
-   `docs/knowledge/<area>.md`. Any committed docs folder works, as long as no
-   part of the path starts with a dot: use the one the repository already has.
+2. **Write area notes.** One file per area, `docs/areas/<area>.md` or the
+   repository's equivalent, outside dot directories. A note states what the
+   code does today; how-to guides, designs and plans stay separate documents.
    Commit it: quotes come from the commit.
 3. **Select the passages** in `.aethyme/knowledge/selection.json`:
 
@@ -38,21 +38,22 @@ Work in a broker session worktree when the repository uses the broker.
      binding, and `document` for a description of how something works.
      Choose first: a published record's kind cannot change.
    - A passage is 1 to 80 lines and at most 4096 bytes of a tracked `.md`
-     file of at most 256 KiB, outside dot directories. Comments in Rust or
-     other source code cannot be cited: write the rule in Markdown. One
-     selection holds at most 512 documents in at most 512 KiB, counting the
-     ids that publishing adds, and 16 subdomains. `aethyme knowledge coverage`
-     shows how many documents are used. A request to `curate` or over MCP
-     stays at 64 documents and 64 KiB.
+     file of at most 256 KiB, outside dot directories. Source comments cannot
+     be cited: write the rule in Markdown. A selection holds at most 512
+     documents in 512 KiB, ids included, and 16 subdomains; a request to
+     `curate` or over MCP, 64 documents and 64 KiB.
    - Omit `id` for a new record. Publishing fills it in. Keep the ids and
      every existing entry afterwards: a removed entry stays published and is
      no longer refreshed.
-4. **Have the claims disproved. Required.** Someone other than the author,
-   another agent or a person, tries to disprove each claim from the code,
-   first sentences first: "never", "only", "every" and "always" that have
-   exceptions, missing conditions, tests that do not prove the claim. In our
-   first real batch this found about 25 wrong or misleading claims in 140;
-   checking that the named files and tests exist found none.
+4. **Have the notes disproved. Required before publishing.** A second agent
+   that did not write them, or a person, tries to disprove each sentence from
+   the code, its callers and the whole body of every test it cites. The author
+   corrects, and changed sentences are checked again. With no second agent,
+   make a fresh pass in a new session and say that is what was done. In
+   experience, 4 to 35% of an author's claims were wrong: mostly absolute
+   words ("never", "only", "every"), claims about callers, and tests that did
+   not prove the sentence. Also check mechanically (a script or `rg`) that
+   every path, symbol and test name exists. That does not replace the review.
 5. **Publish.** It needs both variables and `--allow-write`:
 
    ```sh
@@ -64,11 +65,8 @@ Work in a broker session worktree when the repository uses the broker.
 
    The first call writes nothing and prints the excerpts, the changes and a
    digest. Read them, then confirm. Published excerpts are public: never
-   quote a secret or private data. The catalogue revision is found for you.
-   The temporary clone is made in the session scratch directory, which sits
-   beside the worktree, not inside it. Old shard files the manifest no longer
-   names stay in place. An interrupted run can leave `.publish-*` files in
-   `.aethyme/knowledge`: check `git status` before committing.
+   quote a secret or private data. An interrupted run can leave `.publish-*`
+   files in `.aethyme/knowledge`: check `git status` before committing.
 6. **Tie records to paths** in `.aethyme/knowledge/delivery.json`, using the
    ids from the selection. Publishing does not do this: every new record needs
    its own `governs` entry. List only paths the note really describes.
@@ -78,7 +76,9 @@ Work in a broker session worktree when the repository uses the broker.
     "governs": {"requirement_queue-limit_XXXXXXXXXX": {"paths": ["src/queue/"]}}}
    ```
 
-   A path is a file, or a directory ending in `/`. No patterns. `gates` may
+   A path is a file, or a directory ending in `/`. Prefer the directory when
+   the note covers all of it: it still applies after a file is split or
+   added. No patterns. `gates` may
    name gates from `.aethyme/gates.toml`. `"people_only": ["docs/x.md"]`
    keeps records from a source out of unprompted delivery.
 7. **Check.** `aethyme knowledge coverage` shows the new total (it rejects an
@@ -94,8 +94,6 @@ Work in a broker session worktree when the repository uses the broker.
   220 characters of one record, 150 each of two, 100 each of three, and
   drops headings. `brief` shows about 180. Put the rule first.
 - Keep titles under 64 characters; longer ones are cut in delivery.
-- Check every claim against the code before publishing it.
-- Describe what the product does today, not plans or history.
 - Do not invent rules. If the code and the intent disagree, say so to the
   owner instead of writing either as fact.
 
@@ -113,12 +111,16 @@ runs the answer for the owner.
 
 ## Keeping it current
 
-- A change to behaviour updates its note in the same change.
+- A change to behaviour updates its note in the same change, and the changed
+  sentences get the step 4 check.
 - `source_check` in a brief says whether a quote is `current`, `moved` or
   `changed`. A changed quote is withheld until republished.
-- `publish` follows a passage that only moved. One whose text changed, or
-  appears twice, stays as published and is listed: commit the note, check
-  `first` and `last`, and preview with `--refresh <id>`.
+- `publish` follows a passage that only moved within its file. One whose text
+  changed, or appears twice, stays as published and is listed: commit the
+  note, check `first` and `last`, and preview with `--refresh <id>`.
+- When a note moves or splits, keep each `id`, update `path`, `first` and
+  `last`, and preview. When code moves or splits, update the `governs` paths
+  and the names in the note: publishing does neither.
 - `publish` refuses a selection that would reword an approved record. Ask the
   owner first; replacing approved wording goes through `knowledge curate` and
   a new approval.
