@@ -5,9 +5,10 @@
 #
 #     packages/aethyme/scripts/prepush-selection.sh [--base REF] [--data FILE]
 #
-# Three tiers share the work (`.aethyme/gates.toml`, `aethyme-gates.yml`):
-# pre-push runs this selection locally, a push to main runs the changed crates
-# and their reverse dependencies, and a release runs the whole workspace.
+# The `fast-guards` gate in `.aethyme/gates.toml` runs this selection. The
+# gate is explicit_only, so neither submit nor a git hook starts it. Nothing
+# runs on a merge to main. The whole workspace runs in OSS CI (on request and
+# from a release tag) and in the scheduled macOS nightly.
 #
 # The selection is
 #   1. every test in `always_binaries` and `always_modules`: the repository
@@ -17,7 +18,7 @@
 #      test time reaches `budget_seconds` (15% of the suite). A module with no
 #      recorded time is new, so it costs nothing here and always runs.
 #   3. minus `slow_tests`, each over `slow_seconds` (5 s) in CI: 128 tests
-#      holding 23% of suite time, which run at push instead. Two of them took
+#      holding 23% of suite time, which the full runs cover. Two of them took
 #      over a minute each under local load and set this tier's wall time.
 #
 # Measured on 187 test-failing pull-request runs from 2026-10-20 to 2026-11-08
@@ -31,8 +32,8 @@
 # integration modules select the package's declared it suite if present.
 # A library package may keep its manifest beside its sources (the engine's
 # src/Cargo.toml); its modules are then relative to the package itself.
-# Crate roots and shared test support are handled by the push and release
-# tiers and the always-run tests.
+# Crate roots and shared test support are covered by the full runs and the
+# always-run tests.
 #
 # Modules left out by the budget are named on stderr. The filterset goes to
 # stdout and is never empty.

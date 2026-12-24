@@ -29,6 +29,8 @@ pub use declaration_parse::parse_loaded;
 
 pub mod activity;
 
+mod approval;
+
 pub mod budget_outcomes;
 
 pub mod budgets;
@@ -83,6 +85,9 @@ pub mod validate;
 
 #[cfg(test)]
 mod activity_tests;
+
+#[cfg(test)]
+mod approval_tests;
 
 #[cfg(test)]
 mod budget_outcomes_tests;

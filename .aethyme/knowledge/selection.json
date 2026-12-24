@@ -13,10 +13,10 @@
       "title": "Broker submit verifies changes and pull requests land them"
     },
     {
-      "first": 194,
+      "first": 204,
       "id": "document_broker-flow_Z7NYS0NN0H",
       "language": "en",
-      "last": 218,
+      "last": 228,
       "path": "README.md",
       "references": [
         "navigation",
@@ -48,10 +48,10 @@
       "title": "Interpreting deferred checks and uninspected sessions"
     },
     {
-      "first": 220,
+      "first": 230,
       "id": "document_navigation_2E9ZF340SR",
       "language": "en",
-      "last": 226,
+      "last": 236,
       "path": "README.md",
       "references": [],
       "slug": "navigation",
@@ -71,10 +71,10 @@
       "title": "Aethyme product goals and local-first coordination"
     },
     {
-      "first": 255,
+      "first": 265,
       "id": "document_architecture_DHQ23ASC32",
       "language": "en",
-      "last": 272,
+      "last": 282,
       "path": "README.md",
       "references": [
         "testing"
@@ -83,10 +83,10 @@
       "title": "Component responsibilities in the native Rust workspace"
     },
     {
-      "first": 146,
+      "first": 156,
       "id": "document_enrollment_H9RZHB4931",
       "language": "en",
-      "last": 166,
+      "last": 176,
       "path": "README.md",
       "references": [
         "runtime"
@@ -155,10 +155,10 @@
       "title": "Shared path claims, advisory leases and concurrent edits"
     },
     {
-      "first": 57,
+      "first": 64,
       "id": "document_context_ZD3T4EMJGS",
       "language": "en",
-      "last": 74,
+      "last": 97,
       "path": "packages/aethyme/docs/architecture/knowledge-service.md",
       "references": [
         "brief"
@@ -167,10 +167,10 @@
       "title": "Automatic task context and agent hooks"
     },
     {
-      "first": 266,
+      "first": 369,
       "id": "document_curation_KQY1T8P9E4",
       "language": "en",
-      "last": 306,
+      "last": 409,
       "path": "packages/aethyme/docs/architecture/knowledge-service.md",
       "references": [
         "brief"
@@ -179,10 +179,10 @@
       "title": "Publish and refresh a selection of public source passages"
     },
     {
-      "first": 342,
+      "first": 448,
       "id": "document_brief_ENQ11Y6KJY",
       "language": "en",
-      "last": 355,
+      "last": 461,
       "path": "packages/aethyme/docs/architecture/knowledge-service.md",
       "references": [
         "curation"
@@ -498,11 +498,11 @@
       "title": "Interpret precision, recall and grounding in Timing and quality"
     },
     {
-      "first": 76,
+      "first": 160,
       "home": "agent-experience",
       "id": "document_hook-refresh_CHG2Q6A7WY",
       "language": "en",
-      "last": 89,
+      "last": 169,
       "path": "packages/aethyme/docs/architecture/knowledge-service.md",
       "references": [
         "context"
@@ -511,11 +511,11 @@
       "title": "When hook context is replaced, appended or suppressed"
     },
     {
-      "first": 91,
+      "first": 190,
       "home": "quality",
       "id": "document_context-delivery_54273QWNH2",
       "language": "en",
-      "last": 105,
+      "last": 207,
       "path": "packages/aethyme/docs/architecture/knowledge-service.md",
       "references": [
         "hook-refresh"
@@ -524,11 +524,11 @@
       "title": "Measure emitted context and diagnose missing hook deliveries"
     },
     {
-      "first": 372,
+      "first": 478,
       "home": "delivery",
       "id": "document_review-signature_HTXBKD5V98",
       "language": "en",
-      "last": 381,
+      "last": 487,
       "path": "packages/aethyme/docs/architecture/knowledge-service.md",
       "references": [
         "editorial-service"
@@ -537,11 +537,11 @@
       "title": "Verify the detached human approval statement and signer"
     },
     {
-      "first": 385,
+      "first": 491,
       "home": "agent-experience",
       "id": "document_domain-selection_9D160QGEQB",
       "language": "en",
-      "last": 392,
+      "last": 498,
       "path": "packages/aethyme/docs/architecture/knowledge-service.md",
       "references": [
         "curation"
@@ -693,7 +693,7 @@
       "first": 7,
       "id": "document_area-agent-hooks_61N3Z4VD05",
       "language": "en",
-      "last": 26,
+      "last": 33,
       "path": "packages/aethyme/docs/areas/agent-hooks.md",
       "references": [],
       "slug": "area-agent-hooks",
@@ -740,24 +740,420 @@
       "title": "Remove a worktree by represented content, not idleness"
     },
     {
-      "first": 1322,
+      "first": 1330,
       "id": "document_area-start-base_94BMEKFJ8W",
       "language": "en",
-      "last": 1332,
+      "last": 1340,
       "path": "packages/aethyme/docs/guides/broker-workflows.md",
       "references": [],
       "slug": "area-start-base",
       "title": "Base of a new session branch"
     },
     {
-      "first": 290,
+      "first": 296,
       "id": "document_area-live-database_6VY5PB4P1C",
       "language": "en",
-      "last": 302,
+      "last": 308,
       "path": "packages/aethyme/docs/guides/testing.md",
       "references": [],
       "slug": "area-live-database",
       "title": "Tests and the live broker database"
+    },
+    {
+      "first": 5,
+      "id": "document_area-proof-gate_RBFVSZ4WTB",
+      "kind": "document",
+      "language": "en",
+      "last": 25,
+      "path": "packages/aethyme/docs/areas/proof-lane.md",
+      "references": [],
+      "slug": "area-proof-gate",
+      "title": "The proof check gate"
+    },
+    {
+      "first": 27,
+      "id": "document_area-proof-adapters_QFX52Q1SX8",
+      "kind": "document",
+      "language": "en",
+      "last": 48,
+      "path": "packages/aethyme/docs/areas/proof-lane.md",
+      "references": [],
+      "slug": "area-proof-adapters",
+      "title": "Proof adapters are not trusted"
+    },
+    {
+      "first": 5,
+      "id": "document_area-record-field_S5FAPE7XDT",
+      "kind": "document",
+      "language": "en",
+      "last": 27,
+      "path": "packages/aethyme/docs/areas/contracts.md",
+      "references": [],
+      "slug": "area-record-field",
+      "title": "Adding a field to a contract record"
+    },
+    {
+      "first": 29,
+      "id": "document_area-contract-checker_QAGJ82K46C",
+      "kind": "document",
+      "language": "en",
+      "last": 48,
+      "path": "packages/aethyme/docs/areas/contracts.md",
+      "references": [],
+      "slug": "area-contract-checker",
+      "title": "The contract checker"
+    },
+    {
+      "first": 5,
+      "id": "document_area-knowledge-quote_9R73FC3M08",
+      "kind": "document",
+      "language": "en",
+      "last": 28,
+      "path": "packages/aethyme/docs/areas/knowledge.md",
+      "references": [],
+      "slug": "area-knowledge-quote",
+      "title": "Quoting a published record"
+    },
+    {
+      "first": 30,
+      "id": "document_area-knowledge-publish_4KBER6VXEB",
+      "kind": "document",
+      "language": "en",
+      "last": 52,
+      "path": "packages/aethyme/docs/areas/knowledge.md",
+      "references": [],
+      "slug": "area-knowledge-publish",
+      "title": "Publishing quotes the commit"
+    },
+    {
+      "first": 5,
+      "id": "document_area-graph-variant-order_Y6GHTY24XM",
+      "kind": "document",
+      "language": "en",
+      "last": 24,
+      "path": "packages/aethyme/docs/areas/graph-schema.md",
+      "references": [],
+      "slug": "area-graph-variant-order",
+      "title": "Graph enum variant order"
+    },
+    {
+      "first": 26,
+      "id": "document_area-graph-node-identity_R9TJDAQEE1",
+      "kind": "document",
+      "language": "en",
+      "last": 46,
+      "path": "packages/aethyme/docs/areas/graph-schema.md",
+      "references": [],
+      "slug": "area-graph-node-identity",
+      "title": "Graph node identity"
+    },
+    {
+      "first": 5,
+      "id": "document_area-quality-autofix_0XTZ09ZDKE",
+      "kind": "document",
+      "language": "en",
+      "last": 30,
+      "path": "packages/aethyme/docs/areas/quality-autofix.md",
+      "references": [],
+      "slug": "area-quality-autofix",
+      "title": "Quality autofix"
+    },
+    {
+      "first": 5,
+      "id": "document_area-quality-inspect_HDV1VPQ5Z7",
+      "kind": "document",
+      "language": "en",
+      "last": 24,
+      "path": "packages/aethyme/docs/areas/quality-inspect.md",
+      "references": [],
+      "slug": "area-quality-inspect",
+      "title": "Quality inspect and snapshots"
+    },
+    {
+      "first": 26,
+      "id": "document_area-quality-detectors_YGF4Y1N551",
+      "kind": "document",
+      "language": "en",
+      "last": 45,
+      "path": "packages/aethyme/docs/areas/quality-inspect.md",
+      "references": [],
+      "slug": "area-quality-detectors",
+      "title": "Quality detector rules"
+    },
+    {
+      "first": 5,
+      "id": "document_area-indexer-walk_ZMW4E44911",
+      "kind": "document",
+      "language": "en",
+      "last": 23,
+      "path": "packages/aethyme/docs/areas/graph-indexer.md",
+      "references": [],
+      "slug": "area-indexer-walk",
+      "title": "What the indexer walks"
+    },
+    {
+      "first": 25,
+      "id": "document_area-indexer-calls-edge_QD5STN06ZY",
+      "kind": "document",
+      "language": "en",
+      "last": 47,
+      "path": "packages/aethyme/docs/areas/graph-indexer.md",
+      "references": [],
+      "slug": "area-indexer-calls-edge",
+      "title": "Calls edges from the linker"
+    },
+    {
+      "first": 5,
+      "id": "document_area-graph-write-guard_5NJXRGEPYF",
+      "kind": "document",
+      "language": "en",
+      "last": 21,
+      "path": "packages/aethyme/docs/areas/graph-storage.md",
+      "references": [],
+      "slug": "area-graph-write-guard",
+      "title": "The graph write guard"
+    },
+    {
+      "first": 23,
+      "id": "document_area-graph-old-fragments_NJTTE70Z9D",
+      "kind": "document",
+      "language": "en",
+      "last": 36,
+      "path": "packages/aethyme/docs/areas/graph-storage.md",
+      "references": [],
+      "slug": "area-graph-old-fragments",
+      "title": "Reading old graph fragments"
+    },
+    {
+      "first": 5,
+      "id": "document_area-ops-failed-write_KAYW6Y7M2G",
+      "kind": "document",
+      "language": "en",
+      "last": 34,
+      "path": "packages/aethyme/docs/areas/broker-operations.md",
+      "references": [],
+      "slug": "area-ops-failed-write",
+      "title": "A failed coordinated write"
+    },
+    {
+      "first": 36,
+      "id": "document_area-ops-outcome-journal_XVZB55SBV3",
+      "kind": "document",
+      "language": "en",
+      "last": 53,
+      "path": "packages/aethyme/docs/areas/broker-operations.md",
+      "references": [],
+      "slug": "area-ops-outcome-journal",
+      "title": "The operation outcome journal"
+    },
+    {
+      "first": 5,
+      "id": "document_area-host-leases_EPYG0PW901",
+      "kind": "document",
+      "language": "en",
+      "last": 28,
+      "path": "packages/aethyme/docs/areas/broker-resources.md",
+      "references": [],
+      "slug": "area-host-leases",
+      "title": "Lapsed host resource leases"
+    },
+    {
+      "first": 5,
+      "id": "document_area-prepare-lease-keeper_B4H3C89401",
+      "kind": "document",
+      "language": "en",
+      "last": 23,
+      "path": "packages/aethyme/docs/areas/broker-preparation.md",
+      "references": [],
+      "slug": "area-prepare-lease-keeper",
+      "title": "Preparation lease keeper"
+    },
+    {
+      "first": 25,
+      "id": "document_area-prepare-install-cap_PC77RTBJND",
+      "kind": "document",
+      "language": "en",
+      "last": 41,
+      "path": "packages/aethyme/docs/areas/broker-preparation.md",
+      "references": [],
+      "slug": "area-prepare-install-cap",
+      "title": "The preparation install cap"
+    },
+    {
+      "first": 43,
+      "id": "document_area-prepare-output-share_W7N6KMRQZJ",
+      "kind": "document",
+      "language": "en",
+      "last": 61,
+      "path": "packages/aethyme/docs/areas/broker-preparation.md",
+      "references": [],
+      "slug": "area-prepare-output-share",
+      "title": "Sharing prepared outputs"
+    },
+    {
+      "first": 5,
+      "id": "document_area-storage-ledger_K9F3GYJK5R",
+      "kind": "document",
+      "language": "en",
+      "last": 22,
+      "path": "packages/aethyme/docs/areas/broker-storage.md",
+      "references": [],
+      "slug": "area-storage-ledger",
+      "title": "What the storage ledger deletes"
+    },
+    {
+      "first": 24,
+      "id": "document_area-artifact-marker_N94M09021F",
+      "kind": "document",
+      "language": "en",
+      "last": 47,
+      "path": "packages/aethyme/docs/areas/broker-storage.md",
+      "references": [],
+      "slug": "area-artifact-marker",
+      "title": "The artifact producer marker"
+    },
+    {
+      "first": 49,
+      "id": "document_area-artifact-names_DGQB48YJFB",
+      "kind": "document",
+      "language": "en",
+      "last": 67,
+      "path": "packages/aethyme/docs/areas/broker-storage.md",
+      "references": [],
+      "slug": "area-artifact-names",
+      "title": "Build output directory names"
+    },
+    {
+      "first": 5,
+      "id": "document_area-session-publish-policy_CN4QZMB9JX",
+      "kind": "document",
+      "language": "en",
+      "last": 26,
+      "path": "packages/aethyme/docs/areas/broker-sessions.md",
+      "references": [],
+      "slug": "area-session-publish-policy",
+      "title": "Push and freshen policy source"
+    },
+    {
+      "first": 28,
+      "id": "document_area-session-scratch_FBPX43FAK5",
+      "kind": "document",
+      "language": "en",
+      "last": 48,
+      "path": "packages/aethyme/docs/areas/broker-sessions.md",
+      "references": [],
+      "slug": "area-session-scratch",
+      "title": "Removing session scratch"
+    },
+    {
+      "first": 5,
+      "id": "document_area-gate-cache_HQHFNFDPM4",
+      "kind": "document",
+      "language": "en",
+      "last": 23,
+      "path": "packages/aethyme/docs/areas/broker-gates.md",
+      "references": [],
+      "slug": "area-gate-cache",
+      "title": "Cached gate verdicts"
+    },
+    {
+      "first": 25,
+      "id": "document_area-gate-trust_R9XCNA9626",
+      "kind": "document",
+      "language": "en",
+      "last": 45,
+      "path": "packages/aethyme/docs/areas/broker-gates.md",
+      "references": [],
+      "slug": "area-gate-trust",
+      "title": "What gate trust covers"
+    },
+    {
+      "first": 5,
+      "id": "document_area-env-signals_RH1W50DEWJ",
+      "kind": "document",
+      "language": "en",
+      "last": 23,
+      "path": "packages/aethyme/docs/areas/broker-environments.md",
+      "references": [],
+      "slug": "area-env-signals",
+      "title": "Signalling environment processes"
+    },
+    {
+      "first": 25,
+      "id": "document_area-env-shared_HKMV7XYB73",
+      "kind": "document",
+      "language": "en",
+      "last": 51,
+      "path": "packages/aethyme/docs/areas/broker-environments.md",
+      "references": [],
+      "slug": "area-env-shared",
+      "title": "Destroying shared environments"
+    },
+    {
+      "first": 5,
+      "id": "document_area-main-graph_RSQ9MGPA4V",
+      "kind": "document",
+      "language": "en",
+      "last": 21,
+      "path": "packages/aethyme/docs/areas/broker-graph.md",
+      "references": [],
+      "slug": "area-main-graph",
+      "title": "Publishing the main graph"
+    },
+    {
+      "first": 23,
+      "id": "document_area-graph-advice_VQ5R5N673S",
+      "kind": "document",
+      "language": "en",
+      "last": 39,
+      "path": "packages/aethyme/docs/areas/broker-graph.md",
+      "references": [],
+      "slug": "area-graph-advice",
+      "title": "Graph advice never blocks"
+    },
+    {
+      "first": 5,
+      "id": "document_area-telemetry-spans_5MBJ03GNE4",
+      "kind": "document",
+      "language": "en",
+      "last": 21,
+      "path": "packages/aethyme/docs/areas/broker-telemetry.md",
+      "references": [],
+      "slug": "area-telemetry-spans",
+      "title": "Spans on worker threads"
+    },
+    {
+      "first": 5,
+      "id": "document_area-collab-gc_BJVGWV1B0M",
+      "kind": "document",
+      "language": "en",
+      "last": 19,
+      "path": "packages/aethyme/docs/areas/collaboration.md",
+      "references": [],
+      "slug": "area-collab-gc",
+      "title": "Collaboration reclamation"
+    },
+    {
+      "first": 5,
+      "id": "document_area-config-loader_FYV9K5CQ4T",
+      "kind": "document",
+      "language": "en",
+      "last": 23,
+      "path": "packages/aethyme/docs/areas/config-loader.md",
+      "references": [],
+      "slug": "area-config-loader",
+      "title": "The configuration loader"
+    },
+    {
+      "first": 5,
+      "id": "document_area-testkit-prebuilt_9RQRR6DNPW",
+      "kind": "document",
+      "language": "en",
+      "last": 20,
+      "path": "packages/aethyme/docs/areas/testkit.md",
+      "references": [],
+      "slug": "area-testkit-prebuilt",
+      "title": "Testkit prebuilt binaries"
     }
   ],
   "domain": "aethyme",

@@ -8,31 +8,19 @@
 //!
 //! ## Ordering is load-bearing
 //!
-//! Variant order in this enum determines the bincode discriminant tag.
-//! Per the schema doc's "no schema versioning" principle, this order is
-//! **forever** — adding a variant must append to the end of its category
-//! group, never insert into the middle. Old fragments compiled against
-//! an earlier ordering would deserialize to the wrong variant if the
-//! discriminants drifted.
+//! bincode stores a variant by its position in the enum. Per the schema doc's
+//! "no schema versioning" principle, existing positions are **forever**: a new
+//! variant goes at the very end of the enum, whatever its category. Appending
+//! it to the end of an earlier category would renumber every variant after it,
+//! and stored fragments would decode as the wrong ones.
 //!
-//! The ordering rule:
-//!
-//! 1. Group by category, in this order:
-//!    containers → callables → type-defining → sub-symbol →
-//!    non-code → partial-knowledge → surface-flow. Surface-flow was
-//!    tail-appended after the initial set to preserve bincode discriminants.
-//! 2. Within a group, order by the canonical snake_case name's
-//!    alphabetical order. This is enforced by `tests/kinds.rs`.
-//! 3. New variants append to the end of their group, never insert.
-//!    Yes, this means new variants break alphabetical order within
-//!    the group — that's the cost of "no schema versioning". The
-//!    alphabetical rule applies to the initial set, not to
-//!    additions. Tests assert the initial set is alphabetical;
-//!    tests do not assert alphabetical order across additions.
-//!
-//! This rule produces a deterministic, reviewable diff when new kinds are
-//! added: the new variant always lands at the tail of its category. A
-//! diff that inserts mid-list is a contract violation.
+//! The initial set is grouped by category (containers, callables,
+//! type-defining, sub-symbol, non-code, partial-knowledge) and alphabetical by
+//! canonical name within each. `Package` and then the surface-flow group were
+//! added after it. `tests/kinds.rs` also asserts that each category is one
+//! contiguous block, so a variant added at the end for an earlier category
+//! needs that test changed. `tests/determinism.rs` pins the tag to the index
+//! in `ALL_NODE_KINDS`.
 
 use serde::{Deserialize, Serialize};
 
@@ -83,8 +71,7 @@ pub enum NodeKind {
     /// unit. One repository can contain many packages (monorepo);
     /// one package can contain many modules.
     ///
-    /// Appended to the tail of the Containers group per the
-    /// "no schema versioning" ordering rule — see module docs.
+    /// Out of alphabetical order: added after the initial Containers set.
     Package,
 
     // ─── Callables (alphabetical) ────────────────────────────────────

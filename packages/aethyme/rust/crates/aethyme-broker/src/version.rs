@@ -13,10 +13,11 @@ use crate::merge::PromoteConfig;
 /// Changes that can make an installed broker unsafe to use with the source
 /// checkout it is coordinating. Keep this list deliberately narrow: a docs,
 /// engine, or unrelated CLI change should not turn every session start into a
-/// stale-binary warning.
+/// stale-binary warning. Entries are path prefixes: one without `.rs` also
+/// covers the modules split out into the directory of that name.
 const BROKER_CORRECTNESS_PATHS: &[&str] = &[
-    "packages/aethyme/rust/crates/aethyme-broker/src/operations.rs",
-    "packages/aethyme/rust/crates/aethyme-broker/src/gates.rs",
+    "packages/aethyme/rust/crates/aethyme-broker/src/operations",
+    "packages/aethyme/rust/crates/aethyme-broker/src/gates",
     "packages/aethyme/rust/crates/aethyme-broker/src/retention.rs",
     "packages/aethyme/rust/crates/aethyme-broker/src/gc.rs",
     "packages/aethyme/rust/crates/aethyme-broker/src/reclaim.rs",
@@ -122,7 +123,7 @@ fn broker_start_warning_with_binary(main_root: &Path, binary: BinaryBuild) -> Op
         .changed_between(&binary_commit, &main)
         .ok()?
         .into_iter()
-        .filter(|path| BROKER_CORRECTNESS_PATHS.contains(&path.as_str()))
+        .filter(|path| BROKER_CORRECTNESS_PATHS.iter().any(|p| path.starts_with(p)))
         .collect::<Vec<_>>();
     if changed.is_empty() {
         return None;

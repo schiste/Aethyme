@@ -1217,9 +1217,11 @@ ship, still parses, is ignored, and `broker status` reports one
   the push: the last fetched copy is compared and `default_branch_note` says
   so.
 - **`broker start` starts from the latest default branch.** It fetches
-  exactly the default branch (one ref, at most ten seconds) before choosing
-  the base. If the fetch fails, the session starts from the cached copy and
-  says how old it is (`start_base.cached_ref_age_seconds`). `start --reuse` and `--adopt` fetch
+  exactly the default branch (one ref, within the configured Git timeout,
+  at most 30 seconds) before choosing the base. If the fetch fails, an
+  implicit start refuses and creates no worktree. `--base <commit>` starts
+  anyway and records the fetch error and the cached copy's age
+  (`start_base.cached_ref_age_seconds`). `start --reuse` and `--adopt` fetch
   too and report how far the worktree drifted (`default_branch`).
 - **Brokered fetches write no commit-graph.** They default to `--quiet
   --no-tags --no-write-commit-graph`; pass `--write-commit-graph` to ask for

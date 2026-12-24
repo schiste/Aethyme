@@ -24,10 +24,11 @@
 //!   dropped column, a new `NOT NULL` column without a default, or a changed
 //!   constraint. New tables, indexes and nullable/defaulted columns alone leave
 //!   it unchanged.
-//! - The `events` table is append-only by contract: the store exposes no
-//!   update or delete for it, and each row carries its own
-//!   `schema_version` ([`EVENTS_SCHEMA_VERSION`]) so old rows stay
-//!   interpretable after the event contract evolves.
+//! - Rows of the `events` table are not rewritten, but they are deleted: by
+//!   `gc apply`, by the record-retention worker (observational kinds only)
+//!   and by `events prune`. Each row carries its own `schema_version`
+//!   ([`EVENTS_SCHEMA_VERSION`]) so old rows stay interpretable after the
+//!   event contract evolves.
 
 use crate::error::BrokerError;
 use rusqlite::Connection;

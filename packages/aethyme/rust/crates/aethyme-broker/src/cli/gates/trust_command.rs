@@ -63,6 +63,7 @@ pub(in super::super) fn run_trust_command(parsed: &Parsed) -> Result<(), UsageEr
              submits, runs gates, commits, or prepares a session:",
             status.repository
         );
+        render_environment_note(&pending);
         for source in &pending {
             eprintln!(
                 "\n{} policy sha256 {}:",
@@ -92,7 +93,7 @@ pub(in super::super) fn run_trust_command(parsed: &Parsed) -> Result<(), UsageEr
     } else {
         "test_escape"
     };
-    let report = gate_trust::trust(&dir, source)?;
+    let report = gate_trust::trust(&dir, source, &status.sources)?;
     if parsed.json {
         out!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -133,5 +134,15 @@ pub(in super::super) fn render_trust_sources(sources: &[crate::broker::gate_trus
                 command.command
             );
         }
+    }
+}
+
+/// Said before the prompt when environment commands are among them.
+fn render_environment_note(pending: &[crate::broker::gate_trust::PolicySource]) {
+    if pending.iter().any(|source| !source.units.is_empty()) {
+        eprintln!(
+            "Environment commands also run when an environment is started, woken or \
+             redeployed. Approval covers their text, not the scripts they call."
+        );
     }
 }

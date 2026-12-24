@@ -47,15 +47,34 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod directory;
+mod environment;
+mod policy;
+
+#[cfg(unix)]
+use directory::create_private_directory;
+#[cfg(not(unix))]
+use directory::create_private_directory;
+pub(crate) use directory::past_day;
+#[cfg(test)]
+use environment::cache_directory;
+pub(crate) use environment::environment_for_session;
+#[cfg(test)]
+use environment::environment_with;
+pub(crate) use policy::remember_for_session;
+
 /// The variable Node.js reads.
 pub(crate) const NODE_COMPILE_CACHE_ENV: &str = "NODE_COMPILE_CACHE";
+
 /// The cache's entry in the host cache directory.
 pub(crate) const CACHE_DIRECTORY: &str = "node-compile-cache";
+
 const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 
 /// Whether the repository of each session resolved in this process wants
 /// the cache, for commands spawned where only the session id is at hand.
 static ENABLED_FOR_SESSIONS: Mutex<BTreeMap<i64, bool>> = Mutex::new(BTreeMap::new());
+
 /// Each repository's resolved policy, read once per process.
 static POLICY_BY_ROOT: Mutex<BTreeMap<PathBuf, bool>> = Mutex::new(BTreeMap::new());
 
@@ -74,151 +93,6 @@ impl Default for NodePolicy {
             compile_cache: true,
         }
     }
-}
-
-impl NodePolicy {
-    fn from_config_text(text: &str) -> Result<Self, String> {
-        let value = text
-            .parse::<toml::Value>()
-            .map_err(|error| format!(".aethyme/config.toml is invalid: {error}"))?;
-        let Some(section) = value.get("node") else {
-            return Ok(Self::default());
-        };
-        section
-            .clone()
-            .try_into()
-            .map_err(|error| format!("[node] is invalid: {error}"))
-    }
-}
-
-/// Whether `main_root`'s repository wants the cache, read once per process
-/// under the usual configuration trust rule. An unreadable or invalid file
-/// keeps the default (counted).
-fn enabled_for_repository(main_root: &Path) -> bool {
-    let mut cached = POLICY_BY_ROOT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(enabled) = cached.get(main_root) {
-        return *enabled;
-    }
-    let _span = crate::phase_telemetry::span("node_compile_cache_policy");
-    let loaded = crate::merge::repository_config_checked(main_root)
-        .map_err(|error| error.to_string())
-        .and_then(|config| match config {
-            Some((text, _)) => NodePolicy::from_config_text(&text),
-            None => Ok(NodePolicy::default()),
-        });
-    let enabled = loaded
-        .unwrap_or_else(|_| {
-            crate::phase_telemetry::add("node_compile_cache_policy_invalid", Duration::ZERO);
-            NodePolicy::default()
-        })
-        .compile_cache;
-    cached.insert(main_root.to_path_buf(), enabled);
-    enabled
-}
-
-/// Resolve `main_root`'s policy and remember it for the commands this
-/// process spawns for `session_id`.
-pub(crate) fn remember_for_session(session_id: i64, main_root: &Path) {
-    let enabled = enabled_for_repository(main_root);
-    ENABLED_FOR_SESSIONS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(session_id, enabled);
-}
-
-/// The variable to set on a command run for `session_id`, or `None` when
-/// the repository opted out, its policy was never resolved in this process,
-/// the caller already set one, or the directory is unavailable (each
-/// counted).
-pub(crate) fn environment_for_session(session_id: i64) -> Option<(String, String)> {
-    let enabled = ENABLED_FOR_SESSIONS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&session_id)
-        .copied();
-    match enabled {
-        Some(true) => {}
-        Some(false) => {
-            crate::phase_telemetry::add("node_compile_cache_opted_out", Duration::ZERO);
-            return None;
-        }
-        None => {
-            crate::phase_telemetry::add("node_compile_cache_unresolved", Duration::ZERO);
-            return None;
-        }
-    }
-    environment_with(
-        std::env::var_os(NODE_COMPILE_CACHE_ENV),
-        crate::host_state::default_host_cache_dir(),
-        SystemTime::now(),
-    )
-}
-
-fn environment_with(
-    inherited: Option<OsString>,
-    host_cache: Option<PathBuf>,
-    now: SystemTime,
-) -> Option<(String, String)> {
-    if inherited.is_some_and(|value| !value.is_empty()) {
-        crate::phase_telemetry::add("node_compile_cache_caller_set", Duration::ZERO);
-        return None;
-    }
-    let Some(host_cache) = host_cache else {
-        crate::phase_telemetry::add("node_compile_cache_no_host_cache", Duration::ZERO);
-        return None;
-    };
-    let directory = cache_directory(&host_cache, now);
-    let created = {
-        let _span = crate::phase_telemetry::span("node_compile_cache_prepare");
-        create_private_directory(&directory)
-    };
-    if created.is_err() {
-        crate::phase_telemetry::add("node_compile_cache_create_failed", Duration::ZERO);
-        return None;
-    }
-    crate::phase_telemetry::add("node_compile_cache_set", Duration::ZERO);
-    Some((
-        NODE_COMPILE_CACHE_ENV.to_owned(),
-        directory.to_string_lossy().into_owned(),
-    ))
-}
-
-/// Today's subdirectory: a new one each UTC day, so the ledger can evict
-/// whole days least recently used first.
-fn cache_directory(host_cache: &Path, now: SystemTime) -> PathBuf {
-    let days = now
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs() / SECONDS_PER_DAY);
-    host_cache.join(CACHE_DIRECTORY).join(format!("d{days}"))
-}
-
-/// Whether the cache directory child `name` (`d<days since the epoch>`) is
-/// for a UTC day before the one `now_ms` falls in: `Some(false)` for today's
-/// or a later day's, `None` when `name` is not a day directory's name.
-pub(crate) fn past_day(name: &str, now_ms: u64) -> Option<bool> {
-    let digits = name.strip_prefix('d')?;
-    if digits.is_empty() || digits.len() > 12 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let day: u64 = digits.parse().ok()?;
-    Some(day < now_ms / (SECONDS_PER_DAY * 1_000))
-}
-
-#[cfg(unix)]
-fn create_private_directory(directory: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt as _;
-
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(directory)
-}
-
-#[cfg(not(unix))]
-fn create_private_directory(directory: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(directory)
 }
 
 #[cfg(test)]

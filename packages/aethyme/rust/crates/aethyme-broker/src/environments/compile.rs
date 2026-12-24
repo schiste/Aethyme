@@ -18,7 +18,7 @@
 
 use super::spec::{Engine, HealthSpec, PathRouteSpec, PoolScope, Preempt, Runtime};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod component;
 mod identity;
@@ -26,7 +26,7 @@ mod requests;
 mod selection;
 mod snapshot;
 
-use component::compile_component;
+pub(crate) use component::compile_component;
 pub use component::{port_key, topological_order};
 pub use identity::{default_profile_name, environment_id};
 pub use selection::{component_url, select_components};
@@ -153,6 +153,9 @@ pub struct CompiledComponent {
     pub extra_port_keys: Vec<String>,
     pub routed: bool,
     pub env: BTreeMap<String, String>,
+    /// Names in `env` that `env up` added, not the file.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub injected_env: BTreeSet<String>,
     pub pass_env: Vec<String>,
     pub stop_grace_seconds: u64,
     /// Per-component hook deadline; omitted when unset, so existing

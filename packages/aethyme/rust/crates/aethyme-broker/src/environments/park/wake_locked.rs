@@ -35,6 +35,7 @@ impl Lifecycle {
             }
         }
         let snapshot = record.snapshot.clone();
+        self.require_recorded_approval(&record, &snapshot.components)?;
         // Capacity first: a full pool leaves the environment parked with
         // nothing started. The request id is per acquisition.
         if let Some(request) =
