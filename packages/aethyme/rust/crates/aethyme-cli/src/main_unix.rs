@@ -221,6 +221,11 @@ fn eligible_pinned_session_contract(
 }
 
 fn main() -> ExitCode {
+    // First, because sockets, pins and handshakes are named for the build.
+    aethyme_engine::build_identity::install(
+        env!("AETHYME_GIT_REVISION"),
+        env!("AETHYME_GIT_COMMIT"),
+    );
     // Launcher interception: an `npx`/`npm`/... shim is a symlink to this
     // binary. Decided from argv[0] before anything else is initialised;
     // invoked as `aethyme` this returns at once.
@@ -433,6 +438,11 @@ fn main_with_args(args: &[String]) -> ExitCode {
                 if env::var("AETHYME_KNOWLEDGE_WARM_SCOPE").as_deref() == Ok("1") {
                     aethyme_broker::enable_repository_identity_memory();
                 }
+            } else {
+                // Other events ask Git, as broker commands do, but only once
+                // per checkout: a session start asked the same two questions
+                // 30 times.
+                aethyme_broker::enable_repository_identity_memory();
             }
             let running_build_banner = build_banner();
             ExitCode::from(aethyme_broker::agent_hook::run_with_build_banner(
@@ -513,19 +523,9 @@ fn main_with_args(args: &[String]) -> ExitCode {
     }
 }
 
-/// The stable banner identity captured by build.rs, excluding build time.
+/// The stable banner identity, excluding build time.
 fn build_banner() -> String {
-    let revision = env!("AETHYME_GIT_REVISION");
-    let commit = {
-        let value = env!("AETHYME_GIT_COMMIT");
-        if value.is_empty() { "unknown" } else { value }
-    };
-    let stable = if revision.is_empty() {
-        format!("build_commit={commit}")
-    } else {
-        format!("build_revision={revision} build_commit={commit}")
-    };
-    format!("aethyme {} ({stable})", env!("CARGO_PKG_VERSION"))
+    format!("aethyme {}", aethyme_engine::build_identity::current())
 }
 
 /// Crate version plus the source identity and build time captured by build.rs.

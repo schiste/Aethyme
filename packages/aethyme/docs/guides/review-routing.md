@@ -653,6 +653,7 @@ max_functions = 4            # the default
 functions_level = "error"    # error (default) | warning | off
 max_lines = 400              # the default, in code lines
 lines_level = "warning"      # warning (default) | error | off
+rust = false                 # the default; true also measures .rs files
 exclude_paths = []           # extra path globs left out
 ```
 
@@ -679,7 +680,19 @@ parent's remote branch (the base `[review.boundaries]` uses), so the parent's
 files are not charged to the child.
 
 Only languages the measurement parses are checked: `.ts`, `.tsx`, `.js`,
-`.jsx`, `.mjs`, `.cjs` and `.py`. Every other file, Rust included, is skipped.
+`.jsx`, `.mjs`, `.cjs` and `.py`. Every other file is skipped, Rust included
+unless the repository sets `rust = true`.
+
+With `rust = true`, `.rs` files are measured under the same limits, levels and
+ratchet, from both sides of the change. Functions are free functions and methods
+with bodies, including those in inline modules and trait default methods; nested
+functions, closures and unexpanded macros do not count. Test code does not count:
+`tests` directories, `tests.rs`, `*_test.rs`, `*_tests.rs`, and items marked
+`#[test]`, `#[tokio::test]`, `#[cfg(test)]` or `#[cfg(all(test, ...))]`. A
+test-support module in a file of its own under another name is counted.
+`target` directories are skipped. A broker released before this key warns that
+it is unknown and leaves Rust unmeasured, so update every binary that pushes to
+the repository.
 Left out by default: any path with a `__tests__`, `__mocks__`, `mocks`,
 `__snapshots__`, `tests`, `test`, `spec`, `e2e`, `generated`, `vendor`,
 `third_party`, `node_modules`, `dist`, `build`, `out`, `.next`, `coverage`,

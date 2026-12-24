@@ -17,10 +17,17 @@
 //! anything. The one end-to-end test that does run real git pushes to a
 //! LOCAL bare repository created in a temp directory.
 
+#[cfg(test)]
+use crate::fix::command::RunOutcome;
+use crate::fix::command::{CommandRunner, SystemCommandRunner};
+#[cfg(test)]
+use crate::fix::patch::PatchGenerator;
 use std::path::{Path, PathBuf};
 
-use crate::fix::command::{CommandRunner, RunOutcome, SystemCommandRunner};
-use crate::fix::patch::{ApplyOutcome, GeneratorSummary, PatchGenerator};
+mod git;
+mod pull_request;
+mod text;
+use text::{generate_pr_body, generate_pr_title, local_compact_timestamp};
 
 const BRANCH_PREFIX: &str = "autofix";
 
@@ -72,295 +79,6 @@ impl GitHubIntegration {
             runner,
         }
     }
-
-    fn git(&self, args: &[&str]) -> RunOutcome {
-        self.runner.run(args, None, None, Some(&self.repo_path))
-    }
-
-    /// Port of `create_branch`. The default name is
-    /// `autofix/%Y%m%d-%H%M%S` in LOCAL time (`datetime.now()`, not
-    /// `now(UTC)`). Returns `None` where the Python raises.
-    pub fn create_branch(&self, branch_name: Option<&str>) -> Option<String> {
-        let branch_name = match branch_name {
-            Some(name) => name.to_string(),
-            None => format!("{BRANCH_PREFIX}/{}", local_compact_timestamp()),
-        };
-        if self
-            .git(&["git", "checkout", "-b", &branch_name])
-            .succeeded()
-        {
-            Some(branch_name)
-        } else {
-            None
-        }
-    }
-
-    /// Port of `commit_changes`: stage the listed files one at a time
-    /// (or everything with `-A` when no list is given), commit, and
-    /// return the resulting SHA. `None` where the Python raises.
-    pub fn commit_changes(&self, message: &str, files: Option<&[PathBuf]>) -> Option<String> {
-        match files {
-            Some(files) if !files.is_empty() => {
-                for file_path in files {
-                    let rendered = file_path.display().to_string();
-                    if !self.git(&["git", "add", &rendered]).succeeded() {
-                        return None;
-                    }
-                }
-            }
-            // An empty list is falsy in Python, so it takes the `-A`
-            // branch just like `None` does.
-            _ => {
-                if !self.git(&["git", "add", "-A"]).succeeded() {
-                    return None;
-                }
-            }
-        }
-        if !self.git(&["git", "commit", "-m", message]).succeeded() {
-            return None;
-        }
-        let outcome = self.git(&["git", "rev-parse", "HEAD"]);
-        if !outcome.succeeded() {
-            return None;
-        }
-        Some(outcome.stdout_text().trim().to_string())
-    }
-
-    /// Port of `push_branch`.
-    pub fn push_branch(&self, branch_name: &str, set_upstream: bool) -> bool {
-        if set_upstream {
-            self.git(&["git", "push", "-u", "origin", branch_name])
-                .succeeded()
-        } else {
-            self.git(&["git", "push", branch_name]).succeeded()
-        }
-    }
-
-    /// Port of `create_pull_request`.
-    pub fn create_pull_request(
-        &self,
-        title: &str,
-        body: &str,
-        base_branch: &str,
-        head_branch: Option<&str>,
-        labels: Option<&[String]>,
-        reviewers: Option<&[String]>,
-    ) -> Option<PullRequest> {
-        if !self.use_gh_cli {
-            return None;
-        }
-        let mut argv: Vec<String> = vec![
-            "gh".into(),
-            "pr".into(),
-            "create".into(),
-            "--title".into(),
-            title.into(),
-            "--body".into(),
-            body.into(),
-            "--base".into(),
-            base_branch.into(),
-        ];
-        if let Some(head) = head_branch {
-            argv.push("--head".into());
-            argv.push(head.into());
-        }
-        if let Some(labels) = labels
-            && !labels.is_empty()
-        {
-            argv.push("--label".into());
-            argv.push(labels.join(","));
-        }
-        if let Some(reviewers) = reviewers
-            && !reviewers.is_empty()
-        {
-            argv.push("--reviewer".into());
-            argv.push(reviewers.join(","));
-        }
-
-        let borrowed: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let outcome = self
-            .runner
-            .run(&borrowed, None, None, Some(&self.repo_path));
-        if !outcome.succeeded() {
-            return None;
-        }
-        let pr_url = outcome.stdout_text().trim().to_string();
-        // `pr_url.split('/')[-1]` — a plain string split, no parsing.
-        let pr_number = pr_url.rsplit('/').next().unwrap_or("").to_string();
-        Some(PullRequest {
-            url: pr_url,
-            number: pr_number,
-            title: title.to_string(),
-        })
-    }
-
-    /// Port of `create_autofix_pr`.
-    pub fn create_autofix_pr(
-        &self,
-        patch_generator: &PatchGenerator,
-        base_branch: &str,
-        labels: Option<&[String]>,
-    ) -> AutofixPrOutcome {
-        let summary = patch_generator.get_summary();
-
-        // Outside the Python try block: a failure here escapes the
-        // function rather than triggering the branch cleanup.
-        let Some(branch_name) = self.create_branch(None) else {
-            return AutofixPrOutcome::BranchCreationFailed;
-        };
-        let commit_message = patch_generator.create_commit_message();
-
-        // THE GATE: skip_approval is hardcoded false.
-        let (applied_ok, requires_approval) = match patch_generator.apply(false) {
-            ApplyOutcome::RequiresApproval { .. } => (false, true),
-            ApplyOutcome::Executed { status, .. } => (status == "success", false),
-        };
-        if requires_approval {
-            return AutofixPrOutcome::RequiresApproval {
-                branch: branch_name,
-            };
-        }
-        if !applied_ok {
-            // "partial" is not "success": the Python bails out here.
-            return AutofixPrOutcome::Failed;
-        }
-
-        let changed_files = patch_generator.get_changed_files();
-        let Some(commit_sha) = self.commit_changes(&commit_message, Some(&changed_files)) else {
-            self.cleanup_branch(base_branch, &branch_name);
-            return AutofixPrOutcome::Failed;
-        };
-        if !self.push_branch(&branch_name, true) {
-            return AutofixPrOutcome::Failed;
-        }
-
-        let pr_title = generate_pr_title(&summary);
-        let pr_body = generate_pr_body(&summary, patch_generator);
-        let default_labels = vec!["autofix".to_string(), "automated".to_string()];
-        let pr_labels = labels.unwrap_or(&default_labels);
-
-        match self.create_pull_request(
-            &pr_title,
-            &pr_body,
-            base_branch,
-            Some(&branch_name),
-            Some(pr_labels),
-            None,
-        ) {
-            Some(pull_request) => AutofixPrOutcome::Created {
-                pull_request,
-                branch: branch_name,
-                commit: commit_sha,
-            },
-            None => AutofixPrOutcome::Failed,
-        }
-    }
-
-    /// Port of the `except` block's best-effort cleanup: return to the
-    /// base branch and delete the autofix branch, ignoring failures.
-    fn cleanup_branch(&self, base_branch: &str, branch_name: &str) {
-        let _ = self.git(&["git", "checkout", base_branch]);
-        let _ = self.git(&["git", "branch", "-D", branch_name]);
-    }
-
-    /// Port of `is_clean_working_tree`.
-    pub fn is_clean_working_tree(&self) -> bool {
-        let outcome = self.git(&["git", "status", "--porcelain"]);
-        outcome.succeeded() && outcome.stdout_text().trim().is_empty()
-    }
-}
-
-/// Port of `_generate_pr_title`.
-fn generate_pr_title(summary: &GeneratorSummary) -> String {
-    let total = summary.total_files;
-    if summary.by_fix_type.len() == 1 {
-        format!("fix: apply {} to {total} files", summary.by_fix_type[0].0)
-    } else {
-        format!("fix: apply autofixes to {total} files")
-    }
-}
-
-/// Port of `_generate_pr_body`.
-fn generate_pr_body(summary: &GeneratorSummary, patch_generator: &PatchGenerator) -> String {
-    let mut lines: Vec<String> = vec![
-        "## Autofix Summary".to_string(),
-        String::new(),
-        format!(
-            "This PR applies automated fixes to {} files.",
-            summary.total_files
-        ),
-        String::new(),
-        "### Changes by Type".to_string(),
-        String::new(),
-    ];
-    for (fix_type, count) in &summary.by_fix_type {
-        lines.push(format!("- **{fix_type}**: {count} files"));
-    }
-    lines.extend([
-        String::new(),
-        "### Risk Assessment".to_string(),
-        String::new(),
-        format!("- Low risk: {} files", summary.total_low_risk),
-        format!("- Medium risk: {} files", summary.total_medium_risk),
-        format!("- High risk: {} files", summary.total_high_risk),
-        String::new(),
-        "### Files Modified".to_string(),
-        String::new(),
-        "<details>".to_string(),
-        "<summary>Click to expand</summary>".to_string(),
-        String::new(),
-    ]);
-    for patch in &patch_generator.patches {
-        lines.push(format!(
-            "- `{}` ({}, {})",
-            patch.file_path.display(),
-            patch.fix_type,
-            patch.risk_level.as_str()
-        ));
-    }
-    lines.extend([
-        String::new(),
-        "</details>".to_string(),
-        String::new(),
-        "---".to_string(),
-        String::new(),
-        "**Generated by:** Aethyme Autofixer".to_string(),
-        "**Safety checks:** Enabled".to_string(),
-        "**Generated files:** Skipped".to_string(),
-        String::new(),
-        "Please review the changes and merge if they look correct.".to_string(),
-    ]);
-    lines.join("\n")
-}
-
-/// `datetime.now().strftime("%Y%m%d-%H%M%S")` — LOCAL time, matching
-/// the Python (which uses `now()`, not `now(UTC)`).
-fn local_compact_timestamp() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    // SAFETY: `libc::tm` is a plain-old-data C struct of integers, so every
-    // bit pattern is a valid value for it and zeroed is the all-zero struct.
-    // `localtime_r` fills the fields below before they are read.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let time = secs as libc::time_t;
-    // SAFETY: `time` is a live `time_t` for the duration of the call and `tm` is
-    // a live, writable, correctly aligned `libc::tm`. `localtime_r` stores
-    // through the out-pointer only, and both stay in scope and exclusively
-    // borrowed until it returns.
-    unsafe {
-        libc::localtime_r(&time, &mut tm);
-    }
-    format!(
-        "{:04}{:02}{:02}-{:02}{:02}{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec
-    )
 }
 
 #[cfg(test)]
@@ -944,5 +662,40 @@ mod tests {
             gh.is_clean_working_tree(),
             "the autofix left uncommitted changes behind"
         );
+    }
+
+    #[test]
+    fn a_failed_git_add_aborts_the_commit() {
+        let fake = FakeRunner::scripted(vec![RunOutcome::Failed]);
+        let integration = GitHubIntegration::with_runner(
+            Path::new("/repo"),
+            true,
+            Box::new(Shared(fake.clone())),
+        );
+        assert_eq!(
+            integration.commit_changes("message", Some(&[PathBuf::from("a.md")])),
+            None
+        );
+        assert_eq!(fake.argv(), vec![vec!["git", "add", "a.md"]]);
+    }
+
+    #[test]
+    fn a_partial_apply_stops_before_committing() {
+        let tmp = tmpdir("github-partial");
+        std::fs::write(tmp.join("a.md"), "one\n").unwrap();
+        let mut patches = PatchGenerator::new(&tmp, SafetyEngine::new());
+        patches
+            .add_patch(Path::new("a.md"), "one\n", "two\n", "link_fix")
+            .unwrap();
+        // The file changes underneath the patch, so it cannot be applied.
+        std::fs::write(tmp.join("a.md"), "three\n").unwrap();
+        let fake = FakeRunner::ok();
+        let integration =
+            GitHubIntegration::with_runner(&tmp, true, Box::new(Shared(fake.clone())));
+        assert_eq!(
+            integration.create_autofix_pr(&patches, "main", None),
+            AutofixPrOutcome::Failed
+        );
+        assert_eq!(fake.argv().len(), 1, "only the branch was created");
     }
 }

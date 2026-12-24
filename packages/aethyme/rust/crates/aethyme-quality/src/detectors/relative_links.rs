@@ -1,15 +1,25 @@
 //! Detector for absolute paths that should be relative (port of
 //! `src/scorecard/detectors/relative_links.py`).
 
+use crate::model::Finding;
+#[cfg(test)]
+use crate::model::Severity;
+#[cfg(test)]
 use std::ops::Range;
 use std::path::Path;
-use std::sync::OnceLock;
 
-use regex::Regex;
-
-use crate::model::{Finding, Severity};
-use crate::util::{py_slice, py_strip};
-use crate::walk::{py_suffix, read_file_safe, rglob_all, should_skip_file};
+mod line_patterns;
+mod link_patterns;
+mod markdown;
+mod matching;
+mod scan;
+use line_patterns::patterns;
+use link_patterns::{
+    markdown_autolink_pattern, markdown_html_link_pattern, markdown_link_pattern,
+    markdown_reference_pattern,
+};
+use markdown::{inline_code_ranges, markdown_line_is_example};
+use matching::{comment_mentions, is_temp_path, markdown_destination_ranges};
 
 pub struct RelativeLinksDetector;
 
@@ -22,258 +32,6 @@ enum DetectionMode {
 const EXTENSIONS: [&str; 9] = [
     ".md", ".py", ".ts", ".tsx", ".jsx", ".js", ".json", ".yaml", ".yml",
 ];
-
-fn patterns() -> &'static Vec<(Regex, &'static str)> {
-    static CELL: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
-    CELL.get_or_init(|| {
-        vec![
-            (Regex::new(r"/home/[\w/.-]+").unwrap(), "Linux home path"),
-            (Regex::new(r"/Users/[\w/.-]+").unwrap(), "macOS home path"),
-            (Regex::new(r"C:\\[\w\\.-]+").unwrap(), "Windows path"),
-            (Regex::new(r"/var/[\w/.-]+").unwrap(), "System path"),
-            (Regex::new(r"/tmp/[\w/.-]+").unwrap(), "Temp path"),
-        ]
-    })
-}
-
-fn markdown_link_pattern() -> &'static Regex {
-    static CELL: OnceLock<Regex> = OnceLock::new();
-    CELL.get_or_init(|| Regex::new(r#"!?\[[^\]\r\n]*\]\(\s*<?([^\s)>]+)"#).unwrap())
-}
-
-fn markdown_autolink_pattern() -> &'static Regex {
-    static CELL: OnceLock<Regex> = OnceLock::new();
-    CELL.get_or_init(|| Regex::new(r"<((?:file://)?[^\s>]+)>").unwrap())
-}
-
-fn markdown_reference_pattern() -> &'static Regex {
-    static CELL: OnceLock<Regex> = OnceLock::new();
-    CELL.get_or_init(|| Regex::new(r#"^\s{0,3}\[[^\]\r\n]+\]:\s*<?([^\s>]+)"#).unwrap())
-}
-
-fn markdown_html_link_pattern() -> &'static Regex {
-    static CELL: OnceLock<Regex> = OnceLock::new();
-    CELL.get_or_init(|| Regex::new(r#"(?i)\b(?:href|src)\s*=\s*["']([^"']+)["']"#).unwrap())
-}
-
-/// Scratch locations every POSIX host provides. A path under one is a
-/// fixture, socket or cache location, not something a relative link could
-/// replace, so inspection does not report it. `/private/...` is where macOS
-/// resolves `/tmp` and `/var`; `/var/folders` is its per-user temp root.
-const TEMP_ROOTS: [&str; 5] = [
-    "/tmp/",
-    "/var/tmp/",
-    "/var/folders/",
-    "/private/tmp/",
-    "/private/var/",
-];
-
-fn is_temp_path(line: &str, matched: &regex::Match<'_>) -> bool {
-    // The patterns match `/tmp/...` inside `/private/tmp/...`, so look at
-    // the whole path the match belongs to, not just the matched text.
-    let path_start = line[..matched.start()]
-        .char_indices()
-        .rev()
-        .find(|(_, c)| !(c.is_alphanumeric() || matches!(c, '/' | '_' | '.' | '-')))
-        .map_or(0, |(index, c)| index + c.len_utf8());
-    let path = &line[path_start..matched.end()];
-    TEMP_ROOTS.iter().any(|root| path.starts_with(root))
-}
-
-fn local_destination(destination: &str) -> bool {
-    destination.starts_with('/')
-        || destination.starts_with(r"C:\")
-        || destination.starts_with("file:///")
-}
-
-// The same literal path may also occur later in a comment on this line.
-fn comment_mentions(line: &str, path: &str) -> bool {
-    ["#", "//"].iter().any(|marker| {
-        line.split_once(*marker)
-            .is_some_and(|(_, tail)| tail.contains(path))
-    })
-}
-
-fn markdown_destination_ranges(line: &str) -> Vec<Range<usize>> {
-    let mut ranges = Vec::new();
-    for pattern in [
-        markdown_link_pattern(),
-        markdown_autolink_pattern(),
-        markdown_reference_pattern(),
-        markdown_html_link_pattern(),
-    ] {
-        ranges.extend(
-            pattern
-                .captures_iter(line)
-                .filter_map(|captures| captures.get(1))
-                .filter(|destination| local_destination(destination.as_str()))
-                .map(|destination| destination.start()..destination.end()),
-        );
-    }
-    ranges
-}
-
-fn inline_code_ranges(line: &str) -> Vec<Range<usize>> {
-    let bytes = line.as_bytes();
-    let mut ranges = Vec::new();
-    let mut offset = 0;
-
-    while offset < bytes.len() {
-        if bytes[offset] != b'`' {
-            offset += 1;
-            continue;
-        }
-        let start = offset;
-        while offset < bytes.len() && bytes[offset] == b'`' {
-            offset += 1;
-        }
-        let delimiter_len = offset - start;
-        let mut cursor = offset;
-        let mut end = None;
-        while cursor < bytes.len() {
-            if bytes[cursor] != b'`' {
-                cursor += 1;
-                continue;
-            }
-            let delimiter_start = cursor;
-            while cursor < bytes.len() && bytes[cursor] == b'`' {
-                cursor += 1;
-            }
-            if cursor - delimiter_start == delimiter_len {
-                end = Some(cursor);
-                break;
-            }
-        }
-        if let Some(end) = end {
-            ranges.push(start..end);
-            offset = end;
-        } else {
-            break;
-        }
-    }
-
-    ranges
-}
-
-fn fence_delimiter(line: &str) -> Option<(u8, usize)> {
-    let trimmed = line.trim_start();
-    let delimiter = *trimmed.as_bytes().first()?;
-    if delimiter != b'`' && delimiter != b'~' {
-        return None;
-    }
-    let len = trimmed
-        .as_bytes()
-        .iter()
-        .take_while(|byte| **byte == delimiter)
-        .count();
-    (len >= 3).then_some((delimiter, len))
-}
-
-fn markdown_line_is_example(line: &str, fence: &mut Option<(u8, usize)>) -> bool {
-    if let Some((active_delimiter, active_len)) = *fence {
-        if fence_delimiter(line)
-            .is_some_and(|(delimiter, len)| delimiter == active_delimiter && len >= active_len)
-        {
-            *fence = None;
-        }
-        return true;
-    }
-
-    if let Some(delimiter) = fence_delimiter(line) {
-        *fence = Some(delimiter);
-        return true;
-    }
-
-    line.starts_with("    ") || line.starts_with('\t')
-}
-
-impl RelativeLinksDetector {
-    fn detect_with_mode(&self, repo_path: &Path, mode: DetectionMode) -> Vec<Finding> {
-        let mut findings = Vec::new();
-
-        for entry in rglob_all(repo_path) {
-            let suffix = py_suffix(&entry.path);
-            if !entry.is_file || !EXTENSIONS.contains(&suffix.as_str()) {
-                continue;
-            }
-            if should_skip_file(&entry.path) {
-                continue;
-            }
-            let Some(content) = read_file_safe(&entry.path) else {
-                continue;
-            };
-            if content.is_empty() {
-                continue;
-            }
-
-            let rel = entry
-                .path
-                .strip_prefix(repo_path)
-                .unwrap_or(&entry.path)
-                .to_string_lossy()
-                .to_string();
-            let inspect_markdown =
-                mode == DetectionMode::QualityInspection && suffix.as_str() == ".md";
-            let mut fence = None;
-
-            for (line_num, line) in content.split('\n').enumerate() {
-                let line_num = line_num + 1;
-                if inspect_markdown && markdown_line_is_example(line, &mut fence) {
-                    continue;
-                }
-                let destination_ranges = if inspect_markdown {
-                    markdown_destination_ranges(line)
-                } else {
-                    Default::default()
-                };
-                let code_ranges = if inspect_markdown {
-                    inline_code_ranges(line)
-                } else {
-                    Default::default()
-                };
-
-                for (pattern, path_type) in patterns() {
-                    for matched_path in pattern.find_iter(line) {
-                        if inspect_markdown
-                            && (!destination_ranges.iter().any(|range| {
-                                range.start <= matched_path.start()
-                                    && matched_path.end() <= range.end
-                            }) || code_ranges.iter().any(|range| {
-                                range.start <= matched_path.start()
-                                    && matched_path.end() <= range.end
-                            }))
-                        {
-                            continue;
-                        }
-                        if mode == DetectionMode::QualityInspection
-                            && is_temp_path(line, &matched_path)
-                        {
-                            continue;
-                        }
-                        let absolute_path = matched_path.as_str();
-                        if !inspect_markdown && comment_mentions(line, absolute_path) {
-                            continue;
-                        }
-                        findings.push(Finding {
-                            detector: "relative-links".to_string(),
-                            severity: Severity::Warning,
-                            message: format!("Absolute {path_type} should use relative path"),
-                            file_path: rel.clone(),
-                            line_number: Some(line_num as i64),
-                            evidence: Some(py_slice(py_strip(line), 150)),
-                            suggestion: Some(
-                                "Use relative paths for better portability across environments"
-                                    .to_string(),
-                            ),
-                        });
-                    }
-                }
-            }
-        }
-
-        findings
-    }
-}
 
 impl super::Detector for RelativeLinksDetector {
     fn name(&self) -> &'static str {
@@ -472,6 +230,15 @@ mod tests {
                     "Absolute macOS home path should use relative path".to_string()
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn backtick_runs_of_another_length_do_not_close_a_code_span() {
+        assert_eq!(inline_code_ranges("`a ``b` c"), vec![0..7]);
+        assert_eq!(
+            inline_code_ranges("text ``never closed` x"),
+            Vec::<Range<usize>>::new()
         );
     }
 }

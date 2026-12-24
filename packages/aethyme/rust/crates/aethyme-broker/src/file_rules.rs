@@ -25,7 +25,8 @@
 //! count.
 //!
 //! Only the languages that measurement supports are checked (`.ts`, `.tsx`,
-//! `.js`, `.jsx`, `.mjs`, `.cjs`, `.py`); Rust is opt-in under K5. Tests,
+//! `.js`, `.jsx`, `.mjs`, `.cjs`, `.py`). Rust is opt-in: `rust = true` in the
+//! table (or K5) adds `.rs` files, leaving out test-only items. Tests,
 //! declaration files, generated and vendored code, fixtures and migrations are
 //! excluded by default (see [`default_excluded`]).
 //!
@@ -76,6 +77,9 @@ pub struct FileRulesPolicy {
     pub max_lines: u64,
     #[serde(default = "default_lines_level")]
     pub lines_level: FileRuleLevel,
+    /// Also measure Rust files. Off unless the repository asks.
+    #[serde(default)]
+    pub rust: bool,
     /// Extra paths to leave out, in `[review]` path-glob syntax.
     #[serde(default)]
     pub exclude_paths: Vec<String>,
@@ -107,6 +111,7 @@ impl Default for FileRulesPolicy {
             functions_level: FileRuleLevel::Error,
             max_lines: DEFAULT_MAX_LINES,
             lines_level: FileRuleLevel::Warning,
+            rust: false,
             exclude_paths: Vec::new(),
             classification_excludes: Vec::new(),
             configured: false,
@@ -185,6 +190,9 @@ impl FileRulesPolicy {
         if let Some(value) = level("lines_level") {
             policy.lines_level = value;
         }
+        if let Some(value) = get("rust").and_then(|value| value.as_bool()) {
+            policy.rust = value;
+        }
         if let Some(paths) = get("exclude_paths").and_then(|value| value.try_into().ok()) {
             policy.exclude_paths = paths;
         }
@@ -205,7 +213,7 @@ impl FileRulesPolicy {
     /// Whether `path` is checked: a supported language, not excluded.
     pub fn applies_to(&self, path: &str) -> bool {
         (aethyme_quality::code_shape_scan::is_supported(Path::new(path))
-            || (rust::enabled() && rust::supported(path)))
+            || (rust::enabled(self.rust) && rust::supported(path)))
             && !default_excluded(path)
             && !self
                 .exclude_paths
@@ -586,6 +594,7 @@ pub fn measure_change(
     let mut notices = Vec::new();
     {
         let _span = crate::phase_telemetry::span("file_rules_parse");
+        let rust_measured = rust::enabled(policy.rust);
         for (file, pair) in checked.iter().zip(blobs.chunks(2)) {
             // Missing at the head: the change deleted it.
             let Some(head_source) = &pair[0] else {
@@ -602,8 +611,10 @@ pub fn measure_change(
             samples.push(FileSample {
                 path: file.path.clone(),
                 old_path: file.old_path.clone(),
-                base: pair[1].as_ref().map(|source| measure_source(old, source)),
-                head: measure_source(&file.path, head_source),
+                base: pair[1]
+                    .as_ref()
+                    .map(|source| measure_source(old, source, rust_measured)),
+                head: measure_source(&file.path, head_source, rust_measured),
             });
         }
     }
@@ -661,7 +672,7 @@ const RENAME_LIMIT: &str = "diff.renameLimit=20000";
 
 /// Measure one file's text. A file the parser cannot measure at all counts as
 /// a partial zero, which warns and never blocks.
-fn measure_source(path: &str, source: &[u8]) -> FileMeasure {
+fn measure_source(path: &str, source: &[u8], rust_measured: bool) -> FileMeasure {
     if source.len() > MAX_MEASURED_BYTES {
         // A base too large to measure cannot prove growth: partial.
         return FileMeasure {
@@ -670,7 +681,9 @@ fn measure_source(path: &str, source: &[u8]) -> FileMeasure {
             partial: true,
         };
     }
-    if rust::supported(path) && rust::enabled() {
+    // By extension alone: the base of a file renamed out of a test name is
+    // measured by the same parser as its head.
+    if rust_measured && path.ends_with(".rs") {
         return rust::measure(source);
     }
     let text = String::from_utf8_lossy(source);
@@ -1007,7 +1020,7 @@ mod tests {
     #[test]
     fn tests_declarations_generated_and_unsupported_files_are_excluded() {
         let policy = FileRulesPolicy::default();
-        assert_eq!(policy.applies_to("src/lib.rs"), rust::enabled());
+        assert_eq!(policy.applies_to("src/lib.rs"), rust::enabled(false));
         for path in [
             "src/a.test.ts",
             "src/a.spec.tsx",
@@ -1208,8 +1221,8 @@ mod tests {
     #[test]
     fn a_base_over_the_size_cap_is_partial() {
         let big = vec![b'x'; MAX_MEASURED_BYTES + 1];
-        assert!(measure_source("a.js", &big).partial);
-        assert!(!measure_source("a.js", b"function a() {}\n").partial);
+        assert!(measure_source("a.js", &big, false).partial);
+        assert!(!measure_source("a.js", b"function a() {}\n", false).partial);
     }
 
     #[test]
