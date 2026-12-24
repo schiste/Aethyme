@@ -43,8 +43,10 @@ pub(super) use formatting::path_evidence;
 pub(super) use formatting::short_commit;
 pub(super) use gate_failures::GateFailure;
 pub(super) use gate_failures::gate_failures;
+#[cfg(test)]
 pub(super) use headroom::DISK_LOW_WARNING_MULTIPLE;
 pub(super) use headroom::GateHeadroom;
+#[cfg(test)]
 pub(super) use headroom::HeadroomReading;
 pub(super) use headroom::gate_headroom_advice;
 pub(super) use headroom::lowest_headroom_with;

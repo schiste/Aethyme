@@ -1,7 +1,5 @@
 //! What the kernel says about a process id.
 
-use super::*;
-
 /// Whether `pid` is a live, non-zombie process, answered by the kernel without
 /// forking. `None` means the kernel did not say, and the caller falls back to
 /// `ps`.

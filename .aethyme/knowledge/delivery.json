@@ -101,8 +101,7 @@
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/retire.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/retire/",
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/retire_deadline.rs",
-        "packages/aethyme/rust/crates/aethyme-broker/src/broker/snapshot.rs",
-        "packages/aethyme/rust/crates/aethyme-broker/src/broker/snapshot/"
+        "packages/aethyme/rust/crates/aethyme-broker/src/broker/snapshot.rs"
       ]
     },
     "document_area-checkout-parking_8BM4S9PWBA": {

@@ -1,7 +1,5 @@
 //! Small formatting helpers for evidence.
 
-use super::*;
-
 pub(in super::super) fn path_evidence(label: &str, paths: &[String]) -> Vec<String> {
     let mut evidence: Vec<String> = paths
         .iter()
