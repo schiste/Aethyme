@@ -2,10 +2,10 @@
 
 use super::{file_at_ref, io};
 use crate::broker::gate_trust::environment::ApprovalRefusal;
+use crate::environments::ENVIRONMENTS_FILE;
 use crate::environments::compile::{CompileContext, EnvironmentOwner, compile, select_components};
 use crate::environments::lifecycle::{Lifecycle, LifecycleError};
 use crate::environments::spec::HostEnvironmentsFile;
-use crate::environments::ENVIRONMENTS_FILE;
 use std::path::Path;
 
 /// The note that stops the supervisor repeating one refusal.
