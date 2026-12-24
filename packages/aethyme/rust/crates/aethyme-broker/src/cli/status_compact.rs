@@ -1,10 +1,14 @@
 //! Compact routine status output. This path starts from `StatusBrief` and does
 //! not construct the full `StatusView` or inspect per-session worktrees.
 
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use serde::Serialize;
+mod records;
+
+use records::BoundedRecords;
+use records::CompactSummary;
 
 const SCHEMA: &str = "aethyme.broker-status-compact/v1";
 
@@ -30,82 +34,6 @@ pub(crate) struct CompactStatus {
     phase_timings_ms: BTreeMap<String, u64>,
     omitted_details: &'static [&'static str],
     drilldown: CompactDrilldown,
-}
-
-#[derive(Debug, Serialize)]
-struct CompactSummary {
-    message: String,
-    live_sessions: usize,
-    active_sessions: usize,
-    idle_sessions: usize,
-    stale_sessions: usize,
-    dirty_sessions: Option<usize>,
-    overlap_count: usize,
-    promoted_conflict_count: Option<usize>,
-    integration_relation: crate::StatusIntegrationRelation,
-    integration_ahead_main_commits: Option<u64>,
-    integration_head: Option<String>,
-    baseline_ref: Option<String>,
-    baseline_head: Option<String>,
-    main_head: Option<String>,
-    integration_ahead_local_main_commits: Option<u64>,
-    may_move_integration: bool,
-    commands: Vec<String>,
-    unknown_fields: Vec<&'static str>,
-}
-
-impl CompactSummary {
-    fn from_brief(summary: crate::StatusSummary) -> Self {
-        let integration_checked =
-            summary.integration_relation != crate::StatusIntegrationRelation::NotChecked;
-        let integration_ahead_main_commits =
-            integration_checked.then_some(summary.integration_ahead_main_commits);
-        let integration_head = integration_checked.then_some(summary.integration_head);
-        let baseline_ref = integration_checked.then_some(summary.baseline_ref);
-        let baseline_head = integration_checked.then_some(summary.baseline_head);
-        let main_head = integration_checked.then_some(summary.main_head);
-        let integration_ahead_local_main_commits =
-            integration_checked.then_some(summary.integration_ahead_local_main_commits);
-        let mut unknown_fields = vec!["dirty_sessions", "promoted_conflict_count"];
-        if integration_ahead_main_commits.is_none() {
-            unknown_fields.push("integration_ahead_main_commits");
-        }
-        if integration_head.is_none() {
-            unknown_fields.push("integration_head");
-        }
-        if baseline_ref.is_none() {
-            unknown_fields.push("baseline_ref");
-        }
-        if baseline_head.is_none() {
-            unknown_fields.push("baseline_head");
-        }
-        if main_head.is_none() {
-            unknown_fields.push("main_head");
-        }
-        if integration_ahead_local_main_commits.is_none() {
-            unknown_fields.push("integration_ahead_local_main_commits");
-        }
-        Self {
-            message: "No current broker session in this checkout.".into(),
-            live_sessions: summary.live_sessions,
-            active_sessions: summary.active_sessions,
-            idle_sessions: summary.idle_sessions,
-            stale_sessions: summary.stale_sessions,
-            dirty_sessions: None,
-            overlap_count: summary.overlap_count,
-            promoted_conflict_count: None,
-            integration_relation: summary.integration_relation,
-            integration_ahead_main_commits,
-            integration_head,
-            baseline_ref,
-            baseline_head,
-            main_head,
-            integration_ahead_local_main_commits,
-            may_move_integration: summary.may_move_integration,
-            commands: vec!["aethyme broker start --task \"<task>\"".into()],
-            unknown_fields,
-        }
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -142,23 +70,6 @@ struct CompactWaiters {
     details_omitted: bool,
     omitted_count: usize,
     records: [(); 0],
-}
-
-#[derive(Debug, Serialize)]
-struct BoundedRecords {
-    count: usize,
-    omitted_count: usize,
-    records: [(); 0],
-}
-
-impl BoundedRecords {
-    fn new(count: usize) -> Self {
-        Self {
-            count,
-            omitted_count: count,
-            records: [],
-        }
-    }
 }
 
 #[derive(Debug, Serialize)]

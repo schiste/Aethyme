@@ -60,6 +60,7 @@ impl Lifecycle {
                 .cloned()
                 .collect(),
         };
+        self.require_recorded_approval(&record, &targets)?;
         let bindings = self.bindings_for(&record)?;
         for component in targets.iter().rev() {
             let ctx = self.context(&snapshot, component, &bindings, 1);

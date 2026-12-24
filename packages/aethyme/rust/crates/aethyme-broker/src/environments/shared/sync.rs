@@ -232,6 +232,9 @@ impl Lifecycle {
                     ),
                 }),
                 Ok(Redeploy::Unchanged { .. } | Redeploy::Deferred { .. } | Redeploy::InProgress) => {}
+                Err(LifecycleError::NotApproved(refusal)) => {
+                    actions.extend(self.unapproved_once(&record.env_id, &shared, &refusal));
+                }
                 Err(error) => actions.push(format!("redeploy of {shared} failed: {error}")),
             }
         }

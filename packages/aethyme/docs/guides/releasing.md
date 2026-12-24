@@ -1,6 +1,6 @@
 # Releasing Aethyme
 
-Last Updated: 2026-12-08
+Last Updated: 2026-12-24
 
 This is the maintainer contract for choosing and publishing Aethyme versions.
 
@@ -102,10 +102,10 @@ the requested version change.
    | `Verify the release signing installer` | Installs both pinned Cosign versions. |
    | `Workspace suite` | Dispatches `oss-ci.yml` on the tag, checks that the run it found is on the tagged commit, and waits for it; cancels it if it is itself cancelled. |
    | `Tagged commit is reviewed source` | Provenance, below. |
-   | `Build (aarch64-apple-darwin)` | The only darwin archive (`build-macos-aarch64`: its own job, so phase one can need it alone), smoke-tested and uploaded as a run artifact. Intel Macs have had no release build since 0.8.288. |
+   | `Build (aarch64-apple-darwin)` | The only darwin archive (`build-macos-aarch64`: its own job, so phase one can need it alone), uploaded as a run artifact. It is built on a free Intel Mac (`macos-26-intel`), because free Apple Silicon runners are too scarce, and that machine cannot run it. The job checks the architecture, the minimum macOS (11.0), the code signature, the embedded version and commit and the archive's contents, and its log says what was not run. There has been no archive for Intel Macs since 0.8.288. |
    | `Build (<linux target>)`, `Build (x86_64-pc-windows-msvc)` | The Linux and Windows archives (`build`, `build-windows`). |
    | `Cancel the release run (<job> failed)` | One small canceller per gate, suite, provenance check and build, each needing only its job, so the first failure cancels the whole run at once. |
-   | `Publish the macOS release` | **Phase one.** Needs the gates, the suite, provenance and the aarch64 darwin build only (not the Linux or Windows builds). Re-verifies provenance, signs the aarch64 archive (per-asset cosign bundle), and creates the GitHub release as a draft and not as the latest release (`install.sh` and self-update read `releases/latest`, which needs the manifest and installer that only phase two attaches), uploads the aarch64 archive, its `.sigstore.json` bundle and `SHA256SUMS.macos`, checks the exact asset set, and only then publishes, as its last step. A run cancelled earlier leaves a draft that a rerun finishes. Target: a signed macOS binary in under 10 minutes. |
+   | `Publish the macOS release` | **Phase one.** Needs the gates, the suite, provenance and the aarch64 darwin build only (not the Linux or Windows builds). Re-verifies provenance, signs the aarch64 archive (per-asset cosign bundle), and creates the GitHub release as a draft and not as the latest release (`install.sh` and self-update read `releases/latest`, which needs the manifest and installer that only phase two attaches), uploads the aarch64 archive, its `.sigstore.json` bundle and `SHA256SUMS.macos`, checks the exact asset set, waits up to 45 minutes for proof that this archive runs on Apple Silicon (step 7), and only then publishes, as its last step. A run cancelled earlier leaves a draft that a rerun finishes. |
    | `Attach the remaining targets and the manifest` | **Phase two.** Needs every job above. Checks the published aarch64 bytes against the run artifacts, builds and signs the all-targets manifest (four tarballs; self-update reads it and accepts whatever targets it names), checks that every remaining target is there, attaches everything not already on the release, and makes the release the latest one. |
    | `Homebrew tap` | After every target is attached. |
    | `macOS tests` | After the gates, the suite and the darwin build succeeded (so it never takes a runner from it, and never keeps the run open while a cancelled build waits for its rerun); not a gate. |
@@ -190,7 +190,46 @@ the requested version change.
    tests`: `gh run list --workflow release.yml --branch vX.Y.Z --json
    databaseId`, then `gh run view <id> --json jobs`. It is not a release gate:
    the release is attached, and the tap updated, without waiting for it.
-7. For a stable release, `release.yml` calls `homebrew-tap.yml`, which
+7. Prove that the Apple Silicon archive runs. When `Publish the macOS release`
+   reaches its step `Wait for proof that the archive runs on Apple Silicon`,
+   run, on an Apple Silicon Mac, from the release worktree:
+
+   ```bash
+   .github/scripts/smoke-macos-release.sh X.Y.Z
+   ```
+
+   It needs `gh` with write access (drafts are invisible without it), `jq` and
+   Cosign 3. It downloads the draft's archive into a private temporary
+   directory, checks its SHA-256 and that `release.yml` signed it for this tag
+   and commit, and runs the smoke test that the Linux builds run on their own
+   runners. It installs nothing and writes nothing to GitHub. It prints the
+   command that reports the result. Run it through the coordinated lane:
+
+   ```bash
+   aethyme broker advanced gh --session <id> --repo schiste/Aethyme \
+     --reason "<authorization>" -- workflow run release-macos-proof.yml \
+     --ref main -f version=X.Y.Z -f digest=<sha256> -f result=success
+   ```
+
+   That workflow posts one commit status on the tagged commit: context
+   `release/macos-smoke`, with the archive's SHA-256 in the description. Anyone
+   who may dispatch workflows can attest: the proof guards against an untested
+   archive, not against a malicious maintainer. Both the script and the
+   workflow accept only X.Y.Z, so a preview tag cannot publish for macOS.
+
+   The job reads the statuses every 20 seconds. It publishes only when the
+   newest one is a success that names the SHA-256 of the archive it signed, and
+   the draft holds the same bytes. A failure reported for this archive ends the
+   job at once. Anything else waits, and after 45 minutes the job fails and the
+   draft stays. Then nothing is published: no phase two, manifest or tap.
+
+   To continue, post the proof and rerun `Publish the macOS release` by job id
+   (`gh run rerun --job <databaseId>`, once the run is completed; the macOS
+   tests can hold it open). The rerun signs the same archive again, keeps the
+   draft and accepts a proof posted before it started. A rebuilt archive has
+   another SHA-256, because the binaries embed their build time, and needs a
+   new proof.
+8. For a stable release, `release.yml` calls `homebrew-tap.yml`, which
    verifies the signed manifest, renders `aethyme.rb` from the tag's exact
    source commit, and checks that this matches the release asset. It then
    writes `Formula/aethyme.rb` to the tap's default branch with one Contents
@@ -212,7 +251,7 @@ the requested version change.
    blob-SHA precondition and the read-back are what make the write safe.
    Pull requests that touch the publication path rehearse it against the
    latest stable release and the live tap without writing.
-8. Install the published pair on an installer-managed machine with
+9. Install the published pair on an installer-managed machine with
    `aethyme self-update --version X.Y.Z` (the same as `aethyme update apply`).
    It verifies the signed manifest whenever cosign is on PATH
    (`--require-signature` makes that mandatory), checks the archive against
@@ -222,7 +261,7 @@ the requested version change.
    version and build commit before collecting performance telemetry (#251).
    Cargo and Homebrew installs keep their own update commands, which
    `aethyme update plan` names.
-9. Close release-bound issues only after the published and installed artifacts
+10. Close release-bound issues only after the published and installed artifacts
    have passed those checks.
 
 The router and engine sibling are one release unit. Never publish, install, or

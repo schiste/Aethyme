@@ -8,9 +8,9 @@ def tree(files, module):
 
 
 def audit(files):
-    path = "aethyme-broker/src/cli/mod.rs"
-    if re.search(rb"\b(\w+)\.is_some\(\)\s*=>\s*\{[^{}]{0,180}\b\1\.(?:unwrap|expect)\(", files.get(path,b"")):
-        yield f"{path}: bind the validated command payload in dispatch"
+    for path, data in tree(files, "aethyme-broker/src/cli"):
+        if re.search(rb"\b(\w+)\.is_some\(\)\s*=>\s*\{[^{}]{0,180}\b\1\.(?:unwrap|expect)\(", data):
+            yield f"{path}: bind the validated command payload in dispatch"
     for path, data in tree(files, "aethyme-broker/src/gates"):
         if b"let _ = std::fs::write(&log_path" in data:
             yield f"{path}: report failed gate log writes"
@@ -18,6 +18,7 @@ def audit(files):
 
 def self_test():
     for name, bad in [("cli/mod", b"if batch.is_some() => { run(batch.unwrap()) }"),
+                      ("cli/dispatch", b"if batch.is_some() => { run(batch.unwrap()) }"),
                       ("gates", b"let _ = std::fs::write(&log_path, data);")]:
         path = f"aethyme-broker/src/{name}.rs"
         if not list(audit({path: bad})):

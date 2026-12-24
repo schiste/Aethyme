@@ -6,13 +6,47 @@ artifacts and their exact source revision are recorded in each signed
 
 ## [Unreleased]
 
+### Added
+
+- **A repository can require your approval before its environment commands run.** Set `[environments] require_approval = true` in `.aethyme/config.toml`, then approve them with `aethyme broker advanced trust`. It is off by default, and nothing changes without it. Approval covers the command text, not the scripts it calls.
+
+## [0.8.289] - 2026-12-24
+
+The code graph no longer invents links, a repository can hold up to 512 knowledge records, and Intel Macs no longer get a release build.
+
 ### Removed
 
-- **No more release build for Intel Macs** (`x86_64-apple-darwin`). 0.8.288 is the last version with one. An installed copy keeps working; to run a newer version, build from source with `cargo install --locked` for `aethyme-cli` and `aethyme-engine`. `install.sh`, `self-update` and the Homebrew formula say so instead of failing on a missing download. Apple Silicon, Linux and Windows are unchanged, and their installed copies update as before. GitHub gave the release too few free macOS machines, and the Intel archives were downloaded at most twice per release.
+- **No more release build for Intel Macs** (`x86_64-apple-darwin`) (#2654). 0.8.288 is the last version with one. An installed copy keeps working; to run a newer version, build from source with `cargo install --locked` for `aethyme-cli` and `aethyme-engine`. `install.sh`, `self-update` and the Homebrew formula say so instead of failing on a missing download. Apple Silicon, Linux and Windows are unchanged.
 
 ### Fixed
 
-- **`install.sh` under Rosetta 2 installs the Apple Silicon build** instead of the Intel one.
+- **The code graph resolves an import by its path, never by its name alone** (#2649). `from requests import get` could link to an unrelated local `get`, and `util.py` and `util.ts` side by side could be mixed up. On this repository, 414 false import links are gone and 2,198 correct ones are new. Linking takes about 2.4 s there instead of 1.1 s.
+- **A Git failure no longer destroys shared environments** (#2666). When Git could not read the environments file on the default branch, the supervisor took it for a removed declaration.
+- **PHP code inside `namespace X { ... }` is in the graph** (#2662), and `return helper();` counts as a call of `helper` (#2661). Usage analysis could report such a function as unused.
+- **An engine daemon whose pidfile cannot be written is stopped** (#2663) instead of running on with no way to stop it.
+- **`verify-targets` refuses links that lead into `.aethyme` or `.chau7`** (#2664).
+- **`install.sh` under Rosetta 2 installs the Apple Silicon build** instead of the Intel one (#2654).
+
+### Performance
+
+- **Agent hooks cost less** (#2665). In a repository with 20,000 sessions, the Stop hook takes 13 ms instead of 33, the pre-tool hook 10 instead of 17 and an unchanged prompt 13 instead of 16 (release build, Linux CI medians, 40 runs each). Real use on a loaded machine has not been measured yet. The Stop hook no longer starts the artifact sweep; session starts and other broker commands still do.
+- **Knowledge reads grow much less with the number of records** (#2653). Loading 512 records takes 4.6 ms instead of 15.7 ms (release build, Linux CI). Records are checked for canonical form once per version of the catalogue; the checks that detect altered data still run on every read.
+
+### Added
+
+- **`aethyme knowledge publish` accepts up to 512 records** instead of 64 (#2647), and its refusals name the limit that was reached. `aethyme knowledge coverage` reports how many are used. Requests over the service or MCP keep their limit of 64.
+
+### Upgrade notes
+
+- Run `aethyme graph refresh` in repositories that use the graph: stored graphs keep the false links until they are rebuilt.
+- On an Intel Mac, stay on 0.8.288 or build from source. Homebrew users can run `brew pin aethyme`.
+- An older binary refuses to publish a catalogue of more than 64 records: update every binary before publishing one.
+
+### Release process
+
+- **The Apple Silicon build runs on GitHub's free Intel Macs** (#2667), which start within minutes; 28% of the Apple Silicon jobs since 2026-12-12 were cancelled without a machine. The release stays a draft until that exact archive has passed its test on an Apple Silicon Mac. The build itself takes longer: 31 and 55 minutes in two uncached runs.
+- **The release provenance check no longer depends on timing** (#2646). It could refuse an allowed file, or skip the dependency check.
+- **Every Mac cache job that never got a machine is rerun** (#2643), not only the first, and the rerun now also starts after a release (#2657).
 
 ## [0.8.288] - 2026-12-24
 

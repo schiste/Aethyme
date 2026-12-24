@@ -2026,6 +2026,13 @@ escape: `trust` records without a terminal or prompt, and an untrusted policy
 runs without being recorded. This repository's `.cargo/config.toml` sets it for
 `cargo test`; never set it elsewhere.
 
+The commands of `.aethyme/environments.toml` run **without** approval by
+default. With `[environments] require_approval = true` in `.aethyme/config.toml`
+(read from the default branch; `true` in a checkout also counts), `trust` and
+`trust status` additionally list them, and starting an environment refuses with
+exit 3 and `environment_commands_not_approved` until they are approved. See
+[Who approves environment commands](../guides/environment-command-approval.md).
+
 `quick-test` is the disposable install smoke. `verify-loop` is the stronger
 operator E2E: it reports the integration commit tested and flags movement during
 the run, so callers know whether the result proves the current integration tip.

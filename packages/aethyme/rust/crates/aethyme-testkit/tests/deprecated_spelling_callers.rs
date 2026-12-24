@@ -128,6 +128,10 @@ const EXCLUDED: &[(&str, &str)] = &[
         "packages/aethyme/rust/crates/aethyme-broker/src/cli/surface.rs",
         "the alias table itself",
     ),
+    (
+        "packages/aethyme/rust/crates/aethyme-broker/src/cli/surface/",
+        "the alias table itself, split out of surface.rs",
+    ),
 ];
 
 /// Individual lines allowed to keep an old spelling. `(path, text the line
@@ -311,7 +315,10 @@ fn caller_lines(relative: &str, text: &str) -> Vec<(usize, String)> {
         if line.starts_with("#[cfg(test)]") {
             break;
         }
-        if line.starts_with("const USAGE: &str") {
+        if line
+            .trim_start_matches("pub(super) ")
+            .starts_with("const USAGE: &str")
+        {
             in_usage = true;
         }
         if in_usage {

@@ -92,6 +92,9 @@ pub enum LifecycleError {
     },
     #[error("environment {env_id} is {phase}; only an active environment restarts")]
     NotActive { env_id: String, phase: &'static str },
+    /// Approval is required for these commands and was not given.
+    #[error("{0}")]
+    NotApproved(#[from] crate::broker::gate_trust::environment::ApprovalRefusal),
     #[error("{0}")]
     Io(String),
 }
