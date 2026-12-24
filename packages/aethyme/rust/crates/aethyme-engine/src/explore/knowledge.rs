@@ -92,7 +92,7 @@ pub(crate) fn run_pinned(
     let snapshot = {
         let _span = span("knowledge_snapshot");
         drop(store::take_timings());
-        let loaded = store::load(root);
+        let loaded = store::load_served(root);
         crate::phase_spans::stored::catalogue();
         loaded.map_err(|_| "invalid snapshot, verify or rebuild".to_string())?
     };

@@ -21,3 +21,6 @@ jobs:
       - name: Measure in a release build
         working-directory: packages/aethyme/rust
         run: cargo test --release --locked -p aethyme-cli --test it knowledge_phases -- --ignored --nocapture
+      - name: Store tests
+        working-directory: packages/aethyme/rust
+        run: cargo test --release --locked -p aethyme-graph-storage --lib knowledge

@@ -3,6 +3,7 @@ use super::*;
 use crate::disk::WriteGuard;
 use crate::{ensure_isolated_graph_write, write_guard::ensure_output_path};
 use std::fs;
+use std::path::PathBuf;
 use std::time::Instant;
 
 fn read_file(root: &Path, path: &Path) -> Result<Vec<u8>> {
@@ -13,7 +14,7 @@ fn read_file(root: &Path, path: &Path) -> Result<Vec<u8>> {
     fs::read(path).map_err(|e| e.to_string())
 }
 
-pub(super) fn load(root: &Path) -> Result<Snapshot> {
+pub(super) fn load(root: &Path, cache: Option<PathBuf>) -> Result<Snapshot> {
     let dir = root.join(".aethyme/knowledge");
     let pointer = dir.join("manifest.json");
     ensure_output_path(root, &pointer).map_err(|e| e.to_string())?;
@@ -28,13 +29,16 @@ pub(super) fn load(root: &Path) -> Result<Snapshot> {
         });
     }
     let bytes = timing::timed("knowledge_manifest", || read_file(root, &pointer))?;
-    reuse::read(root, &dir, bytes)
+    reuse::read(root, &dir, bytes, cache.as_deref())
 }
 
 mod reuse;
 pub use reuse::ReadSession;
 mod rebuild;
 pub use rebuild::from_blobs;
+use rebuild::rebuild;
+mod verified;
+pub use verified::load_served;
 
 mod commit;
 pub(super) use commit::publish;
@@ -58,7 +62,7 @@ pub(super) fn transaction_if(
 ) -> Result<Receipt> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let started = Instant::now();
-    let mut snapshot = load(&root)?;
+    let mut snapshot = load(&root, None)?;
     let mut result = Receipt {
         revision: snapshot.revision.clone(),
         recovery_us: started.elapsed().as_micros(),
