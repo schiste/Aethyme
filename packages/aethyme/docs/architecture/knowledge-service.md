@@ -61,7 +61,7 @@ client latency, usage, mutation replay or operator interventions.
 
 ## Automatic task context (#2486)
 
-The repository setting includes it. Without the setting, also set
+The repository setting includes automatic context. Without the setting, also set
 AETHYME_KNOWLEDGE_K6_AUTO=1 in a controlled local process. Session
 start scope capture combines declared scope and task before paths exist.
 Successful Explore responses, including graph-backed and usage-boundary
