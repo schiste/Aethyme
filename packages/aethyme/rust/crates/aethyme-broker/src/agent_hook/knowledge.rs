@@ -37,7 +37,10 @@ struct Moment<'a> {
 /// Select, compare with what this agent was shown, and render. What was shown
 /// is recorded by [`settle`] or the hook, once the text has been written.
 fn tell(moment: &Moment<'_>, ask: Ask<'_>) -> Option<String> {
-    let mut shown = shown::open(moment.main, moment.session.id)?;
+    let mut shown = {
+        let _span = crate::phase_telemetry::span("knowledge_state");
+        shown::open(moment.main, moment.session.id)?
+    };
     let previous = shown.value["agents"][moment.agent].clone();
     let held = previous["held"].as_object();
     let held = held.map(|held| held.keys().cloned().collect::<Vec<_>>());
@@ -74,15 +77,23 @@ fn tell(moment: &Moment<'_>, ask: Ask<'_>) -> Option<String> {
 
 fn gather(session: &Session, ask: Ask<'_>, held: &[String]) -> (Value, Value) {
     let root = Path::new(&session.worktree_path);
-    if !branch::matches(root, &session.branch) {
+    let on_branch = {
+        let _span = crate::phase_telemetry::span("knowledge_branch");
+        branch::matches(root, &session.branch)
+    };
+    if !on_branch {
         return (
             json!({"status":"branch_changed","untrusted_evidence":[],"safe_to_use_as_answer":false,"bytes":0}),
             json!({}),
         );
     }
-    // The engine's own spans stay in its recorder, out of a hook's row.
     let _span = crate::phase_telemetry::span("knowledge_catalogue");
-    context::held::collect(root, ask, held)
+    drop(aethyme_engine::phase_spans::take());
+    let collected = context::held::collect(root, ask, held);
+    for (name, elapsed) in aethyme_engine::phase_spans::take() {
+        crate::phase_telemetry::add(name, elapsed);
+    }
+    collected
 }
 
 /// End a broker command that may have shown knowledge: record it as shown only

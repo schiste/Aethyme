@@ -22,6 +22,8 @@ pub use lock::writer_lock;
 pub mod policy;
 pub mod reconcile;
 mod records;
+mod timing;
+pub use timing::take_timings;
 #[cfg(test)]
 mod refusal_tests;
 #[cfg(test)]

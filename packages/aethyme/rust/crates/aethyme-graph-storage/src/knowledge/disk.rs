@@ -1,3 +1,4 @@
+use super::timing;
 use super::*;
 use crate::disk::WriteGuard;
 use crate::{ensure_isolated_graph_write, write_guard::ensure_output_path};
@@ -26,7 +27,7 @@ pub(super) fn load(root: &Path) -> Result<Snapshot> {
             ..Default::default()
         });
     }
-    let bytes = read_file(root, &pointer)?;
+    let bytes = timing::timed("knowledge_manifest", || read_file(root, &pointer))?;
     reuse::read(root, &dir, bytes)
 }
 

@@ -9,7 +9,7 @@ const READ: [(&str, &str); 2] = [("AETHYME_KNOWLEDGE_K6", "1"), ("AETHYME_KNOWLE
 
 /// Publish from the session until the catalogue holds `records`, keeping the
 /// IDs of the earlier round, and commit it.
-fn grow(fixture: &Fixture, records: usize) {
+pub(crate) fn grow(fixture: &Fixture, records: usize) {
     let file = fixture.worktree.join(".aethyme/knowledge/selection.json");
     let mut selection: Value = std::fs::read(&file).map_or_else(
         |_| json!({"domain":"bulk","documents":[]}),
