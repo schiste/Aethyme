@@ -1449,6 +1449,37 @@ fn docs_gate_classifier_preserves_full_path_for_mixed_and_unknown_changes() {
     );
 }
 
+/// Branch coverage is measured on request, from validated crate names, and
+/// reports even when a test fails without hiding that failure.
+#[test]
+fn branch_coverage_runs_on_request_and_reports_without_a_threshold() {
+    let coverage = workflow("branch-coverage.yml");
+    let triggers: Vec<_> = block(&coverage, "on:")
+        .into_iter()
+        .filter(|line| line.starts_with("  ") && !line.starts_with("   "))
+        .collect();
+    assert_eq!(triggers, ["  workflow_dispatch:"]);
+    assert_eq!(block(&coverage, "permissions:"), ["  contents: read"]);
+    // The free-text input reaches the shell only through the environment.
+    let uses: Vec<_> = coverage
+        .lines()
+        .filter(|line| line.contains("inputs.crates"))
+        .map(str::trim)
+        .collect();
+    assert_eq!(
+        uses,
+        [
+            "group: branch-coverage-${{ github.ref }}-${{ inputs.crates }}",
+            "CRATES: ${{ inputs.crates }}"
+        ]
+    );
+    assert!(coverage.contains("^aethyme-[a-z-]+$"));
+    assert!(coverage.contains("../scripts/test-like-ci.sh --full -- --retries 0"));
+    assert!(coverage.contains("uncovered-lines.py"));
+    assert!(coverage.contains("if: steps.tests.outcome != 'success'"));
+    assert!(!coverage.contains("--fail-under"));
+}
+
 #[test]
 fn changed_workflows_have_read_only_permissions() {
     for name in [
