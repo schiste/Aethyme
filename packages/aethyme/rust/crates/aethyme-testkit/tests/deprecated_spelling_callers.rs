@@ -156,7 +156,7 @@ const ALLOWED_LINES: &[(&str, &str, &str)] = &[
     // A persisted value, not only a message: v0.8.7 readiness repairs journal
     // this key. Recovery accepts it while new journals use the canonical command.
     (
-        "packages/aethyme/rust/crates/aethyme-cli/src/repository_upgrade.rs",
+        "packages/aethyme/rust/crates/aethyme-cli/src/repository_upgrade/journal_validation.rs",
         "\"aethyme broker readiness recover\"",
         "legacy v0.8.7 recovery key remains readable for interrupted transactions",
     ),
