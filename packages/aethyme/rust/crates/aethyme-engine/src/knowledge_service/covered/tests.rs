@@ -1,4 +1,5 @@
 use super::files::excluded;
+mod report;
 
 #[test]
 fn source_excludes_tests_fixtures_generated_vendored_and_non_code() {

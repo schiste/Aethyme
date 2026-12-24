@@ -1,5 +1,6 @@
 use super::*;
 use std::process::Command;
+mod cli;
 
 fn git(root: &Path, args: &[&str]) {
     let identity = ["user.name=Tester", "user.email=test@example.invalid"];
