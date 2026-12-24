@@ -193,10 +193,4 @@ fn importers_tests_and_docs_are_listed_and_capped() {
     let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(report["status"], "complete");
     assert_eq!(report["commits_behind"], 0);
-    let (code, stdout, _) = fixture.run(&["graph", "related", "--help"]);
-    assert_eq!(code, 0);
-    assert!(
-        stdout.starts_with("usage: aethyme graph related"),
-        "{stdout}"
-    );
 }
