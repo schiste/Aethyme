@@ -1,7 +1,8 @@
 //! The prompt hook reads which checkout it is in from the checkout's own
-//! files. Every other command, and the hook with in-process Git reads turned
-//! off, still asks Git: `finish` and cleanup act on the answer, and their
-//! handling of a Git that hangs or fails depends on asking.
+//! files. Other hooks ask Git once per checkout. Every other command, and the
+//! prompt hook with in-process Git reads turned off, still asks Git: `finish`
+//! and cleanup act on the answer, and their handling of a Git that hangs or
+//! fails depends on asking.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -10,7 +11,7 @@ use std::process::{Command, Stdio};
 const GIT: &str = "/usr/bin/git";
 
 #[test]
-fn only_the_prompt_hook_reads_the_checkout_without_git() {
+fn hooks_ask_git_which_checkout_this_is_at_most_once() {
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path().canonicalize().unwrap();
     let repo = base.join("repo");
@@ -36,11 +37,11 @@ fn only_the_prompt_hook_reads_the_checkout_without_git() {
     let bin = base.join("bin");
     std::fs::create_dir(&bin).unwrap();
     let shim = bin.join("git");
-    let script = "#!/bin/sh\nprintf '%s\\n' \"$*\" >>\"$TEST_GIT_LOG\"\nexec /usr/bin/git \"$@\"\n";
+    let script = "#!/bin/sh\nprintf '%s %s\\n' \"$PWD\" \"$*\" >>\"$TEST_GIT_LOG\"\nexec /usr/bin/git \"$@\"\n";
     std::fs::write(&shim, script).unwrap();
     std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let asks_git = |name: &str, args: &[&str], in_process: &str| {
+    let identity_questions = |name: &str, args: &[&str], in_process: &str| {
         let log = base.join(name);
         let output = Command::new(env!("CARGO_BIN_EXE_aethyme"))
             .args(args)
@@ -59,7 +60,17 @@ fn only_the_prompt_hook_reads_the_checkout_without_git() {
             .unwrap();
         assert!(output.status.success(), "{name}: {output:?}");
         let calls = std::fs::read_to_string(log).unwrap_or_default();
-        calls.lines().any(|call| call.contains("--show-toplevel"))
+        let identity = |call: &&str| {
+            call.ends_with("rev-parse --show-toplevel")
+                || call.ends_with("rev-parse --git-common-dir")
+        };
+        let mut asked: Vec<_> = calls.lines().filter(identity).map(String::from).collect();
+        asked.sort();
+        asked
+    };
+    let asks_git = |name: &str, args: &[&str], in_process: &str| {
+        let asked = identity_questions(name, args, in_process);
+        asked.iter().any(|call| call.contains("--show-toplevel"))
     };
     let root = repo.to_str().unwrap();
     let hook = ["hook", "UserPromptSubmit", "--repo", root];
@@ -67,4 +78,12 @@ fn only_the_prompt_hook_reads_the_checkout_without_git() {
     assert!(asks_git("status", &status, "1"), "a broker command asks");
     assert!(!asks_git("hook", &hook, "1"), "the prompt hook does not");
     assert!(asks_git("hook-off", &hook, "0"), "the off switch applies");
+
+    // A session start still asks, once per question and folder.
+    let start = ["hook", "SessionStart", "--repo", root];
+    let asked = identity_questions("start", &start, "1");
+    let mut distinct = asked.clone();
+    distinct.dedup();
+    assert!(!asked.is_empty(), "a session start asks");
+    assert_eq!(asked, distinct, "the same question twice");
 }
