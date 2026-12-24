@@ -31,22 +31,22 @@ use crate::store::redb::graph_store::{
     GraphStoreError, NeighborDirection, OverviewV2, OverviewV2Limits, ReadOnlyGraphStore,
 };
 
-mod build;
 mod build_redb;
 mod contents;
 mod focused;
 mod focused_redb;
+mod from_map;
 mod inputs;
 mod overview_redb;
 mod primary_areas;
 mod scope_redb;
-pub use build::{build_context_pack, build_context_pack_with_content};
 pub use build_redb::{
     build_context_pack_inputs_redb, build_context_pack_redb, build_context_pack_with_content_redb,
 };
 use contents::read_file_contents;
 use focused::{focused_dependencies, focused_impact};
 use focused_redb::{focused_dependencies_redb, focused_impact_redb};
+pub use from_map::{build_context_pack, build_context_pack_with_content};
 use overview_redb::{
     overview_dependencies_redb, overview_impact_redb, overview_v2_all_redb, pack_summary_redb,
 };

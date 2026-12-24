@@ -2,14 +2,14 @@ use std::env;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-#[path = "aethyme-engine-cli/build.rs"]
-mod build;
 #[path = "aethyme-engine-cli/daemon.rs"]
 mod daemon;
 #[path = "aethyme-engine-cli/daemon_control.rs"]
 mod daemon_control;
 #[path = "aethyme-engine-cli/explain.rs"]
 mod explain;
+#[path = "aethyme-engine-cli/map_build.rs"]
+mod map_build;
 #[path = "aethyme-engine-cli/options.rs"]
 mod options;
 #[path = "aethyme-engine-cli/profiler.rs"]
@@ -20,12 +20,12 @@ mod profiler_report;
 mod shared_commands;
 #[path = "aethyme-engine-cli/store_index.rs"]
 mod store_index;
-use build::{build_map, build_map_with_profile, legacy_pass_removed_error};
 #[cfg(unix)]
 use daemon::run_daemon_subcommand;
 #[cfg(unix)]
 use daemon_control::{daemon_status_action, daemon_stop_action};
 use explain::print_explanation;
+use map_build::{build_map, build_map_with_profile, legacy_pass_removed_error};
 use options::{file_path_from_id, has_flag, read_option, read_options};
 use shared_commands::{
     print_version, run_explore_via_shared_cli, run_verify_targets_via_shared_cli,
