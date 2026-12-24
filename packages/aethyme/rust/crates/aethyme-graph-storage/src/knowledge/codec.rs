@@ -16,7 +16,8 @@ fn omit_nulls(value: &mut Value) {
     }
 }
 
-pub(super) fn digest(bytes: &[u8]) -> String {
+/// The hash in a shard's file name and in a manifest revision.
+pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 

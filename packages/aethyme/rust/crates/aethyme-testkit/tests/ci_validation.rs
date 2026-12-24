@@ -145,7 +145,7 @@ fn main_has_one_automatic_full_workspace_owner() {
     assert!(shard.contains(&"    if: ${{ !cancelled() && needs.rust-tests-build.result == 'success' && (needs.classify_changes.result != 'success' || (needs.classify_changes.outputs.docs_fast != 'true' && needs.classify_changes.outputs.performance_fast != 'true')) }}"));
     assert!(shard.contains(&"      fail-fast: false"));
     assert!(shard.contains(&"        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]"));
-    assert!(shard.contains(&"        run: ../scripts/test-like-ci.sh --from-archive \"$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst\" --partition \"hash:${{ matrix.shard }}/10\""));
+    assert!(shard.contains(&"        run: ../scripts/test-like-ci.sh --from-archive \"$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst\" --partition \"plan:${{ matrix.shard }}/10\""));
     assert!(shard.contains(&"          path: packages/aethyme/rust/target/nextest/ci/junit.xml"));
     // nextest runs neither example targets nor doctests, and the
     // release-manifest assertions in
@@ -221,17 +221,6 @@ fn main_has_one_automatic_full_workspace_owner() {
         !controls
             .iter()
             .any(|line| line.contains("cargo") || line.contains("go run"))
-    );
-
-    // The cache warm-up compiles on pushes and never runs tests, so main
-    // keeps exactly one automatic full-workspace owner: Aethyme Gates.
-    let warm = block(&oss, "  warm-rust-cache:");
-    assert!(warm.contains(&"    if: github.event_name == 'push'"));
-    assert!(warm.iter().any(|line| line.contains("--no-run")));
-    assert!(
-        !warm.iter().any(|line| line.contains("--profile ci")
-            || line.trim() == "cargo test --locked --workspace --examples"),
-        "the warm-up job must not run tests"
     );
 
     let gates = workflow("aethyme-gates.yml");
@@ -727,10 +716,10 @@ fn the_cargo_test_jobs_run_the_pull_request_suite() {
         .filter(|line| line.contains("--from-archive"))
         .collect();
     assert_eq!(oss_shard.len(), 1);
-    let command = oss_shard[0]
-        .strip_prefix("run: ")
-        .unwrap()
-        .replace("/10\"", "/12\"");
+    let command = oss_shard[0].strip_prefix("run: ").unwrap().replace(
+        "plan:${{ matrix.shard }}/10\"",
+        "hash:${{ matrix.shard }}/12\"",
+    );
     let shard_lines: Vec<&str> = shard.iter().map(|line| line.trim()).collect();
     assert!(shard_lines.contains(&command.as_str()), "{command}");
     let selected = format!("{command} --selection \"$SELECTION\"");
@@ -1135,7 +1124,9 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
         "-p aethyme-contract-check -- --base \"$BASE\" --committed --commit-messages --merged-pr"
     ));
     assert!(fast.contains("PYTHONPATH=src .venv/bin/python -m pytest -q tests"));
-    assert!(fast.contains("pytest==9.1.1"));
+    // Dependencies come from the hash lock only, never an inline install.
+    assert!(fast.contains("sh scripts/ensure-venv.sh"));
+    assert!(!fast.contains("pip install"));
     assert!(fast.contains("sh scripts/test-knowledge-coverage.sh"));
     assert!(fast.contains("-m unittest -v scripts/test_verify_r9_acceptance.py"));
     assert!(fast.contains("-p test_knowledge_profiles.py"));
@@ -1268,7 +1259,11 @@ fn macos_tests_run_the_workspace_suite_per_release() {
         .filter(|line| line.contains("--from-archive"))
         .collect();
     assert_eq!(oss_shard.len(), 1);
-    let command = oss_shard[0].replace("/10\"", "/2\"");
+    // Only OSS CI has a ten-shard plan; macOS splits the same command by hash.
+    let command = oss_shard[0].replace(
+        "plan:${{ matrix.shard }}/10\"",
+        "hash:${{ matrix.shard }}/2\"",
+    );
     assert!(
         run_lines(&macos, "  macos-tests-shard:").contains(&command),
         "{command}"
@@ -1454,6 +1449,37 @@ fn docs_gate_classifier_preserves_full_path_for_mixed_and_unknown_changes() {
     );
 }
 
+/// Branch coverage is measured on request, from validated crate names, and
+/// reports even when a test fails without hiding that failure.
+#[test]
+fn branch_coverage_runs_on_request_and_reports_without_a_threshold() {
+    let coverage = workflow("branch-coverage.yml");
+    let triggers: Vec<_> = block(&coverage, "on:")
+        .into_iter()
+        .filter(|line| line.starts_with("  ") && !line.starts_with("   "))
+        .collect();
+    assert_eq!(triggers, ["  workflow_dispatch:"]);
+    assert_eq!(block(&coverage, "permissions:"), ["  contents: read"]);
+    // The free-text input reaches the shell only through the environment.
+    let uses: Vec<_> = coverage
+        .lines()
+        .filter(|line| line.contains("inputs.crates"))
+        .map(str::trim)
+        .collect();
+    assert_eq!(
+        uses,
+        [
+            "group: branch-coverage-${{ github.ref }}-${{ inputs.crates }}",
+            "CRATES: ${{ inputs.crates }}"
+        ]
+    );
+    assert!(coverage.contains("^aethyme-[a-z-]+$"));
+    assert!(coverage.contains("../scripts/test-like-ci.sh --full -- --retries 0"));
+    assert!(coverage.contains("uncovered-lines.py"));
+    assert!(coverage.contains("if: steps.tests.outcome != 'success'"));
+    assert!(!coverage.contains("--fail-under"));
+}
+
 #[test]
 fn changed_workflows_have_read_only_permissions() {
     for name in [
@@ -1483,39 +1509,37 @@ fn changed_workflows_have_read_only_permissions() {
 
 #[test]
 fn only_the_cache_saving_jobs_prune_superseded_cache_entries() {
-    let oss = workflow("oss-ci.yml");
-    // Exactly two jobs may write to Actions, and only to delete cache entries
-    // of the keys they save on main.
+    // Exactly one job may write to Actions, and only to delete cache entries
+    // of the key it saves on main.
+    assert!(!workflow("oss-ci.yml").contains("actions: write"));
+    let warm = workflow("release-cache-warm.yml");
     assert_eq!(
-        oss.lines()
+        warm.lines()
             .filter(|line| line.trim() == "actions: write")
             .count(),
-        2
+        1
     );
-    for (job, step) in [
-        (
-            "  warm-rust-cache:",
-            "Delete superseded test-build incremental entries",
-        ),
-        ("  lint:", "Delete superseded clippy incremental entries"),
-    ] {
-        let job = block(&oss, job);
-        assert!(job.contains(&"      actions: write"), "{step}: permission");
-        let at = job
-            .iter()
+    let job = block(&warm, "  warm-tests:");
+    assert!(job.contains(&"      actions: write"));
+    let at = |step: &str| {
+        job.iter()
             .position(|line| line.contains(step))
-            .unwrap_or_else(|| panic!("missing step {step}"));
-        let body = &job[at..job.len().min(at + 10)];
-        assert!(
-            body.iter()
-                .any(|l| l.contains("github.ref == 'refs/heads/main'"))
-        );
-        assert!(body.iter().any(|l| l.trim() == "continue-on-error: true"));
-        assert!(
-            body.iter()
-                .any(|l| l.contains("prune-superseded-caches.sh"))
-        );
-    }
+            .unwrap_or_else(|| panic!("missing step {step}"))
+    };
+    let save = at("Save test-build incremental state");
+    let prune = at("Delete superseded test-build incremental entries");
+    assert!(save < prune, "the entry to keep is saved first");
+    let body = &job[prune..job.len().min(prune + 10)];
+    assert!(
+        body.iter()
+            .any(|l| l.contains("github.ref == 'refs/heads/main'"))
+    );
+    assert!(body.iter().any(|l| l.trim() == "continue-on-error: true"));
+    assert!(body.iter().any(|l| l.trim() == "KEEP_PREVIOUS: \"1\""));
+    assert!(
+        body.iter()
+            .any(|l| l.contains("prune-superseded-caches.sh"))
+    );
 }
 
 #[test]
@@ -1708,6 +1732,19 @@ fn print_selection_reports_the_changed_selection_workspace_or_none() {
         )
     );
 
+    // The engine library is its own package inside the binary's directory.
+    write("packages/aethyme/rust/crates/aethyme-engine/src/daemon.rs");
+    write("packages/aethyme/rust/crates/aethyme-engine/build.rs");
+    assert_eq!(
+        select("base"),
+        (
+            Some(0),
+            format!(
+                "{repository_files} | rdeps(aethyme-engine) | rdeps(aethyme-engine-core) | rdeps(aethyme-graph-schema)\n"
+            )
+        )
+    );
+
     write("packages/aethyme/rust/Cargo.lock");
     assert_eq!(select("base"), (Some(0), "workspace\n".to_string()));
 
@@ -1766,6 +1803,9 @@ fn ci_and_local_runs_share_one_test_command() {
         "--archive-file \"$archive_in\" --extract-to \"$rust\" --extract-overwrite --workspace-remap \"$rust\" --profile ci --no-tests fail"
     ));
     assert!(script.contains("test_command+=(--partition \"$partition\")"));
+    // A plan shard is a filterset, which another filterset would widen.
+    assert!(script.contains("nextest-shard-plan.py\" filter \"${partition#plan:}\""));
+    assert!(script.contains("a plan: partition takes no --selection or nextest options"));
     // The full-coverage paths take product binaries from the test build; only
     // the bounded local profile still warms them separately.
     assert!(!script.contains("    cargo build --locked --workspace --bins\n"));
@@ -1857,7 +1897,7 @@ fn prepush_selection_adds_touched_modules_cheapest_first_within_the_budget() {
     };
     manifest(
         "Cargo.toml",
-        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/c\", \"crates/k\", \"crates/cli\"]\n",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/c\", \"crates/k\", \"crates/cli\", \"crates/cli/src/inner\"]\n",
     );
     manifest(
         "crates/c/Cargo.toml",
@@ -1879,6 +1919,12 @@ fn prepush_selection_adds_touched_modules_cheapest_first_within_the_budget() {
          [[bin]]\nname = \"worker\"\npath = \"src/main.rs\"\n",
     );
     manifest("crates/cli/src/main.rs", "fn main() {}");
+    // A library package whose manifest sits beside its sources.
+    manifest(
+        "crates/cli/src/inner/Cargo.toml",
+        "[package]\nname = \"inner\"\nversion = \"0.1.0\"\n[lib]\npath = \"lib.rs\"\n",
+    );
+    manifest("crates/cli/src/inner/lib.rs", "");
     let data = repo.join("data.json");
     std::fs::write(
         &data,
@@ -1973,6 +2019,7 @@ fn prepush_selection_adds_touched_modules_cheapest_first_within_the_budget() {
         .unwrap();
     let upstream = std::str::from_utf8(&upstream.stdout).unwrap().trim();
     write("packages/aethyme/rust/crates/cli/src/session.rs");
+    write("packages/aethyme/rust/crates/cli/src/inner/deep.rs");
     git(&["add", "-A"]);
     git(&["commit", "-qm", "candidate change"]);
     git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
@@ -1981,7 +2028,7 @@ fn prepush_selection_adds_touched_modules_cheapest_first_within_the_budget() {
     assert_eq!(
         stdout,
         format!(
-            "({always} | (binary_id(cli-package::bin/worker) & test(/^session(::|$)/))){slow}\n"
+            "({always} | (binary_id(cli-package::bin/worker) & test(/^inner(::|$)/)) | (binary_id(cli-package::bin/worker) & test(/^session(::|$)/)) | (binary_id(inner) & test(/^deep(::|$)/))){slow}\n"
         )
     );
 
@@ -2383,7 +2430,7 @@ fn oss_ci_installs_the_pinned_toolchain_not_stable() {
     let setups = oss
         .matches("uses: ./.github/actions/setup-rust-toolchain")
         .count();
-    assert_eq!(setups, 7, "seven cargo jobs install the pinned toolchain");
+    assert_eq!(setups, 6, "six cargo jobs install the pinned toolchain");
     assert!(
         !oss.contains("run: rustup toolchain install"),
         "installs go through the cached composite action"
@@ -2406,11 +2453,46 @@ fn oss_ci_installs_the_pinned_toolchain_not_stable() {
 
 /// Caches are warmed after a release, never on a schedule: platform builds run
 /// only when a release is cut, and a tag's own caches are invisible to the
-/// next release, so the release dispatches the warm-up on main.
+/// next release, so the release dispatches the warm-up on main. A push to main
+/// runs one Linux job, and only when the incremental cache's key changes.
 #[test]
 fn release_caches_are_warmed_after_a_release_not_on_a_schedule() {
     let warm = workflow("release-cache-warm.yml");
-    assert_eq!(block(&warm, "on:"), ["  workflow_dispatch:"]);
+    assert_eq!(
+        block(&warm, "on:"),
+        [
+            "  push:",
+            "    branches: [main]",
+            "    paths:",
+            "      - packages/aethyme/rust/Cargo.lock",
+            "      - rust-toolchain.toml",
+            "  workflow_dispatch:",
+        ]
+    );
+    // Every other job needs a dispatch: no release or platform build on a push.
+    for job in [
+        "  warm-release-linux:",
+        "  warm-release-platform:",
+        "  warm-fast-gates:",
+    ] {
+        let dispatch_only = block(&warm, job).iter().any(|line| {
+            *line == "    if: github.event_name == 'workflow_dispatch'"
+                || line.starts_with("    if: ${{ github.event_name == 'workflow_dispatch' && ")
+        });
+        assert!(dispatch_only, "{job}");
+    }
+    assert_eq!(
+        warm.lines()
+            .filter(|line| line.starts_with("  warm-") && line.ends_with(':'))
+            .count(),
+        4,
+        "a new warm-up job must say whether a push runs it"
+    );
+    let tests = block(&warm, "  warm-tests:");
+    assert!(tests.contains(&"    runs-on: ubuntu-latest"));
+    assert!(tests.contains(&"        if: github.event_name == 'workflow_dispatch'"));
+    assert!(tests.contains(&"          save-if: ${{ github.event_name == 'workflow_dispatch' }}"));
+    assert!(!tests.iter().any(|line| line.contains("--profile ci")));
     let release = workflow("release.yml");
     let job = block(&release, "  warm-caches-for-next-release:").join("\n");
     assert!(job.contains("needs: [release]"));

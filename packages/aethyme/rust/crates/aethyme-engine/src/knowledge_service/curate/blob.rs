@@ -1,7 +1,11 @@
 use super::source::git;
 use super::*;
 // Cache lifetime is one bounded selection at one immutable Git commit.
-pub(super) fn load(root: &Path, revision: &str, path_arg: &str) -> Outcome<Vec<u8>> {
+pub(in crate::knowledge_service) fn load(
+    root: &Path,
+    revision: &str,
+    path_arg: &str,
+) -> Outcome<Vec<u8>> {
     let record = git(root, &["ls-tree", "-zl", revision, "--", path_arg])?;
     let record = std::str::from_utf8(&record).map_err(|_| "invalid")?;
     let (header, path) = record.split_once('\t').ok_or("invalid")?;

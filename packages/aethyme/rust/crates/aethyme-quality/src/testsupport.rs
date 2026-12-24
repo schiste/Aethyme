@@ -3,6 +3,9 @@
 //! the translated pytest cases assert against identical trees.
 #![cfg(test)]
 
+mod child;
+pub use child::{in_child, printed};
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

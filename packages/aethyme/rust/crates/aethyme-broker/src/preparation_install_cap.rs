@@ -25,6 +25,9 @@
 //! The slot is acquired after the repository's shared-cache lease (a holder of
 //! the slot never waits for a cache lease, so the two cannot deadlock) and is
 //! held only while install steps run.
+//!
+//! An install known to be short may take the separate one-unit pool in
+//! [`lane`] instead of queueing here.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -37,7 +40,12 @@ use crate::{
     HostResourceRequest, HostResourceRequirement,
 };
 
-/// The host capacity pool every preparation install draws one unit from.
+#[path = "preparation_install_lane.rs"]
+pub(crate) mod lane;
+pub use lane::InstallLane;
+
+/// The host capacity pool every ordinary preparation install draws one unit
+/// from.
 pub(crate) const INSTALL_POOL: &str = "aethyme-prepare-installs";
 /// The host-state file holding `[installs] max_concurrent`.
 pub(crate) const INSTALL_CAP_FILE: &str = "preparation.toml";
@@ -87,6 +95,8 @@ pub enum InstallCapSource {
     ActivePool,
     /// No slot was taken: a parent preparation's slot covers this one.
     ParentSlot,
+    /// The fixed limit of the short lane.
+    ShortLane,
 }
 
 /// The host facts a default limit was derived from.
@@ -237,6 +247,8 @@ pub(crate) fn parse_install_limit(text: &str) -> Result<Option<u32>, String> {
 pub struct InstallSlotReport {
     pub limit: u32,
     pub limit_source: InstallCapSource,
+    /// Which pool the slot is in.
+    pub lane: InstallLane,
     /// Time spent waiting for the slot.
     pub wait_ms: u64,
     /// Install leases active when the slot was granted, this one excluded.
@@ -271,6 +283,7 @@ struct InstallSlotRequest {
     session_id: i64,
     worktree: std::path::PathBuf,
     limit: u32,
+    lane: InstallLane,
 }
 
 impl InstallSlot {
@@ -331,12 +344,12 @@ impl InstallSlot {
                 &grant.ownership_token,
             ),
         );
-        let replacement = install_slot_request(
+        let replacement = request.lane.retarget(install_slot_request(
             &request.repository,
             request.session_id,
             &request.worktree,
             request.limit,
-        );
+        ));
         match coordinator.acquire_with_wait(&replacement, Duration::ZERO, |_| {}) {
             Ok(replacement) => {
                 crate::phase_telemetry::add("install_slot_reacquired", Duration::ZERO);
@@ -447,10 +460,11 @@ pub(crate) fn install_slot_request(
     }
 }
 
-/// Active install leases other than `except`.
+/// Active install leases in `lanes` other than `except`.
 pub(crate) fn install_holders(
     coordinator: &HostResourceCoordinator,
     except: Option<&str>,
+    lanes: &[InstallLane],
 ) -> usize {
     coordinator
         .list(false)
@@ -461,7 +475,9 @@ pub(crate) fn install_holders(
                 .filter(|lease| Some(lease.lease_id.as_str()) != except)
                 .filter(|lease| {
                     lease.allocations.iter().any(|allocation| {
-                        allocation.kind == "capacity" && allocation.value == INSTALL_POOL
+                        allocation.kind == "capacity"
+                            && InstallLane::of_pool(&allocation.value)
+                                .is_some_and(|lane| lanes.contains(&lane))
                     })
                 })
                 .count()
@@ -469,7 +485,8 @@ pub(crate) fn install_holders(
         .unwrap_or(0)
 }
 
-/// The limit of the installs holding the pool now, if any hold it.
+/// The limit of the installs holding the ordinary pool now, if any hold it.
+/// The short lane's limit is not it.
 pub(crate) fn active_pool_limit(coordinator: &HostResourceCoordinator) -> Option<u32> {
     coordinator.list(false).ok()?.iter().find_map(|lease| {
         (lease.state == crate::HostLeaseState::Active)
@@ -484,17 +501,19 @@ pub(crate) fn active_pool_limit(coordinator: &HostResourceCoordinator) -> Option
     })
 }
 
-/// Whether `lease_id` is an active install lease.
-fn active_install_lease(coordinator: &HostResourceCoordinator, lease_id: &str) -> bool {
-    coordinator.list(false).is_ok_and(|leases| {
-        leases.iter().any(|lease| {
-            lease.lease_id == lease_id
-                && lease.state == crate::HostLeaseState::Active
-                && lease.allocations.iter().any(|allocation| {
-                    allocation.kind == "capacity" && allocation.value == INSTALL_POOL
-                })
-        })
-    })
+/// The lane of `lease_id`, when it is an active install lease.
+fn active_install_lease(
+    coordinator: &HostResourceCoordinator,
+    lease_id: &str,
+) -> Option<InstallLane> {
+    coordinator
+        .list(false)
+        .ok()?
+        .iter()
+        .filter(|lease| lease.lease_id == lease_id && lease.state == crate::HostLeaseState::Active)
+        .flat_map(|lease| lease.allocations.iter())
+        .filter(|allocation| allocation.kind == "capacity")
+        .find_map(|allocation| InstallLane::of_pool(&allocation.value))
 }
 
 #[derive(Debug)]
@@ -505,7 +524,8 @@ pub(crate) enum InstallSlotError {
 
 /// Wait in arrival order, up to `wait`, for one install slot. `parent_slot`
 /// is the inherited [`PARENT_SLOT_ENV`]: while that lease is active, this
-/// preparation runs under it and takes no slot.
+/// preparation runs under it and takes no slot. A `known_short` preparation
+/// first tries the short lane (see [`lane`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn acquire_install_slot(
     resource_db_path: &Path,
@@ -515,6 +535,7 @@ pub(crate) fn acquire_install_slot(
     worktree: &Path,
     wait: Duration,
     parent_slot: Option<&str>,
+    known_short: bool,
     mut renew_cache: impl FnMut() -> Result<(), HostResourceError>,
 ) -> Result<(InstallSlot, InstallSlotReport), InstallSlotError> {
     let started = Instant::now();
@@ -535,9 +556,14 @@ pub(crate) fn acquire_install_slot(
             0,
         )
     })?;
-    if let Some(parent) = parent_slot.filter(|parent| active_install_lease(&coordinator, parent)) {
+    if let Some((parent, lane)) =
+        parent_slot.and_then(|parent| Some((parent, active_install_lease(&coordinator, parent)?)))
+    {
         crate::phase_telemetry::add("install_slot_parent_reused", Duration::ZERO);
-        let limit = active_pool_limit(&coordinator).unwrap_or(0);
+        let limit = match lane {
+            InstallLane::Ordinary => active_pool_limit(&coordinator).unwrap_or(0),
+            InstallLane::Short => lane::SHORT_INSTALL_LIMIT,
+        };
         return Ok((
             InstallSlot {
                 coordinator: None,
@@ -548,12 +574,23 @@ pub(crate) fn acquire_install_slot(
             InstallSlotReport {
                 limit,
                 limit_source: InstallCapSource::ParentSlot,
+                lane,
                 wait_ms: 0,
-                other_holders: install_holders(&coordinator, Some(parent)),
+                other_holders: install_holders(
+                    &coordinator,
+                    Some(parent),
+                    &[InstallLane::Ordinary, InstallLane::Short],
+                ),
                 configuration_warning: None,
                 renewal_failures: 0,
             },
         ));
+    }
+    if known_short
+        && let Some(admitted) =
+            lane::try_short_lane(resource_db_path, repository, session_id, worktree)
+    {
+        return Ok(admitted);
     }
     let (configured, file_warning) = configured_limit(host_state);
     let facts = HostFacts::observe();
@@ -604,7 +641,11 @@ pub(crate) fn acquire_install_slot(
             Ok(grant) => {
                 crate::phase_telemetry::add("install_slot_wait", started.elapsed());
                 crate::phase_telemetry::add("install_slot_admitted", Duration::ZERO);
-                let other_holders = install_holders(&coordinator, Some(&grant.lease.lease_id));
+                let other_holders = install_holders(
+                    &coordinator,
+                    Some(&grant.lease.lease_id),
+                    &[InstallLane::Ordinary, InstallLane::Short],
+                );
                 return Ok((
                     InstallSlot {
                         coordinator: Some(coordinator),
@@ -614,12 +655,14 @@ pub(crate) fn acquire_install_slot(
                             session_id,
                             worktree: worktree.to_path_buf(),
                             limit,
+                            lane: InstallLane::Ordinary,
                         }),
                         warned: false,
                     },
                     InstallSlotReport {
                         limit,
                         limit_source: choice.source,
+                        lane: InstallLane::Ordinary,
                         wait_ms: elapsed_ms(started),
                         other_holders,
                         configuration_warning: warning,
@@ -637,7 +680,8 @@ pub(crate) fn acquire_install_slot(
             }
             Err(error) => {
                 crate::phase_telemetry::add("install_slot_wait", started.elapsed());
-                let holders = install_holders(&coordinator, None);
+                // The ordinary pool's holders: what the limit counts.
+                let holders = install_holders(&coordinator, None, &[InstallLane::Ordinary]);
                 let timed_out = matches!(&error, HostResourceError::Conflict { conflicts, .. }
                     if conflicts.iter().all(|conflict| conflict.code == "resource_contention"));
                 crate::phase_telemetry::add(
@@ -769,6 +813,7 @@ mod tests {
                 &worktree,
                 Duration::ZERO,
                 parent,
+                false,
                 || Ok(()),
             )
             .map_err(expect_slot_refusal)
@@ -849,6 +894,7 @@ mod tests {
             &host.join("checkout"),
             Duration::ZERO,
             None,
+            false,
             || Ok(()),
         )
         .map_err(expect_slot_refusal)

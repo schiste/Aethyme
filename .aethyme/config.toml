@@ -54,6 +54,14 @@ enabled = true
 # submission from the work it will end up reviewing.
 # ---------------------------------------------------------------------------
 
+[review.file_rules]
+# At most 4 functions per code file and a warning over 400 code lines are on by
+# default, but skip Rust. This repository applies them to Rust too: a new file,
+# or one that grows, over the limit is refused; an existing one only needs to
+# not grow. A broker without this key warns about it and keeps the defaults, so
+# Rust is enforced only once a binary that knows it is installed.
+rust = true
+
 [review.trigger]
 # Which reviews a change needs. Two passes: rules decide eligibility from the
 # change alone, `schedule` decides whether to spend one now.

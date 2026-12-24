@@ -548,6 +548,216 @@
       ],
       "slug": "domain-selection",
       "title": "Select subdomains and link components to requirements"
+    },
+    {
+      "first": 7,
+      "id": "document_area-session-start_AYFMEDFZJT",
+      "language": "en",
+      "last": 25,
+      "path": "packages/aethyme/docs/areas/broker-start.md",
+      "references": [],
+      "slug": "area-session-start",
+      "title": "Broker start and adopt on the main checkout"
+    },
+    {
+      "first": 7,
+      "id": "document_area-session-close_MZVS08SM3Q",
+      "language": "en",
+      "last": 31,
+      "path": "packages/aethyme/docs/areas/broker-session-close.md",
+      "references": [],
+      "slug": "area-session-close",
+      "title": "Automatic session close without finish"
+    },
+    {
+      "first": 7,
+      "id": "document_area-checkout-removal_EPPGBK31TH",
+      "language": "en",
+      "last": 25,
+      "path": "packages/aethyme/docs/areas/broker-cleanup.md",
+      "references": [],
+      "slug": "area-checkout-removal",
+      "title": "Checkout cleanup and resolve removal proofs"
+    },
+    {
+      "first": 7,
+      "id": "document_area-checkout-retirement_QKVFXDWPD2",
+      "language": "en",
+      "last": 30,
+      "path": "packages/aethyme/docs/areas/broker-retire.md",
+      "references": [],
+      "slug": "area-checkout-retirement",
+      "title": "Closed checkout retirement hard stops and snapshot"
+    },
+    {
+      "first": 34,
+      "id": "document_area-checkout-parking_8BM4S9PWBA",
+      "language": "en",
+      "last": 48,
+      "path": "packages/aethyme/docs/areas/broker-retire.md",
+      "references": [],
+      "slug": "area-checkout-parking",
+      "title": "Parking idle open session checkouts"
+    },
+    {
+      "first": 7,
+      "id": "document_area-checkout-trash_4TDY41J2JA",
+      "language": "en",
+      "last": 26,
+      "path": "packages/aethyme/docs/areas/broker-trash.md",
+      "references": [],
+      "slug": "area-checkout-trash",
+      "title": "Checkout trash rename and host deleter"
+    },
+    {
+      "first": 7,
+      "id": "document_area-garbage-collection_QT81FF8755",
+      "language": "en",
+      "last": 30,
+      "path": "packages/aethyme/docs/areas/broker-gc.md",
+      "references": [],
+      "slug": "area-garbage-collection",
+      "title": "Garbage collection plan digest, journal resume and pacing"
+    },
+    {
+      "first": 7,
+      "id": "document_area-broker-database_5EG42VFE0Y",
+      "language": "en",
+      "last": 22,
+      "path": "packages/aethyme/docs/areas/broker-store.md",
+      "references": [],
+      "slug": "area-broker-database",
+      "title": "Broker database schema migrations"
+    },
+    {
+      "first": 7,
+      "id": "document_area-git-spawning_8M78Y217VA",
+      "language": "en",
+      "last": 26,
+      "path": "packages/aethyme/docs/areas/broker-git.md",
+      "references": [],
+      "slug": "area-git-spawning",
+      "title": "Spawning Git through git_command"
+    },
+    {
+      "first": 30,
+      "id": "document_area-git-reads_SVBCTZ5AWH",
+      "language": "en",
+      "last": 43,
+      "path": "packages/aethyme/docs/areas/broker-git.md",
+      "references": [],
+      "slug": "area-git-reads",
+      "title": "In-process Git reads fall back to the program"
+    },
+    {
+      "first": 7,
+      "id": "document_area-jj-workspaces_VKVQSMKFA6",
+      "language": "en",
+      "last": 20,
+      "path": "packages/aethyme/docs/areas/broker-jj.md",
+      "references": [],
+      "slug": "area-jj-workspaces",
+      "title": "JJ workspace registration and lock"
+    },
+    {
+      "first": 24,
+      "id": "document_area-jj-history_KZ3PTFFHMN",
+      "language": "en",
+      "last": 37,
+      "path": "packages/aethyme/docs/areas/broker-jj.md",
+      "references": [],
+      "slug": "area-jj-history",
+      "title": "JJ operation history trim and orphan workspaces"
+    },
+    {
+      "first": 7,
+      "id": "document_area-broker-cli_EA9HB3D14E",
+      "language": "en",
+      "last": 25,
+      "path": "packages/aethyme/docs/areas/broker-cli.md",
+      "references": [],
+      "slug": "area-broker-cli",
+      "title": "Broker command line verbs and flags"
+    },
+    {
+      "first": 7,
+      "id": "document_area-mcp-trust_ZFE8Z9RX8B",
+      "language": "en",
+      "last": 26,
+      "path": "packages/aethyme/docs/areas/broker-mcp.md",
+      "references": [],
+      "slug": "area-mcp-trust",
+      "title": "MCP hub, front door and connect trust rules"
+    },
+    {
+      "first": 7,
+      "id": "document_area-agent-hooks_61N3Z4VD05",
+      "language": "en",
+      "last": 26,
+      "path": "packages/aethyme/docs/areas/agent-hooks.md",
+      "references": [],
+      "slug": "area-agent-hooks",
+      "title": "Agent hook output and denial rules"
+    },
+    {
+      "first": 7,
+      "id": "document_area-explore-safety_K8KY5XJ27A",
+      "language": "en",
+      "last": 27,
+      "path": "packages/aethyme/docs/areas/explore.md",
+      "references": [],
+      "slug": "area-explore-safety",
+      "title": "Explore ranking and answer safety"
+    },
+    {
+      "first": 7,
+      "id": "document_area-agent-policy_3QJR0GB67J",
+      "language": "en",
+      "last": 28,
+      "path": "packages/aethyme/docs/areas/agent-policy.md",
+      "references": [],
+      "slug": "area-agent-policy",
+      "title": "Generated AGENTS.md, CLAUDE.md and deployed skills"
+    },
+    {
+      "first": 7,
+      "id": "document_area-gates-scripts_DWTRZCVYM8",
+      "language": "en",
+      "last": 29,
+      "path": "packages/aethyme/docs/areas/ci-and-scripts.md",
+      "references": [],
+      "slug": "area-gates-scripts",
+      "title": "Gates and local build scripts"
+    },
+    {
+      "first": 11,
+      "id": "document_area-removal-rule_HWWFYF7TCG",
+      "language": "en",
+      "last": 13,
+      "path": "packages/aethyme/docs/guides/worktree-cleanup.md",
+      "references": [],
+      "slug": "area-removal-rule",
+      "title": "Remove a worktree by represented content, not idleness"
+    },
+    {
+      "first": 1322,
+      "id": "document_area-start-base_94BMEKFJ8W",
+      "language": "en",
+      "last": 1332,
+      "path": "packages/aethyme/docs/guides/broker-workflows.md",
+      "references": [],
+      "slug": "area-start-base",
+      "title": "Base of a new session branch"
+    },
+    {
+      "first": 290,
+      "id": "document_area-live-database_6VY5PB4P1C",
+      "language": "en",
+      "last": 302,
+      "path": "packages/aethyme/docs/guides/testing.md",
+      "references": [],
+      "slug": "area-live-database",
+      "title": "Tests and the live broker database"
     }
   ],
   "domain": "aethyme",

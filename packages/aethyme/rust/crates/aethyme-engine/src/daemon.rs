@@ -82,20 +82,10 @@ const MAX_RUNTIME_VALIDATION_TIME: Duration = Duration::from_secs(12);
 const MAX_RUNTIME_VALIDATION_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Stable build identity shared by the router and engine binaries, excluding
-/// build time. Keep this in the engine crate so daemon endpoints and readiness
-/// checks use the same identity as both front ends.
+/// build time. Each binary installs it at startup; daemon endpoints and
+/// readiness checks use the same identity as both front ends.
 pub fn runtime_build_identity() -> String {
-    let revision = env!("AETHYME_GIT_REVISION");
-    let commit = match env!("AETHYME_GIT_COMMIT") {
-        "" => "unknown",
-        value => value,
-    };
-    let stable = if revision.is_empty() {
-        format!("build_commit={commit}")
-    } else {
-        format!("build_revision={revision} build_commit={commit}")
-    };
-    format!("{} ({stable})", env!("CARGO_PKG_VERSION"))
+    crate::build_identity::current().to_string()
 }
 
 /// Compare a bounded `--version` banner to the complete expected source

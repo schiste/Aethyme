@@ -1,7 +1,8 @@
 use super::FileMeasure;
 
-pub(super) fn enabled() -> bool {
-    std::env::var("AETHYME_KNOWLEDGE_K5").as_deref() == Ok("1")
+/// `opted_in` is `[review.file_rules] rust`; K5 turns Rust on by itself.
+pub(super) fn enabled(opted_in: bool) -> bool {
+    opted_in || std::env::var("AETHYME_KNOWLEDGE_K5").as_deref() == Ok("1")
 }
 
 pub(super) fn supported(path: &str) -> bool {

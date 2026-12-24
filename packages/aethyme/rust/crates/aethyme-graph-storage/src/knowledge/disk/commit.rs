@@ -2,7 +2,7 @@
 
 use super::read_file;
 use crate::disk::{WriteGuard, atomic_write_if};
-use crate::knowledge::{Receipt, Result, Snapshot, codec};
+use crate::knowledge::{Receipt, Result, Snapshot, codec, writer_lock};
 use crate::{ensure_isolated_graph_write, write_guard::ensure_output_path};
 use std::fs::File;
 use std::path::Path;
@@ -63,10 +63,7 @@ pub(super) fn write(
             return Err("interrupted before manifest publication".into());
         }
         // Only the final compare and rename serialize. Shards are immutable.
-        let directory_lock = File::open(&root).map_err(|e| e.to_string())?;
-        directory_lock
-            .try_lock()
-            .map_err(|_| "writer busy or unsupported directory lock")?;
+        let _lock = writer_lock(&root)?;
         let held = Instant::now();
         let pointer = dir.join("manifest.json");
         ensure_output_path(&root, &pointer).map_err(|e| e.to_string())?;
