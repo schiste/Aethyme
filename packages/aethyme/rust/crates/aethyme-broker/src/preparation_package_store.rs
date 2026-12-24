@@ -89,6 +89,7 @@ pub(crate) use volume_pressure::allocated_between;
 pub(crate) use volume_pressure::volume_free_bytes;
 pub(crate) use volume_pressure::volume_under_pressure;
 pub(crate) use volumes::probe_import_method;
+#[cfg(target_os = "linux")]
 use volumes::remove_probe_file;
 #[cfg(unix)]
 pub(crate) use volumes::same_volume;
