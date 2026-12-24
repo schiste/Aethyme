@@ -8,7 +8,8 @@ A gate whose verdict depends on something other than the tree, such as commit
 messages, must set `cache = false`, or an earlier result for the same tree,
 definition and execution profile is served again.
 
-Area: `aethyme-broker/src/gates.rs`, `store/queue.rs`, `.aethyme/gates.toml`.
+Area: `aethyme-broker/src/gates.rs`, `store/queue/gate_cache.rs`,
+`.aethyme/gates.toml`.
 
 - Only a pass, or a failure classed `test_failure`, is reused. Infrastructure
   errors and timeouts run again.
@@ -18,7 +19,8 @@ Proof: `aethyme-broker/tests/gates_e2e.rs` `selection_run_cache_and_fail_fast`,
 `cache_false_gate_reruns_for_the_same_tree`,
 `environment_and_timeout_failures_are_classified_and_not_cached`.
 
-Detail: `store/queue.rs` `cached_gate_result_for_execution_profile`.
+Detail: `store/queue/gate_cache.rs`
+`cached_gate_result_for_execution_profile`.
 
 ## What trust covers
 
