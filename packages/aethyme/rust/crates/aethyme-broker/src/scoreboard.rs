@@ -5,34 +5,24 @@
 //! before that field existed fall under [`UNVERSIONED`]. Everything here is a
 //! pure fold over lines: no clock, no repository, no broker state.
 
+pub(crate) use fold::summarize_rows;
 use std::collections::BTreeMap;
 
 mod delivery;
+mod failures;
 mod fold;
-pub(crate) use fold::summarize_rows;
+mod releases;
+
+pub use failures::exit_class;
+pub use failures::failure_reasons;
+pub use failures::failure_shape;
+pub use releases::by_release;
+use releases::percentile;
+use releases::release_json;
+pub(crate) use releases::summarize;
 
 /// The group for rows written before rows named their release.
 pub const UNVERSIONED: &str = "unversioned";
-
-/// How a command ended, by what the caller does next. Derived from the exit
-/// code alone, so it needs nothing the row does not already carry.
-pub fn exit_class(exit: u64) -> &'static str {
-    match exit as u8 {
-        crate::exit_status::SUCCESS => "ok",
-        crate::exit_status::USAGE => "usage",
-        crate::exit_status::REFUSED => "refused",
-        crate::exit_status::VERIFICATION_FAILED => "verification_failed",
-        crate::exit_status::OUTCOME_UNKNOWN => "outcome_unknown",
-        crate::exit_status::ENVIRONMENT => "host",
-        crate::exit_status::LEASE_WAIT_GRANTED
-        | crate::exit_status::LEASE_WAIT_DECLINED
-        | crate::exit_status::LEASE_WAIT_TIMED_OUT
-        | crate::exit_status::LEASE_WAIT_CANCELLED => "lease_wait",
-        // FAILED and anything unassigned: nothing classified it, which is the
-        // bucket to drive to zero.
-        _ => "unclassified",
-    }
-}
 
 #[derive(Default)]
 struct CommandTotals {
@@ -49,118 +39,6 @@ struct ReleaseTotals {
     commands: BTreeMap<String, CommandTotals>,
 }
 
-/// Nearest-rank percentile of an ascending slice; 0 when empty.
-fn percentile(sorted: &[u64], percent: usize) -> u64 {
-    if sorted.is_empty() {
-        return 0;
-    }
-    let rank = (sorted.len() * percent).div_ceil(100).max(1);
-    sorted[rank - 1]
-}
-
-/// Fold metric rows into one entry per release, oldest first activity first.
-/// Lines that are not JSON objects are skipped, as every reader of this file
-/// does: a torn final line must not hide the rest.
-pub fn by_release<'a>(lines: impl Iterator<Item = &'a str>) -> serde_json::Value {
-    summarize(lines, |_| {})
-}
-
-/// Share a single JSON parse with the all-release output and byte totals.
-pub(crate) fn summarize<'a>(
-    lines: impl Iterator<Item = &'a str>,
-    observe: impl FnMut(&serde_json::Map<String, serde_json::Value>),
-) -> serde_json::Value {
-    summarize_rows(
-        lines.filter_map(|line| serde_json::from_str(line).ok()),
-        observe,
-    )
-}
-
-fn release_json(version: &str, release: ReleaseTotals) -> serde_json::Value {
-    let mut calls = 0u64;
-    let mut total_ms = 0u64;
-    let mut not_ok = 0u64;
-    let commands: Vec<serde_json::Value> = release
-        .commands
-        .into_iter()
-        .map(|(command, mut totals)| {
-            totals.durations_ms.sort_unstable();
-            let count = totals.durations_ms.len() as u64;
-            let sum: u64 = totals.durations_ms.iter().sum();
-            let ok = totals.exit_classes.get("ok").copied().unwrap_or(0);
-            calls += count;
-            total_ms += sum;
-            not_ok += count - ok;
-            // The five phases that cost most, so a regression names where.
-            let mut phases: Vec<(String, u64)> = totals.phase_ms.into_iter().collect();
-            phases.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            phases.truncate(5);
-            serde_json::json!({
-                "command": command,
-                "calls": count,
-                "total_ms": sum,
-                "p50_ms": percentile(&totals.durations_ms, 50),
-                "p90_ms": percentile(&totals.durations_ms, 90),
-                "p95_ms": percentile(&totals.durations_ms, 95),
-                "not_ok": count - ok,
-                "exit_classes": totals.exit_classes,
-                "top_phases_ms": phases
-                    .into_iter()
-                    .map(|(phase, ms)| serde_json::json!({"phase": phase, "total_ms": ms}))
-                    .collect::<Vec<_>>(),
-            })
-        })
-        .collect();
-    serde_json::json!({
-        "aethyme_version": version,
-        "first_ts": release.first_ts,
-        "last_ts": release.last_ts,
-        "calls": calls,
-        "total_ms": total_ms,
-        "not_ok": not_ok,
-        "delivery": release.sessions.report(),
-        "commands": commands,
-    })
-}
-
-/// A failure message with the parts that differ between occurrences taken
-/// out, so the same failure in two sessions counts as one reason: paths
-/// become `<path>`, long hexadecimal identifiers `<id>` and numbers `N`.
-/// Only the first line is kept, capped at 160 characters.
-pub fn failure_shape(message: &str) -> String {
-    let line = message.lines().next().unwrap_or("").trim();
-    let mut shape = String::new();
-    for token in line.split_whitespace() {
-        if !shape.is_empty() {
-            shape.push(' ');
-        }
-        let core = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '/');
-        let (lead, rest) = token.split_at(token.find(core).unwrap_or(0));
-        let tail = &rest[core.len()..];
-        shape.push_str(lead);
-        if core.len() > 1 && core.contains('/') {
-            shape.push_str("<path>");
-        } else if core.len() >= 12 && core.chars().all(|c| c.is_ascii_hexdigit()) {
-            shape.push_str("<id>");
-        } else {
-            let mut in_number = false;
-            for c in core.chars() {
-                if c.is_ascii_digit() {
-                    if !in_number {
-                        shape.push('N');
-                    }
-                    in_number = true;
-                } else {
-                    in_number = false;
-                    shape.push(c);
-                }
-            }
-        }
-        shape.push_str(tail);
-    }
-    shape.chars().take(160).collect()
-}
-
 /// The `failure_class` recorded when a guarded `exec` ran and the wrapped
 /// command itself exited non-zero while the guard found nothing wrong. That
 /// is the wrapped command's own result (a failing test, a linter finding), not
@@ -170,56 +48,6 @@ pub const WRAPPED_COMMAND_FAILED: &str = "wrapped_command_failed";
 /// The `outcome_reason` of a metrics row whose wrapped command was ended by a
 /// signal rather than by its own exit.
 pub const WRAPPED_COMMAND_SIGNALLED: &str = "wrapped_command_signalled";
-
-/// Why commands failed: for each command, its broker-side failures grouped by
-/// [`failure_shape`], most frequent first, five reasons at most and the rest
-/// counted as `other_failures`. `failures` yields a command surface, its exit
-/// code, the message it printed and the recorded `failure_class`. Failures of
-/// class [`WRAPPED_COMMAND_FAILED`] are not broker failures: they are counted
-/// per command as `wrapped_command_failures` and kept out of `failures` and
-/// `reasons`.
-pub fn failure_reasons<'a>(
-    failures: impl Iterator<Item = (&'a str, u64, &'a str, Option<&'a str>)>,
-) -> serde_json::Value {
-    /// Per command: how often each (reason, exit class) occurred, and how
-    /// many failures were the wrapped command's own.
-    type Tally = (BTreeMap<(String, &'static str), u64>, u64);
-    let mut commands: BTreeMap<&str, Tally> = BTreeMap::new();
-    for (command, exit, message, class) in failures {
-        let (reasons, wrapped) = commands.entry(command).or_default();
-        if class == Some(WRAPPED_COMMAND_FAILED) {
-            *wrapped += 1;
-        } else {
-            *reasons
-                .entry((failure_shape(message), exit_class(exit)))
-                .or_default() += 1;
-        }
-    }
-    let mut commands: Vec<_> = commands
-        .into_iter()
-        .map(|(command, (reasons, wrapped))| {
-            let failures: u64 = reasons.values().sum();
-            let mut reasons: Vec<_> = reasons.into_iter().collect();
-            reasons.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            let shown: Vec<_> = reasons.iter().take(5).collect();
-            let other = failures - shown.iter().map(|(_, count)| count).sum::<u64>();
-            (
-                (failures, wrapped),
-                serde_json::json!({
-                    "command": command,
-                    "failures": failures,
-                    "wrapped_command_failures": wrapped,
-                    "reasons": shown.iter().map(|((reason, class), count)| serde_json::json!({
-                        "reason": reason, "exit_class": class, "count": count,
-                    })).collect::<Vec<_>>(),
-                    "other_failures": other,
-                }),
-            )
-        })
-        .collect();
-    commands.sort_by_key(|command| std::cmp::Reverse(command.0));
-    serde_json::Value::Array(commands.into_iter().map(|(_, command)| command).collect())
-}
 
 #[cfg(test)]
 mod tests {
