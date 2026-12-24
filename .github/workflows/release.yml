@@ -14,14 +14,17 @@ name: Release binaries
 #                           request into main
 #   cancel-after-<job>      one canceller per job above and per build: the first
 #                           failure cancels the run at once
-#   build-macos-aarch64     the Apple Silicon archive (a free macOS runner),
-#                           the only macOS build: 0.8.288 was the last with
-#                           an Intel Mac archive
+#   build-macos-aarch64     the Apple Silicon archive, the only macOS build
+#                           (0.8.288 was the last with an Intel Mac archive),
+#                           built on a free Intel Mac, which cannot run it
 #   build / build-windows   the Linux and Windows archives
 #   release-macos           phase one; needs the gates, the suite and
-#                           build-macos-aarch64 only: signs and publishes the
-#                           GitHub release with the aarch64 archive and its
-#                           per-asset cosign bundle (not the latest release)
+#                           build-macos-aarch64 only: signs the aarch64
+#                           archive, drafts the GitHub release with it and its
+#                           cosign bundle, waits for proof that this archive
+#                           ran on an Apple Silicon Mac (a commit status, see
+#                           smoke-macos-release.sh), then publishes (not the
+#                           latest release)
 #   release                 phase two; needs everything: attaches the other
 #                           targets and the signed all-targets manifest, and
 #                           makes the release the latest (self-update reads the
@@ -395,11 +398,15 @@ jobs:
 
   # The aarch64 darwin archive, in its own job so that publishing macOS waits
   # for this one build and not for the Linux or Windows ones. The steps are the
-  # shared build-release-target action.
+  # shared build-release-target action. It runs on an Intel Mac because free
+  # Apple Silicon ones are too scarce: 144 of 508 macos-15 jobs between
+  # 2026-12-12 and 2026-12-24 were cancelled without a machine. That runner
+  # cannot run the archive; release-macos waits for proof that it runs. The
+  # timeout allows for a build without a cache, about 35 minutes.
   build-macos-aarch64:
     name: Build (aarch64-apple-darwin)
-    runs-on: macos-15
-    timeout-minutes: 30
+    runs-on: macos-26-intel
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -518,7 +525,8 @@ jobs:
   # done. The Linux and Windows builds are not waited for. It creates
   # the GitHub release with the aarch64 archive, its per-asset cosign bundle
   # (the manifest that self-update reads is signed by `release`, once every
-  # target exists), and its checksum.
+  # target exists), and its checksum. It stays a draft until a commit status
+  # proves that this very archive ran on an Apple Silicon Mac.
   release-macos:
     name: Publish the macOS release
     needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos-aarch64]
@@ -528,12 +536,14 @@ jobs:
       group: release-macos-${{ github.ref }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 45 of these are the wait for proof.
+    timeout-minutes: 70
     permissions:
       actions: read
       contents: write
       id-token: write
       pull-requests: read
+      statuses: read
     steps:
       - name: Checkout release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -605,9 +615,10 @@ jobs:
       # Atomic phase one: the release is created as a DRAFT and not as the
       # latest release (install.sh and self-update read `releases/latest`,
       # which needs the manifest that only phase two attaches). Every asset is
-      # uploaded, the full set is checked, and only then is it published, as
-      # the last step. A run cancelled before that leaves a draft, never a
-      # partial public release; a rerun finishes the draft.
+      # uploaded, the full set is checked, the archive is proven to run, and
+      # only then is it published, as the last step. A run cancelled before
+      # that leaves a draft, never a partial public release; a rerun finishes
+      # the draft.
       - name: Create the draft release with the macOS assets
         env:
           GH_TOKEN: ${{ github.token }}
@@ -683,6 +694,19 @@ jobs:
           for file in publish-macos/*; do
             asset_matches "$release" "$file" || { echo "::error::$(basename "$file") on the release differs from the one built"; exit 1; }
           done
+
+      # The build ran on an Intel Mac, so nothing has run this archive yet. A
+      # rerun of this job signs the same archive again, keeps the draft and
+      # accepts a proof posted before it started; a rebuilt archive has another
+      # digest and needs its own.
+      - name: Wait for proof that the archive runs on Apple Silicon
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ env.RELEASE_TAG }}
+          WAIT_SECONDS: "2700"
+        run: |
+          bash .github/scripts/wait-macos-smoke-proof.sh "$REF_NAME" \
+            "publish-macos/aethyme-${REF_NAME}-aarch64-apple-darwin.tar.gz"
 
       - name: Publish the macOS release
         env:

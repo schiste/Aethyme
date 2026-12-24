@@ -129,12 +129,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          # The runner of release.yml's macOS build: the cache key names its
+          # architecture.
+          - os: macos-26-intel
             target: aarch64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
