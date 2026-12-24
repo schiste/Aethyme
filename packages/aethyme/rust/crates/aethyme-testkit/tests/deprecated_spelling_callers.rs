@@ -128,6 +128,10 @@ const EXCLUDED: &[(&str, &str)] = &[
         "packages/aethyme/rust/crates/aethyme-broker/src/cli/surface.rs",
         "the alias table itself",
     ),
+    (
+        "packages/aethyme/rust/crates/aethyme-broker/src/cli/surface/",
+        "the alias table itself, split out of surface.rs",
+    ),
 ];
 
 /// Individual lines allowed to keep an old spelling. `(path, text the line
