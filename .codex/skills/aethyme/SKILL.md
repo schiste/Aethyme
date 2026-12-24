@@ -122,6 +122,7 @@ claim; trace the consumer's check and state its limits.
   a second `--repo`.
 - `references/policy.md`: commit format, branch and review practice, generated
   files, reporting knowledge changes and trial telemetry, verifying a deploy.
+- `references/knowledge.md`: set up and keep product knowledge.
 
 ## Generated Guidance Refresh
 

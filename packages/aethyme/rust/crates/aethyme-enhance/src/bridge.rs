@@ -1,6 +1,12 @@
 //! Pure operations on managed policy and exclude blocks.
 
+mod upsert;
+
+use upsert::normalize_trailing_newline;
+pub(crate) use upsert::upsert_block;
+
 pub const BRIDGE_BEGIN: &str = "<!-- aethyme-local:begin -->";
+
 pub const BRIDGE_END: &str = "<!-- aethyme-local:end -->";
 
 pub const BRIDGE_BLOCK: &str = r#"<!-- aethyme-local:begin -->
@@ -46,43 +52,4 @@ pub(crate) fn preserve_appended_bridge(existing: &str, generated: &str) -> Resul
         return Ok(generated.to_string());
     }
     upsert_block(generated, BRIDGE_BEGIN, BRIDGE_END, BRIDGE_BLOCK)
-}
-
-pub(crate) fn upsert_block(
-    existing: &str,
-    begin: &str,
-    end: &str,
-    block: &str,
-) -> Result<String, String> {
-    match (existing.find(begin), existing.find(end)) {
-        (Some(start), Some(end_start)) if end_start >= start => {
-            let end_index = end_start + end.len();
-            let mut updated = String::with_capacity(existing.len() + block.len());
-            updated.push_str(&existing[..start]);
-            updated.push_str(block);
-            updated.push_str(&existing[end_index..]);
-            Ok(normalize_trailing_newline(updated))
-        }
-        (None, None) => {
-            let mut updated = existing.trim_end().to_string();
-            if !updated.is_empty() {
-                updated.push_str("\n\n");
-            }
-            updated.push_str(block);
-            Ok(normalize_trailing_newline(updated))
-        }
-        _ => Err(format!(
-            "malformed managed block: expected both {begin} and {end}"
-        )),
-    }
-}
-
-fn normalize_trailing_newline(mut text: String) -> String {
-    while text.ends_with("\n\n") {
-        text.pop();
-    }
-    if !text.ends_with('\n') {
-        text.push('\n');
-    }
-    text
 }

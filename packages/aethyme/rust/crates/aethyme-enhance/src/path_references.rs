@@ -10,14 +10,32 @@
 //! Gate triggers are not checked here: `broker certify` (gate doctor) already
 //! reports a gate whose triggers match no tracked path.
 
+use crate::pyjson::{self, Value};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 
-use crate::pyjson::{self, Value};
+mod glob;
+mod report;
+mod sources;
+mod tree;
+
+use glob::glob_match;
+use glob::is_glob;
+use report::check;
+use report::read_json;
+use report::strings;
+use report::unreadable;
+use sources::agents_references;
+#[cfg(test)]
+use sources::markdown_link_targets;
+use sources::onboarding_references;
+use sources::preparation_references;
 
 pub const PREPARATION_CONFIG_PATH: &str = ".aethyme/prepare.toml";
+
 pub const ONBOARDING_OVERRIDE_PATH: &str = crate::onboarding::ONBOARDING_OVERRIDE_PATH;
+
 pub const AGENTS_OVERRIDE_PATH: &str = ".aethyme/overrides/agents.json";
 
 /// One configured path that does not resolve in the tree.
@@ -99,365 +117,6 @@ struct Tree<'a> {
     repo: &'a Path,
     /// Tracked files, or `None` when the repository is not a Git checkout.
     tracked: Option<BTreeSet<String>>,
-}
-
-impl<'a> Tree<'a> {
-    fn load(repo: &'a Path) -> Self {
-        let tracked = Command::new("git")
-            .args(["ls-files", "-z", "--cached"])
-            .current_dir(repo)
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| {
-                output
-                    .stdout
-                    .split(|byte| *byte == 0)
-                    .filter(|entry| !entry.is_empty())
-                    .map(|entry| String::from_utf8_lossy(entry).into_owned())
-                    .collect()
-            });
-        Self { repo, tracked }
-    }
-
-    fn is_file(&self, path: &str) -> bool {
-        match &self.tracked {
-            Some(tracked) => tracked.contains(path),
-            None => self.repo.join(path).is_file(),
-        }
-    }
-
-    /// A tracked file, or a directory holding one.
-    fn exists(&self, path: &str) -> bool {
-        let path = path.trim_end_matches('/');
-        if path.is_empty() || path == "." {
-            return true;
-        }
-        match &self.tracked {
-            Some(tracked) => {
-                let prefix = format!("{path}/");
-                tracked.contains(path)
-                    || tracked
-                        .range(prefix.clone()..)
-                        .next()
-                        .is_some_and(|first| first.starts_with(&prefix))
-            }
-            None => self.repo.join(path).exists(),
-        }
-    }
-
-    fn glob_matches_anything(&self, pattern: &str) -> bool {
-        let pattern = pattern.trim_end_matches('/');
-        match &self.tracked {
-            Some(tracked) => tracked.iter().any(|file| {
-                // A pattern naming a directory matches any file beneath it.
-                let mut candidate = file.as_str();
-                loop {
-                    if glob_match(pattern, candidate) {
-                        return true;
-                    }
-                    match candidate.rsplit_once('/') {
-                        Some((parent, _)) => candidate = parent,
-                        None => return false,
-                    }
-                }
-            }),
-            // Without an index there is no cheap listing; do not guess.
-            None => true,
-        }
-    }
-}
-
-fn is_glob(path: &str) -> bool {
-    path.contains(['*', '?', '['])
-}
-
-/// `*` and `?` match within one path segment; `**` matches any number of
-/// segments. Enough for the patterns these files hold; `[...]` classes are
-/// treated literally.
-fn glob_match(pattern: &str, path: &str) -> bool {
-    fn segments(pattern: &[&str], path: &[&str]) -> bool {
-        match pattern.split_first() {
-            None => path.is_empty(),
-            Some((&"**", rest)) => (0..=path.len()).any(|skip| segments(rest, &path[skip..])),
-            Some((head, rest)) => path.split_first().is_some_and(|(segment, tail)| {
-                segment_match(head, segment) && segments(rest, tail)
-            }),
-        }
-    }
-    fn segment_match(pattern: &str, text: &str) -> bool {
-        let pattern: Vec<char> = pattern.chars().collect();
-        let text: Vec<char> = text.chars().collect();
-        let (mut p, mut t, mut star, mut mark) = (0, 0, None, 0);
-        while t < text.len() {
-            if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
-                p += 1;
-                t += 1;
-            } else if p < pattern.len() && pattern[p] == '*' {
-                star = Some(p);
-                mark = t;
-                p += 1;
-            } else if let Some(position) = star {
-                p = position + 1;
-                mark += 1;
-                t = mark;
-            } else {
-                return false;
-            }
-        }
-        pattern[p..].iter().all(|c| *c == '*')
-    }
-    let pattern: Vec<&str> = pattern.split('/').collect();
-    let path: Vec<&str> = path.split('/').collect();
-    segments(&pattern, &path)
-}
-
-/// Judge one configured path that should name something in the tree.
-fn check(
-    tree: &Tree<'_>,
-    file: &'static str,
-    key: String,
-    path: &str,
-    found: &mut Vec<UnresolvedPathReference>,
-) {
-    let path = path.trim();
-    if path.is_empty() || Path::new(path).is_absolute() {
-        return;
-    }
-    let path = path.trim_start_matches("./");
-    let kind = if is_glob(path) {
-        (!tree.glob_matches_anything(path)).then_some(UnresolvedKind::GlobMatchesNothing)
-    } else {
-        (!tree.exists(path)).then_some(UnresolvedKind::Missing)
-    };
-    if let Some(kind) = kind {
-        found.push(UnresolvedPathReference {
-            file,
-            key,
-            path: path.to_string(),
-            kind,
-        });
-    }
-}
-
-fn unreadable(file: &'static str, reason: String) -> UnresolvedPathReference {
-    UnresolvedPathReference {
-        file,
-        key: String::new(),
-        path: reason,
-        kind: UnresolvedKind::Unreadable,
-    }
-}
-
-/// `steps[].inputs`: preparation hashes each one before any step runs, so
-/// each must be a tracked regular file. Outputs are produced by the steps and
-/// are not checked.
-fn preparation_references(repo: &Path, tree: &Tree<'_>, found: &mut Vec<UnresolvedPathReference>) {
-    let file = PREPARATION_CONFIG_PATH;
-    let Ok(text) = std::fs::read_to_string(repo.join(file)) else {
-        return;
-    };
-    let config = match text.parse::<toml::Table>() {
-        Ok(config) => config,
-        Err(error) => {
-            found.push(unreadable(
-                file,
-                format!("invalid TOML: {}", error.message()),
-            ));
-            return;
-        }
-    };
-    let Some(steps) = config.get("steps").and_then(toml::Value::as_array) else {
-        return;
-    };
-    for (step_index, step) in steps.iter().enumerate() {
-        let Some(inputs) = step.get("inputs").and_then(toml::Value::as_array) else {
-            continue;
-        };
-        for (input_index, input) in inputs.iter().enumerate() {
-            let Some(input) = input.as_str() else {
-                continue;
-            };
-            let key = format!("steps[{step_index}].inputs[{input_index}]");
-            let input = input.trim_start_matches("./");
-            if tree.is_file(input) {
-                continue;
-            }
-            let kind = if tree.exists(input) {
-                UnresolvedKind::NotAFile
-            } else {
-                UnresolvedKind::Missing
-            };
-            found.push(UnresolvedPathReference {
-                file,
-                key,
-                path: input.to_string(),
-                kind,
-            });
-        }
-    }
-}
-
-/// The onboarding override fields that name repository paths.
-fn onboarding_references(repo: &Path, tree: &Tree<'_>, found: &mut Vec<UnresolvedPathReference>) {
-    let file = ONBOARDING_OVERRIDE_PATH;
-    let Some(payload) = read_json(repo, file, found) else {
-        return;
-    };
-    if let Some(repo_section) = payload.get("repo") {
-        if let Some(Value::Str(root)) = repo_section.get("root") {
-            check(tree, file, "$.repo.root".into(), root, found);
-        }
-        for (index, manifest) in strings(repo_section.get("manifests")) {
-            check(
-                tree,
-                file,
-                format!("$.repo.manifests[{index}]"),
-                manifest,
-                found,
-            );
-        }
-    }
-    let workspace = |prefix: String, workspace: &Value, found: &mut Vec<_>| {
-        if let Some(Value::Str(root)) = workspace.get("root") {
-            check(tree, file, format!("{prefix}.root"), root, found);
-        }
-        if let Some(Value::Str(path)) = workspace.get("manifest").and_then(|m| m.get("path")) {
-            check(tree, file, format!("{prefix}.manifest.path"), path, found);
-        }
-        for (index, member) in strings(workspace.get("members")) {
-            check(
-                tree,
-                file,
-                format!("{prefix}.members[{index}]"),
-                member,
-                found,
-            );
-        }
-    };
-    if let Some(Value::Array(workspaces)) = payload.get("workspaces") {
-        for (index, item) in workspaces.iter().enumerate() {
-            workspace(format!("$.workspaces[{index}]"), item, found);
-        }
-    }
-    if let Some(primary) = payload.get("primary_workspace") {
-        workspace("$.primary_workspace".into(), primary, found);
-    }
-    for key in [
-        "areas",
-        "entrypoints",
-        "caution_zones",
-        "generated_paths",
-        "dangerous_paths",
-    ] {
-        let Some(Value::Array(items)) = payload.get(key) else {
-            continue;
-        };
-        let item_is_generated = key == "generated_paths";
-        for (index, item) in items.iter().enumerate() {
-            let (key, path) = match item {
-                Value::Str(path) => (format!("$.{key}[{index}]"), path),
-                _ => match item.get("path") {
-                    Some(Value::Str(path)) => (format!("$.{key}[{index}].path"), path),
-                    _ => continue,
-                },
-            };
-            let start = found.len();
-            check(tree, file, key, path, found);
-            // Generated output is normally gitignored, so a generated path
-            // absent from the tracked tree is fine when it is on disk, and
-            // only worth a warning when it is not there yet either.
-            if item_is_generated && found.len() > start {
-                let finding = found.pop().expect("check pushed one");
-                if finding.kind == UnresolvedKind::Missing && !repo.join(&finding.path).exists() {
-                    found.push(UnresolvedPathReference {
-                        kind: UnresolvedKind::GeneratedNotPresent,
-                        ..finding
-                    });
-                } else if finding.kind != UnresolvedKind::Missing {
-                    found.push(finding);
-                }
-            }
-        }
-    }
-}
-
-/// Relative link targets in `maintainer_markdown`, which is rendered into the
-/// root `CLAUDE.md` and so resolves from the repository root.
-fn agents_references(repo: &Path, tree: &Tree<'_>, found: &mut Vec<UnresolvedPathReference>) {
-    let file = AGENTS_OVERRIDE_PATH;
-    let Some(payload) = read_json(repo, file, found) else {
-        return;
-    };
-    let Some(Value::Str(markdown)) = payload.get("maintainer_markdown") else {
-        return;
-    };
-    for (index, target) in markdown_link_targets(markdown).into_iter().enumerate() {
-        check(
-            tree,
-            file,
-            format!("$.maintainer_markdown link {}", index + 1),
-            &target,
-            found,
-        );
-    }
-}
-
-/// `](target)` destinations that point into the repository: no scheme, no
-/// in-page anchor, fragment and title stripped.
-fn markdown_link_targets(markdown: &str) -> Vec<String> {
-    let mut targets = Vec::new();
-    let mut rest = markdown;
-    while let Some(start) = rest.find("](") {
-        rest = &rest[start + 2..];
-        let Some(end) = rest.find(')') else {
-            break;
-        };
-        let target = rest[..end].split_whitespace().next().unwrap_or("");
-        rest = &rest[end + 1..];
-        let target = target.trim_matches(['<', '>']);
-        if target.is_empty()
-            || target.starts_with('#')
-            || target.contains("://")
-            || target.starts_with("mailto:")
-        {
-            continue;
-        }
-        let target = target.split('#').next().unwrap_or(target);
-        if !target.is_empty() {
-            targets.push(target.to_string());
-        }
-    }
-    targets
-}
-
-fn read_json(
-    repo: &Path,
-    file: &'static str,
-    found: &mut Vec<UnresolvedPathReference>,
-) -> Option<Value> {
-    let text = std::fs::read_to_string(repo.join(file)).ok()?;
-    match pyjson::loads(&text) {
-        Ok(payload) => Some(payload),
-        Err(_) => {
-            found.push(unreadable(file, "invalid JSON".into()));
-            None
-        }
-    }
-}
-
-fn strings(value: Option<&Value>) -> Vec<(usize, &str)> {
-    match value {
-        Some(Value::Array(items)) => items
-            .iter()
-            .enumerate()
-            .filter_map(|(index, item)| match item {
-                Value::Str(text) => Some((index, text.as_str())),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
 }
 
 #[cfg(test)]

@@ -77,6 +77,10 @@ pub use packages::{PackageProducer, PackagesOverlay};
 pub use risks::{RisksOverlay, RisksProducer};
 pub use structure::{StructureOverlay, StructureProducer};
 
+mod context;
+mod error;
+pub use error::ProducerError;
+
 /// Contract for a non-per-file overlay producer.
 ///
 /// One implementation per overlay kind. The kind name and producer
@@ -158,43 +162,6 @@ pub struct ProducerCtx<'a> {
     repo: Option<&'a dyn RepoView>,
 }
 
-impl<'a> ProducerCtx<'a> {
-    /// Convenience constructor for store-only contexts (the
-    /// determinism harness, producers that read fragments without
-    /// needing repo-level context). `repo_view()` returns an error
-    /// on the resulting context.
-    pub fn new(store: &'a FragmentStore) -> Self {
-        Self { store, repo: None }
-    }
-
-    /// Construct a context with both the store and a repo view.
-    /// Used by structure-class producers (4.7.3+) that synthesize
-    /// overlay payloads from the discovered repo snapshot.
-    pub fn with_repo(store: &'a FragmentStore, repo: &'a dyn RepoView) -> Self {
-        Self {
-            store,
-            repo: Some(repo),
-        }
-    }
-
-    /// Borrow the repo view, or surface a typed error if this
-    /// context was built without one. Producers that need the
-    /// repo snapshot call this from the top of `produce()` and
-    /// use the `?` operator — the error variant flags a wiring
-    /// bug at the caller (someone passed a store-only context to
-    /// a structure-class producer) rather than a producer-logic
-    /// bug.
-    pub fn repo_view(&self) -> Result<&dyn RepoView, ProducerError> {
-        self.repo.ok_or_else(|| {
-            ProducerError::Other(
-                "ProducerCtx built without a RepoView — \
-                 structure-class producers require with_repo()"
-                    .to_string(),
-            )
-        })
-    }
-}
-
 /// A producer's view of a discovered repo snapshot.
 ///
 /// The trait exposes only what a structure-class producer needs:
@@ -258,62 +225,6 @@ pub struct RepoFileView {
     /// engine adapter must agree on it across the cutover so
     /// content_hash equality survives the migration.
     pub content_hash: String,
-}
-
-/// Errors a producer can surface to its caller.
-///
-/// Concrete enum (not `Box<dyn Error>`) so callers can match on
-/// known failure modes — particularly storage I/O versus payload
-/// construction, which require different recovery (the former
-/// usually means the on-disk graph is corrupt and the indexer
-/// needs to re-run; the latter is a producer bug).
-#[derive(Debug)]
-pub enum ProducerError {
-    /// The producer failed to read a needed fragment or overlay
-    /// from the store. Treat as a corrupt-graph signal; rerun the
-    /// indexer.
-    Storage(aethyme_graph_storage::StoreLookupError),
-    /// The producer attempted to construct an
-    /// [`OverlayFragment`](aethyme_graph_storage::OverlayFragment)
-    /// with an invalid `kind` or empty `producer_version`. This
-    /// is a producer bug — fix the impl.
-    Build(aethyme_graph_storage::OverlayBuildError),
-    /// Producer-specific failure that doesn't fit either bucket
-    /// above. Carry a string for diagnostics; structured cases
-    /// can be promoted to their own variants as patterns emerge.
-    Other(String),
-}
-
-impl std::fmt::Display for ProducerError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Storage(e) => write!(f, "producer storage read failed: {e}"),
-            Self::Build(e) => write!(f, "producer overlay construction failed: {e}"),
-            Self::Other(msg) => write!(f, "producer failed: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for ProducerError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Storage(e) => Some(e),
-            Self::Build(e) => Some(e),
-            Self::Other(_) => None,
-        }
-    }
-}
-
-impl From<aethyme_graph_storage::StoreLookupError> for ProducerError {
-    fn from(e: aethyme_graph_storage::StoreLookupError) -> Self {
-        Self::Storage(e)
-    }
-}
-
-impl From<aethyme_graph_storage::OverlayBuildError> for ProducerError {
-    fn from(e: aethyme_graph_storage::OverlayBuildError) -> Self {
-        Self::Build(e)
-    }
 }
 
 /// K4 read-only native evidence, never persisted as authored records.

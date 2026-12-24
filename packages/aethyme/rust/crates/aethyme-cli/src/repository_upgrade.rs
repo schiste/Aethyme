@@ -844,6 +844,7 @@ impl ProposedRepository {
                 "--quiet",
                 "--depth=1",
                 "--no-tags",
+                "--no-write-commit-graph",
                 "--no-recurse-submodules",
                 "--",
             ])

@@ -40,7 +40,7 @@ impl TrackedSnapshot {
             std::process::id(),
             uuid4()
         ));
-        fs::create_dir_all(&materialized_root)
+        create_private_dir(&materialized_root)
             .map_err(|error| format!("could not create quality snapshot: {error}"))?;
 
         let mut snapshot = Self {
@@ -110,4 +110,13 @@ pub(super) fn write_copy(root: &Path, relative: &Path, bytes: &[u8]) -> Result<(
             relative.display()
         )
     })
+}
+
+/// Creates `path` for its owner only. An existing path is an error, so the
+/// snapshot never lands in a directory somebody else prepared.
+pub(super) fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
 }

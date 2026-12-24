@@ -1862,6 +1862,7 @@ fn failed_remote_write_outcome(
         Some(GITHUB_REQUEST_NOT_SENT) => "remote_write_failed_request_not_sent",
         Some("github_refused") => "remote_write_failed_refused",
         Some("repeatable_fetch_failed") => "remote_write_failed_repeatable_fetch",
+        Some(fetch_settlement::EXITED_FETCH_FAILED) => "remote_write_failed_exited_fetch",
         _ => match status {
             OperationStatus::Failed if settled_by_remote_read => {
                 "remote_write_failed_by_remote_read"
@@ -1903,7 +1904,7 @@ fn push_remote_uses_builtin_transports(cwd: &Path, remote: &str) -> bool {
 
 /// Git's own transport selection (`transport_get`), restricted to transports
 /// that need no helper beyond the ones Git ships for HTTP.
-fn is_builtin_transport_url(url: &str) -> bool {
+pub(super) fn is_builtin_transport_url(url: &str) -> bool {
     // A leading run of URL-scheme characters followed by `::` names a remote
     // helper, whatever follows (`ext::`, `gcrypt::rsync://...`).
     let scheme_len = url
@@ -5474,7 +5475,30 @@ impl Broker {
                         "failure_class": "repeatable_fetch_failed",
                         "remote_outcome": "not_applicable",
                         "recovery": "fetch_again",
+                        "message": fetch_settlement::FAILED_FETCH_MESSAGE,
                     }),
+                ),
+            )
+        } else if let Some(settlement) = (request.provider == OperationProvider::Git)
+            .then(|| {
+                fetch_settlement::settle_exited_fetch(
+                    &request.args,
+                    output.status.code(),
+                    cwd,
+                    resolved_target
+                        .as_ref()
+                        .map(|target| target.remote_name.as_str()),
+                )
+            })
+            .flatten()
+        {
+            (
+                OperationStatus::Failed,
+                journal_details(
+                    classification,
+                    resolved_target.as_ref(),
+                    github_target.as_ref(),
+                    settlement,
                 ),
             )
         } else if push_never_listed_remote_refs {
@@ -5598,6 +5622,9 @@ impl Broker {
         };
         if native_jj {
             details["transport"] = json!("jj");
+        }
+        if details["message"] == fetch_settlement::FAILED_FETCH_MESSAGE {
+            eprintln!("warning: {}", fetch_settlement::FAILED_FETCH_MESSAGE);
         }
         // One counter per way a failed remote write was settled, so the share
         // that still write-blocks is measurable.
