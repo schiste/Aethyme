@@ -131,7 +131,7 @@ use start_events::{
 pub(super) use start_rollback::rollback_unregistered_start;
 use start_rollback::{path_is_explicitly_absent, refuse_nested_pool_destination};
 use storage_context_v2::CapturedBrokerStorageContextV2;
-use storage_context_v4::CapturedBrokerStorageContextV4;
+use storage_context_v4::{CapturedBrokerStorageContextV4, deserialize_required_option};
 pub(crate) use volume_cache_root::capture_worktree_volume_preparation_cache_root;
 use volume_cache_root::{
     matches_capture_state, preparation_cache_namespace_path, preparation_root_request_id,
