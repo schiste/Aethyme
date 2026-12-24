@@ -12,13 +12,10 @@
 
 use std::path::{Path, PathBuf};
 
-fn monitoring_dir(main_root: &Path) -> PathBuf {
-    main_root.join(".aethyme/run/pr-monitoring")
-}
+mod marker;
 
-fn marker(main_root: &Path, session_id: i64) -> PathBuf {
-    monitoring_dir(main_root).join(session_id.to_string())
-}
+use marker::marker;
+use marker::monitoring_dir;
 
 /// Turn monitoring on for a session. Idempotent.
 pub fn activate(main_root: &Path, session_id: i64) -> std::io::Result<()> {
