@@ -1,0 +1,20 @@
+# Temporary: measures which free macOS runner types start. Removed before merge.
+name: Mac runner probe
+on:
+  push:
+    branches: ["agent/build-mac-releases-on-whichever-free-run"]
+permissions: {}
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15-intel, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 2
+    steps:
+      - run: |
+          sw_vers
+          uname -m
+          sysctl -n hw.ncpu
+          xcrun --show-sdk-version
