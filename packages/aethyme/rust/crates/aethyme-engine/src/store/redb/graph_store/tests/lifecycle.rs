@@ -168,7 +168,7 @@ fn deleting_a_file_removes_its_edges_in_every_table_and_no_others() {
             .filter(|e| e.from == server.as_str() || e.to == server.as_str())
             .count()
     };
-    let before = store.all_edges().unwrap();
+    let before = all_edges_from(store.db()).unwrap();
     let removed = touching(&before);
     assert!(removed > 0);
     let by_kind = |store: &GraphStore| {
@@ -185,7 +185,7 @@ fn deleting_a_file_removes_its_edges_in_every_table_and_no_others() {
     assert_eq!(store.get_node(&server).unwrap(), None);
     assert!(store.edges_from(&server).unwrap().is_empty());
     assert!(store.edges_to(&server).unwrap().is_empty());
-    let after = store.all_edges().unwrap();
+    let after = all_edges_from(store.db()).unwrap();
     assert_eq!(after.len(), before.len() - removed);
     assert_eq!(touching(&after), 0);
     assert_eq!(by_kind(&store), by_kind_before - removed as u64);
@@ -396,7 +396,7 @@ fn rotation_commits_the_batch_written_so_far() {
     let counts = || {
         (
             store.list_areas(None).unwrap().len(),
-            store.edge_count().unwrap(),
+            edge_count_from(store.db()).unwrap(),
             store.risk_for_node_or_path("s").unwrap().len(),
         )
     };

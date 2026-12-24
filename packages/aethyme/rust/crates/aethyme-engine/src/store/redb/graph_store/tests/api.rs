@@ -235,8 +235,8 @@ macro_rules! every_answer {
             format!("{:?}", s.list_areas(None).unwrap()),
             format!("{:?}", s.edges_from(&file_id(SERVER)).unwrap()),
             format!("{:?}", s.edges_to(&g.login).unwrap()),
-            format!("{:?}", s.edge_count().unwrap()),
-            format!("{:?}", s.all_edges().unwrap()),
+            format!("{:?}", edge_count_from(s.db()).unwrap()),
+            format!("{:?}", all_edges_from(s.db()).unwrap()),
             format!("{:?}", s.node_display(&g.route).unwrap()),
             format!("{:?}", s.area_for_node(&g.login).unwrap()),
             format!("{:?}", s.children(&file_id(SERVER), None).unwrap()),
@@ -318,8 +318,8 @@ fn writable_and_read_only_handles_answer_every_query_alike() {
 fn adjacency_and_node_queries_return_the_stored_rows() {
     let g = graph();
     let store = GraphStore::open_read_only(g.root()).unwrap();
-    assert_eq!(store.edge_count().unwrap(), 18);
-    assert_eq!(store.all_edges().unwrap().len(), 18);
+    assert_eq!(edge_count_from(store.db()).unwrap(), 18);
+    assert_eq!(all_edges_from(store.db()).unwrap().len(), 18);
 
     let outgoing = store
         .neighbors(&g.route, NeighborDirection::Outgoing, None)
