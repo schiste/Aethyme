@@ -17,6 +17,9 @@
 //! fails when a `tests/*.rs` file is neither listed here nor its own target,
 //! because `autotests = false` would otherwise skip it silently.
 
+#[cfg(unix)]
+#[path = "commands/suite.rs"]
+mod commands;
 #[path = "redb_cli.rs"]
 mod redb_cli;
 #[path = "source_search.rs"]

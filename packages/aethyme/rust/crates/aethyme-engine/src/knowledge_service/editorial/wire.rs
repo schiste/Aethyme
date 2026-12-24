@@ -1,14 +1,22 @@
 use super::*;
 pub(in super::super) fn command() -> Value {
     let mut line = String::new();
-    let data = std::io::stdin().take(65537).read_to_string(&mut line);
+    let data = std::io::stdin()
+        .take(limits::REQUEST_BYTES as u64 + 1)
+        .read_to_string(&mut line);
     match (
         std::env::current_dir(),
         data,
         serde_json::from_str::<Request>(&line),
     ) {
-        (Ok(root), Ok(n), Ok(r)) if n <= 65536 && r.operation == "editorial" => {
+        (Ok(root), Ok(n), Ok(r)) if n <= limits::REQUEST_BYTES && r.operation == "editorial" => {
             handle(&root, &line, true)
+        }
+        (_, Ok(n), _) => {
+            let allowed = limits::REQUEST_BYTES;
+            let action = "Send a smaller request.";
+            let _ = limits::check("bytes in the request (at least)", n, allowed, action);
+            error("invalid")
         }
         _ => error("invalid"),
     }

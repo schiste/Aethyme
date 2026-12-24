@@ -100,11 +100,7 @@ fn stdout(output: &Output) -> String {
 /// A manifest the CLI's own validation accepts: artifact names have to carry
 /// the version they belong to, so a version bump is not a one-field edit.
 fn manifest(version: &str) -> Vec<u8> {
-    let targets = [
-        "aarch64-apple-darwin",
-        "x86_64-apple-darwin",
-        "x86_64-unknown-linux-gnu",
-    ];
+    let targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"];
     let artifacts = targets
         .iter()
         .map(|target| {

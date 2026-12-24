@@ -102,13 +102,13 @@ the requested version change.
    | `Verify the release signing installer` | Installs both pinned Cosign versions. |
    | `Workspace suite` | Dispatches `oss-ci.yml` on the tag, checks that the run it found is on the tagged commit, and waits for it; cancels it if it is itself cancelled. |
    | `Tagged commit is reviewed source` | Provenance, below. |
-   | `Build (aarch64-apple-darwin)`, `Build (x86_64-apple-darwin)` | The darwin archives (`build-macos-aarch64`, `build-macos-x86_64`: separate jobs, so phase one can need the first alone), smoke-tested and uploaded as run artifacts. |
+   | `Build (aarch64-apple-darwin)` | The only darwin archive (`build-macos-aarch64`: its own job, so phase one can need it alone), smoke-tested and uploaded as a run artifact. Intel Macs have had no release build since 0.8.288. |
    | `Build (<linux target>)`, `Build (x86_64-pc-windows-msvc)` | The Linux and Windows archives (`build`, `build-windows`). |
    | `Cancel the release run (<job> failed)` | One small canceller per gate, suite, provenance check and build, each needing only its job, so the first failure cancels the whole run at once. |
-   | `Publish the macOS release` | **Phase one.** Needs the gates, the suite, provenance and the aarch64 darwin build only (not the Intel build, which would need a second macOS runner). Re-verifies provenance, signs the aarch64 archive (per-asset cosign bundle), and creates the GitHub release as a draft and not as the latest release (`install.sh` and self-update read `releases/latest`, which needs the manifest and installer that only phase two attaches), uploads the aarch64 archive, its `.sigstore.json` bundle and `SHA256SUMS.macos`, checks the exact asset set, and only then publishes, as its last step. A run cancelled earlier leaves a draft that a rerun finishes. Target: a signed macOS binary in under 10 minutes. |
-   | `Attach the remaining targets and the manifest` | **Phase two.** Needs every job above. Checks the published aarch64 bytes against the run artifacts, signs and verifies the x86_64 darwin archive with the same cosign steps (attached with its bundle), builds and signs the all-targets manifest (five tarballs, unchanged: self-update reads it), attaches everything not already on the release, and makes the release the latest one. |
+   | `Publish the macOS release` | **Phase one.** Needs the gates, the suite, provenance and the aarch64 darwin build only (not the Linux or Windows builds). Re-verifies provenance, signs the aarch64 archive (per-asset cosign bundle), and creates the GitHub release as a draft and not as the latest release (`install.sh` and self-update read `releases/latest`, which needs the manifest and installer that only phase two attaches), uploads the aarch64 archive, its `.sigstore.json` bundle and `SHA256SUMS.macos`, checks the exact asset set, and only then publishes, as its last step. A run cancelled earlier leaves a draft that a rerun finishes. Target: a signed macOS binary in under 10 minutes. |
+   | `Attach the remaining targets and the manifest` | **Phase two.** Needs every job above. Checks the published aarch64 bytes against the run artifacts, builds and signs the all-targets manifest (four tarballs; self-update reads it and accepts whatever targets it names), checks that every remaining target is there, attaches everything not already on the release, and makes the release the latest one. |
    | `Homebrew tap` | After every target is attached. |
-   | `macOS tests` | After the gates, the suite and both darwin builds succeeded (so it never takes a runner from either, and never keeps the run open while a cancelled build waits for its rerun); not a gate. |
+   | `macOS tests` | After the gates, the suite and the darwin build succeeded (so it never takes a runner from it, and never keeps the run open while a cancelled build waits for its rerun); not a gate. |
 
    Everything runs on free GitHub-hosted runners; never switch a job to a
    paid or larger runner. A failure after phase one leaves a published but not
@@ -185,7 +185,7 @@ the requested version change.
 
    The macOS workspace suite for the tag runs inside the same "Release
    binaries" run, as the `macOS tests` job group that starts once the gates,
-   the suite and the darwin builds are done. Read its verdict from the job named `macOS tests / macOS
+   the suite and the darwin build are done. Read its verdict from the job named `macOS tests / macOS
    tests`: `gh run list --workflow release.yml --branch vX.Y.Z --json
    databaseId`, then `gh run view <id> --json jobs`. It is not a release gate:
    the release is attached, and the tap updated, without waiting for it.

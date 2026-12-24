@@ -54,10 +54,20 @@ is expensive.
 
 ### 1. Install the Rust binaries
 
-Supported release targets are Apple Silicon macOS, Intel macOS, x86-64 and
+Supported release targets are Apple Silicon macOS, x86-64 and
 arm64 Linux (glibc), x86-64 Linux (musl, static, for Alpine and other
 non-glibc distributions), and Windows x64. A release contains the paired
 `aethyme` router and `aethyme-engine-cli` engine binary.
+
+Intel Macs: 0.8.288 is the last version with a release build. An installed
+copy keeps working, and `install.sh --version 0.8.288` from that release
+installs it. To run a newer version, build both binaries from a clone of this
+repository:
+
+```bash
+cargo install --locked --path packages/aethyme/rust/crates/aethyme-cli
+cargo install --locked --path packages/aethyme/rust/crates/aethyme-engine
+```
 
 On arm64 Linux, only the glibc build exists; there is no arm64 musl archive,
 so Alpine and other non-glibc arm64 systems are not supported. Every release
@@ -110,8 +120,8 @@ aethyme --version
 aethyme-engine-cli --version
 ```
 
-The tap formula (macOS and glibc Linux, Intel and ARM) is updated by the
-release workflow for every stable release.
+The tap formula (Apple Silicon macOS, and glibc Linux on Intel and ARM) is
+updated by the release workflow for every stable release.
 
 Without Homebrew, use the installer. It picks the archive for your platform,
 including the musl build where `ldd` reports musl, and checks it against the

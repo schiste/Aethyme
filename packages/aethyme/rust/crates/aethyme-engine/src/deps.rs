@@ -89,4 +89,61 @@ mod tests {
         assert!(deps.iter().any(|d| d.name == "requests"));
         assert!(deps.iter().any(|d| d.name == "pandas"));
     }
+
+    fn names(deps: &[ExternalDep]) -> Vec<&str> {
+        deps.iter().map(|dep| dep.name.as_str()).collect()
+    }
+
+    #[test]
+    fn pyproject_dependencies_stop_at_the_end_of_their_list() {
+        let array = "[project]\ndependencies = [\n  \"flask>=2\",\n  'rich[all]',\n  \"\",\n]\nname = \"demo\"\n";
+        let deps = extract_python_deps(array, "sub/pyproject.toml");
+        assert_eq!(names(&deps), ["flask", "rich"]);
+        assert!(deps.iter().all(|dep| dep.dep_type == "pip"));
+        assert_eq!(deps[0].source_config, "sub/pyproject.toml");
+
+        let table = "[project.dependencies]\nhttpx~=0.27\n[tool.other]\nnot_a_dep\n";
+        assert_eq!(
+            names(&extract_python_deps(table, "pyproject.toml")),
+            ["httpx"]
+        );
+        assert!(extract_python_deps(table, "setup.py").is_empty());
+    }
+
+    #[test]
+    fn requirement_options_and_bare_markers_are_not_packages() {
+        let contents = "-r other.txt\n\n>=1\nuvicorn ; python_version > '3'\n";
+        assert_eq!(
+            names(&extract_python_deps(contents, "requirements.txt")),
+            ["uvicorn"]
+        );
+    }
+
+    #[test]
+    fn braces_inside_strings_do_not_close_an_object() {
+        let text = r#"{"a": "}\"}", "b": {}} tail"#;
+        let end = find_matching_brace(text).unwrap();
+        assert_eq!(&text[end + 1..], " tail");
+        assert_eq!(find_matching_brace(r#"{"open": 1"#), None);
+    }
+
+    #[test]
+    fn truncated_json_objects_yield_the_keys_read_so_far() {
+        for (inner, keys) in [
+            (r#""a": "1", "b": "2""#, vec!["a", "b"]),
+            (r#""a": "1", "b"#, vec!["a"]),
+            (r#""a""#, vec!["a"]),
+            (r#""a": 1"#, vec!["a"]),
+            (r#""a": "open"#, vec!["a"]),
+            ("", vec![]),
+        ] {
+            assert_eq!(extract_json_keys(inner), keys, "{inner}");
+        }
+    }
+
+    #[test]
+    fn configs_of_unknown_types_and_unreadable_files_declare_nothing() {
+        let config = ConfigNode::new("repo", "file", "absent.yaml", "yaml", None);
+        assert!(extract_external_deps(Path::new("/nonexistent"), &[config]).is_empty());
+    }
 }

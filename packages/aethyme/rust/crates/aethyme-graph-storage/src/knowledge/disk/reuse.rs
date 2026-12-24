@@ -37,10 +37,15 @@ impl Drop for ReadSession {
     }
 }
 
-pub(super) fn read(root: &Path, dir: &Path, bytes: Vec<u8>) -> Result<Snapshot> {
+pub(super) fn read(
+    root: &Path,
+    dir: &Path,
+    bytes: Vec<u8>,
+    cache: Option<&Path>,
+) -> Result<Snapshot> {
     let get = |name: &str| read_file(root, &dir.join(name));
     if !ACTIVE.with_borrow(|p| p.as_deref() == Some(root)) || bytes.len() > LIMIT {
-        return from_blobs(&bytes, get);
+        return rebuild(&bytes, get, cache);
     }
     if let Some(old) = LAST.take()
         && old.directory == dir
@@ -57,7 +62,7 @@ pub(super) fn read(root: &Path, dir: &Path, bytes: Vec<u8>) -> Result<Snapshot> 
     }
     let mut budget = LIMIT - bytes.len();
     let mut blobs = BTreeMap::new();
-    let snapshot = from_blobs(&bytes, |name| {
+    let keep = |name: &str| {
         let raw = get(name)?;
         if let Some(left) = budget.checked_sub(raw.len()) {
             budget = left;
@@ -66,7 +71,8 @@ pub(super) fn read(root: &Path, dir: &Path, bytes: Vec<u8>) -> Result<Snapshot> 
             budget = 0;
         }
         Ok(raw)
-    })?;
+    };
+    let snapshot = rebuild(&bytes, keep, cache)?;
     if budget > 0 && snapshot.entries.len() <= 512 && snapshot.manifest.shards.len() == blobs.len()
     {
         LAST.set(Some(Generation {

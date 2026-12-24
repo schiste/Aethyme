@@ -51,3 +51,45 @@ pub(super) struct SurfaceSemanticHit {
     pub(super) path: String,
     pub(super) terms: Vec<&'static str>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::indexed::{indexed_frameworks_from_graph_paths, language_for_extension};
+
+    #[test]
+    fn frameworks_and_languages_are_read_from_indexed_paths() {
+        let rows = [
+            ("app/settings.py", "django"),
+            ("api/serializers.py", "django-rest-framework"),
+            ("svc/fastapi_app.py", "fastapi"),
+            ("web/blueprint.py", "flask"),
+            ("next.config.js", "nextjs"),
+            ("src/middleware.ts", "edge-middleware"),
+            ("wrangler.toml", "cloudflare-workers"),
+            ("vercel.json", "vercel"),
+            ("netlify.toml", "netlify"),
+            ("config/routes.rb", "rails"),
+            ("crates/axum_server.rs", "rust-web"),
+        ];
+        for (path, framework) in rows {
+            let found = indexed_frameworks_from_graph_paths(&[path.to_string()], &[]);
+            assert!(found.iter().any(|f| f == framework), "{path}: {found:?}");
+        }
+        assert!(indexed_frameworks_from_graph_paths(&["notes.txt".to_string()], &[]).is_empty());
+        for (extension, language) in [
+            ("cs", "csharp"),
+            ("go", "go"),
+            ("java", "java"),
+            ("mjs", "javascript"),
+            ("php", "php"),
+            ("py", "python"),
+            ("rb", "ruby"),
+            ("rs", "rust"),
+            ("swift", "swift"),
+            ("tsx", "typescript"),
+        ] {
+            assert_eq!(language_for_extension(extension), Some(language));
+        }
+        assert_eq!(language_for_extension("md"), None);
+    }
+}

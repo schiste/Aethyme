@@ -20,9 +20,14 @@ pub(super) fn prepare(
     used: &mut BTreeSet<String>,
     changes: &mut Vec<store::Change>,
 ) -> Outcome<BTreeMap<String, String>> {
-    if choice.subdomains.len() > 16 {
-        return Err("invalid");
-    }
+    let action = "Group the documents under fewer subdomains.";
+    let count = choice.subdomains.len();
+    limits::check(
+        "subdomains in the selection",
+        count,
+        limits::SUBDOMAINS,
+        action,
+    )?;
     ensure(snapshot, &root, None, changes)?;
     let mut homes = BTreeMap::from([(choice.domain.clone(), root.clone())]);
     for child in &mut choice.subdomains {

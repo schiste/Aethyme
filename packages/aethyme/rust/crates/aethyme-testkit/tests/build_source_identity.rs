@@ -8,8 +8,39 @@ use std::time::{Duration, UNIX_EPOCH};
 const SOURCE_ROOT_ENV: &str = "AETHYME_BUILD_SOURCE_ROOT";
 const FIXTURE_CARGO_CONFIG: &str =
     "[env]\nAETHYME_BUILD_SOURCE_ROOT = { value = \".\", relative = true, force = true }\n";
-/// The modules the engine's build script loads from `build_script/`, written
-/// beside a fixture copy of it. The CLI script loads none of them.
+/// The modules the CLI build script declares, written beside its fixture copy.
+const CLI_BUILD_SCRIPT_MODULES: [(&str, &str); 7] = [
+    (
+        "git_config.rs",
+        include_str!("../../aethyme-cli/build_script/git_config.rs"),
+    ),
+    (
+        "git_environment.rs",
+        include_str!("../../aethyme-cli/build_script/git_environment.rs"),
+    ),
+    (
+        "git_queries.rs",
+        include_str!("../../aethyme-cli/build_script/git_queries.rs"),
+    ),
+    (
+        "index_copy.rs",
+        include_str!("../../aethyme-cli/build_script/index_copy.rs"),
+    ),
+    (
+        "ref_watches.rs",
+        include_str!("../../aethyme-cli/build_script/ref_watches.rs"),
+    ),
+    (
+        "revision.rs",
+        include_str!("../../aethyme-cli/build_script/revision.rs"),
+    ),
+    (
+        "watch_paths.rs",
+        include_str!("../../aethyme-cli/build_script/watch_paths.rs"),
+    ),
+];
+
+/// The modules the engine's build script declares.
 const ENGINE_BUILD_SCRIPT_MODULES: [(&str, &str); 9] = [
     (
         "diff_index.rs",
@@ -49,11 +80,29 @@ const ENGINE_BUILD_SCRIPT_MODULES: [(&str, &str); 9] = [
     ),
 ];
 
-fn write_build_script_modules(script_dir: &Path) {
-    let modules = script_dir.join("build_script");
-    fs::create_dir_all(&modules).unwrap();
-    for (name, source) in ENGINE_BUILD_SCRIPT_MODULES {
-        fs::write(modules.join(name), source).unwrap();
+/// Write one production build script, with the modules it declares, to `path`.
+/// Both crates name some modules alike, so the set follows the script.
+fn write_build_script(path: &Path, script: &str) {
+    fs::write(path, script).unwrap();
+    let modules: &[(&str, &str)] = if script.contains("\"build_script/git_config.rs\"") {
+        &CLI_BUILD_SCRIPT_MODULES
+    } else if script.contains("\"build_script/diff_index.rs\"") {
+        &ENGINE_BUILD_SCRIPT_MODULES
+    } else {
+        assert!(
+            !script.contains("#[path = \"build_script/"),
+            "build script declares modules this fixture does not know"
+        );
+        return;
+    };
+    let directory = path.parent().unwrap().join("build_script");
+    fs::create_dir_all(&directory).unwrap();
+    for (name, source) in modules {
+        assert!(
+            script.contains(&format!("\"build_script/{name}\"")),
+            "build script no longer declares {name}"
+        );
+        fs::write(directory.join(name), source).unwrap();
     }
 }
 
@@ -536,8 +585,7 @@ fn shared_cache_tracks_stable_revision_without_unrelated_git_metadata_rebuilds()
             "version = 4\n[[package]]\nname = \"source-identity-probe\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
-        fs::write(package_root.join("build.rs"), script).unwrap();
-        write_build_script_modules(&package_root);
+        write_build_script(&package_root.join("build.rs"), script);
         fs::write(
             package_root.join("src/main.rs"),
             {
@@ -558,8 +606,8 @@ fn shared_cache_tracks_stable_revision_without_unrelated_git_metadata_rebuilds()
                 "packages/probe/Cargo.toml",
                 "packages/probe/Cargo.lock",
                 ".cargo/config.toml",
-                "packages/probe/build.rs",
-                "packages/probe/build_script",
+                // The script and, where it has them, its modules.
+                "packages/probe/build*",
                 "packages/probe/src/main.rs",
             ],
         );
@@ -1385,8 +1433,7 @@ fn shallow_metadata_does_not_change_the_stable_source_identity() {
             "version = 4\n[[package]]\nname = \"source-identity-probe\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
-        fs::write(package_root.join("build.rs"), script).unwrap();
-        write_build_script_modules(&package_root);
+        write_build_script(&package_root.join("build.rs"), script);
         fs::write(
             package_root.join("src/main.rs"),
             {
@@ -1501,8 +1548,7 @@ fn symlinked_tracked_ancestor_uses_fallback_without_watching_its_target() {
             "version = 4\n[[package]]\nname = \"source-identity-probe\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
-        fs::write(package_root.join("build.rs"), script).unwrap();
-        write_build_script_modules(&package_root);
+        write_build_script(&package_root.join("build.rs"), script);
         fs::write(
             package_root.join("src/main.rs"),
             {
@@ -1571,8 +1617,7 @@ fn build_scripts_keep_empty_identity_exports_when_git_is_unavailable() {
     fs::create_dir(&empty_path).unwrap();
     for (name, script, commit_variable, legacy_alias_variable) in scripts {
         let source = temp.path().join(format!("{name}.rs"));
-        fs::write(&source, script).unwrap();
-        write_build_script_modules(temp.path());
+        write_build_script(&source, script);
         let mut executable = temp.path().join(name);
         if cfg!(windows) {
             executable.set_extension("exe");

@@ -1,9 +1,9 @@
 //! Homebrew formula rendering from the validated release manifest.
 
 use crate::ReleaseManifest;
+use crate::intel_mac::LAST_INTEL_MAC_VERSION;
 
 const MACOS_ARM_TARGET: &str = "aarch64-apple-darwin";
-const MACOS_INTEL_TARGET: &str = "x86_64-apple-darwin";
 const LINUX_INTEL_TARGET: &str = "x86_64-unknown-linux-gnu";
 const LINUX_ARM_TARGET: &str = "aarch64-unknown-linux-gnu";
 
@@ -18,7 +18,6 @@ pub fn render_homebrew_formula(
     validate_repository(repository)?;
 
     let macos_arm = artifact(manifest, MACOS_ARM_TARGET)?;
-    let macos_intel = artifact(manifest, MACOS_INTEL_TARGET)?;
     let linux_intel = artifact(manifest, LINUX_INTEL_TARGET)?;
     let linux_arm = artifact(manifest, LINUX_ARM_TARGET)?;
     let release_url = format!(
@@ -35,15 +34,34 @@ class Aethyme < Formula
   homepage "https://github.com/{repository}"
   license "Apache-2.0"
 
+  # Intel Macs: brew refuses before it downloads anything.
+  class IntelMacEnded < Requirement
+    fatal true
+    satisfy(build_env: false) {{ false }}
+
+    def message
+      <<~EOS
+        Aethyme {version} has no build for Intel Macs: {last_intel} is the last version with one.
+        An installed version keeps working (`brew pin aethyme` stops upgrade attempts).
+        To run a newer one, build from source in a clone of https://github.com/{repository}:
+          cargo install --locked --path packages/aethyme/rust/crates/aethyme-cli
+          cargo install --locked --path packages/aethyme/rust/crates/aethyme-engine
+      EOS
+    end
+  end
+
   on_macos do
     on_arm do
       url "{release_url}/{macos_arm_archive}"
       sha256 "{macos_arm_sha}"
     end
 
+    # A formula needs a URL on every platform; nothing is fetched from this one.
     on_intel do
-      url "{release_url}/{macos_intel_archive}"
-      sha256 "{macos_intel_sha}"
+      url "{release_url}/{macos_arm_archive}"
+      sha256 "{macos_arm_sha}"
+
+      depends_on IntelMacEnded
     end
   end
 
@@ -71,11 +89,11 @@ class Aethyme < Formula
 end
 "##,
         repository = repository,
+        version = manifest.version,
+        last_intel = LAST_INTEL_MAC_VERSION,
         release_url = release_url,
         macos_arm_archive = macos_arm.archive,
         macos_arm_sha = macos_arm.sha256,
-        macos_intel_archive = macos_intel.archive,
-        macos_intel_sha = macos_intel.sha256,
         linux_intel_archive = linux_intel.archive,
         linux_intel_sha = linux_intel.sha256,
         linux_arm_archive = linux_arm.archive,
@@ -154,6 +172,10 @@ mod tests {
         assert!(formula.contains("bin.install \"aethyme\", \"aethyme-engine-cli\""));
         assert_eq!(formula.matches("url \"").count(), 4);
         assert_eq!(formula.matches("sha256 \"").count(), 4);
+        // Intel Macs are refused with a reason instead of given a download.
+        assert!(!formula.contains("x86_64-apple-darwin"));
+        assert!(formula.contains("depends_on IntelMacEnded"));
+        assert!(formula.contains("0.8.288 is the last version"));
         assert!(!formula.contains("  version \""));
         // Homebrew users on Linux are glibc; the musl archive serves the
         // installer on musl distributions only.

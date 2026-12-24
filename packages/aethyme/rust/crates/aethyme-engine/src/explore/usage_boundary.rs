@@ -473,4 +473,117 @@ mod tests {
             "expected redb seed signal in {used_signals:?}"
         );
     }
+
+    #[test]
+    fn candidates_and_their_observability_reflect_the_evidence() {
+        use crate::model::analysis::*;
+        let candidate = |status| DeadCodeCandidate {
+            function: serde_json::from_value(serde_json::json!({
+                "id": "i", "name": "f", "defined_in": "a.php", "line": 3,
+                "qualified_name": "A::f", "language": "php", "parent_class": null,
+                "exposure_kind": ExposureKind::ExportedTopLevel,
+            }))
+            .unwrap(),
+            status,
+            confidence: 0.5,
+            evidence: EvidencePacket {
+                searched_roots: vec![],
+                internal_callers: vec!["in".into()],
+                external_callers: vec![],
+                docs_config_references: vec![],
+            },
+            ambiguity: vec![],
+            rationale: "why".into(),
+        };
+        for (status, name) in [
+            (AnswerStatus::Unused, "Unused"),
+            (AnswerStatus::Ambiguous, "Ambiguous"),
+            (AnswerStatus::Used, "Used"),
+        ] {
+            let item = candidate_to_answer_item(&candidate(status.clone()));
+            assert_eq!(item.status, name);
+            assert_eq!(item.path.as_deref(), Some("a.php"));
+            assert_eq!(item.evidence["internal_callers"], serde_json::json!(["in"]));
+            assert_eq!(candidate_to_value(&candidate(status))["status"], name);
+        }
+
+        let observe = |graph: &str, reasons: &[String], seen: usize, safe: bool| {
+            let analyzer = DeadCodeObservability {
+                graph_counts: DeadCodeGraphCounts {
+                    functions: 0,
+                    docs: 0,
+                    configs: 0,
+                    edges: 0,
+                },
+                fact_counts: DeadCodeFactCounts {
+                    public_functions: seen,
+                    usage_facts: seen,
+                    internal_callers: seen,
+                    external_callers: seen,
+                    docs_config_references: seen,
+                },
+                confidence_summary: DeadCodeConfidenceSummary {
+                    high: 0,
+                    medium: 0,
+                    low: 0,
+                    min: None,
+                    max: None,
+                },
+                degraded_reasons: vec![],
+            };
+            let trust = TrustPolicy {
+                safe_to_use_as_answer: safe,
+                safe_to_use_as_navigation: seen > 0,
+                evidence_level: "e".into(),
+                authoritative_answer_count: 0,
+                navigation_hint_count: 0,
+                degraded: false,
+                trust_policy: "p",
+                reason: "r".into(),
+            };
+            usage_boundary_observability(
+                serde_json::json!({"graph_store": {"status": graph}}),
+                &trust,
+                reasons,
+                &analyzer,
+                0,
+                0,
+            )
+        };
+        let names = |value: &serde_json::Value| -> Vec<String> {
+            value
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|signal| signal["signal"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        let safe = observe("fresh", &[], 2, true);
+        assert_eq!(safe["readiness"]["status"], "answer_safe");
+        let explained = &safe["ranking_explainability"];
+        assert_eq!(names(&explained["top_signals_used"]).len(), 6);
+        assert!(names(&explained["top_signals_absent"]).is_empty());
+
+        // A stale store or a cut scan leaves navigation only.
+        for (graph, reason) in [("stale", "other"), ("fresh", "budget_exceeded")] {
+            let degraded = observe(graph, &[reason.to_string()], 2, true);
+            assert_eq!(
+                degraded["readiness"]["status"], "navigation_only",
+                "{graph}"
+            );
+            assert_eq!(degraded["readiness"]["complete_enough"], false);
+        }
+        let empty = observe("stale", &["budget_exceeded".into()], 0, false);
+        assert_eq!(empty["answer_safety"]["mode"], "failed");
+        assert_eq!(
+            names(&empty["ranking_explainability"]["top_signals_absent"]),
+            [
+                "fresh_graph_store",
+                "external_caller_evidence",
+                "docs_config_references",
+                "complete_usage_scan",
+            ]
+        );
+    }
 }

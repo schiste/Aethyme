@@ -174,6 +174,12 @@ small index, and the catalogue only when a record governs the path. The
 budget is a hook p95 under 100 ms, from `duration_ms` of the `hook.*` rows in
 `.aethyme/logs/command-metrics.jsonl`. It has not been measured on a host yet.
 
+Every read loads and digests every shard. Checking that each record is in
+canonical form was most of that time, so it is done once per build and
+catalogue revision: a marker in the host cache records the answer and later
+reads only parse. A new revision, a new build or a missing or altered marker
+checks every record again. No record content is cached.
+
 The spans are knowledge_start, knowledge_touch, knowledge_refusal,
 knowledge_recheck and knowledge_paths_index, with knowledge_catalogue for
 the catalogue query. The counters are listed in the
@@ -399,7 +405,10 @@ A mismatched candidate or base refuses the operation. An unchanged selection
 returns `unchanged`. Existing records outside the selection remain in place.
 Omission cannot retract prior publication or remove Git history.
 
-Each request accepts up to 64 records and 64 KiB of input. Each selection
+Each request accepts up to 64 records and 64 KiB of input. `publish`, which
+reads a file in the user's own checkout instead of a request, accepts 512
+records and 512 KiB; the [operating guide](../guides/knowledge-operations.md#size-limits)
+lists every limit. Each selected passage
 covers 1–80 inclusive lines and up to 4 KiB in one regular committed Markdown
 file of at most 256 KiB. Hidden components, symlinks, traversal, missing lines,
 binary control characters and unresolved references are refused. The command

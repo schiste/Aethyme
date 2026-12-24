@@ -190,3 +190,6 @@ pub fn cross_repo_blast_radius(
     items.dedup();
     items
 }
+
+#[cfg(test)]
+mod tests;

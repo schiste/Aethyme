@@ -24,27 +24,6 @@
 //! `aethyme transcripts archive --apply`. It never touches broker databases
 //! except to read them, and keeps its own small index beside its settings.
 
-mod agents;
-mod archive;
-mod archive_root;
-pub mod cli;
-mod config;
-mod eligibility;
-mod first_run;
-mod index;
-mod linkage;
-mod open_files;
-mod pacing;
-mod providers;
-mod run;
-mod safe_fs;
-#[cfg(test)]
-mod tests;
-
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
-
 pub use archive::Restored;
 pub use config::{EnabledSource, SETTINGS_FILE, TranscriptsConfig};
 pub use eligibility::SkipReason;
@@ -58,23 +37,38 @@ pub(crate) use linkage::note_holder_bound;
 pub use providers::Provider;
 pub(crate) use run::run_worker_lane;
 pub use run::{RunReport, StatusReport};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 
-/// The transcript rows of `broker status` (every form): linkage that stayed
-/// degraded, and the default-on notice while the first-run wait runs.
-pub(crate) fn status_advice() -> Vec<crate::StatusAdvice> {
-    run::linkage_degraded_advice()
-        .into_iter()
-        .chain(first_run::default_on_advice())
-        .collect()
-}
+mod agents;
+mod archive;
+mod archive_root;
+pub mod cli;
+mod config;
+mod eligibility;
+mod environment;
+mod first_run;
+mod index;
+mod lane_lock;
+mod linkage;
+mod notices;
+mod open_files;
+mod pacing;
+mod private_files;
+mod providers;
+mod run;
+mod safe_fs;
+#[cfg(test)]
+mod tests;
 
-/// The default-on notice for `broker start`, starting the first-run wait
-/// when it is shown for the first time (a no-op in tests).
-pub(crate) fn start_notice_lines() -> Vec<String> {
-    first_run::default_on_advice()
-        .map(|advice| first_run::start_lines(&advice))
-        .unwrap_or_default()
-}
+pub(crate) use environment::host_settings;
+pub(crate) use notices::start_notice_lines;
+pub(crate) use notices::status_advice;
+pub(crate) use private_files::best_effort;
+pub(crate) use private_files::ensure_private_directory;
+pub(crate) use private_files::ensure_private_file;
+pub(crate) use private_files::sync_directory;
 
 /// Directory under the host state directory that holds everything here.
 pub const HOST_DIRECTORY: &str = "transcripts";
@@ -96,105 +90,8 @@ pub(crate) struct Environment {
     pub free_space_override: Option<u64>,
 }
 
-fn env_path(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-}
-
-impl Environment {
-    pub fn from_process() -> Option<Self> {
-        let host_dir = crate::host_state::default_host_state_dir()?.join(HOST_DIRECTORY);
-        Some(Self {
-            host_dir,
-            home: env_path("HOME"),
-            codex_home: env_path("CODEX_HOME"),
-            claude_home: env_path("CLAUDE_CONFIG_DIR"),
-            use_registry: true,
-            free_space_override: None,
-        })
-    }
-
-    /// The directories the enabled providers resolve to.
-    pub fn layout(&self, config: &TranscriptsConfig) -> providers::Layout {
-        let resolve = |provider: Provider,
-                       configured: &Option<PathBuf>,
-                       from_env: &Option<PathBuf>,
-                       default: &str| {
-            config
-                .providers
-                .contains(&provider)
-                .then(|| {
-                    configured
-                        .clone()
-                        .or_else(|| from_env.clone())
-                        .or_else(|| self.home.as_ref().map(|home| home.join(default)))
-                })
-                .flatten()
-        };
-        providers::Layout {
-            codex_home: resolve(
-                Provider::Codex,
-                &config.codex_home,
-                &self.codex_home,
-                ".codex",
-            ),
-            claude_home: resolve(
-                Provider::Claude,
-                &config.claude_home,
-                &self.claude_home,
-                ".claude",
-            ),
-            host_dir: self.host_dir.clone(),
-        }
-    }
-}
-
 static HOST_SETTINGS: std::sync::OnceLock<Option<(Environment, TranscriptsConfig)>> =
     std::sync::OnceLock::new();
-
-/// This host's environment and transcript settings, read once per process.
-/// `None` when the host state cannot be resolved or the settings cannot be
-/// read (then nothing runs).
-pub(crate) fn host_settings() -> Option<&'static (Environment, TranscriptsConfig)> {
-    HOST_SETTINGS
-        .get_or_init(|| {
-            let environment = Environment::from_process()?;
-            let config = TranscriptsConfig::load(&environment.host_dir).ok()?;
-            Some((environment, config))
-        })
-        .as_ref()
-}
-
-/// Create `directory` (and parents) and restrict it to the owner.
-pub(crate) fn ensure_private_directory(directory: &Path) -> io::Result<()> {
-    fs::create_dir_all(directory)?;
-    crate::host_state::protect_host_state_path(directory, true)
-}
-
-/// Discard the outcome of best-effort cleanup: removing a temporary file,
-/// syncing a directory, dropping a stale row a later pass reconciles.
-pub(crate) fn best_effort<T, E>(_outcome: Result<T, E>) {}
-
-/// fsync a directory, best effort.
-pub(crate) fn sync_directory(directory: &Path) {
-    if let Ok(handle) = fs::File::open(directory) {
-        best_effort(handle.sync_all());
-    }
-}
-
-/// Create `path` if absent with mode 0600 (never widening an existing
-/// file's mode, always narrowing it to 0600).
-pub(crate) fn ensure_private_file(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)?;
-    crate::host_state::protect_host_state_path(path, false)
-}
 
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -213,30 +110,3 @@ pub(crate) struct LaneLock {
 }
 
 pub(crate) const LOCK_FILE: &str = "archive.lock";
-
-impl LaneLock {
-    /// `None` when another process holds it.
-    pub fn try_acquire(host_dir: &Path) -> io::Result<Option<Self>> {
-        ensure_private_directory(host_dir)?;
-        let path = host_dir.join(LOCK_FILE);
-        let file = crate::file_lock::open_lock_file(&path)?;
-        crate::host_state::protect_host_state_path(&path, false)?;
-        let Some(lock) = crate::file_lock::ExclusiveFileLock::try_acquire(file)? else {
-            return Ok(None);
-        };
-        lock.record_holder(&format!(
-            "pid={} started_ms={}\n",
-            std::process::id(),
-            now_ms()
-        ))?;
-        Ok(Some(Self { _lock: lock }))
-    }
-
-    /// The holder line the current or last holder wrote.
-    pub fn recorded_holder(host_dir: &Path) -> Option<String> {
-        fs::read_to_string(host_dir.join(LOCK_FILE))
-            .ok()
-            .map(|text| text.trim().to_string())
-            .filter(|text| !text.is_empty())
-    }
-}

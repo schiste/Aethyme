@@ -27,6 +27,9 @@ mod ai_ready_cli;
 mod autofix_cli;
 #[path = "branches_audit_cli.rs"]
 mod branches_audit_cli;
+#[cfg(unix)]
+#[path = "branches_audit_edge_cli.rs"]
+mod branches_audit_edge_cli;
 #[path = "certify_git_shim.rs"]
 mod certify_git_shim;
 #[path = "certify_read_only.rs"]
@@ -112,6 +115,15 @@ mod update_cli;
 mod content_gate_compare_cli;
 
 #[cfg(unix)]
+#[path = "content_gate_refusals_cli.rs"]
+mod content_gate_refusals_cli;
+#[cfg(unix)]
+#[path = "dispatch_edge_cli.rs"]
+mod dispatch_edge_cli;
+#[cfg(unix)]
+#[path = "graph_related_cli.rs"]
+mod graph_related_cli;
+#[cfg(unix)]
 #[path = "knowledge_coverage_cli.rs"]
 mod knowledge_coverage_cli;
 #[path = "knowledge_delivery_cli.rs"]
@@ -126,13 +138,25 @@ mod knowledge_delivery_refusal;
 #[path = "knowledge_enrollment.rs"]
 mod knowledge_enrollment;
 #[cfg(unix)]
+#[path = "knowledge_phases_cli.rs"]
+mod knowledge_phases_cli;
+#[cfg(unix)]
 #[path = "knowledge_publish_cli.rs"]
 mod knowledge_publish_cli;
+#[cfg(unix)]
+#[path = "knowledge_publish_limits_cli.rs"]
+mod knowledge_publish_limits_cli;
 #[cfg(unix)]
 #[path = "knowledge_publish_previews_cli.rs"]
 mod knowledge_publish_previews_cli;
 #[cfg(unix)]
 #[path = "knowledge_publish_races_cli.rs"]
 mod knowledge_publish_races_cli;
+#[cfg(unix)]
+#[path = "knowledge_scale_cli.rs"]
+mod knowledge_scale_cli;
 #[path = "knowledge_switch_cli.rs"]
 mod knowledge_switch_cli;
+#[cfg(unix)]
+#[path = "repository_deploy_edge_cli.rs"]
+mod repository_deploy_edge_cli;

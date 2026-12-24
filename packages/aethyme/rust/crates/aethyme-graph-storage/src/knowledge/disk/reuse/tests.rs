@@ -45,19 +45,19 @@ fn reads_every_shard_and_releases_generation() {
     let manifest = dir.join("manifest.json");
     fs::write(&manifest, codec::line(&snap.manifest).unwrap()).unwrap();
     let guard = ReadSession::begin(root);
-    let revision = load(root).unwrap().revision;
-    assert_eq!(load(root).unwrap().revision, revision);
+    let revision = load(root, None).unwrap().revision;
+    assert_eq!(load(root, None).unwrap().revision, revision);
     assert!(LAST.with_borrow(Option::is_some));
     let mut damaged = bytes.clone();
     damaged[1] ^= 1;
     fs::write(&path, damaged).unwrap();
-    assert!(load(root).is_err());
+    assert!(load(root, None).is_err());
     assert!(LAST.with_borrow(Option::is_none));
     fs::write(&path, bytes).unwrap();
-    assert_eq!(load(root).unwrap().revision, revision);
+    assert_eq!(load(root, None).unwrap().revision, revision);
     snap.manifest.shards.clear();
     fs::write(&manifest, codec::line(&snap.manifest).unwrap()).unwrap();
-    assert!(load(root).unwrap().entries.is_empty());
+    assert!(load(root, None).unwrap().entries.is_empty());
     drop(guard);
     assert!(LAST.with_borrow(Option::is_none));
 }

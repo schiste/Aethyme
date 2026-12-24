@@ -42,6 +42,7 @@ impl<'a> Reader<'a> {
                 s.end_line,
                 &mut self.cache,
             )
+            .map_err(|_| limits::take())
             .ok()?;
             if !source::git(
                 self.root,
@@ -73,6 +74,7 @@ impl<'a> Reader<'a> {
                 s.end_line,
                 &mut self.cache,
             )
+            .map_err(|_| limits::take())
             .ok()?
                 == r.editions[0].body,
         )

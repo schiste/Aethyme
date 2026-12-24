@@ -5,9 +5,18 @@ pub(super) fn build(
     snapshot: &store::Snapshot,
     choice: &mut Selection,
 ) -> Outcome<(Vec<store::Change>, Vec<Value>)> {
-    if !(1..=64).contains(&choice.documents.len()) {
+    let (most, action) = if choice.publishing {
+        (limits::PUBLISH_DOCUMENTS, "Select fewer passages.")
+    } else {
+        let action = "`aethyme knowledge publish` takes a larger selection.";
+        (limits::REQUEST_DOCUMENTS, action)
+    };
+    let count = choice.documents.len();
+    if count == 0 {
+        limits::note("The selection lists no documents.".to_owned());
         return Err("invalid");
     }
+    limits::check("documents in the selection", count, most, action)?;
     let mut used = snapshot.entries.keys().cloned().collect();
     let domain = identity(
         Kind::Domain,
@@ -19,6 +28,8 @@ pub(super) fn build(
     let homes = hierarchy::prepare(snapshot, choice, domain, &mut used, &mut changes)?;
     let mut ids = BTreeMap::new();
     for doc in &mut choice.documents {
+        let what = format!("bytes in slug `{}`", doc.slug);
+        limits::check(what, doc.slug.len(), limits::SLUG_BYTES, "Shorten it.")?;
         let id = identity(hierarchy::kind(doc)?, &doc.slug, &mut doc.id, &mut used)?;
         if ids.insert(doc.slug.clone(), id).is_some() {
             return Err("invalid");
@@ -122,16 +133,26 @@ fn document(
     body: String,
     head: &str,
 ) -> Outcome<store::Entry> {
+    let links = d.references.len() + d.implements.len();
+    for (what, actual, allowed) in [
+        ("title bytes", d.title.len(), limits::TITLE_BYTES),
+        (
+            "language tag bytes",
+            d.language.len(),
+            limits::LANGUAGE_BYTES,
+        ),
+        ("references and implements", links, limits::LINKS),
+    ] {
+        let what = format!("{what} of `{}`", d.slug);
+        limits::check(what, actual, allowed, "Shorten it.")?;
+    }
     if d.title.trim().is_empty()
-        || d.title.len() > 180
         || d.title.chars().any(char::is_control)
         || d.language.is_empty()
-        || d.language.len() > 35
         || !d
             .language
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        || d.references.len() + d.implements.len() > 12
         || d.references.contains(&d.slug)
     {
         return Err("invalid");

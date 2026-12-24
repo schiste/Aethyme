@@ -19,6 +19,7 @@ pub(super) fn build(
         let mut parsed: curate::Selection =
             serde_json::from_value(selection.clone()).map_err(|_| "invalid")?;
         parsed.held.clone_from(&held);
+        parsed.publishing = true;
         curate::run(clone, base, parsed, token)
     };
     let refused = |status: &'static str| -> Refusal {
@@ -32,6 +33,12 @@ pub(super) fn build(
         (status, detail)
     };
     let mut reply = run(selection, "preview").map_err(refused)?;
+    // The new IDs make the file longer, and the next publish has to read it.
+    let written = serde_json::to_vec_pretty(&reply["result"]["selection"])
+        .map_or(usize::MAX, |bytes| bytes.len() + 1);
+    let what = "bytes selection.json would have with its IDs";
+    let action = "Select fewer passages or shorten titles and references.";
+    limits::check(what, written, limits::PUBLISH_BYTES, action).map_err(refused)?;
     let candidate = reply["result"]["candidate_revision"].clone();
     let applied = run(
         &reply["result"]["selection"],

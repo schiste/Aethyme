@@ -90,11 +90,13 @@ fn report(root: &Path, scope: &[String]) -> Result<Value, &'static str> {
     let lines: usize = listing.lines.values().sum();
     let covered_lines: usize = covered.iter().filter_map(|f| listing.lines.get(f)).sum();
     let records = snapshot.entries.values().filter(|e| e.resource.is_some());
+    let records = records.count();
     let areas_total = areas.len();
     areas.truncate(AREAS);
     let mut result = json!({
         "reading_enabled":switch::on("AETHYME_KNOWLEDGE_K6", root),
-        "catalogue":{"records":records.count(),"records_with_paths":tied},
+        "catalogue":{"records":records,"records_with_paths":tied},
+        "documents":documents(&served, records),
         "source_files":listing.source.len(),"covered_files":covered.len(),
         "percent":history::percent(covered.len(), listing.source.len()),
         "source_lines":lines,"covered_lines":covered_lines,
@@ -104,4 +106,17 @@ fn report(root: &Path, scope: &[String]) -> Result<Value, &'static str> {
         "uncovered_areas":areas,"areas_total":areas_total});
     result["next_step"] = json!(render::next_step(&result));
     Ok(result)
+}
+
+/// Documents the selection lists, else the catalogue's records, and how many
+/// one `publish` takes.
+fn documents(served: &Path, records: usize) -> Value {
+    let file = served.join(".aethyme/knowledge/selection.json");
+    let listed = std::fs::symlink_metadata(&file)
+        .ok()
+        .filter(|meta| meta.is_file() && meta.len() <= limits::PUBLISH_BYTES as u64)
+        .and_then(|_| std::fs::read(&file).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|value| value["documents"].as_array().map(Vec::len));
+    json!({"used":listed.unwrap_or(records),"allowed":limits::PUBLISH_DOCUMENTS})
 }

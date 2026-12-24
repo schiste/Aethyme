@@ -9,3 +9,6 @@ pub mod overview;
 pub mod search;
 pub mod signals;
 pub mod usage_boundary;
+
+#[cfg(test)]
+mod sweep_tests;

@@ -746,3 +746,677 @@ fn old_promoted_journal_whose_promotion_reached_the_remote_completes() {
     assert_eq!(report["verified_remote_sha"], promotion.as_str());
     assert!(remote.starts_with(&promotion));
 }
+
+/// Run a command that must refuse, and return what it printed on stderr.
+fn refusal(repo: &Path, args: &[&str]) -> String {
+    let output = run(repo, args);
+    assert!(
+        !output.status.success(),
+        "{args:?} succeeded: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn malformed_enrollment_invocations_are_refused_without_writing() {
+    let fixture = fixture();
+    let zeros = "0".repeat(64);
+    let cases: [(&[&str], &str); 5] = [
+        (
+            &["deploy", "plan", "--nope"],
+            "unknown first-enrollment option --nope",
+        ),
+        (
+            &["deploy", "plan", "--confirm", "abc"],
+            "deploy plan does not accept --confirm",
+        ),
+        (
+            &["deploy", "execute", "--diff", "--confirm", "abc"],
+            "--diff is available only for deploy plan",
+        ),
+        (
+            &["deploy", "execute"],
+            "deploy execute requires --confirm <plan-sha256>",
+        ),
+        (
+            &["deploy", "execute", "--confirm", "abc"],
+            "requires the full 64-character plan digest",
+        ),
+    ];
+    for (args, message) in cases {
+        let error = refusal(&fixture.clone, args);
+        assert!(error.contains(message), "{args:?}: {error}");
+    }
+    let error = refusal(&fixture.clone, &["deploy", "execute", "--confirm", &zeros]);
+    assert!(error.contains("changed after review"), "{error}");
+    assert!(
+        git(
+            &fixture.clone,
+            &["for-each-ref", "refs/heads/aethyme/preservation"]
+        )
+        .is_empty()
+    );
+    assert!(!fixture.clone.join(".aethyme").exists());
+}
+
+#[test]
+fn the_text_plan_and_execution_report_what_will_be_and_was_published() {
+    let fixture = fixture();
+    std::fs::write(fixture.clone.join("local.txt"), "unpushed\n").unwrap();
+    git(&fixture.clone, &["add", "local.txt"]);
+    git(&fixture.clone, &["commit", "-qm", "unpushed"]);
+
+    let text = run(&fixture.clone, &["deploy", "plan"]);
+    assert!(text.status.success());
+    let text = String::from_utf8_lossy(&text.stdout);
+    for line in [
+        "First enrollment: refs/heads/main @ ",
+        "Plan digest: ",
+        "Planned paths: ",
+        "Local default: 1 ahead, 0 behind upstream",
+        "Hook manager: Absent",
+        "Warning: local default has 1 unpushed commit(s)",
+        "Safe: true",
+        "Next: ",
+    ] {
+        assert!(text.contains(line), "missing {line}: {text}");
+    }
+    let diff = run(&fixture.clone, &["deploy", "plan", "--diff"]);
+    assert!(diff.status.success());
+    assert!(String::from_utf8_lossy(&diff.stdout).contains("AGENTS.md"));
+
+    let planned = plan(&fixture.clone);
+    let digest = planned["plan_digest"].as_str().unwrap();
+    let executed = run(&fixture.clone, &["deploy", "execute", "--confirm", digest]);
+    assert!(
+        executed.status.success(),
+        "{}",
+        failure_context(&fixture.clone, &executed)
+    );
+    let text = String::from_utf8_lossy(&executed.stdout);
+    let remote_main = git(&fixture.seed, &["ls-remote", "origin", "refs/heads/main"]);
+    let published = remote_main.split_whitespace().next().unwrap();
+    for line in [
+        format!("First enrollment published: {published}"),
+        "Queue entry: ".into(),
+        "Session: ".into(),
+        "Local main synchronized: false".into(),
+        "Preservation evidence:".into(),
+        "  refs/heads/aethyme/preservation/enrollment/".into(),
+        "Journal: ".into(),
+    ] {
+        assert!(text.contains(&line), "missing {line}: {text}");
+    }
+
+    let error = refusal(
+        &fixture.clone,
+        &["deploy", "execute", "--confirm", &"0".repeat(64)],
+    );
+    assert!(error.contains("is already in progress"), "{error}");
+    assert!(error.contains(digest), "{error}");
+
+    // The published default branch is enrolled, so it cannot be again.
+    let replanned = plan(&fixture.clone);
+    assert_eq!(replanned["safe"], false, "{replanned:#}");
+    let blockers = replanned["blockers"].to_string();
+    assert!(blockers.contains("is already enrolled"), "{blockers}");
+
+    let journal = fixture
+        .clone
+        .join(".git/aethyme-broker/enrollment-publication.json");
+    let mut recorded: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+    recorded["schema_version"] = 99.into();
+    std::fs::write(&journal, serde_json::to_vec(&recorded).unwrap()).unwrap();
+    let error = refusal(&fixture.clone, &["deploy", "execute", "--confirm", digest]);
+    assert!(
+        error.contains("unsupported enrollment journal schema 99"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_blocked_plan_cannot_be_confirmed() {
+    let fixture = fixture();
+    git(&fixture.clone, &["config", "core.hooksPath", ".husky"]);
+    let blocked = plan(&fixture.clone);
+    let digest = blocked["plan_digest"].as_str().unwrap();
+    let error = refusal(&fixture.clone, &["deploy", "execute", "--confirm", digest]);
+    assert!(error.contains("first enrollment is blocked:"), "{error}");
+    let text = run(&fixture.clone, &["deploy", "plan"]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("Hook manager: Foreign"), "{text}");
+    assert!(text.contains("Blocked: "), "{text}");
+    assert!(text.contains("Safe: false"), "{text}");
+    assert!(
+        git(
+            &fixture.clone,
+            &["for-each-ref", "refs/heads/aethyme/preservation"]
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn a_preservation_ref_that_names_other_work_and_a_live_session_block_the_plan() {
+    let fixture = fixture();
+    let base = git(&fixture.clone, &["rev-parse", "HEAD"]);
+    let other = git(
+        &fixture.clone,
+        &[
+            "commit-tree",
+            &format!("{base}^{{tree}}"),
+            "-p",
+            &base,
+            "-m",
+            "other work",
+        ],
+    );
+    let preserved = format!(
+        "refs/heads/aethyme/preservation/enrollment/{}/local-default",
+        &base[..12]
+    );
+    git(&fixture.clone, &["update-ref", &preserved, &other]);
+    let sibling = fixture._root.path().join("sibling");
+    git(
+        &fixture.clone,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "sibling",
+            sibling.to_str().unwrap(),
+        ],
+    );
+    let session = aethyme_broker::Broker::open(&fixture.clone)
+        .unwrap()
+        .adopt(&sibling, Some("still working"))
+        .unwrap();
+
+    let blocked = plan(&fixture.clone);
+    assert_eq!(blocked["safe"], false);
+    let blockers = blocked["blockers"].to_string();
+    assert!(
+        blockers.contains(&format!(
+            "live broker sessions must finish before shared enrollment: {}",
+            session.id
+        )),
+        "{blockers}"
+    );
+    assert!(
+        blockers.contains("already names different work"),
+        "{blockers}"
+    );
+    assert_eq!(git(&fixture.clone, &["rev-parse", &preserved]), other);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_second_execution_is_refused_while_one_holds_the_repository_lock() {
+    let fixture = fixture();
+    let directory = fixture.clone.join(".git/aethyme-broker");
+    std::fs::create_dir_all(&directory).unwrap();
+    let lock = std::fs::File::create(directory.join("enrollment-publication.lock")).unwrap();
+    lock.lock().unwrap();
+    let error = refusal(
+        &fixture.clone,
+        &["deploy", "execute", "--confirm", &"0".repeat(64)],
+    );
+    assert!(error.contains("holds the repository lock"), "{error}");
+    lock.unlock().unwrap();
+}
+
+/// A confirmed enrollment stopped right after one phase was recorded.
+struct Stopped {
+    fixture: Fixture,
+    digest: String,
+}
+
+impl Stopped {
+    fn after(phase: &str) -> Self {
+        Self::prepared(phase, |_| {})
+    }
+
+    fn prepared(phase: &str, prepare: impl FnOnce(&Fixture)) -> Self {
+        let fixture = fixture();
+        prepare(&fixture);
+        let digest = plan(&fixture.clone)["plan_digest"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let interrupted = run_with_env(
+            &fixture.clone,
+            &["deploy", "execute", "--confirm", &digest],
+            Some(("AETHYME_TEST_ENROLLMENT_STOP_AFTER_PHASE", phase)),
+        );
+        assert!(
+            String::from_utf8_lossy(&interrupted.stderr).contains("test interruption"),
+            "{}",
+            failure_context(&fixture.clone, &interrupted)
+        );
+        Self { fixture, digest }
+    }
+
+    fn journal_path(&self) -> PathBuf {
+        self.fixture
+            .clone
+            .join(".git/aethyme-broker/enrollment-publication.json")
+    }
+
+    fn journal(&self) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(self.journal_path()).unwrap()).unwrap()
+    }
+
+    fn rewrite(&self, edit: impl FnOnce(&mut serde_json::Value)) {
+        let mut journal = self.journal();
+        edit(&mut journal);
+        std::fs::write(
+            self.journal_path(),
+            serde_json::to_vec_pretty(&journal).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn worktree(&self, key: &str) -> PathBuf {
+        let id = self.journal()[key].as_i64().unwrap();
+        // The store alone: opening a broker would read this host's state.
+        let store = aethyme_broker::BrokerStore::open_in_repo(&self.fixture.clone).unwrap();
+        PathBuf::from(store.session(id).unwrap().worktree_path)
+    }
+
+    fn resume_refused(&self) -> String {
+        refusal(
+            &self.fixture.clone,
+            &["deploy", "execute", "--confirm", &self.digest],
+        )
+    }
+
+    fn resume(&self) -> serde_json::Value {
+        let output = run(
+            &self.fixture.clone,
+            &["deploy", "execute", "--confirm", &self.digest, "--json"],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            failure_context(&self.fixture.clone, &output)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn remote_main(&self) -> String {
+        remote_main(&self.fixture)
+    }
+}
+
+fn remote_main(fixture: &Fixture) -> String {
+    git(&fixture.seed, &["ls-remote", "origin", "refs/heads/main"])
+}
+
+#[test]
+fn a_remote_that_moved_between_phases_is_never_pushed_over() {
+    let stopped = Stopped::after("preserved");
+    let seed = &stopped.fixture.seed;
+    std::fs::write(seed.join("moved.txt"), "moved\n").unwrap();
+    git(seed, &["add", "moved.txt"]);
+    git(seed, &["commit", "-qm", "move remote"]);
+    git(seed, &["push", "-q", "origin", "main"]);
+    let moved = stopped.remote_main();
+
+    let error = stopped.resume_refused();
+    assert!(
+        error.contains("upstream moved after enrollment review"),
+        "{error}"
+    );
+    assert_eq!(stopped.remote_main(), moved);
+    assert_eq!(stopped.journal()["phase"], "preserved");
+}
+
+#[test]
+fn an_unfetchable_base_or_unfinishable_bootstrap_session_stops_and_resumes() {
+    let stopped = Stopped::after("runtime_prepared");
+    let repo = stopped.fixture.clone.clone();
+    let before = stopped.remote_main();
+    // The session an interrupted run had already started and recorded.
+    let started = run(
+        &repo,
+        &[
+            "broker",
+            "start",
+            "--task",
+            "bootstrap",
+            "--short-name",
+            "bootstrap",
+        ],
+    );
+    assert!(
+        started.status.success(),
+        "{}",
+        failure_context(&repo, &started)
+    );
+    let session = aethyme_broker::BrokerStore::open_in_repo(&repo)
+        .unwrap()
+        .live_sessions()
+        .unwrap()[0]
+        .id;
+    stopped.rewrite(|journal| journal["bootstrap_session_id"] = session.into());
+    git(&repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    let lock = repo.join(".git/refs/remotes/origin/main.lock");
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    std::fs::write(&lock, "").unwrap();
+
+    let error = stopped.resume_refused();
+    assert!(error.contains("enrollment fetch operation"), "{error}");
+    std::fs::remove_file(&lock).unwrap();
+
+    // Uncommitted work in the recovered session keeps it open.
+    let stray = stopped.worktree("bootstrap_session_id").join("stray.txt");
+    std::fs::write(&stray, "keep me\n").unwrap();
+    let error = stopped.resume_refused();
+    assert!(error.contains("could not finish cleanly"), "{error}");
+    assert_eq!(std::fs::read_to_string(&stray).unwrap(), "keep me\n");
+    assert_eq!(stopped.remote_main(), before);
+
+    std::fs::remove_file(&stray).unwrap();
+    assert_eq!(stopped.resume()["completed"], true);
+}
+
+#[test]
+fn a_journal_naming_an_unknown_bootstrap_session_starts_nothing() {
+    let stopped = Stopped::after("runtime_prepared");
+    stopped.rewrite(|journal| journal["bootstrap_session_id"] = 999_999.into());
+    let error = stopped.resume_refused();
+    assert!(
+        error.contains("recover bootstrap session 999999"),
+        "{error}"
+    );
+}
+
+#[test]
+fn outputs_that_differ_from_the_review_are_not_applied() {
+    let stopped = Stopped::after("session_created");
+    stopped.rewrite(|journal| {
+        journal["generated_changes"][0]["after_sha256"] = "0".repeat(64).into();
+    });
+    let error = stopped.resume_refused();
+    assert!(error.contains("differs from the reviewed plan"), "{error}");
+    let worktree = stopped.worktree("enrollment_session_id");
+    assert_eq!(git(&worktree, &["status", "--porcelain"]), "");
+    assert_eq!(stopped.journal()["phase"], "session_created");
+}
+
+#[test]
+fn files_changed_under_a_stopped_enrollment_are_neither_overwritten_nor_published() {
+    let stopped = Stopped::after("outputs_applied");
+    let before = stopped.remote_main();
+    let worktree = stopped.worktree("enrollment_session_id");
+    let stray = worktree.join("stray.txt");
+    std::fs::write(&stray, "unreviewed\n").unwrap();
+    let error = stopped.resume_refused();
+    assert!(
+        error.contains("unreviewed dirty paths: stray.txt"),
+        "{error}"
+    );
+    std::fs::remove_file(&stray).unwrap();
+
+    let agents = worktree.join("AGENTS.md");
+    let reviewed = std::fs::read(&agents).unwrap();
+    std::fs::write(&agents, "hand edited\n").unwrap();
+    stopped.rewrite(|journal| journal["phase"] = "session_created".into());
+    let error = stopped.resume_refused();
+    assert!(error.contains("blocked"), "{error}");
+    assert_eq!(std::fs::read_to_string(&agents).unwrap(), "hand edited\n");
+    assert_eq!(stopped.remote_main(), before);
+
+    std::fs::write(&agents, reviewed).unwrap();
+    assert_eq!(stopped.resume()["completed"], true);
+}
+
+#[test]
+fn outputs_that_vanished_before_the_commit_publish_nothing() {
+    let stopped = Stopped::after("session_created");
+    let before = stopped.remote_main();
+    stopped.rewrite(|journal| journal["phase"] = "outputs_applied".into());
+    let error = stopped.resume_refused();
+    assert!(error.contains("disappeared before commit"), "{error}");
+    assert_eq!(stopped.remote_main(), before);
+}
+
+#[test]
+fn a_commit_made_just_before_a_crash_is_reused_and_published_once() {
+    let stopped = Stopped::after("committed");
+    let commit = stopped.journal()["enrollment_commit"].clone();
+    stopped.rewrite(|journal| {
+        journal["phase"] = "outputs_applied".into();
+        journal["enrollment_commit"] = serde_json::Value::Null;
+    });
+    let report = stopped.resume();
+    assert_eq!(report["enrollment_commit"], commit);
+    assert_eq!(report["verified_remote_sha"], commit);
+}
+
+#[test]
+fn a_verified_journal_without_its_queue_entry_is_verified_again() {
+    let stopped = Stopped::after("verified");
+    stopped.rewrite(|journal| {
+        journal["queue_entry_id"] = serde_json::Value::Null;
+        journal["publication_sha"] = serde_json::Value::Null;
+    });
+    let report = stopped.resume();
+    assert_eq!(report["publication_sha"], report["enrollment_commit"]);
+    assert!(report["queue_entry_id"].as_i64().is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rejected_push_is_reported_and_succeeds_once_the_remote_accepts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let stopped = Stopped::after("verified");
+    let before = stopped.remote_main();
+    let hook = stopped
+        .fixture
+        ._root
+        .path()
+        .join("remote.git/hooks/pre-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let error = stopped.resume_refused();
+    assert!(error.contains("publish reviewed enrollment"), "{error}");
+    assert!(error.contains(&stopped.digest), "{error}");
+    assert_eq!(stopped.remote_main(), before);
+    assert_eq!(stopped.journal()["phase"], "verified");
+
+    std::fs::remove_file(&hook).unwrap();
+    let report = stopped.resume();
+    let commit = report["enrollment_commit"].as_str().unwrap();
+    assert!(stopped.remote_main().starts_with(commit));
+}
+
+#[test]
+fn a_published_enrollment_whose_session_cannot_finish_says_so() {
+    let stopped = Stopped::after("published");
+    let stray = stopped.worktree("enrollment_session_id").join("stray.txt");
+    std::fs::write(&stray, "keep me\n").unwrap();
+    let error = stopped.resume_refused();
+    assert!(
+        error.contains("enrollment is published, but session"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_to_string(&stray).unwrap(), "keep me\n");
+    assert_eq!(stopped.journal()["phase"], "published");
+
+    std::fs::remove_file(&stray).unwrap();
+    assert_eq!(stopped.resume()["completed"], true);
+}
+
+#[test]
+fn a_missing_remote_head_pointer_is_restored_before_the_session_is_cut() {
+    let stopped = Stopped::prepared("session_created", |fixture| {
+        git(
+            &fixture.clone,
+            &["remote", "set-head", "origin", "--delete"],
+        );
+    });
+    assert_eq!(
+        git(
+            &stopped.fixture.clone,
+            &["symbolic-ref", "refs/remotes/origin/HEAD"]
+        ),
+        "refs/remotes/origin/main"
+    );
+    assert_eq!(stopped.resume()["completed"], true);
+}
+
+/// `origin/HEAD` naming another branch would gate a tree that is not the one
+/// being published.
+#[test]
+fn a_remote_head_pointing_at_unreviewed_work_publishes_nothing() {
+    let fixture = fixture();
+    let repo = fixture.clone.clone();
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["checkout", "-qb", "other"]);
+    std::fs::write(repo.join("unreviewed.txt"), "not reviewed\n").unwrap();
+    git(&repo, &["add", "unreviewed.txt"]);
+    git(&repo, &["commit", "-qm", "unreviewed"]);
+    let other = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    git(&repo, &["branch", "-qD", "other"]);
+    git(&repo, &["update-ref", "refs/remotes/origin/other", &other]);
+    git(
+        &repo,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/other",
+        ],
+    );
+    let before = remote_main(&fixture);
+    assert!(before.starts_with(&base));
+
+    let digest = plan(&repo)["plan_digest"].as_str().unwrap().to_string();
+    refusal(&repo, &["deploy", "execute", "--confirm", &digest]);
+    assert_eq!(remote_main(&fixture), before);
+}
+
+#[test]
+fn a_base_that_now_conflicts_with_the_commit_publishes_nothing() {
+    let stopped = Stopped::after("committed");
+    let repo = stopped.fixture.clone.clone();
+    let before = stopped.remote_main();
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["checkout", "-qb", "conflict"]);
+    std::fs::write(repo.join("AGENTS.md"), "a different policy\n").unwrap();
+    git(&repo, &["add", "-f", "AGENTS.md"]);
+    git(
+        &repo,
+        &["commit", "-qm", "conflicting policy", "--no-verify"],
+    );
+    let conflicting = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["checkout", "-qf", "main"]);
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), base);
+    git(
+        &repo,
+        &["update-ref", "refs/remotes/origin/main", &conflicting],
+    );
+
+    let error = stopped.resume_refused();
+    assert!(
+        error.contains("reviewed enrollment conflicted on AGENTS.md"),
+        "{error}"
+    );
+    assert_eq!(stopped.remote_main(), before);
+    assert_eq!(stopped.journal()["phase"], "committed");
+}
+
+/// The journal and the lock are what make a resume safe, so neither is ever
+/// guessed at.
+#[test]
+fn an_unusable_lock_or_journal_stops_before_any_write() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = fixture();
+    let digest = plan(&fixture.clone)["plan_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let execute = ["deploy", "execute", "--confirm", digest.as_str()];
+    let state = fixture.clone.join(".git/aethyme-broker");
+
+    std::fs::write(&state, "not a directory\n").unwrap();
+    let error = refusal(&fixture.clone, &execute);
+    assert!(
+        error.contains("create enrollment runtime directory"),
+        "{error}"
+    );
+    std::fs::remove_file(&state).unwrap();
+
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir(state.join("enrollment-publication.lock")).unwrap();
+    let error = refusal(&fixture.clone, &execute);
+    assert!(error.contains("open enrollment lock"), "{error}");
+    std::fs::remove_dir(state.join("enrollment-publication.lock")).unwrap();
+
+    std::fs::write(state.join("enrollment-publication.lock"), "").unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let error = refusal(&fixture.clone, &execute);
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        error.contains("create enrollment journal replacement"),
+        "{error}"
+    );
+
+    std::fs::write(state.join("enrollment-publication.json"), "not json\n").unwrap();
+    let error = refusal(&fixture.clone, &execute);
+    assert!(error.contains("parse enrollment journal"), "{error}");
+    assert!(
+        git(
+            &fixture.clone,
+            &["for-each-ref", "refs/heads/aethyme/preservation"]
+        )
+        .is_empty()
+    );
+}
+
+/// The repository's own gates, already at the current schema, are kept by the
+/// enrollment. A commit made around the commit hook is still gated before it
+/// is published.
+#[test]
+fn a_commit_that_fails_its_gate_is_never_published() {
+    let stopped = Stopped::prepared("outputs_applied", |fixture| {
+        let gate = "schema = 1\n\n[[gate]]\nname = \"refuses\"\ncommand = \"false\"\n";
+        std::fs::create_dir_all(fixture.seed.join(".aethyme")).unwrap();
+        std::fs::write(fixture.seed.join(".aethyme/gates.toml"), gate).unwrap();
+        git(&fixture.seed, &["add", ".aethyme/gates.toml"]);
+        git(&fixture.seed, &["commit", "-qm", "a gate that refuses"]);
+        git(&fixture.seed, &["push", "-q", "origin", "main"]);
+        git(&fixture.clone, &["pull", "-q", "origin", "main"]);
+    });
+    let before = stopped.remote_main();
+    let error = stopped.resume_refused();
+    assert!(error.contains("managed pre-commit lane"), "{error}");
+
+    let worktree = stopped.worktree("enrollment_session_id");
+    for path in stopped.journal()["planned_paths"].as_array().unwrap() {
+        git(
+            &worktree,
+            &["add", "-f", "-A", "--", path.as_str().unwrap()],
+        );
+    }
+    git(
+        &worktree,
+        &["commit", "-qm", "around the hook", "--no-verify"],
+    );
+
+    let error = stopped.resume_refused();
+    assert!(
+        error.contains("publication requires a verified entry"),
+        "{error}"
+    );
+    assert_eq!(stopped.remote_main(), before);
+    assert_eq!(stopped.journal()["phase"], "committed");
+}
