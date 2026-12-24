@@ -26,7 +26,10 @@ fn manifest(version: &str, with_intel: bool) -> ReleaseManifest {
         .iter()
         .map(|target| ReleaseArtifact {
             archive: release_archive_filename(version, target),
-            binaries: REQUIRED_RELEASE_BINARIES.map(String::from).to_vec(),
+            binaries: REQUIRED_RELEASE_BINARIES
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
             sha256: "b".repeat(64),
             size_bytes: 123,
             target: target.clone(),
