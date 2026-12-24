@@ -2,6 +2,36 @@ use std::env;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+#[path = "aethyme-engine-cli/daemon.rs"]
+mod daemon;
+#[path = "aethyme-engine-cli/daemon_control.rs"]
+mod daemon_control;
+#[path = "aethyme-engine-cli/explain.rs"]
+mod explain;
+#[path = "aethyme-engine-cli/map_build.rs"]
+mod map_build;
+#[path = "aethyme-engine-cli/options.rs"]
+mod options;
+#[path = "aethyme-engine-cli/profiler.rs"]
+mod profiler;
+#[path = "aethyme-engine-cli/profiler_report.rs"]
+mod profiler_report;
+#[path = "aethyme-engine-cli/shared_commands.rs"]
+mod shared_commands;
+#[path = "aethyme-engine-cli/store_index.rs"]
+mod store_index;
+#[cfg(unix)]
+use daemon::run_daemon_subcommand;
+#[cfg(unix)]
+use daemon_control::{daemon_status_action, daemon_stop_action};
+use explain::print_explanation;
+use map_build::{build_map, build_map_with_profile, legacy_pass_removed_error};
+use options::{file_path_from_id, has_flag, read_option, read_options};
+use shared_commands::{
+    print_version, run_explore_via_shared_cli, run_verify_targets_via_shared_cli,
+};
+use store_index::index_to_store;
+
 #[cfg(feature = "dhat-heap")]
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
@@ -26,6 +56,61 @@ use aethyme_engine::model::task::TaskInput;
 use aethyme_engine::pipeline::{build_context_pack_redb, build_context_pack_with_content_redb};
 use aethyme_engine::store::redb::graph_store::{GraphStore, NeighborDirection, OverviewV2Limits};
 use aethyme_engine::workspace::{build_workspace_graph, cross_repo_blast_radius};
+
+#[path = "aethyme-engine-cli/inspection.rs"]
+mod inspection;
+use inspection::{build_profile_command, inspect_command, warm_command};
+#[path = "aethyme-engine-cli/index_command.rs"]
+mod index_command;
+use index_command::index_command;
+#[path = "aethyme-engine-cli/search.rs"]
+mod search;
+use search::{impact_command, symbol_batch_command, symbol_command};
+#[path = "aethyme-engine-cli/graph_family.rs"]
+mod graph_family;
+use graph_family::{
+    graph_callers_command, graph_children_command, graph_node_command, graph_parents_command,
+};
+#[path = "aethyme-engine-cli/graph_attached.rs"]
+mod graph_attached;
+use graph_attached::{
+    graph_callees_command, graph_configs_command, graph_docs_command, graph_expand_command,
+};
+#[path = "aethyme-engine-cli/overview.rs"]
+mod overview;
+use overview::{graph_overview_command, query_areas_command, query_overview_command};
+#[path = "aethyme-engine-cli/pack_commands.rs"]
+mod pack_commands;
+use pack_commands::{context_command, explain_command, pack_command};
+#[path = "aethyme-engine-cli/task_views.rs"]
+mod task_views;
+use task_views::{
+    task_anchors_command, task_expand_command, task_next_command, task_scope_command,
+};
+#[path = "aethyme-engine-cli/localize.rs"]
+mod localize;
+use localize::task_localize_command;
+#[path = "aethyme-engine-cli/activation.rs"]
+mod activation;
+use activation::{activate_command, activate_from_command};
+#[path = "aethyme-engine-cli/workspace_commands.rs"]
+mod workspace_commands;
+use workspace_commands::{workspace_blast_radius_command, workspace_inspect_command};
+#[path = "aethyme-engine-cli/facts.rs"]
+mod facts;
+use facts::{facts_function_usage_command, facts_public_functions_command};
+#[path = "aethyme-engine-cli/analysis.rs"]
+mod analysis;
+use analysis::{analyze_dead_code_command, analyze_usage_boundary_command};
+#[path = "aethyme-engine-cli/prompt.rs"]
+mod prompt;
+use prompt::prompt_command;
+#[path = "aethyme-engine-cli/neighbors.rs"]
+mod neighbors;
+use neighbors::{deps_command, importers_command};
+#[path = "aethyme-engine-cli/callers.rs"]
+mod callers;
+use callers::callers_command;
 
 #[derive(Clone, Copy)]
 enum FragmentBuildMode {
@@ -96,933 +181,47 @@ fn run() -> Result<(), String> {
         }
         "explore" => return run_explore_via_shared_cli(&args),
         "verify-targets" => return run_verify_targets_via_shared_cli(&args),
-        "inspect" => {
-            let repo = read_option(&args, "--repo")?;
-            let mode = read_option(&args, "--mode").unwrap_or_else(|_| "full".to_string());
-            let map = build_map(&repo, no_cache, fragment_mode)?;
-            let mut stdout = std::io::stdout().lock();
-            match mode.as_str() {
-                "brief" => writeln!(stdout, "{}", aethyme_engine::json::inspect_brief(&map))
-                    .map_err(|e| e.to_string())?,
-                "structure" => {
-                    aethyme_engine::json::write_inspect_structure(&mut stdout, &map)
-                        .map_err(|e| e.to_string())?;
-                    writeln!(stdout).map_err(|e| e.to_string())?;
-                }
-                "full" => {
-                    aethyme_engine::json::write_repository_map(&mut stdout, &map)
-                        .map_err(|e| e.to_string())?;
-                    writeln!(stdout).map_err(|e| e.to_string())?;
-                }
-                other => return Err(format!("unsupported inspect mode: {other}")),
-            }
-        }
-        "build-profile" => {
-            let repo = read_option(&args, "--repo")?;
-            let (_map, profile) = match fragment_mode {
-                FragmentBuildMode::Force => {
-                    RepositoryMap::build_from_fragments(&PathBuf::from(&repo))?
-                }
-                FragmentBuildMode::Prefer => RepositoryMap::build_with_fragment_preference(
-                    &PathBuf::from(&repo),
-                    no_cache,
-                    |stage| eprintln!("stage={} duration_ms={}", stage.name, stage.duration_ms),
-                )?,
-            };
-            println!("{}", aethyme_engine::json::build_profile(&profile));
-        }
-        "symbol" => {
-            let repo = read_option(&args, "--repo")?;
-            let query = read_option(&args, "--query")?;
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&canonical).map_err(|e| e.to_string())?;
-            let hits = symbol_search_redb(&store, &query, 20).map_err(|e| e.to_string())?;
-            println!("{}", aethyme_engine::json::search_hits(&hits));
-        }
-        "symbol-batch" => {
-            let repo = read_option(&args, "--repo")?;
-            let queries = read_options(&args, "--query");
-            if queries.is_empty() {
-                return Err("missing required option: --query".to_string());
-            }
-            let limit = read_option(&args, "--limit")
-                .ok()
-                .and_then(|raw| raw.parse::<usize>().ok())
-                .unwrap_or(20);
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&canonical).map_err(|e| e.to_string())?;
-            let results = queries
-                .iter()
-                .map(|query| {
-                    symbol_search_redb(&store, query, limit)
-                        .map(|hits| (query.clone(), hits))
-                        .map_err(|e| e.to_string())
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            println!("{}", aethyme_engine::json::search_hits_by_query(&results));
-        }
-        "graph-node" => {
-            let repo = read_option(&args, "--repo")?;
-            let target = read_option(&args, "--target")?;
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&canonical).map_err(|e| e.to_string())?;
-            let view = node_view_redb(&store, &target)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("node not found: {target}"))?;
-            println!("{}", aethyme_engine::json::graph_node_view(&view));
-        }
-        "graph-children" => {
-            let repo = read_option(&args, "--repo")?;
-            let target = read_option(&args, "--target")?;
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&canonical).map_err(|e| e.to_string())?;
-            println!(
-                "{}",
-                aethyme_engine::json::graph_relation(
-                    &children_view_redb(&store, &target).map_err(|e| e.to_string())?
-                )
-            );
-        }
-        "graph-parents" => {
-            let repo = read_option(&args, "--repo")?;
-            let target = read_option(&args, "--target")?;
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&canonical).map_err(|e| e.to_string())?;
-            println!(
-                "{}",
-                aethyme_engine::json::graph_relation(
-                    &parents_view_redb(&store, &target).map_err(|e| e.to_string())?
-                )
-            );
-        }
-        "graph-callers" => {
-            let repo = read_option(&args, "--repo")?;
-            let target = read_option(&args, "--target")?;
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&canonical).map_err(|e| e.to_string())?;
-            println!(
-                "{}",
-                aethyme_engine::json::graph_relation(
-                    &callers_view_redb(&store, &target).map_err(|e| e.to_string())?
-                )
-            );
-        }
-        "graph-callees" => {
-            let repo = read_option(&args, "--repo")?;
-            let target = read_option(&args, "--target")?;
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&canonical).map_err(|e| e.to_string())?;
-            println!(
-                "{}",
-                aethyme_engine::json::graph_relation(
-                    &callees_view_redb(&store, &target).map_err(|e| e.to_string())?
-                )
-            );
-        }
-        "graph-docs" => {
-            let repo = read_option(&args, "--repo")?;
-            let target = read_option(&args, "--target")?;
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&canonical).map_err(|e| e.to_string())?;
-            println!(
-                "{}",
-                aethyme_engine::json::graph_relation(
-                    &docs_view_redb(&store, &target).map_err(|e| e.to_string())?
-                )
-            );
-        }
-        "graph-configs" => {
-            let repo = read_option(&args, "--repo")?;
-            let target = read_option(&args, "--target")?;
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&canonical).map_err(|e| e.to_string())?;
-            println!(
-                "{}",
-                aethyme_engine::json::graph_relation(
-                    &configs_view_redb(&store, &target).map_err(|e| e.to_string())?
-                )
-            );
-        }
-        "graph-expand" => {
-            let repo = read_option(&args, "--repo")?;
-            let target = read_option(&args, "--target")?;
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&canonical).map_err(|e| e.to_string())?;
-            let view = graph_expand_view_redb(&store, &target)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("node not found: {target}"))?;
-            println!("{}", aethyme_engine::json::graph_expand_view(&view));
-        }
-        "graph-overview" => {
-            let repo = read_option(&args, "--repo")?;
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&canonical).map_err(|e| e.to_string())?;
-            println!(
-                "{}",
-                aethyme_engine::json::repo_overview_view(
-                    &graph_overview_view_redb(&store).map_err(|e| e.to_string())?
-                )
-            );
-        }
-        "impact" => {
-            let repo = read_option(&args, "--repo")?;
-            let target = read_option(&args, "--target")?;
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&canonical).map_err(|e| e.to_string())?;
-            let impact = impact_frontier_redb(&store, &target).map_err(|e| e.to_string())?;
-            println!("{}", aethyme_engine::json::string_list(&impact));
-        }
-        "pack" | "task-pack" => {
-            let repo = read_option(&args, "--repo")?;
-            let task_value = read_option(&args, "--task")?;
-            let root = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&root).map_err(|e| e.to_string())?;
-            let task = TaskInput::from_task_text(&task_value);
-            let pack = build_context_pack_redb(&root, &store, task).map_err(|e| e.to_string())?;
-            let mut stdout = std::io::stdout().lock();
-            aethyme_engine::json::write_context_pack(&mut stdout, &pack)
-                .map_err(|e| e.to_string())?;
-            writeln!(stdout).map_err(|e| e.to_string())?;
-        }
-        "context" | "task-context" => {
-            let repo = read_option(&args, "--repo")?;
-            let task_value = read_option(&args, "--task")?;
-            let content_budget: usize = read_option(&args, "--content-budget")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(80_000);
-            let root = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&root).map_err(|e| e.to_string())?;
-            let task = TaskInput::from_task_text(&task_value);
-            let pack = build_context_pack_with_content_redb(&root, &store, task, content_budget)
-                .map_err(|e| e.to_string())?;
-            let mut stdout = std::io::stdout().lock();
-            aethyme_engine::json::write_context_pack(&mut stdout, &pack)
-                .map_err(|e| e.to_string())?;
-            writeln!(stdout).map_err(|e| e.to_string())?;
-        }
-        "task-anchors" => {
-            let repo = read_option(&args, "--repo")?;
-            let task_value = read_option(&args, "--task")?;
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&canonical).map_err(|e| e.to_string())?;
-            let task = TaskInput::from_task_text(&task_value);
-            println!(
-                "{}",
-                aethyme_engine::json::task_anchors_view(
-                    &task_anchors_view_redb(&store, &task).map_err(|e| e.to_string())?
-                )
-            );
-        }
-        "task-scope" => {
-            let repo = read_option(&args, "--repo")?;
-            let task_value = read_option(&args, "--task")?;
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&canonical).map_err(|e| e.to_string())?;
-            let task = TaskInput::from_task_text(&task_value);
-            println!(
-                "{}",
-                aethyme_engine::json::task_scope_view(
-                    &task_scope_view_redb(&store, &task).map_err(|e| e.to_string())?
-                )
-            );
-        }
-        "task-next" => {
-            let repo = read_option(&args, "--repo")?;
-            let task_value = read_option(&args, "--task")?;
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&canonical).map_err(|e| e.to_string())?;
-            let task = TaskInput::from_task_text(&task_value);
-            println!(
-                "{}",
-                aethyme_engine::json::graph_relation(
-                    &task_next_view_redb(&store, &task).map_err(|e| e.to_string())?
-                )
-            );
-        }
-        "task-localize" => {
-            let repo = read_option(&args, "--repo")?;
-            let task_value = read_option(&args, "--task")?;
-            let profile = has_flag(&args, "--profile");
-            let mut profiler = StageProfiler::new("task-localize", profile);
-
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = profiler.stage("redb_open", || {
-                GraphStore::open_read_only(&canonical).map_err(|e| e.to_string())
-            })?;
-            let task = profiler.stage_pure("task_parse", || TaskInput::from_task_text(&task_value));
-            let anchors = profiler.stage("anchors", || {
-                task_anchors_view_redb(&store, &task).map_err(|e| e.to_string())
-            })?;
-            let scope = profiler.stage("scope", || {
-                task_scope_view_redb(&store, &task).map_err(|e| e.to_string())
-            })?;
-            let next = profiler.stage("next", || {
-                task_next_view_redb(&store, &task).map_err(|e| e.to_string())
-            })?;
-            let rendered = profiler.stage_pure("json_render", || {
-                aethyme_engine::json::task_localization_view(&anchors, &scope, &next)
-            });
-            println!("{rendered}");
-            profiler.report();
-        }
-        "task-expand" => {
-            let repo = read_option(&args, "--repo")?;
-            let target = read_option(&args, "--target")?;
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&canonical).map_err(|e| e.to_string())?;
-            let view = task_expand_view_redb(&store, &target).map_err(|e| e.to_string())?;
-            println!("{}", aethyme_engine::json::task_expand_view(&view));
-        }
-        "explain" | "task-explain" => {
-            let repo = read_option(&args, "--repo")?;
-            let task_value =
-                read_option(&args, "--task").unwrap_or_else(|_| "Explain this repo".to_string());
-            let root = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&root).map_err(|e| e.to_string())?;
-            let task = TaskInput::from_task_text(&task_value);
-            let pack = build_context_pack_redb(&root, &store, task).map_err(|e| e.to_string())?;
-            print_explanation(&pack);
-        }
-        "workspace-inspect" => {
-            let repos_str = read_option(&args, "--repos")?;
-            let repo_paths: Vec<PathBuf> = repos_str.split(',').map(PathBuf::from).collect();
-            let path_refs: Vec<&std::path::Path> = repo_paths.iter().map(|p| p.as_path()).collect();
-            let graph = build_workspace_graph(&path_refs)?;
-            println!("{}", aethyme_engine::json::workspace_graph(&graph));
-        }
-        "activate" => {
-            let repo = read_option(&args, "--repo")?;
-            let task_value = read_option(&args, "--task")?;
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&canonical).map_err(|e| e.to_string())?;
-            let task = TaskInput::from_task_text(&task_value);
-            let anchor_limit = if task.kind.is_explain_repo() { 5 } else { 3 };
-            let anchors =
-                resolve_anchors_redb(&store, &task, anchor_limit).map_err(|e| e.to_string())?;
-            let profile = hormone_profile(&task.kind);
-            let activation =
-                spread_activation_redb(&store, &anchors, &profile).map_err(|e| e.to_string())?;
-            println!("{}", aethyme_engine::json::activation_map(&activation));
-        }
-        "activate-from" => {
-            let repo = read_option(&args, "--repo")?;
-            let seed = read_option(&args, "--seed")?;
-            let hops = read_option(&args, "--hops")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(3);
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&canonical).map_err(|e| e.to_string())?;
-            let activation =
-                spread_from_seed_redb(&store, &seed, hops).map_err(|e| e.to_string())?;
-            println!("{}", aethyme_engine::json::activation_map(&activation));
-        }
-        "workspace-blast-radius" => {
-            let repos_str = read_option(&args, "--repos")?;
-            let target_repo = read_option(&args, "--repo")?;
-            let file = read_option(&args, "--file")?;
-            let repo_paths: Vec<PathBuf> = repos_str.split(',').map(PathBuf::from).collect();
-            let path_refs: Vec<&std::path::Path> = repo_paths.iter().map(|p| p.as_path()).collect();
-            let graph = build_workspace_graph(&path_refs)?;
-            let items = cross_repo_blast_radius(&graph, &target_repo, &file);
-            println!("{}", aethyme_engine::json::blast_radius(&items));
-        }
-        "facts-public-functions" => {
-            let repo = read_option(&args, "--repo")?;
-            let scope = read_option(&args, "--scope")?;
-            let include_methods = has_flag(&args, "--include-methods");
-            let map = build_map(&repo, no_cache, fragment_mode)?;
-            let facts = public_function_facts(&map, &scope, include_methods);
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&facts).map_err(|e| e.to_string())?
-            );
-        }
-        "facts-function-usage" => {
-            let repo = read_option(&args, "--repo")?;
-            let target = read_option(&args, "--target")?;
-            let boundary = read_option(&args, "--boundary")?;
-            let roots = read_option(&args, "--roots")
-                .ok()
-                .map(|value| {
-                    value
-                        .split(',')
-                        .map(|item| item.trim().to_string())
-                        .filter(|item| !item.is_empty())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let map = build_map(&repo, no_cache, fragment_mode)?;
-            let fact = public_function_facts(&map, &boundary, true)
-                .into_iter()
-                .find(|fact| {
-                    fact.id == target || fact.name == target || fact.qualified_name == target
-                })
-                .ok_or_else(|| format!("function fact not found for target: {target}"))?;
-            let usage = function_usage_fact(&map, &fact, &boundary, &roots);
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&usage).map_err(|e| e.to_string())?
-            );
-        }
-        "analyze-dead-code" => {
-            let repo = read_option(&args, "--repo")?;
-            let scope = read_option(&args, "--scope")?;
-            let include_methods = has_flag(&args, "--include-methods");
-            let roots = read_option(&args, "--roots")
-                .ok()
-                .map(|value| {
-                    value
-                        .split(',')
-                        .map(|item| item.trim().to_string())
-                        .filter(|item| !item.is_empty())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let map = build_map(&repo, no_cache, fragment_mode)?;
-            let answer = analyze_dead_code(&map, &scope, &roots, include_methods);
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&answer).map_err(|e| e.to_string())?
-            );
-        }
-        "analyze-usage-boundary" => {
-            let repo = read_option(&args, "--repo")?;
-            let scope = read_option(&args, "--scope")?;
-            let include_methods = has_flag(&args, "--include-methods");
-            let roots = read_option(&args, "--roots")
-                .ok()
-                .map(|value| {
-                    value
-                        .split(',')
-                        .map(|item| item.trim().to_string())
-                        .filter(|item| !item.is_empty())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let budget_ms = read_option(&args, "--budget-ms")
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(10_000);
-            let max_evidence_per_symbol = read_option(&args, "--max-evidence-per-symbol")
-                .ok()
-                .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or(5);
-            let canonical = std::path::PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| format!("failed to resolve repo path {repo}: {e}"))?;
-            let store = GraphStore::open_read_only(&canonical).map_err(|e| e.to_string())?;
-            let answer = analyze_usage_boundary_scope_first_redb(
-                &canonical,
-                &store,
-                &scope,
-                &roots,
-                include_methods,
-                Some(budget_ms),
-                max_evidence_per_symbol,
-            )?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&answer).map_err(|e| e.to_string())?
-            );
-        }
-        "warm" => {
-            let repo = read_option(&args, "--repo")?;
-            let _map = build_map(&repo, no_cache, fragment_mode)?;
-            eprintln!("map cached");
-        }
-        "index" => {
-            let repo = read_option(&args, "--repo")?;
-            let profile = has_flag(&args, "--profile");
-            let compact = has_flag(&args, "--compact");
-            let disposable_fast = has_flag(&args, "--disposable-fast");
-            let mut profiler = StageProfiler::new("index", profile);
-            eprintln!("Building repository map...");
-            let (map, build_profile) = profiler.stage("map_build", || {
-                build_map_with_profile(&repo, no_cache, fragment_mode)
-            })?;
-            if profile {
-                profiler.attach_substages("map_build", &build_profile);
-            }
-            eprintln!(
-                "Map built: {} areas, {} files, {} functions, {} classes, {} edges",
-                map.areas.len(),
-                map.files.len(),
-                map.functions.len(),
-                map.classes.len(),
-                map.edges.len(),
-            );
-            eprintln!("Writing to redb graph store...");
-            index_to_store(
-                &PathBuf::from(&repo),
-                &map,
-                &mut profiler,
-                compact,
-                disposable_fast,
-            )?;
-            eprintln!("Generating Chau7 snippets...");
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            profiler.stage("snippet_generation", || {
-                aethyme_engine::context::snippets::generate_and_write(&canonical, &map)
-                    .map_err(|e| e.to_string())
-            })?;
-            eprintln!(
-                "Snippets written to {}/.chau7/snippets.json",
-                canonical.display()
-            );
-            profiler.report();
-        }
-        "prompt" => {
-            let repo = read_option(&args, "--repo")?;
-            let task = read_option(&args, "--task")
-                .unwrap_or_else(|_| "Explain this repository".to_string());
-            let focus = read_option(&args, "--focus").ok();
-            let subsystem = read_option(&args, "--subsystem").ok();
-            let map = build_map(&repo, no_cache, fragment_mode)?;
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let prompt = aethyme_engine::context::prompt::generate_prompt(
-                &canonical,
-                &map,
-                &task,
-                focus.as_deref(),
-            );
-            println!("{prompt}");
-            // If --subsystem is provided, append subsystem-specific context
-            if let Some(ref sub) = subsystem {
-                let sub_context = aethyme_engine::context::prompt::generate_subsystem_context(
-                    &canonical, &map, sub,
-                );
-                println!("\n{sub_context}");
-            }
-        }
-        "query-areas" => {
-            let repo = read_option(&args, "--repo")?;
-            let depth = read_option(&args, "--depth")
-                .ok()
-                .and_then(|v| v.parse::<u32>().ok());
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&canonical).map_err(|e| e.to_string())?;
-            let areas = store.list_areas(depth).map_err(|e| e.to_string())?;
-            println!("{}", serde_json::to_string_pretty(&areas).unwrap());
-        }
-        "importers" => {
-            let repo = read_option(&args, "--repo")?;
-            let file = read_option(&args, "--file")?;
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&canonical).map_err(|e| e.to_string())?;
-            let edges = store
-                .neighbors(&file, NeighborDirection::Incoming, None)
-                .map_err(|e| e.to_string())?;
-            for edge in &edges {
-                if let Some(path) = file_path_from_id(edge.other.as_str()) {
-                    println!("{path}");
-                }
-            }
-        }
-        "deps" => {
-            let repo = read_option(&args, "--repo")?;
-            let file = read_option(&args, "--file")?;
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&canonical).map_err(|e| e.to_string())?;
-            let edges = store
-                .neighbors(&file, NeighborDirection::Outgoing, None)
-                .map_err(|e| e.to_string())?;
-            for edge in &edges {
-                if let Some(path) = file_path_from_id(edge.other.as_str()) {
-                    println!("{path}");
-                }
-            }
-        }
-        "callers" => {
-            let repo = read_option(&args, "--repo")?;
-            let symbol_name = read_option(&args, "--symbol")?;
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&canonical).map_err(|e| e.to_string())?;
-
-            // Step 1: grep -rl to find files containing the symbol name
-            let grep_output = std::process::Command::new("grep")
-                .args([
-                    "-rl",
-                    "--include=*",
-                    "--exclude-dir=.git",
-                    "--exclude-dir=node_modules",
-                    "--exclude-dir=vendor",
-                    "--exclude-dir=.aethyme",
-                    &symbol_name,
-                ])
-                .arg(canonical.as_os_str())
-                .output()
-                .map_err(|e| format!("grep failed: {}", e))?;
-
-            let grep_stdout = String::from_utf8_lossy(&grep_output.stdout);
-            let repo_prefix = format!("{}/", canonical.display());
-            let found_files: Vec<String> = grep_stdout
-                .lines()
-                .filter(|l| !l.is_empty())
-                .map(|l| l.strip_prefix(&repo_prefix).unwrap_or(l).to_string())
-                .collect();
-
-            if !found_files.is_empty() {
-                // Step 2: For each file, query the graph for files that import it
-                let mut search_set: std::collections::BTreeSet<String> =
-                    std::collections::BTreeSet::new();
-                for f in &found_files {
-                    search_set.insert(f.clone());
-                    if let Ok(edges) = store.neighbors(f, NeighborDirection::Incoming, None) {
-                        for edge in &edges {
-                            if let Some(p) = file_path_from_id(edge.other.as_str()) {
-                                search_set.insert(p);
-                            }
-                        }
-                    }
-                }
-
-                // Step 3: grep -n the symbol name in all search set files
-                let abs_files: Vec<String> = search_set
-                    .iter()
-                    .map(|f| format!("{}{}", repo_prefix, f))
-                    .filter(|p| std::path::Path::new(p).exists())
-                    .collect();
-
-                if !abs_files.is_empty() {
-                    let mut grep_cmd = std::process::Command::new("grep");
-                    grep_cmd.args(["-n", &symbol_name]);
-                    for f in &abs_files {
-                        grep_cmd.arg(f);
-                    }
-                    let result = grep_cmd
-                        .output()
-                        .map_err(|e| format!("grep failed: {}", e))?;
-                    let result_stdout = String::from_utf8_lossy(&result.stdout);
-                    for line in result_stdout.lines() {
-                        let relative = line.strip_prefix(&repo_prefix).unwrap_or(line);
-                        println!("{}", relative);
-                    }
-                }
-            }
-        }
-        "query-overview" => {
-            let repo = read_option(&args, "--repo")?;
-            let canonical = PathBuf::from(&repo)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let store = GraphStore::open_read_only(&canonical).map_err(|e| e.to_string())?;
-            let overview = store
-                .overview_v2(OverviewV2Limits::default())
-                .map_err(|e| e.to_string())?;
-            // Hand-roll JSON to keep the output stable: native Overview isn't
-            // serde::Serialize on the AreaNode/RiskFlag side either, so we
-            // build a serde_json::Value here.
-            let json = serde_json::json!({
-                "repo": overview.repo,
-                "areas": overview.areas,
-                "entrypoints": overview.entrypoint_paths,
-                "risks": overview.risks,
-            });
-            println!("{}", serde_json::to_string_pretty(&json).unwrap());
-        }
+        "inspect" => inspect_command(&args, no_cache, fragment_mode)?,
+        "build-profile" => build_profile_command(&args, no_cache, fragment_mode)?,
+        "symbol" => symbol_command(&args)?,
+        "symbol-batch" => symbol_batch_command(&args)?,
+        "graph-node" => graph_node_command(&args)?,
+        "graph-children" => graph_children_command(&args)?,
+        "graph-parents" => graph_parents_command(&args)?,
+        "graph-callers" => graph_callers_command(&args)?,
+        "graph-callees" => graph_callees_command(&args)?,
+        "graph-docs" => graph_docs_command(&args)?,
+        "graph-configs" => graph_configs_command(&args)?,
+        "graph-expand" => graph_expand_command(&args)?,
+        "graph-overview" => graph_overview_command(&args)?,
+        "impact" => impact_command(&args)?,
+        "pack" | "task-pack" => pack_command(&args)?,
+        "context" | "task-context" => context_command(&args)?,
+        "task-anchors" => task_anchors_command(&args)?,
+        "task-scope" => task_scope_command(&args)?,
+        "task-next" => task_next_command(&args)?,
+        "task-localize" => task_localize_command(&args)?,
+        "task-expand" => task_expand_command(&args)?,
+        "explain" | "task-explain" => explain_command(&args)?,
+        "workspace-inspect" => workspace_inspect_command(&args)?,
+        "activate" => activate_command(&args)?,
+        "activate-from" => activate_from_command(&args)?,
+        "workspace-blast-radius" => workspace_blast_radius_command(&args)?,
+        "facts-public-functions" => facts_public_functions_command(&args, no_cache, fragment_mode)?,
+        "facts-function-usage" => facts_function_usage_command(&args, no_cache, fragment_mode)?,
+        "analyze-dead-code" => analyze_dead_code_command(&args, no_cache, fragment_mode)?,
+        "analyze-usage-boundary" => analyze_usage_boundary_command(&args)?,
+        "warm" => warm_command(&args, no_cache, fragment_mode)?,
+        "index" => index_command(&args, no_cache, fragment_mode)?,
+        "prompt" => prompt_command(&args, no_cache, fragment_mode)?,
+        "query-areas" => query_areas_command(&args)?,
+        "importers" => importers_command(&args)?,
+        "deps" => deps_command(&args)?,
+        "callers" => callers_command(&args)?,
+        "query-overview" => query_overview_command(&args)?,
         other => return Err(format!("unsupported command: {other}")),
     }
     Ok(())
-}
-
-fn print_version() {
-    println!(
-        "aethyme-engine-cli {} build_date={}",
-        aethyme_engine::build_identity::current(),
-        env!("AETHYME_BUILD_DATE")
-    );
-}
-
-fn run_verify_targets_via_shared_cli(args: &[String]) -> Result<(), String> {
-    use aethyme_engine::verify_targets_cli::{VerifyTargetsCliOutcome, run};
-    match run(args) {
-        VerifyTargetsCliOutcome::Done => Ok(()),
-        VerifyTargetsCliOutcome::BadUsage(message) => {
-            eprintln!("{message}");
-            std::process::exit(2);
-        }
-        VerifyTargetsCliOutcome::Failed(message) => Err(message),
-    }
-}
-
-fn read_option(args: &[String], flag: &str) -> Result<String, String> {
-    args.windows(2)
-        .find(|pair| pair[0] == flag)
-        .map(|pair| pair[1].clone())
-        .ok_or_else(|| format!("missing required option: {flag}"))
-}
-
-fn read_options(args: &[String], flag: &str) -> Vec<String> {
-    args.windows(2)
-        .filter(|pair| pair[0] == flag)
-        .map(|pair| pair[1].clone())
-        .collect()
-}
-
-fn has_flag(args: &[String], flag: &str) -> bool {
-    args.iter().any(|arg| arg == flag)
-}
-
-// explore subcommand — thin adapter over the shared front end in
-// aethyme_engine::explore_cli (also used by the top-level `aethyme`
-// router). Bad usage exits 2; execution failures return an error.
-
-fn run_explore_via_shared_cli(args: &[String]) -> Result<(), String> {
-    use aethyme_engine::explore_cli::{ExploreCliOutcome, run};
-    match run(args) {
-        ExploreCliOutcome::Done => Ok(()),
-        ExploreCliOutcome::BadUsage(msg) => {
-            eprintln!("{msg}");
-            std::process::exit(2);
-        }
-        ExploreCliOutcome::Failed(msg) => Err(msg),
-    }
-}
-
-// daemon subcommand — start/stop/status/serve. Dispatches to the library
-// in crate::daemon. Lifecycle helpers (fork via Command + setsid pre_exec,
-// pidfile management, kill via libc) live here because they're shell-tied
-// concerns rather than core engine concerns.
-
-#[cfg(unix)]
-fn run_daemon_subcommand(
-    args: &[String],
-    no_cache: bool,
-    fragment_mode: FragmentBuildMode,
-) -> Result<(), String> {
-    if args.is_empty() {
-        return Err(
-            "usage: aethyme-engine-cli daemon <serve|start|stop|status> --repo <path>".to_string(),
-        );
-    }
-    let action = &args[0];
-    let repo_str = read_option(args, "--repo")?;
-    let repo = PathBuf::from(&repo_str);
-    if !repo.is_dir() {
-        return Err(format!("--repo path is not a directory: {repo_str}"));
-    }
-
-    match action.as_str() {
-        "serve" => daemon_serve_action(&repo, no_cache, fragment_mode, args),
-        "start" => daemon_start_action(&repo, no_cache, fragment_mode, args),
-        "stop" => daemon_stop_action(&repo),
-        "status" => daemon_status_action(&repo),
-        other => Err(format!("daemon: unknown action {other:?}")),
-    }
-}
-
-#[cfg(unix)]
-fn parse_daemon_idle_timeout(args: &[String]) -> Result<std::time::Duration, String> {
-    if let Ok(value) = read_option(args, "--idle-timeout") {
-        let secs: u64 = value
-            .trim()
-            .parse()
-            .map_err(|e| format!("--idle-timeout: {e}"))?;
-        return Ok(std::time::Duration::from_secs(secs));
-    }
-    Ok(std::time::Duration::from_secs(
-        aethyme_engine::daemon::DEFAULT_IDLE_TIMEOUT_SECONDS,
-    ))
-}
-
-#[cfg(unix)]
-fn daemon_serve_action(
-    repo: &Path,
-    _no_cache: bool,
-    _fragment_mode: FragmentBuildMode,
-    args: &[String],
-) -> Result<(), String> {
-    let inherited_pin =
-        aethyme_engine::daemon::RuntimeBundlePin::take_inherited_from_environment()?;
-    let _runtime_pin = match inherited_pin {
-        Some(pin) => Some(pin),
-        None => aethyme_engine::daemon::RuntimeBundlePin::for_current_executable(
-            &aethyme_engine::daemon::runtime_build_identity(),
-        )?,
-    };
-    let idle_timeout = parse_daemon_idle_timeout(args)?;
-    let config = aethyme_engine::daemon::DaemonConfig::new(repo.to_path_buf())
-        .with_idle_timeout(idle_timeout);
-    aethyme_engine::daemon::serve_forever(config)
-}
-
-#[cfg(unix)]
-fn daemon_start_action(
-    repo: &Path,
-    _no_cache: bool,
-    _fragment_mode: FragmentBuildMode,
-    args: &[String],
-) -> Result<(), String> {
-    let self_path = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let runtime_pin = aethyme_engine::daemon::RuntimeBundlePin::for_current_executable(
-        &aethyme_engine::daemon::runtime_build_identity(),
-    )?;
-    let serve_exe = runtime_pin
-        .as_ref()
-        .map(aethyme_engine::daemon::RuntimeBundlePin::engine_path)
-        .unwrap_or(self_path);
-    let opts = aethyme_engine::daemon::StartOptions {
-        idle_timeout: read_option(args, "--idle-timeout").ok(),
-    };
-    match aethyme_engine::daemon::start_detached_with_runtime_pin(
-        repo,
-        &serve_exe,
-        &opts,
-        runtime_pin.as_ref(),
-    )? {
-        aethyme_engine::daemon::StartOutcome::AlreadyRunning(pid) => {
-            eprintln!("engine daemon already running (pid {pid})");
-        }
-        aethyme_engine::daemon::StartOutcome::Spawned(child) => {
-            let log_path = aethyme_engine::daemon::logfile_path_for(repo);
-            eprintln!(
-                "engine daemon spawned (pid {}, log {})\n  opening redb graph store before listening",
-                child.id(),
-                log_path.display()
-            );
-        }
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn daemon_stop_action(repo: &Path) -> Result<(), String> {
-    let pidfile = aethyme_engine::daemon::pidfile_path_for(repo);
-    let Ok(pid_str) = std::fs::read_to_string(&pidfile) else {
-        eprintln!("engine daemon: not running");
-        return Ok(());
-    };
-    let Ok(pid) = pid_str.trim().parse::<i32>() else {
-        let _ = std::fs::remove_file(&pidfile);
-        eprintln!("engine daemon: stale pidfile cleaned");
-        return Ok(());
-    };
-    // SAFETY: `kill` takes the pid and signal by value and dereferences no
-    // pointer this crate owns, so `pid` only has to be a valid i32 — which
-    // `parse` produced above. The target is this tool's own daemon, read from
-    // its pidfile, and the ESRCH case below handles an already-exited process.
-    let result = unsafe { libc::kill(pid, libc::SIGTERM) };
-    if result == 0 {
-        let _ = std::fs::remove_file(&pidfile);
-        eprintln!("engine daemon: SIGTERM sent to pid {pid}");
-    } else {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ESRCH) {
-            let _ = std::fs::remove_file(&pidfile);
-            eprintln!("engine daemon: pid {pid} already gone, pidfile cleaned");
-        } else {
-            return Err(format!("kill pid {pid}: {err}"));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn daemon_status_action(repo: &Path) -> Result<(), String> {
-    let socket = aethyme_engine::daemon::socket_path_for(repo);
-    if !socket.exists() {
-        eprintln!(
-            "engine daemon: not running ({} does not exist)",
-            socket.display()
-        );
-        std::process::exit(1);
-    }
-    match aethyme_engine::daemon::send_request(&socket, &serde_json::json!({"command":"ping"})) {
-        Ok(response) => {
-            let trimmed = response.trim();
-            println!("engine daemon: {trimmed}");
-            Ok(())
-        }
-        Err(e) => {
-            eprintln!("engine daemon: socket exists but ping failed: {e}");
-            std::process::exit(1);
-        }
-    }
-}
-
-fn build_map(
-    repo: &str,
-    no_cache: bool,
-    fragment_mode: FragmentBuildMode,
-) -> Result<RepositoryMap, String> {
-    build_map_with_profile(repo, no_cache, fragment_mode).map(|(map, _)| map)
-}
-
-fn build_map_with_profile(
-    repo: &str,
-    no_cache: bool,
-    fragment_mode: FragmentBuildMode,
-) -> Result<(RepositoryMap, aethyme_engine::map::RepositoryBuildProfile), String> {
-    match fragment_mode {
-        FragmentBuildMode::Force => RepositoryMap::build_from_fragments(&PathBuf::from(repo)),
-        FragmentBuildMode::Prefer => {
-            // Default path as of Phase 4.7.12: committed fragments are the
-            // only map source. Missing `.aethyme/graph` is a build error.
-            RepositoryMap::build_with_fragment_preference(&PathBuf::from(repo), no_cache, |_| {})
-        }
-    }
-}
-
-fn legacy_pass_removed_error() -> String {
-    "--no-fragments is no longer supported: the legacy pass pipeline was deleted in 4.7.12; remove the flag and ensure .aethyme/graph is indexed".to_string()
 }
 
 /// Per-stage wall-time profiler for one engine command.
@@ -1052,427 +251,4 @@ struct StageProfiler {
     enabled: bool,
     stages: Vec<StageEntry>,
     started_at: std::time::Instant,
-}
-
-impl StageProfiler {
-    fn new(command: &'static str, enabled: bool) -> Self {
-        Self {
-            command,
-            enabled,
-            stages: Vec::new(),
-            started_at: std::time::Instant::now(),
-        }
-    }
-
-    fn stage<T, E, F>(&mut self, name: &'static str, f: F) -> Result<T, E>
-    where
-        F: FnOnce() -> Result<T, E>,
-    {
-        if !self.enabled {
-            return f();
-        }
-        let start = std::time::Instant::now();
-        let out = f();
-        self.stages.push(StageEntry::Top {
-            name: name.to_string(),
-            ms: start.elapsed().as_millis(),
-        });
-        out
-    }
-
-    fn stage_pure<T, F>(&mut self, name: &'static str, f: F) -> T
-    where
-        F: FnOnce() -> T,
-    {
-        if !self.enabled {
-            return f();
-        }
-        let start = std::time::Instant::now();
-        let out = f();
-        self.stages.push(StageEntry::Top {
-            name: name.to_string(),
-            ms: start.elapsed().as_millis(),
-        });
-        out
-    }
-
-    /// Fold an existing `RepositoryBuildProfile`'s per-stage timings into the
-    /// profiler output as substages of `parent`. Lets us see what's inside
-    /// the otherwise-opaque map_build phase without re-instrumenting the
-    /// build path.
-    fn attach_substages(
-        &mut self,
-        parent: &'static str,
-        build_profile: &aethyme_engine::map::RepositoryBuildProfile,
-    ) {
-        if !self.enabled {
-            return;
-        }
-        for stage in &build_profile.stages {
-            self.stages.push(StageEntry::Sub {
-                parent: parent.to_string(),
-                name: stage.name.clone(),
-                ms: stage.duration_ms,
-            });
-        }
-    }
-
-    fn report(&self) {
-        if !self.enabled {
-            return;
-        }
-        let total = self.started_at.elapsed();
-        let mut top_line = format!("[profile] {}: ", self.command);
-        let mut first_top = true;
-        let mut subs_by_parent: std::collections::BTreeMap<String, Vec<(String, u128)>> =
-            std::collections::BTreeMap::new();
-
-        for entry in &self.stages {
-            match entry {
-                StageEntry::Top { name, ms } => {
-                    if !first_top {
-                        top_line.push(' ');
-                    }
-                    first_top = false;
-                    top_line.push_str(name);
-                    top_line.push('=');
-                    top_line.push_str(&format!("{ms}ms"));
-                }
-                StageEntry::Sub { parent, name, ms } => {
-                    subs_by_parent
-                        .entry(parent.clone())
-                        .or_default()
-                        .push((name.clone(), *ms));
-                }
-            }
-        }
-        top_line.push_str(&format!(" total={}ms", total.as_millis()));
-        eprintln!("{top_line}");
-
-        for (parent, subs) in subs_by_parent {
-            let mut sub_line = format!("[profile]   {parent}.* :");
-            for (name, ms) in subs {
-                sub_line.push(' ');
-                sub_line.push_str(&name);
-                sub_line.push('=');
-                sub_line.push_str(&format!("{ms}ms"));
-            }
-            eprintln!("{sub_line}");
-        }
-    }
-}
-
-fn print_explanation(pack: &aethyme_engine::context_pack::ContextPack) {
-    let overview = &pack.overview;
-    println!("Task: {}", pack.task.raw);
-    println!("Languages: {}", pack.summary.snapshot.languages.join(", "));
-    println!(
-        "Top-level directories: {}",
-        pack.summary.snapshot.top_level_dirs.join(", ")
-    );
-    println!("Files indexed: {}", pack.summary.files_count);
-    println!("Functions indexed: {}", pack.summary.functions_count);
-    println!("Classes indexed: {}", pack.summary.classes_count);
-    println!("Docs indexed: {}", pack.summary.docs_count);
-    println!("Configs indexed: {}", pack.summary.configs_count);
-    if let Some(readme) = &pack.summary.snapshot.readme_path {
-        println!("README: {readme}");
-    }
-    if !overview.code_areas.is_empty() {
-        println!("Code areas: {}", overview.code_areas.join(", "));
-    }
-    if !overview.reference_areas.is_empty() {
-        println!("Reference areas: {}", overview.reference_areas.join(", "));
-    }
-    if !overview.subareas.is_empty() {
-        println!("Key subareas: {}", overview.subareas.join(", "));
-    }
-    if !overview.key_configs.is_empty() {
-        println!("Key configs: {}", overview.key_configs.join(", "));
-    }
-    if !overview.entrypoints.is_empty() {
-        println!("Entrypoints: {}", overview.entrypoints.join(", "));
-    }
-    if !overview.representative_code_files.is_empty() {
-        println!(
-            "Representative code: {}",
-            overview.representative_code_files.join(", ")
-        );
-    }
-    if !overview.representative_docs.is_empty() {
-        println!(
-            "Representative docs: {}",
-            overview.representative_docs.join(", ")
-        );
-    }
-    println!("\nNavigation order:");
-    for step in &pack.navigation_order {
-        println!("- {step}");
-    }
-    if !pack.risk_flags.is_empty() {
-        println!("\nHigh-risk areas:");
-        for risk in &pack.risk_flags {
-            println!("- {} ({:?}): {}", risk.scope, risk.area, risk.reason);
-        }
-    }
-    if !pack.out_of_scope.areas.is_empty() {
-        println!("\nOut of scope:");
-        for area in &pack.out_of_scope.areas {
-            println!("- {}: {}", area.value, area.reason);
-        }
-    }
-}
-
-/// Resolve a structured node id like `file:Repo:src/lib.rs` to its repo-relative
-/// path. Returns `None` for non-file kinds (areas, symbols, unresolved imports).
-fn file_path_from_id(id: &str) -> Option<String> {
-    let rest = id.strip_prefix("file:")?;
-    let after_repo = rest.split_once(':')?.1;
-    Some(after_repo.to_string())
-}
-
-fn index_to_store(
-    repo_root: &std::path::Path,
-    map: &RepositoryMap,
-    profiler: &mut StageProfiler,
-    compact: bool,
-    disposable_fast: bool,
-) -> Result<(), String> {
-    use aethyme_engine::store::redb::graph_store::{
-        self as gs, GraphStore, IndexDurability, RepoMetadata,
-    };
-
-    let canonical = repo_root.canonicalize().map_err(|e| e.to_string())?;
-    if let Some(incompatible) = GraphStore::detect_incompatible_file_format(&canonical) {
-        eprintln!(
-            "Existing Redb graph store uses old redb file format v{}: {}",
-            incompatible.found_redb_format,
-            incompatible.path.display()
-        );
-        eprintln!(
-            "Deleting graph_store.redb and regenerating it from .aethyme/graph fragments; fragments are untouched."
-        );
-    }
-    // reset() = delete file + recreate. Mirrors what surreal's REMOVE DATABASE
-    // gave us: every index pass starts from a clean slate.
-    if disposable_fast {
-        eprintln!(
-            "Using disposable-fast Redb index mode: bulk commits are non-durable; \
-             graph_store.redb is replaced only after the final durable metadata commit."
-        );
-    }
-    let mut store = profiler.stage("redb_reset_open", || {
-        if disposable_fast {
-            GraphStore::reset_staging(&canonical).map_err(|e| e.to_string())
-        } else {
-            GraphStore::reset(&canonical).map_err(|e| e.to_string())
-        }
-    })?;
-
-    let durability = if disposable_fast {
-        IndexDurability::None
-    } else {
-        IndexDurability::Immediate
-    };
-    let mut session = profiler.stage("redb_begin_index", || {
-        store
-            .begin_index_with_durability(durability)
-            .map_err(|e| e.to_string())
-    })?;
-
-    let mut file_ok = 0usize;
-    let mut file_errors = 0usize;
-    profiler.stage("redb_node_writes", || -> Result<(), String> {
-        let repo_name = map.snapshot.repo_name();
-        let repository = RepositoryNode::new(&repo_name, &map.snapshot.root);
-        gs::insert_repository(&mut session, &repository).map_err(|e| e.to_string())?;
-        eprintln!("  repositories: 1");
-
-        // Areas
-        for area in &map.areas {
-            gs::insert_area(&mut session, area).map_err(|e| e.to_string())?;
-        }
-        eprintln!("  areas: {}", map.areas.len());
-
-        for directory in &map.directories {
-            gs::insert_directory(&mut session, directory).map_err(|e| e.to_string())?;
-        }
-        eprintln!("  directories: {}", map.directories.len());
-
-        // Files
-        for file in &map.files {
-            if let Err(e) = gs::insert_file(&mut session, file) {
-                if file_errors < 3 {
-                    eprintln!(
-                        "  file error: {} (area={:?}): {}",
-                        &file.path, &file.area_id, e
-                    );
-                }
-                file_errors += 1;
-            } else {
-                file_ok += 1;
-            }
-        }
-        eprintln!(
-            "  files: {} ok, {} errors (of {} total)",
-            file_ok,
-            file_errors,
-            map.files.len()
-        );
-
-        for class in &map.classes {
-            gs::insert_class(&mut session, class).map_err(|e| e.to_string())?;
-        }
-        eprintln!("  classes: {}", map.classes.len());
-
-        for function in &map.functions {
-            gs::insert_function(&mut session, function).map_err(|e| e.to_string())?;
-        }
-        eprintln!("  functions: {}", map.functions.len());
-
-        for surface in &map.surfaces {
-            gs::insert_surface(&mut session, surface).map_err(|e| e.to_string())?;
-        }
-        eprintln!("  surfaces: {}", map.surfaces.len());
-
-        for doc in &map.docs {
-            gs::insert_doc(&mut session, doc).map_err(|e| e.to_string())?;
-        }
-        eprintln!("  docs: {}", map.docs.len());
-
-        for config in &map.configs {
-            gs::insert_config(&mut session, config).map_err(|e| e.to_string())?;
-        }
-        eprintln!("  configs: {}", map.configs.len());
-
-        for unresolved in &map.unresolved {
-            gs::insert_unresolved(&mut session, unresolved).map_err(|e| e.to_string())?;
-        }
-        eprintln!("  unresolved: {}", map.unresolved.len());
-        Ok(())
-    })?;
-
-    let mut edge_errors = 0usize;
-    let mut edge_ok = 0usize;
-    profiler.stage("redb_edge_writes", || -> Result<(), String> {
-        for edge in &map.edges {
-            let from = edge.from.as_str();
-            let to = edge.to.as_str();
-            if let Err(e) = gs::insert_edge(&mut session, edge) {
-                if edge_errors < 5 {
-                    eprintln!(
-                        "  edge error: {} -> {} ({:?}): {}",
-                        &from[..from.len().min(50)],
-                        &to[..to.len().min(50)],
-                        edge.kind,
-                        e
-                    );
-                }
-                edge_errors += 1;
-            } else {
-                edge_ok += 1;
-            }
-        }
-        eprintln!(
-            "  edges: {} ok, {} errors (of {} total)",
-            edge_ok,
-            edge_errors,
-            map.edges.len()
-        );
-        Ok(())
-    })?;
-
-    profiler.stage("redb_risk_writes", || -> Result<(), String> {
-        for risk in &map.risk_flags {
-            gs::insert_risk(&mut session, risk).map_err(|e| e.to_string())?;
-        }
-        eprintln!("  risks: {}", map.risk_flags.len());
-        Ok(())
-    })?;
-
-    profiler.stage("redb_commit", || {
-        session.commit().map_err(|e| e.to_string())
-    })?;
-
-    // Repo metadata — outside the IndexSession because it's a one-shot
-    // META write and we want it persisted only after the bulk load succeeded.
-    profiler.stage("metadata_write", || {
-        fail_metadata_write_for_test()?;
-        let commit = std::process::Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(&canonical)
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| s.trim().to_string());
-        let indexed_at_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        store
-            .set_repo_metadata(&RepoMetadata {
-                root_path: canonical.to_string_lossy().to_string(),
-                commit_hash: commit,
-                indexed_at_unix,
-                file_count: map.files.len() as u64,
-                languages: map.snapshot.languages.clone(),
-            })
-            .map_err(|e| e.to_string())
-    })?;
-
-    let db_path = GraphStore::final_path(&canonical);
-    let active_db_path = store.path().to_path_buf();
-    if compact {
-        let before = file_size_bytes(&active_db_path)?;
-        eprintln!("Compacting redb graph store...");
-        let compacted = profiler.stage("redb_compact", || {
-            store.compact().map_err(|e| e.to_string())
-        })?;
-        // Drop before stat so the reported size is what later processes see.
-        drop(store);
-        let after = file_size_bytes(&active_db_path)?;
-        let delta = after as i128 - before as i128;
-        let delta_pct = if before == 0 {
-            0.0
-        } else {
-            (delta as f64 / before as f64) * 100.0
-        };
-        let (size_word, size_delta) = if delta <= 0 {
-            ("saved", (-delta) as u128)
-        } else {
-            ("grew", delta as u128)
-        };
-        eprintln!(
-            "  compacted: {compacted}; size: {before} -> {after} bytes \
-             ({size_word} {size_delta}, delta {delta_pct:+.1}%)"
-        );
-    } else {
-        drop(store);
-    }
-    if disposable_fast {
-        profiler.stage("redb_publish", || {
-            GraphStore::publish_staging(&canonical).map_err(|e| e.to_string())
-        })?;
-    }
-    eprintln!("Store written to: {}", db_path.display());
-    Ok(())
-}
-
-fn file_size_bytes(path: &Path) -> Result<u64, String> {
-    std::fs::metadata(path)
-        .map(|meta| meta.len())
-        .map_err(|e| format!("stat {}: {e}", path.display()))
-}
-
-#[cfg(debug_assertions)]
-fn fail_metadata_write_for_test() -> Result<(), String> {
-    if std::env::var("AETHYME_TEST_FAIL_REDB_METADATA_WRITE").as_deref() == Ok("1") {
-        return Err("test-injected redb metadata write failure".to_string());
-    }
-    Ok(())
-}
-
-#[cfg(not(debug_assertions))]
-fn fail_metadata_write_for_test() -> Result<(), String> {
-    Ok(())
 }

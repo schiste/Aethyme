@@ -4,6 +4,11 @@
 
 use super::*;
 
+mod lookup;
+mod surface_flow;
+pub(super) use lookup::{symbol_batch_redb, task_localize_redb};
+pub(super) use surface_flow::surface_flow_evidence_redb;
+
 /// Run an explore intent with explicit intent selection.
 ///
 /// `task_localization` is the read-only default ("where is X?").
@@ -127,113 +132,6 @@ pub fn explore_with_intent(
     Ok(response)
 }
 
-pub(super) fn task_localize_redb(
-    store: &ReadOnlyGraphStore,
-    request: &str,
-) -> Result<serde_json::Value, ExploreError> {
-    let task = TaskInput::from_task_text(request);
-    let anchors = task_anchors_view_redb(store, &task)
-        .map_err(|e| ExploreError::EngineAnalyzer(e.to_string()))?;
-    let scope = task_scope_view_redb(store, &task)
-        .map_err(|e| ExploreError::EngineAnalyzer(e.to_string()))?;
-    let next = task_next_view_redb(store, &task)
-        .map_err(|e| ExploreError::EngineAnalyzer(e.to_string()))?;
-    let rendered = crate::json::task_localization_view(&anchors, &scope, &next);
-    serde_json::from_str(&rendered)
-        .map_err(|e| ExploreError::InvalidResponse(format!("redb task-localize JSON: {e}")))
-}
-
-pub(super) fn symbol_batch_redb(
-    store: &ReadOnlyGraphStore,
-    queries: &[String],
-    limit: usize,
-) -> Result<SymbolBatchResults, ExploreError> {
-    let mut by_query: std::collections::BTreeMap<String, Vec<SymbolHit>> =
-        std::collections::BTreeMap::new();
-    for query in queries {
-        let parsed = symbol_search_redb(store, query, limit)
-            .map_err(|e| ExploreError::EngineAnalyzer(e.to_string()))?
-            .into_iter()
-            .map(SymbolHit::from_search_hit)
-            .collect();
-        by_query.insert(query.clone(), parsed);
-    }
-    Ok(SymbolBatchResults {
-        query_order: queries.to_vec(),
-        by_query,
-    })
-}
-
-pub(super) fn surface_flow_evidence_redb(
-    store: &ReadOnlyGraphStore,
-    request: &str,
-    symbol_queries: &[String],
-    text_terms: &[String],
-) -> SurfaceFlowExploreEvidence {
-    let tokens = surface_flow_query_tokens(symbol_queries, text_terms);
-    if tokens.is_empty() || !should_query_surface_flow(&tokens) {
-        return SurfaceFlowExploreEvidence::default();
-    }
-
-    let mut evidence = SurfaceFlowExploreEvidence::default();
-    if let Ok(entrypoints) = store.entrypoints_for_task(&tokens) {
-        evidence.entrypoints = entrypoints;
-    }
-    if let Ok(surface_paths) = store.surface_paths_for_behavior(&tokens) {
-        evidence.surface_paths = surface_paths;
-    }
-    if let Ok(credential_flows) = store.credential_flow_candidates(&tokens) {
-        evidence.credential_flows = credential_flows;
-    }
-    if let Ok(coverage) = store.coverage_for_task_class(request) {
-        evidence.tests = coverage.tests;
-        evidence.coverage_missing = coverage.missing;
-    }
-    evidence
-}
-
-pub(super) fn surface_flow_query_tokens(
-    symbol_queries: &[String],
-    text_terms: &[String],
-) -> Vec<String> {
-    let mut tokens = Vec::new();
-    for token in symbol_queries.iter().chain(text_terms.iter()) {
-        push_unique_token(&mut tokens, token);
-    }
-    tokens.truncate(16);
-    tokens
-}
-
-pub(super) fn push_unique_token(tokens: &mut Vec<String>, token: &str) {
-    let normalized = token.trim().to_ascii_lowercase();
-    if normalized.len() < 3 {
-        return;
-    }
-    if !tokens.iter().any(|existing| existing == &normalized) {
-        tokens.push(normalized);
-    }
-}
-
-pub(super) fn should_query_surface_flow(tokens: &[String]) -> bool {
-    tokens.iter().any(|token| {
-        contains_any_text(
-            token,
-            &[
-                "auth",
-                "credential",
-                "entrypoint",
-                "middleware",
-                "proxy",
-                "route",
-                "surface",
-                "token",
-                "webhook",
-                "worker",
-            ],
-        )
-    })
-}
-
 #[derive(Debug, Default)]
 pub(super) struct SymbolBatchResults {
     /// Original query order — preserves user-intent order across the
@@ -249,18 +147,6 @@ pub(super) struct SymbolHit {
     pub(super) file: String,
     pub(super) line: u64,
     pub(super) score: i64,
-}
-
-impl SymbolHit {
-    fn from_search_hit(hit: SearchHit) -> Self {
-        SymbolHit {
-            name: hit.name,
-            kind: hit.kind,
-            file: hit.file,
-            line: hit.line as u64,
-            score: i64::from(hit.score),
-        }
-    }
 }
 
 #[derive(Debug, Default)]

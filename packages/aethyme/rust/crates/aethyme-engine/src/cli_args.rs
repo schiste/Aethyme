@@ -35,6 +35,13 @@
 
 use std::collections::BTreeSet;
 
+mod flags;
+mod numbers;
+mod options;
+mod positionals;
+pub use flags::json_specs;
+use flags::unknown_flag_error;
+
 /// Whether a flag takes a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arity {
@@ -62,22 +69,6 @@ pub struct ParsedArgs {
 pub struct FlagSpec {
     pub name: &'static str,
     pub arity: Arity,
-}
-
-impl FlagSpec {
-    pub const fn flag(name: &'static str) -> Self {
-        Self {
-            name,
-            arity: Arity::Flag,
-        }
-    }
-
-    pub const fn value(name: &'static str) -> Self {
-        Self {
-            name,
-            arity: Arity::Value,
-        }
-    }
 }
 
 /// Parse `args` against `specs`.
@@ -137,101 +128,6 @@ pub fn parse(command: &str, args: &[String], specs: &[FlagSpec]) -> Result<Parse
     }
 
     Ok(parsed)
-}
-
-fn unknown_flag_error(command: &str, name: &str, specs: &[FlagSpec]) -> String {
-    let mut accepted: Vec<&str> = specs.iter().map(|spec| spec.name).collect();
-    accepted.sort_unstable();
-    accepted.dedup();
-    format!(
-        "usage: {command}: unknown flag {name}\naccepted flags: {}",
-        accepted.join(", ")
-    )
-}
-
-impl ParsedArgs {
-    /// Positional arguments in the order they appeared.
-    pub fn positionals(&self) -> &[String] {
-        &self.positionals
-    }
-
-    /// The nth positional, if present.
-    pub fn positional(&self, index: usize) -> Option<&String> {
-        self.positionals.get(index)
-    }
-
-    /// True when a boolean switch is present.
-    pub fn has(&self, name: &str) -> bool {
-        self.values.contains(name)
-    }
-
-    /// True when either JSON spelling is present.
-    ///
-    /// `--json` and `--json-output` are accepted interchangeably on
-    /// every command, so a caller that guesses the wrong spelling gets
-    /// machine-readable output rather than silently receiving prose.
-    pub fn wants_json(&self) -> bool {
-        self.has("--json") || self.has("--json-output")
-    }
-
-    /// The last value given for an option, or `None` when absent.
-    ///
-    /// Last-wins matches the previous `windows(2).find(...)`-style
-    /// parsers for the common case and is defined rather than
-    /// order-dependent for repeats.
-    pub fn option(&self, name: &str) -> Option<&str> {
-        self.options
-            .iter()
-            .rev()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value.as_str())
-    }
-
-    /// Every value given for a repeatable option, in order.
-    pub fn options(&self, name: &str) -> Vec<&str> {
-        self.options
-            .iter()
-            .filter(|(key, _)| key == name)
-            .map(|(_, value)| value.as_str())
-            .collect()
-    }
-
-    /// Parse a numeric option, rejecting unparseable values.
-    ///
-    /// The previous behaviour of `.ok().and_then(|s| s.parse().ok())
-    /// .unwrap_or(DEFAULT)` meant `--budget-ms abc` silently used the
-    /// default, so an agent could believe it had bounded a query it had
-    /// not. A malformed value is now an error.
-    pub fn parse_number<T>(&self, command: &str, name: &str) -> Result<Option<T>, String>
-    where
-        T: std::str::FromStr,
-    {
-        let Some(raw) = self.option(name) else {
-            return Ok(None);
-        };
-        raw.parse::<T>()
-            .map(Some)
-            .map_err(|_| format!("usage: {command}: flag {name} expects a number, got {raw:?}"))
-    }
-
-    /// Reject surplus positionals so a typo'd extra argument cannot be
-    /// silently ignored.
-    pub fn expect_max_positionals(&self, command: &str, max: usize) -> Result<(), String> {
-        if self.positionals.len() > max {
-            return Err(format!(
-                "usage: {command}: expected at most {max} positional argument(s), got {} ({})",
-                self.positionals.len(),
-                self.positionals.join(", ")
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// The two JSON spellings, as specs. Pass to [`parse`] on every command
-/// that emits JSON.
-pub fn json_specs() -> [FlagSpec; 2] {
-    [FlagSpec::flag("--json"), FlagSpec::flag("--json-output")]
 }
 
 #[cfg(test)]
