@@ -422,15 +422,13 @@ fn the_graph_engine_pin_moves_with_the_release_version() {
 
 #[test]
 fn release_workflow_smokes_the_installed_archive_contract() {
-    let workflow = release_with_build_steps();
-    let smoke = workflow
-        .split("- name: Smoke installed archive")
-        .nth(1)
-        .and_then(|tail| tail.split("- name: Upload artifact").next())
-        .expect("release workflow must smoke each matrix archive before upload");
+    let step = workflow_step_script(&release_with_build_steps(), "Smoke installed archive");
+    assert!(step.contains(".github/scripts/smoke-release-archive.sh"));
+    let script = ".github/scripts/smoke-release-archive.sh";
+    let smoke = std::fs::read_to_string(aethyme_testkit::paths::repo_root().join(script)).unwrap();
 
     for command in [
-        "tar -xzf",
+        "unpack-release-archive.sh",
         "\"$smoke_root/aethyme\" --version",
         "\"$smoke_root/aethyme-engine-cli\" --version",
         "\"$smoke_root/aethyme\" broker quick-test",
@@ -443,8 +441,8 @@ fn release_workflow_smokes_the_installed_archive_contract() {
     }
 }
 
-/// Intel Macs have had no release build since 0.8.288: free macOS runners were
-/// too scarce for it. The one macOS archive must still be proven to be arm64.
+/// Intel Macs have had no release build since 0.8.288. The one macOS archive is
+/// built on an Intel Mac and must still be proven to be arm64.
 #[test]
 fn release_workflow_builds_no_intel_macos_archive() {
     let workflow = release_with_build_steps();
@@ -453,7 +451,6 @@ fn release_workflow_builds_no_intel_macos_archive() {
         "build-macos-x86_64",
         "Rosetta",
         "arch -x86_64",
-        "macos-26-intel",
         "macos-15-intel",
         "macos-13",
     ] {
@@ -461,7 +458,7 @@ fn release_workflow_builds_no_intel_macos_archive() {
     }
     let arm_job = &workflow[workflow.find("  build-macos-aarch64:\n").unwrap()..];
     let arm_job = &arm_job[..arm_job.find("\n  build:\n").unwrap()];
-    assert!(arm_job.contains("    runs-on: macos-15\n"));
+    assert!(arm_job.contains("    runs-on: macos-26-intel\n"));
     assert!(arm_job.contains("          target: aarch64-apple-darwin\n"));
 
     let add_target = workflow_step_block(&workflow, "Add the target to the pinned toolchain");
