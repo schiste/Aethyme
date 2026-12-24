@@ -1,4 +1,5 @@
 pub mod analyze_cli;
+pub mod build_identity;
 pub mod cli_args;
 pub mod cli_error;
 pub mod context;

@@ -27,7 +27,7 @@ path = "src/bin/broker-cli-shim.rs"
 # Experimental v0 contracts: the AQ0 analysis envelope (#655).
 aethyme-config = { path = "../aethyme-config" }
 aethyme-contracts = { path = "../aethyme-contracts" }
-aethyme-engine = { path = "../aethyme-engine" }
+aethyme-engine = { package = "aethyme-engine-core", path = "../aethyme-engine/src" }
 aethyme-enhance = { path = "../aethyme-enhance" }
 aethyme-graph-indexer = { path = "../aethyme-graph-indexer" }
 aethyme-graph-schema = { path = "../aethyme-graph-schema" }

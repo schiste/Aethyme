@@ -1,0 +1,47 @@
+# The engine library, a package of its own so that it has no build script.
+#
+# Cargo applies a build script to every target of its package and recompiles
+# all of them when the script reruns. The `aethyme-engine` package one directory
+# up embeds the Git identity in `aethyme-engine-cli`, so its script reruns at
+# every commit; with the library in that package, each commit recompiled it and
+# then the broker and the router. The manifest sits beside the sources, rather
+# than pointing at them from another directory, because Cargo records paths
+# outside a package as absolute, and a target directory shared between worktrees
+# would then check another worktree's files.
+[package]
+name = "aethyme-engine-core"
+version.workspace = true
+edition = "2024"
+description = "Deterministic engine components for Aethyme Core"
+license = "Apache-2.0"
+# `bin/` belongs to the `aethyme-engine` package.
+autobins = false
+
+[lib]
+name = "aethyme_engine"
+path = "lib.rs"
+
+[dependencies]
+rayon = { workspace = true }
+sha2 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+blake3 = { workspace = true }
+bincode = { workspace = true }
+rusqlite = { workspace = true }
+redb = { workspace = true }
+regex = { workspace = true }
+libc = { workspace = true }
+aethyme-graph-storage = { path = "../../aethyme-graph-storage" }
+aethyme-graph-schema = { path = "../../aethyme-graph-schema" }
+aethyme-producers = { path = "../../aethyme-producers" }
+# Definition extraction for the graph-free Explore symbol index (Ruff, Oxc,
+# ra_ap_syntax, tree-sitter-php): the same parsers the graph indexer uses.
+aethyme-graph-indexer = { path = "../../aethyme-graph-indexer" }
+
+[dev-dependencies]
+aethyme-testkit = { path = "../../aethyme-testkit" }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
