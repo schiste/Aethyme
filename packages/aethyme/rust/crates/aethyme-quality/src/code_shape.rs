@@ -274,4 +274,35 @@ mod tests {
         };
         assert!(violations(&p, &m).unwrap().is_empty());
     }
+
+    #[test]
+    fn inverted_ranges_and_impossible_counts_are_rejected() {
+        let inverted = [
+            (
+                "min_source_lines = 9\nmax_source_lines = 1\n",
+                "min_source_lines",
+            ),
+            ("min_callables = 9\nmax_callables = 1\n", "min_callables"),
+            ("min_exports = 9\nmax_exports = 1\n", "min_exports"),
+        ];
+        for (config, name) in inverted {
+            let policy: Policy = toml::from_str(config).unwrap();
+            assert!(policy.validate().unwrap_err().starts_with(name), "{name}");
+        }
+        let mut m = inside();
+        m.internal_callables = m.callables + 1;
+        assert_eq!(
+            violations(&Policy::default(), &m).unwrap_err(),
+            "internal_callables cannot exceed callables"
+        );
+        let strict = Policy {
+            allow_zero_exports: false,
+            ..Policy::default()
+        };
+        let found = violations(&strict, &inside()).unwrap();
+        assert_eq!(
+            (found[0].metric, found[0].expected.as_str()),
+            ("exports", "1..=3")
+        );
+    }
 }

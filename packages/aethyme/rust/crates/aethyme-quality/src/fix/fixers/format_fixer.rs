@@ -15,15 +15,27 @@
 //! argument that nothing ever reads. It is not carried over — it has no
 //! observable behavior — and the CLI never passed it.
 
+use crate::fix::command::CommandRunner;
+#[cfg(test)]
+use crate::fix::command::RunOutcome;
+use crate::fix::fixers::base::Fixer;
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use toml::Value;
-
-use crate::fix::command::{CommandRunner, RunOutcome, SystemCommandRunner};
-use crate::fix::fixers::base::Fixer;
-use crate::walk;
+mod availability;
+mod construction;
+mod edition;
+mod tools;
+mod workspace;
+#[cfg(test)]
+use construction::freeze_repo_path;
+use edition::{manifest_if_present, read_manifest, rust_edition, supported_rust_edition};
+#[cfg(test)]
+use tools::prettier_parser;
+use tools::{is_tool_available, language_for};
+use workspace::inherited_workspace_edition;
 
 /// Per-language tool preference order. `yapf` is listed but has NO
 /// dispatch branch in `run_formatter`, so when it is the only Python
@@ -40,17 +52,6 @@ const FORMATTERS: [(&str, &[&str]); 5] = [
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const FORMAT_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn language_for(file_path: &Path) -> Option<&'static str> {
-    match walk::py_suffix(file_path).to_lowercase().as_str() {
-        ".py" => Some("python"),
-        ".js" | ".jsx" => Some("javascript"),
-        ".ts" | ".tsx" => Some("typescript"),
-        ".go" => Some("go"),
-        ".rs" => Some("rust"),
-        _ => None,
-    }
-}
-
 pub struct FormatFixer {
     repo_path: PathBuf,
     repo_path_prefix: PathBuf,
@@ -59,271 +60,6 @@ pub struct FormatFixer {
     /// present even when its tool list is empty, matching the Python
     /// dict.
     available_tools: Vec<(&'static str, Vec<&'static str>)>,
-}
-
-impl FormatFixer {
-    pub fn new(repo_path: &Path) -> Self {
-        Self::with_repo_path_and_runner(repo_path, Box::new(SystemCommandRunner))
-    }
-
-    /// Preserve the injectable constructor for callers that do not need to
-    /// supply a repository root. Such callers resolve relative paths from the
-    /// current directory captured at construction time.
-    pub fn with_runner(runner: Box<dyn CommandRunner>) -> Self {
-        Self::with_repo_path_and_runner(Path::new("."), runner)
-    }
-
-    /// Port of `__init__`: discovery runs eagerly, one `--version`
-    /// probe per (language, tool) pair — so `prettier` is probed twice,
-    /// once for javascript and once for typescript.
-    fn with_repo_path_and_runner(repo_path: &Path, runner: Box<dyn CommandRunner>) -> Self {
-        let repo_path_prefix = repo_path.to_path_buf();
-        let repo_path = freeze_repo_path(repo_path);
-        let mut available_tools: Vec<(&'static str, Vec<&'static str>)> = Vec::new();
-        for (language, tools) in FORMATTERS {
-            let mut found: Vec<&'static str> = Vec::new();
-            for tool in tools {
-                if is_tool_available(runner.as_ref(), tool) {
-                    found.push(tool);
-                }
-            }
-            available_tools.push((language, found));
-        }
-        FormatFixer {
-            repo_path,
-            repo_path_prefix,
-            runner,
-            available_tools,
-        }
-    }
-
-    fn tools_for(&self, language: &str) -> Option<&Vec<&'static str>> {
-        self.available_tools
-            .iter()
-            .find(|(name, _)| *name == language)
-            .map(|(_, tools)| tools)
-    }
-
-    /// Port of `get_formatter_info`.
-    pub fn get_formatter_info(&self) -> Vec<(&'static str, Vec<&'static str>)> {
-        self.available_tools.clone()
-    }
-
-    /// Port of `_run_formatter`'s dispatch table. `yapf`, and any tool
-    /// not listed, returns nothing.
-    fn run_formatter(&self, tool: &str, file_path: &Path, content: &str) -> Option<String> {
-        let input = content.as_bytes();
-        let outcome = match tool {
-            "black" => self.runner.run(
-                &["black", "--quiet", "-"],
-                Some(input),
-                Some(FORMAT_TIMEOUT),
-                None,
-            ),
-            "prettier" => {
-                let parser = prettier_parser(file_path);
-                self.runner.run(
-                    &["prettier", "--parser", parser],
-                    Some(input),
-                    Some(FORMAT_TIMEOUT),
-                    None,
-                )
-            }
-            "gofmt" => self
-                .runner
-                .run(&["gofmt"], Some(input), Some(FORMAT_TIMEOUT), None),
-            "rustfmt" => {
-                let edition = rust_edition(&self.repo_path, &self.repo_path_prefix, file_path)?;
-                self.runner.run(
-                    &["rustfmt", "--edition", edition.as_str(), "--emit", "stdout"],
-                    Some(input),
-                    Some(FORMAT_TIMEOUT),
-                    None,
-                )
-            }
-            "autopep8" => {
-                self.runner
-                    .run(&["autopep8", "-"], Some(input), Some(FORMAT_TIMEOUT), None)
-            }
-            _ => return None,
-        };
-        match outcome {
-            // Only a zero exit yields output; the decode is strict, so
-            // non-UTF-8 formatter output is discarded.
-            RunOutcome::Completed { code: 0, stdout } => String::from_utf8(stdout).ok(),
-            _ => None,
-        }
-    }
-}
-
-/// Port of `_is_tool_available`.
-fn is_tool_available(runner: &dyn CommandRunner, tool: &str) -> bool {
-    matches!(
-        runner.run(&[tool, "--version"], None, Some(VERSION_TIMEOUT), None),
-        RunOutcome::Completed { code: 0, .. }
-    )
-}
-
-/// Editions Cargo currently accepts. Refuse unknown values so rustfmt
-/// cannot silently use its default edition when the manifest is malformed
-/// or ahead of the installed toolchain.
-fn supported_rust_edition(edition: &str) -> bool {
-    matches!(edition, "2015" | "2018" | "2021" | "2024")
-}
-
-/// Capture the repository root at construction time so a later current
-/// directory change cannot retarget edition lookup.
-fn freeze_repo_path(repo_path: &Path) -> PathBuf {
-    let absolute = if repo_path.is_absolute() {
-        repo_path.to_path_buf()
-    } else if let Ok(current_dir) = std::env::current_dir() {
-        current_dir.join(repo_path)
-    } else {
-        return repo_path.to_path_buf();
-    };
-    fs::canonicalize(&absolute).unwrap_or(absolute)
-}
-
-/// Return `None` for manifest access or parse errors, `Some(None)` when the
-/// manifest does not exist, and `Some(Some(_))` for a parsed manifest.
-fn manifest_if_present(path: &Path) -> Option<Option<Value>> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => read_manifest(path).map(Some),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
-        Err(_) => None,
-    }
-}
-
-/// Resolve the edition for a Rust source file. A source tree without any
-/// Cargo manifest keeps rustfmt's historical 2015 default. If a manifest is
-/// present but malformed, has no owning package, or declares unresolved
-/// inheritance, decline the proposal instead of formatting with the wrong
-/// edition.
-fn rust_edition(repo_path: &Path, repo_path_prefix: &Path, file_path: &Path) -> Option<String> {
-    let repo_root = fs::canonicalize(repo_path).ok()?;
-    let candidate = if file_path.is_absolute() {
-        file_path.to_path_buf()
-    } else {
-        let relative_path = file_path
-            .strip_prefix(repo_path_prefix)
-            .unwrap_or(file_path);
-        repo_root.join(relative_path)
-    };
-    let file_path = fs::canonicalize(candidate).ok()?;
-    if !file_path.starts_with(&repo_root) {
-        return None;
-    }
-
-    let mut directory = file_path.parent()?.to_path_buf();
-    loop {
-        let manifest_path = directory.join("Cargo.toml");
-        if let Some(manifest) = manifest_if_present(&manifest_path)? {
-            let canonical_manifest = fs::canonicalize(&manifest_path).ok()?;
-            if !canonical_manifest.starts_with(&repo_root) {
-                return None;
-            }
-            let package = manifest.get("package")?.as_table()?;
-            return match package.get("edition") {
-                None => Some("2015".to_owned()),
-                Some(Value::String(edition)) if supported_rust_edition(edition) => {
-                    Some(edition.clone())
-                }
-                Some(Value::Table(inheritance))
-                    if inheritance.len() == 1
-                        && inheritance.get("workspace").and_then(Value::as_bool) == Some(true) =>
-                {
-                    inherited_workspace_edition(&manifest_path, &manifest, package)
-                }
-                _ => None,
-            };
-        }
-
-        if directory == repo_root {
-            break;
-        }
-        let parent = directory.parent()?;
-        if !parent.starts_with(&repo_root) {
-            break;
-        }
-        directory = parent.to_path_buf();
-    }
-
-    Some("2015".to_owned())
-}
-
-fn read_manifest(path: &Path) -> Option<Value> {
-    fs::read_to_string(path).ok()?.parse::<Value>().ok()
-}
-
-fn inherited_workspace_edition(
-    package_manifest_path: &Path,
-    package_manifest: &Value,
-    package: &toml::map::Map<String, Value>,
-) -> Option<String> {
-    let workspace_manifest_path = match package.get("workspace") {
-        Some(Value::String(path)) if package_manifest.get("workspace").is_none() => {
-            let workspace_root = Path::new(path);
-            let workspace_root = if workspace_root.is_absolute() {
-                workspace_root.to_path_buf()
-            } else {
-                package_manifest_path.parent()?.join(workspace_root)
-            };
-            workspace_root.join("Cargo.toml")
-        }
-        Some(_) => return None,
-        None => nearest_workspace_manifest(package_manifest_path, package_manifest)?,
-    };
-    let workspace_manifest = if workspace_manifest_path == package_manifest_path {
-        package_manifest.clone()
-    } else {
-        read_manifest(&workspace_manifest_path)?
-    };
-    let workspace = workspace_manifest.get("workspace")?.as_table()?;
-    let workspace_package = workspace.get("package")?.as_table()?;
-    let edition = workspace_package.get("edition")?.as_str()?;
-    supported_rust_edition(edition).then(|| edition.to_owned())
-}
-
-fn nearest_workspace_manifest(
-    package_manifest_path: &Path,
-    package_manifest: &Value,
-) -> Option<PathBuf> {
-    let mut directory = package_manifest_path.parent()?.to_path_buf();
-    loop {
-        let manifest_path = directory.join("Cargo.toml");
-        if let Some(manifest) = manifest_if_present(&manifest_path)? {
-            let manifest = if manifest_path == package_manifest_path {
-                package_manifest.clone()
-            } else {
-                manifest
-            };
-            if manifest
-                .get("workspace")
-                .and_then(Value::as_table)
-                .is_some()
-            {
-                return Some(manifest_path);
-            }
-        }
-
-        let parent = directory.parent()?;
-        if parent == directory {
-            return None;
-        }
-        directory = parent.to_path_buf();
-    }
-}
-
-/// Port of the prettier parser map. Keyed on the VERBATIM suffix (not
-/// lowercased), defaulting to `babel`.
-fn prettier_parser(file_path: &Path) -> &'static str {
-    match walk::py_suffix(file_path).as_str() {
-        ".ts" | ".tsx" => "typescript",
-        ".json" => "json",
-        ".css" => "css",
-        ".md" => "markdown",
-        _ => "babel",
-    }
 }
 
 impl Fixer for FormatFixer {
@@ -1024,5 +760,92 @@ mod tests {
         // Uppercase is NOT mapped — the Python keys on `suffix` as-is.
         assert_eq!(prettier_parser(Path::new("a.TS")), "babel");
         assert_eq!(prettier_parser(Path::new("a.unknown")), "babel");
+    }
+
+    fn manifest(root: &std::path::Path, relative: &str, content: &str) {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    fn edition_of(repo: &std::path::Path, file: &str) -> Option<String> {
+        manifest(repo, file, "fn main() {}\n");
+        rust_edition(repo, repo, &repo.join(file))
+    }
+
+    #[test]
+    fn edition_inheritance_follows_only_well_formed_workspace_keys() {
+        let tmp = crate::testsupport::tmpdir("format-workspace-keys");
+        let inherit = "[package]\nname = 'm'\nedition.workspace = true\n";
+        manifest(
+            &tmp,
+            "root/Cargo.toml",
+            "[workspace.package]\nedition = '2021'\n",
+        );
+        let absolute = format!("{inherit}workspace = '{}'\n", tmp.join("root").display());
+        manifest(&tmp, "absolute/Cargo.toml", &absolute);
+        assert_eq!(edition_of(&tmp, "absolute/lib.rs").as_deref(), Some("2021"));
+
+        manifest(
+            &tmp,
+            "number/Cargo.toml",
+            &format!("{inherit}workspace = 3\n"),
+        );
+        assert_eq!(edition_of(&tmp, "number/lib.rs"), None);
+
+        // A package that names itself as its workspace root has none to read.
+        manifest(
+            &tmp,
+            "own/Cargo.toml",
+            &format!("{inherit}workspace = '.'\n"),
+        );
+        assert_eq!(edition_of(&tmp, "own/lib.rs"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifests_outside_the_repository_or_unreadable_are_refused() {
+        let tmp = crate::testsupport::tmpdir("format-manifest-escape");
+        let repo = tmp.join("repo");
+        manifest(&tmp, "outside.toml", "[package]\nedition = '2021'\n");
+        std::fs::create_dir_all(repo.join("linked")).unwrap();
+        std::os::unix::fs::symlink(tmp.join("outside.toml"), repo.join("linked/Cargo.toml"))
+            .unwrap();
+        assert_eq!(edition_of(&repo, "linked/lib.rs"), None);
+
+        // `<dir>/a.rs` fits in PATH_MAX while `<dir>/Cargo.toml` does not, so
+        // looking for the manifest fails with something other than "absent".
+        let limit = libc::PATH_MAX as usize;
+        let mut deep = std::fs::canonicalize(&repo).unwrap();
+        while deep.as_os_str().len() + 101 < limit - 8 {
+            deep.push("d".repeat(100));
+        }
+        let pad = (limit - 8).saturating_sub(deep.as_os_str().len() + 1);
+        deep.push("e".repeat(pad.max(1)));
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("a.rs"), "fn main() {}\n").unwrap();
+        assert_eq!(rust_edition(&repo, &repo, &deep.join("a.rs")), None);
+    }
+
+    #[test]
+    fn a_relative_root_survives_a_removed_working_directory() {
+        let doomed = crate::testsupport::tmpdir("format-no-cwd");
+        crate::testsupport::in_child(
+            concat!(
+                module_path!(),
+                "::a_relative_root_survives_a_removed_working_directory"
+            ),
+            |command| {
+                command.current_dir(&doomed);
+            },
+            "",
+            || {
+                std::fs::remove_dir(std::env::current_dir().unwrap()).unwrap();
+                assert_eq!(
+                    freeze_repo_path(std::path::Path::new("sub")),
+                    std::path::PathBuf::from("sub")
+                );
+            },
+        );
     }
 }
