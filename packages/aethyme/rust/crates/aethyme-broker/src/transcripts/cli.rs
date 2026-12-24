@@ -4,8 +4,6 @@
 //! (`aethyme.transcripts-<command>/v1`); a refusal is
 //! `aethyme.transcripts-error/v1` with `code` and `message`.
 
-use serde_json::{Value, json};
-
 use super::agents::SystemAgents;
 use super::config::{self, SettingsChange};
 use super::open_files::{OpenFiles, SystemProbe};
@@ -13,10 +11,34 @@ use super::providers::Provider;
 use super::run::{self, OPEN_LISTING_MAX_AGE, Options, Probes};
 use super::{Environment, TranscriptsConfig};
 use crate::exit_status;
+use serde_json::{Value, json};
+
+mod archive;
+mod flags;
+mod output;
+mod settings;
+mod status;
+
+use archive::print_pass;
+use archive::run_archive;
+use archive::run_restore;
+use flags::check_flags;
+pub(crate) use flags::parse_settings_flags;
+use output::human_bytes;
+use output::json_requested;
+use output::print_json;
+use output::report_error;
+use settings::load_config;
+use settings::run_settings;
+use status::run_list;
+use status::run_status;
 
 pub const ERROR_SCHEMA: &str = "aethyme.transcripts-error/v1";
+
 pub const LIST_SCHEMA: &str = "aethyme.transcripts-list/v1";
+
 pub const RESTORE_SCHEMA: &str = "aethyme.transcripts-restore/v1";
+
 pub const SETTINGS_SCHEMA: &str = "aethyme.transcripts-settings/v1";
 
 pub const USAGE: &str = "\
@@ -64,44 +86,6 @@ Usage:
       --after-inactive-days). Writes only the settings file above.
 ";
 
-fn json_requested(args: &[String]) -> bool {
-    args.iter().any(|arg| arg == "--json")
-}
-
-fn report_error(json: bool, code: &str, message: &str, exit: u8) -> u8 {
-    if json {
-        println!(
-            "{}",
-            json!({"schema": ERROR_SCHEMA, "code": code, "message": message})
-        );
-    } else {
-        eprintln!("aethyme transcripts: {message}");
-    }
-    exit
-}
-
-fn print_json(value: &impl serde::Serialize) {
-    match serde_json::to_string_pretty(value) {
-        Ok(text) => println!("{text}"),
-        Err(error) => eprintln!("aethyme transcripts: cannot render JSON: {error}"),
-    }
-}
-
-fn human_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
-}
-
 /// The command group's entry point.
 pub fn run(args: &[String]) -> u8 {
     let Some((command, rest)) = args.split_first() else {
@@ -136,436 +120,4 @@ pub fn run(args: &[String]) -> u8 {
             exit_status::USAGE,
         ),
     }
-}
-
-/// Refuse flags a subcommand does not take.
-fn check_flags(rest: &[String], allowed: &[&str], json: bool) -> Result<Vec<String>, u8> {
-    let mut positional = Vec::new();
-    for arg in rest {
-        if arg.starts_with("--") {
-            if !allowed.contains(&arg.as_str()) {
-                return Err(report_error(
-                    json,
-                    "usage",
-                    &format!("unknown flag {arg}; see `aethyme transcripts --help`"),
-                    exit_status::USAGE,
-                ));
-            }
-        } else {
-            positional.push(arg.clone());
-        }
-    }
-    Ok(positional)
-}
-
-fn load_config(environment: &Environment, json: bool) -> Result<TranscriptsConfig, u8> {
-    TranscriptsConfig::load(&environment.host_dir)
-        .map_err(|error| report_error(json, "settings_invalid", &error, exit_status::REFUSED))
-}
-
-fn run_status(environment: &Environment, rest: &[String], json: bool) -> u8 {
-    if let Err(code) = check_flags(rest, &["--json"], json) {
-        return code;
-    }
-    let config = match load_config(environment, json) {
-        Ok(config) => config,
-        Err(code) => return code,
-    };
-    let mut open_files = OpenFiles::new(SystemProbe, OPEN_LISTING_MAX_AGE);
-    let mut agents = SystemAgents;
-    let mut probes = Probes {
-        open_files: &mut open_files,
-        agents: &mut agents,
-    };
-    let status = match run::status(environment, &config, &mut probes) {
-        Ok(status) => status,
-        Err(error) => return report_error(json, "status_failed", &error, exit_status::ENVIRONMENT),
-    };
-    if json {
-        print_json(&status);
-        return exit_status::SUCCESS;
-    }
-    println!(
-        "transcript archiving: {} ({})",
-        if status.enabled {
-            "enabled"
-        } else {
-            "disabled"
-        },
-        match status.enabled_source {
-            super::EnabledSource::Default => "default",
-            super::EnabledSource::Settings => "settings file",
-        }
-    );
-    println!("  settings: {}", status.settings_file.display());
-    if status.enabled {
-        let providers: Vec<&str> = config.providers.iter().map(|p| p.label()).collect();
-        println!(
-            "  providers: {}; archive after {} inactive days (Claude Code: {} inactive days)",
-            providers.join(", "),
-            config.archive_after_inactive_days,
-            config.archive_after_inactive_days_claude
-        );
-        for line in super::first_run::status_lines(&status.first_run) {
-            println!("{line}");
-        }
-    }
-    println!(
-        "  archived: {} files, {} before compression, {} now",
-        status.archived_files,
-        human_bytes(status.archived_bytes_before),
-        human_bytes(status.archived_bytes_after)
-    );
-    if status.enabled {
-        println!(
-            "  reclaimable now: {} in {} files",
-            human_bytes(status.reclaimable_now_bytes),
-            status.eligible_now
-        );
-        for (reason, count) in &status.skipped_now {
-            println!("  skipped now ({reason}): {count}");
-        }
-    } else {
-        println!("  next: aethyme transcripts enable");
-    }
-    for warning in &status.warnings {
-        println!("  Warning: {warning}");
-    }
-    exit_status::SUCCESS
-}
-
-fn run_list(environment: &Environment, rest: &[String], json: bool) -> u8 {
-    if let Err(code) = check_flags(rest, &["--json"], json) {
-        return code;
-    }
-    let config = match load_config(environment, json) {
-        Ok(config) => config,
-        Err(code) => return code,
-    };
-    let archived = match run::archived_rows(environment, &config) {
-        Ok(rows) => rows,
-        Err(error) => {
-            return report_error(json, "index_unreadable", &error, exit_status::ENVIRONMENT);
-        }
-    };
-    let mut open_files = OpenFiles::new(SystemProbe, OPEN_LISTING_MAX_AGE);
-    let mut agents = SystemAgents;
-    let mut probes = Probes {
-        open_files: &mut open_files,
-        agents: &mut agents,
-    };
-    let pass = match run::run_pass(
-        environment,
-        &config,
-        Options {
-            apply: false,
-            budget: None,
-        },
-        &mut probes,
-        &mut super::archive::NoHooks,
-        super::now_ms(),
-    ) {
-        Ok(pass) => pass,
-        Err(error) => return report_error(json, "list_failed", &error, exit_status::ENVIRONMENT),
-    };
-    if json {
-        print_json(&json!({
-            "schema": LIST_SCHEMA,
-            "enabled": config.archive,
-            "archived": archived,
-            "archived_bytes_before": archived.iter().map(|row| row.bytes_in).sum::<u64>(),
-            "archived_bytes_after": archived.iter().map(|row| row.bytes_out).sum::<u64>(),
-            "eligible": pass.eligible,
-            "eligible_bytes": pass.eligible_bytes,
-            "skipped": pass.skipped,
-            "skipped_examples": pass.skipped_examples,
-            "warnings": pass.warnings,
-        }));
-        return exit_status::SUCCESS;
-    }
-    println!("archived ({}):", archived.len());
-    for row in &archived {
-        println!(
-            "  {} -> {} ({} -> {})",
-            row.original_path.display(),
-            row.archive_path.display(),
-            human_bytes(row.bytes_in),
-            human_bytes(row.bytes_out)
-        );
-    }
-    if !config.archive {
-        println!("archiving is disabled; nothing else is listed (aethyme transcripts enable)");
-        return exit_status::SUCCESS;
-    }
-    print_pass(&pass);
-    exit_status::SUCCESS
-}
-
-fn print_pass(pass: &run::RunReport) {
-    println!(
-        "eligible ({}, {}):",
-        pass.eligible.len(),
-        human_bytes(pass.eligible_bytes)
-    );
-    for transcript in &pass.eligible {
-        println!(
-            "  {} ({}) -> {}",
-            transcript.path.display(),
-            human_bytes(transcript.bytes),
-            transcript.destination.display()
-        );
-    }
-    for (reason, count) in &pass.skipped {
-        println!("skipped ({reason}): {count}");
-    }
-    for example in &pass.skipped_examples {
-        println!(
-            "  {}: {}{}",
-            example.reason.label(),
-            example.path.display(),
-            if example.detail.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", example.detail)
-            }
-        );
-    }
-    for warning in &pass.warnings {
-        println!("Warning: {warning}");
-    }
-}
-
-fn run_archive(environment: &Environment, rest: &[String], json: bool) -> u8 {
-    if let Err(code) = check_flags(rest, &["--json", "--dry-run", "--apply"], json) {
-        return code;
-    }
-    let apply = rest.iter().any(|arg| arg == "--apply");
-    let dry_run = rest.iter().any(|arg| arg == "--dry-run");
-    if apply == dry_run {
-        return report_error(
-            json,
-            "usage",
-            "pass exactly one of --dry-run or --apply",
-            exit_status::USAGE,
-        );
-    }
-    let config = match load_config(environment, json) {
-        Ok(config) => config,
-        Err(code) => return code,
-    };
-    if !config.archive {
-        return report_error(
-            json,
-            "disabled",
-            "transcript archiving is disabled on this host; next: aethyme transcripts enable",
-            exit_status::REFUSED,
-        );
-    }
-    if apply {
-        // Archiving by hand lifts the first-run wait for the worker too.
-        if let Some(warning) = run::acknowledge_manual_apply(environment, super::now_ms()) {
-            eprintln!("aethyme transcripts: Warning: {warning}");
-        }
-    }
-    let mut open_files = OpenFiles::new(SystemProbe, OPEN_LISTING_MAX_AGE);
-    let mut agents = SystemAgents;
-    let mut probes = Probes {
-        open_files: &mut open_files,
-        agents: &mut agents,
-    };
-    let pass = match run::run_pass(
-        environment,
-        &config,
-        Options {
-            apply,
-            budget: None,
-        },
-        &mut probes,
-        &mut super::archive::NoHooks,
-        super::now_ms(),
-    ) {
-        Ok(pass) => pass,
-        Err(error) => {
-            return report_error(json, "archive_failed", &error, exit_status::ENVIRONMENT);
-        }
-    };
-    if pass.lock == "busy" {
-        return report_error(
-            json,
-            "busy",
-            "another archive run holds the lock; retry when it finishes",
-            exit_status::ENVIRONMENT,
-        );
-    }
-    if json {
-        print_json(&pass);
-        return exit_status::SUCCESS;
-    }
-    if apply {
-        println!(
-            "archived {} transcripts: {} -> {}{}",
-            pass.archived.len(),
-            human_bytes(pass.bytes_in),
-            human_bytes(pass.bytes_out),
-            if pass.resumed > 0 {
-                format!(" ({} finished from an interrupted run)", pass.resumed)
-            } else {
-                String::new()
-            }
-        );
-    } else {
-        println!("dry run: nothing was moved");
-    }
-    print_pass(&pass);
-    exit_status::SUCCESS
-}
-
-fn run_restore(environment: &Environment, rest: &[String], json: bool) -> u8 {
-    let positional = match check_flags(rest, &["--json"], json) {
-        Ok(positional) => positional,
-        Err(code) => return code,
-    };
-    let [key] = positional.as_slice() else {
-        return report_error(
-            json,
-            "usage",
-            "restore takes one agent session id or path",
-            exit_status::USAGE,
-        );
-    };
-    let config = match load_config(environment, json) {
-        Ok(config) => config,
-        Err(code) => return code,
-    };
-    let mut open_files = OpenFiles::new(SystemProbe, OPEN_LISTING_MAX_AGE);
-    let mut agents = SystemAgents;
-    let mut probes = Probes {
-        open_files: &mut open_files,
-        agents: &mut agents,
-    };
-    match run::restore(environment, &config, key, &mut probes) {
-        Ok(restored) => {
-            if json {
-                print_json(&json!({"schema": RESTORE_SCHEMA, "restored": restored}));
-            } else {
-                for item in &restored {
-                    println!(
-                        "restored {} ({}, SHA-256 {}{})",
-                        item.original.display(),
-                        human_bytes(item.bytes),
-                        item.sha256,
-                        if item.hash_checked {
-                            ", matches the index"
-                        } else {
-                            "; zstd checksum verified, no index row"
-                        }
-                    );
-                    if item.already_restored {
-                        println!(
-                            "  it was already restored by an interrupted run; only the cleanup ran"
-                        );
-                    }
-                    if let Some(backup) = &item.fragment_backup_kept {
-                        println!(
-                            "  Warning: the newer transcript changed during the restore; its previous copy is kept at {}",
-                            backup.display()
-                        );
-                    }
-                    if item.merged_fragment_bytes > 0 {
-                        println!(
-                            "  a newer transcript at that path ({}) was appended after the archived content",
-                            human_bytes(item.merged_fragment_bytes)
-                        );
-                    }
-                }
-            }
-            exit_status::SUCCESS
-        }
-        Err(error) => report_error(json, "restore_refused", &error, exit_status::REFUSED),
-    }
-}
-
-pub(crate) fn parse_settings_flags(
-    rest: &[String],
-    enable: bool,
-) -> Result<SettingsChange, String> {
-    let mut change = SettingsChange {
-        archive: enable,
-        ..SettingsChange::default()
-    };
-    let mut iter = rest.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--json" => {}
-            flag @ ("--after-inactive-days" | "--after-days") if enable => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| format!("{flag} needs a number of days"))?;
-                let days = value
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|days| *days >= 1)
-                    .ok_or_else(|| format!("{flag} must be a whole number of at least 1"))?;
-                change.archive_after_inactive_days = Some(days);
-            }
-            "--providers" if enable => {
-                let value = iter
-                    .next()
-                    .ok_or("--providers needs codex, claude or both")?;
-                let mut providers = Vec::new();
-                for name in value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                {
-                    let provider = Provider::parse(name)
-                        .ok_or_else(|| format!("unknown provider {name:?} (codex or claude)"))?;
-                    if !providers.contains(&provider) {
-                        providers.push(provider);
-                    }
-                }
-                change.providers = Some(providers);
-            }
-            other => return Err(format!("unexpected argument {other}")),
-        }
-    }
-    Ok(change)
-}
-
-fn run_settings(environment: &Environment, rest: &[String], json: bool, enable: bool) -> u8 {
-    let change = match parse_settings_flags(rest, enable) {
-        Ok(change) => change,
-        Err(error) => return report_error(json, "usage", &error, exit_status::USAGE),
-    };
-    let config = match config::write_settings(&environment.host_dir, &change) {
-        Ok(config) => config,
-        Err(error) => {
-            return report_error(
-                json,
-                "settings_write_failed",
-                &error,
-                exit_status::ENVIRONMENT,
-            );
-        }
-    };
-    let settings_file = environment.host_dir.join(config::SETTINGS_FILE);
-    if json {
-        let value: Value = json!({
-            "schema": SETTINGS_SCHEMA,
-            "settings_file": settings_file,
-            "config": config,
-        });
-        print_json(&value);
-    } else {
-        println!(
-            "transcript archiving {} ({})",
-            if config.archive {
-                "enabled"
-            } else {
-                "disabled"
-            },
-            settings_file.display()
-        );
-    }
-    exit_status::SUCCESS
 }
