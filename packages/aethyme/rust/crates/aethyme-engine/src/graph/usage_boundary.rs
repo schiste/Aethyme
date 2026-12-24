@@ -41,6 +41,9 @@ mod seed_plan;
 mod source_scan;
 mod symbols;
 mod text;
+mod top_level_call;
+#[cfg(test)]
+mod top_level_call_tests;
 mod walk;
 use answer::build_usage_boundary_answer;
 use boundary_paths::{is_inside_boundary, path_is_under_roots, relative_paths_to_full, root_paths};
@@ -69,6 +72,7 @@ use seed_plan::collect_redb_usage_seed_plan;
 use source_scan::scan_source_files;
 use symbols::collect_scope_symbols;
 use text::{compact_code, compact_snippet, dedupe, is_identifier_char};
+use top_level_call::contains_top_level_call;
 use walk::{class_kind, collect_files};
 
 const SOURCE_EXTENSIONS: &[&str] = &["php"];
