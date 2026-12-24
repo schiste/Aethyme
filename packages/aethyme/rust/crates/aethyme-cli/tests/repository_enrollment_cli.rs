@@ -1383,10 +1383,11 @@ fn an_unusable_lock_or_journal_stops_before_any_write() {
 }
 
 /// The repository's own gates, already at the current schema, are kept by the
-/// enrollment and run against its commit.
+/// enrollment. A commit made around the commit hook is still gated before it
+/// is published.
 #[test]
 fn a_commit_that_fails_its_gate_is_never_published() {
-    let stopped = Stopped::prepared("committed", |fixture| {
+    let stopped = Stopped::prepared("outputs_applied", |fixture| {
         let gate = "schema = 1\n\n[[gate]]\nname = \"refuses\"\ncommand = \"false\"\n";
         std::fs::create_dir_all(fixture.seed.join(".aethyme")).unwrap();
         std::fs::write(fixture.seed.join(".aethyme/gates.toml"), gate).unwrap();
@@ -1396,6 +1397,20 @@ fn a_commit_that_fails_its_gate_is_never_published() {
         git(&fixture.clone, &["pull", "-q", "origin", "main"]);
     });
     let before = stopped.remote_main();
+    let error = stopped.resume_refused();
+    assert!(error.contains("managed pre-commit lane"), "{error}");
+
+    let worktree = stopped.worktree("enrollment_session_id");
+    for path in stopped.journal()["planned_paths"].as_array().unwrap() {
+        git(
+            &worktree,
+            &["add", "-f", "-A", "--", path.as_str().unwrap()],
+        );
+    }
+    git(
+        &worktree,
+        &["commit", "-qm", "around the hook", "--no-verify"],
+    );
 
     let error = stopped.resume_refused();
     assert!(
