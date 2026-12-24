@@ -49,8 +49,8 @@ Detail: `artifact_use.rs` `reclaim_past_exited_producers`.
 ## Build output names
 
 The gc sweep, reclaim plans and primary-checkout cleanup take build-output names
-from the artifact catalogue, but auto cleanup and the idle strip add their own
-lists; change each list a new name should reach.
+from the artifact catalogue, but auto cleanup and the idle strip also have lists
+of their own; change each list a new name should reach.
 
 Area: `aethyme-broker/src/artifact_catalog.rs`, `broker/strip.rs`.
 
