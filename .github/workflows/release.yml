@@ -402,11 +402,12 @@ jobs:
   # Apple Silicon ones are too scarce: 144 of 508 macos-15 jobs between
   # 2026-12-12 and 2026-12-24 were cancelled without a machine. That runner
   # cannot run the archive; release-macos waits for proof that it runs. The
-  # timeout allows for a build without a cache, about 35 minutes.
+  # timeout allows for a slow machine without a cache: the same uncached build
+  # took 31 minutes on one Intel runner and 55 on another (2026-12-24).
   build-macos-aarch64:
     name: Build (aarch64-apple-darwin)
     runs-on: macos-26-intel
-    timeout-minutes: 60
+    timeout-minutes: 100
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

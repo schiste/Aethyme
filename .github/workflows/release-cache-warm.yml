@@ -136,7 +136,8 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # As long as release.yml's macOS build may take on a slow machine.
+    timeout-minutes: 100
     defaults:
       run:
         shell: bash
