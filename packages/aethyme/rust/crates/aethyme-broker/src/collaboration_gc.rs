@@ -60,6 +60,7 @@ mod trash;
 mod views;
 
 pub use apply::apply;
+#[cfg(test)]
 pub(crate) use apply::apply_with;
 pub use archive_use::archive_use;
 pub(crate) use archive_use::archive_use_read_only;

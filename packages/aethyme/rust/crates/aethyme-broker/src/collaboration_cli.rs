@@ -90,7 +90,6 @@ use gc::number;
 use run::Options;
 #[cfg(test)]
 use run::command_name;
-use run::options;
 pub use run::run;
 use state_status::state_status;
 use status::status;

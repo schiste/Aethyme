@@ -82,7 +82,6 @@ use private_files::create_private_file;
 use root::check_location;
 use root::ensure_private_directory;
 use root::prepare_root;
-use root::resolve;
 use schema_migrations::MIGRATIONS;
 pub use snapshot::inspect_for_repository;
 pub(crate) use snapshot::inspect_store_for_repository;
