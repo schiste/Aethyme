@@ -520,7 +520,8 @@ A `finish cleanup resolve` plan refuses a checkout holding an ignored
 directory nothing catalogues as regenerable. Pass
 `--archive-ignored-directories` to the plan and to its `--confirm` to archive
 every file under such a directory instead (links as links, at most 20,000
-files and 512 MiB); the retirement lane always does.
+files and 512 MiB). The retirement lane does not refuse for them and keeps no
+copy: its snapshot leaves ignored files out.
 
 Two phase counters show the file rule at work in `aethyme broker advanced
 metrics`: `cleanup_checkout_released_by_file_pattern` counts ignored-content
@@ -699,7 +700,7 @@ witness:
 |---|---|---|
 | `node_modules` | `.modules.yaml`, `.package-lock.json` or `.yarn-integrity`, or a `.pnpm` directory, at its top | `witness_missing` |
 | `.pnpm-store` | a `v<digit>...` directory (the store layout) | `witness_missing` |
-| `.venv` | `pyvenv.cfg`, and nothing at its top except `bin`, `lib`, `lib64`, `include`, `share`, `etc`, `pyvenv.cfg`, `.gitignore`, `Scripts`, `man` | `witness_missing`, `unexpected_content` |
+| `.venv` | `pyvenv.cfg`, and nothing at its top except `bin`, `lib`, `lib64`, `include`, `share`, `etc`, `pyvenv.cfg`, `.gitignore`, `Scripts`, `man`, `CACHEDIR.TAG`, `.lock` and `[cleanup] venv_markers` names | `witness_missing`, `unexpected_content` |
 | `target` | `CACHEDIR.TAG` beginning with the standard signature | `witness_missing` |
 
 Any of them holding a `.git` entry at its top (a nested repository or a
@@ -719,33 +720,33 @@ there, no newer session recorded there, the folder not created after the
 session closed, and no `broker start` holding the folder's reservation
 (`.aethyme/run/start-reservations/<folder>.lock`).
 
-Finding and proving a directory never walks it. The directories come from
-Git's collapsed ignored-directory listing (`git ls-files --others --ignored
---exclude-standard --directory`), which prints an ignored directory once and
-does not read below it, so a nested `packages/app/node_modules` is found but
-none of its files are read. Each one must then pass these checks, and if any
-fails or cannot finish, the directory stays where it is:
+Finding and proving a directory never walks it, and asks Git for no ignored
+listing. Discovery lists the checkout's top level, its sub-directories and
+theirs, by directory listing and `lstat`. In the third level down it only
+looks for `node_modules`, in at most 32 directories. It never enters a
+catalogued directory, `.git` or `.aethyme`, follows no symlink, and is bounded
+in directories, entries and candidates, so a directory nested deeper is not
+found. Each candidate must then pass these checks, and if any fails or cannot
+finish, the directory stays where it is:
 
-- `git check-ignore -q -- <dir>` reports the directory itself ignored;
-- `git ls-files -z -- <dir>` prints nothing (no tracked file under it; this
-  reads the index only);
 - every component of the path is a real directory on the checkout's device
-  (no symlink, no mount point), and the trash is on that device too, so the
-  move is a rename and never a copy;
-- the session is closed or cleaned, no open session uses the folder, its
-  recorded holder is gone or was never bound, it holds no lease, runs no
-  gate or operation, and no process has its working directory or an open
-  file in it.
+  (no symlink, no mount point), the witness is present and no `.git` entry is
+  at its top;
+- `git check-ignore` reports the directory itself ignored, and
+  `git ls-files -z` names no tracked file under it (one call each for all of
+  a checkout's candidates);
+- the session is closed or cleaned and was spawned by the broker, no open
+  session uses the folder, its recorded holder is gone, was never bound, has
+  moved on to a newer session or is the finishing caller, it holds no lease,
+  runs no gate or operation, and no process has its working directory or an
+  open file in it.
 
-Anything outside the catalogue is left for the retirement lane's careful
-path, which then inspects a much smaller tree. After the closed sessions,
-the lane also walks folders left behind by sessions already recorded as
-cleaned, oldest first: each is judged, archived when needed and trashed by
-the same rules, through the newest session recorded for its path and only
-once that session's holder is gone. A retirement inspection that
-fails or times out is retried on the next run rather than remembered as a
-refusal; the last such failure, with the Git step that failed, is shown in
-`storage.closed-checkouts-backlog`.
+Anything outside the catalogue is left for the retirement lane, which then
+inspects a much smaller tree. The lane also judges folders left behind by
+sessions already recorded as cleaned, through the newest session recorded for
+the path. A retirement inspection that fails or times out is retried on a
+later run rather than remembered as a refusal; the last such failure, with
+the Git step that failed, is shown in `storage.closed-checkouts-backlog`.
 
 `aethyme storage status` shows a `checkouts` class with counts only: checkout
 folders, how many belong to closed sessions, how many of those still hold a

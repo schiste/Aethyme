@@ -9,7 +9,7 @@
 //! * the running step's heartbeat applied the 8 GiB build reserve to the host
 //!   resource database, a few KB of bookkeeping, and stopped the install when
 //!   the internal disk dipped to the reserve;
-//! * a heartbeat that missed the 30 s lease TTL (an I/O-starved process) found
+//! * a heartbeat that missed the lease TTL, then 30 s (an I/O-starved process), found
 //!   its lease quarantined and stopped the install, although a quarantined
 //!   lease whose holder runs still excludes every other holder;
 //! * every uncertain outcome then re-ran every step from the start;

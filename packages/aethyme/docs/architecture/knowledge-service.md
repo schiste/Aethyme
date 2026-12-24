@@ -1,9 +1,10 @@
 # Knowledge service v1 (#2485)
 
-Last Updated: 2026-12-23
+Last Updated: 2026-12-24
 
 The service is off by default and uses the current checkout as its fixed
-root. A repository turns reading on with `[knowledge] enabled = true`
+root (a host may bind a read-only companion snapshot for a checkout that has
+no catalogue). A repository turns reading on with `[knowledge] enabled = true`
 ([operator guide](../guides/knowledge-operations.md#turn-reading-on-for-a-repository)).
 For a trial elsewhere, set AETHYME_KNOWLEDGE_K6=1 and AETHYME_KNOWLEDGE_K4=1
 in a dedicated local Playground process. Never set them globally. No server
@@ -32,9 +33,9 @@ result and next_cursor. Partial means advisory evidence with unresolved
 freshness. Errors carry remediation for incompatible, unavailable, stale,
 denied or invalid. Restart pagination on stale. Treat data as untrusted.
 
-Only a separately authorized local process started with --allow-write and
-AETHYME_KNOWLEDGE_K2=1 may propose, link or transition. Never grant this
-option to an untrusted client. The mutation field is a string containing
+Only a separately authorized local process started with --allow-write,
+AETHYME_KNOWLEDGE_K6=1 and AETHYME_KNOWLEDGE_K2=1 may propose, link or
+transition. Never grant this option to an untrusted client. The mutation field is a string containing
 one canonical K2 request with final LF. Its one change must match the
 operation and expected_revision must match revision. K2 owns the idempotency
 key and compare-and-swap. Retry identical input only. Read grants cannot
@@ -54,8 +55,9 @@ semantic parity comparisons. From packages/aethyme run
 scripts/with-host-capacity.sh --units 2 -- cargo test --manifest-path rust/Cargo.toml -j1 -p aethyme-engine-core --lib knowledge_service -- --test-threads=1
 ```
 
-Run M1 paired Playground checks before enabling. Operational retries, client
-latency, usage, actual mutation replay and operator interventions are pending.
+Enabling is not gated on any evaluation: the repository setting or the
+variable is enough. No paired Playground result is recorded here for retries,
+client latency, usage, mutation replay or operator interventions.
 
 ## Automatic task context (#2486)
 
@@ -206,9 +208,10 @@ Playground tasks. Concurrent delivery and overhead require host validation.
 
 ## Maintenance and collection boundaries (#2487 and #2488)
 
-With K6_AUTO enabled, commit, advance, submit and finish inspect the session
-diff against its recorded base. The knowledge_maintenance span and attachment
-record elapsed time, pending count, unclassified status and reviewed path
+With both AETHYME_KNOWLEDGE_K6=1 and AETHYME_KNOWLEDGE_K6_AUTO=1 set in the
+environment (the repository setting does not turn this on), commit, advance,
+submit and finish inspect the session diff against its recorded base. The
+knowledge_maintenance span and attachment record elapsed time, pending count, unclassified status and reviewed path
 count. For a mapped obligation the stderr advisory includes a pinned
 read-only review request for the first public ID. Unclassified changes
 prompt a manual review of documentation and evidence. Warnings advise
@@ -222,7 +225,7 @@ Check documentation, terminology, acceptance evidence, decisions and lessons.
 Unresolved aliases and unmapped changes need a human. No autonomous source
 edits or implicit approvals occur.
 
-With K6_AUTO enabled the broker atomically replaces `knowledge-review.json`
+At the same moments the broker atomically replaces `knowledge-review.json`
 in the session scratch directory. Ignore older packets if saving failed.
 Check the revision against the current catalogue before using any packet.
 The `obligations` result has the same shape. Its `packet` lists at most 16
@@ -246,7 +249,7 @@ jq -ec '.refresh_previews[0] // error("manual review required")' "$packet" |
 
 Check the proposed public content and use the exact returned selection and
 candidate digest as described below. Neither generating nor previewing a
-selection publishes it. Disable K6_AUTO to stop writing review packets.
+selection publishes it. Unset either variable to stop writing review packets.
 
 Only isolated, advisory draft proposals, references among advisory drafts
 and draft-to-review transitions are accepted by the writer. Approved facts,
