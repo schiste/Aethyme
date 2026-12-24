@@ -1474,6 +1474,15 @@ fn branch_coverage_runs_on_request_and_reports_without_a_threshold() {
         ]
     );
     assert!(coverage.contains("^aethyme-[a-z-]+$"));
+    let shard_inputs = coverage
+        .lines()
+        .filter(|line| line.contains("inputs.shards"));
+    assert_eq!(
+        shard_inputs.map(str::trim).collect::<Vec<_>>(),
+        ["SHARDS: ${{ inputs.shards }}"]
+    );
+    // A missing shard would make its lines look uncovered.
+    assert!(coverage.contains("if [ \"${#reports[@]}\" -ne \"$SHARDS\" ]; then"));
     assert!(coverage.contains("../scripts/test-like-ci.sh --full -- --retries 0"));
     assert!(coverage.contains("uncovered-lines.py"));
     assert!(coverage.contains("if: steps.tests.outcome != 'success'"));

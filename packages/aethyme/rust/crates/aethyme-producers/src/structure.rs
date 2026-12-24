@@ -50,6 +50,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{OverlayProducer, ProducerCtx, ProducerError};
 
+mod paths;
+use paths::{parent_directories, parent_path};
+
 /// The payload of the `structure` overlay.
 ///
 /// All fields are schema types — no engine-private mirror of
@@ -201,38 +204,6 @@ impl OverlayProducer for StructureProducer {
         OverlayFragment::new(self.kind(), self.producer_version(), payload)
             .map_err(ProducerError::from)
     }
-}
-
-/// Every parent path implied by `path`, in lexical order, with
-/// the trailing component (the leaf) excluded.
-///
-/// `"a/b/c.py"` → `["a", "a/b"]`. `"top.py"` → `[]`.
-///
-/// Historical copy of the engine helper that produced implied parent
-/// directories before the pass pipeline was deleted. Duplicated here
-/// rather than hidden behind another crate split because the function
-/// is small and pure.
-fn parent_directories(path: &str) -> Vec<String> {
-    let parts: Vec<&str> = path.split('/').collect();
-    if parts.len() < 2 {
-        return Vec::new();
-    }
-    (0..parts.len() - 1)
-        .map(|i| parts[..=i].join("/"))
-        .collect()
-}
-
-/// The immediate parent of `path`, or `None` if `path` is
-/// already at the repo root.
-///
-/// `"a/b/c"` → `Some("a/b")`. `"top.py"` → `None`.
-fn parent_path(path: &str) -> Option<String> {
-    let mut parts: Vec<&str> = path.split('/').collect();
-    if parts.len() <= 1 {
-        return None;
-    }
-    parts.pop();
-    Some(parts.join("/"))
 }
 
 #[cfg(test)]

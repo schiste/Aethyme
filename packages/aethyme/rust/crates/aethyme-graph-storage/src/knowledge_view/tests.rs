@@ -1,7 +1,11 @@
 use super::*;
 use aethyme_graph_schema::knowledge::{
-    Kind, Layer, Node, SourceRange,
-    domains::{Domain, Policy},
+    Edge, Kind, Layer, Node, SourceRange,
+    domains::{Domain, Policy, Terms},
+    profiles::{
+        Actor, Applicability, Authority, Edition, Editorial, Implementation, Lifecycle, Provenance,
+        Resource,
+    },
 };
 
 fn entry(id: &str, path: &str) -> Entry {
@@ -124,4 +128,143 @@ fn knowledge_view_requires_fresh_policy_and_never_partially_installs_a_cancelled
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn every_posting_family_is_indexed_and_a_hidden_target_answers_nothing() {
+    let (key, mut snap) = base();
+    let cancel = AtomicBool::new(false);
+    let doc = snap.entries.get_mut("doc").unwrap();
+    doc.links.insert(Edge {
+        from: "doc".into(),
+        to: "root".into(),
+        relation: Relation::References,
+        qualifier: None,
+    });
+    doc.terms = Some(Terms {
+        preferred: BTreeMap::from([("en".into(), "Guide".into())]),
+        aliases: BTreeSet::from(["Manual".into()]),
+        historical: BTreeSet::from(["Primer".into()]),
+        external: BTreeSet::new(),
+    });
+    doc.resource = Some(record("doc", "Export Guide", "writes CSV"));
+    let (generation, cost) = Generation::build(key.clone(), &snap, &cancel).unwrap();
+    assert!(cost.postings > 8);
+    let view = generation.session(&key, "a").unwrap();
+    let find = |posting| view.lookup(&key, "a", &posting, 10).unwrap();
+    for word in ["export", "guide", "writes", "csv"] {
+        assert_eq!(find(Posting::Term(word.into())), ["doc"], "{word}");
+    }
+    for label in ["guide", "manual", "primer"] {
+        assert_eq!(find(Posting::Alias(label.into())), ["doc"], "{label}");
+    }
+    let incoming = Posting::Incoming(Relation::References, "root".into());
+    assert_eq!(find(incoming.clone()), ["doc"]);
+    let hidden = Posting::Incoming(Relation::References, "absent".into());
+    assert!(find(hidden).is_empty());
+    assert!(view.lookup(&key, "a", &incoming, 0).unwrap().is_empty());
+}
+
+#[test]
+fn a_limited_lookup_returns_the_smallest_ids_across_layers() {
+    let (key, snap) = base();
+    let cancel = AtomicBool::new(false);
+    let (generation, _) = Generation::build(key.clone(), &snap, &cancel).unwrap();
+    let mut view = generation.session(&key, "a").unwrap();
+    let added = |ids: &[&str]| {
+        ids.iter()
+            .map(|id| (id.to_string(), Some(entry(id, "old"))))
+            .collect::<Changes>()
+    };
+    // The working layer is read first, so later layers must displace its ids.
+    view.refresh(&key, "a", &added(&["b", "y"]), &added(&["m", "z"]), &cancel)
+        .unwrap();
+    let old = Posting::Path("old".into());
+    assert_eq!(view.lookup(&key, "a", &old, 2).unwrap(), ["b", "doc"]);
+    assert_eq!(view.lookup(&key, "a", &old, 1).unwrap(), ["b"]);
+}
+
+#[test]
+fn a_generation_refuses_a_wrong_identity_or_an_unplaceable_record() {
+    let (key, snap) = base();
+    let cancel = AtomicBool::new(false);
+    let build = |key: Key, snap: &Snapshot| {
+        Generation::build(key, snap, &cancel).map(|(_, cost)| cost.examined)
+    };
+    let mut wrong = key.clone();
+    wrong.analyzer = " ".into();
+    assert_eq!(build(wrong, &snap), Err(Error::Identity));
+    let mut moved = snap.clone();
+    moved.entries.insert("alias".into(), entry("doc", "p"));
+    assert_eq!(build(key.clone(), &moved), Err(Error::Identity));
+    let mut homeless = snap.clone();
+    homeless.entries.get_mut("doc").unwrap().node.home = None;
+    assert_eq!(build(key.clone(), &homeless), Err(Error::UnresolvedPolicy));
+    cancel.store(true, Ordering::Relaxed);
+    assert_eq!(build(key.clone(), &snap), Err(Error::Cancelled));
+    cancel.store(false, Ordering::Relaxed);
+    let (generation, _) = Generation::build(key.clone(), &snap, &cancel).unwrap();
+    let mut view = generation.session(&key, "a").unwrap();
+    let none = Changes::new();
+    assert_eq!(
+        view.refresh(&key, "b", &none, &none, &cancel).unwrap_err(),
+        Error::Identity
+    );
+}
+
+fn record(id: &str, title: &str, body: &str) -> Resource {
+    Resource {
+        id: id.into(),
+        revision: "one".into(),
+        profiles: vec![],
+        lifecycle: Lifecycle {
+            visibility: Visibility::Public,
+            editorial: Editorial::Draft,
+            authority: Authority::Advisory,
+            implementation: Implementation::NotApplicable,
+            applicability: Applicability::Current,
+        },
+        provenance: Provenance {
+            source: "a.md".into(),
+            source_revision: "abc".into(),
+            actor: Actor::Human,
+            rationale: "why".into(),
+            rejected_alternatives: vec![],
+        },
+        evidence: vec![],
+        editions: vec![Edition {
+            language: "en".into(),
+            edition: "1".into(),
+            title: title.into(),
+            body: body.into(),
+        }],
+    }
+}
+
+#[test]
+fn a_shadowed_target_answers_from_its_delta_and_a_cancelled_refresh_changes_nothing() {
+    let (key, snap) = base();
+    let cancel = AtomicBool::new(false);
+    let (generation, _) = Generation::build(key.clone(), &snap, &cancel).unwrap();
+    let mut view = generation.session(&key, "a").unwrap();
+    let mut changed = entry("target", "old");
+    changed.links.insert(Edge {
+        from: "target".into(),
+        to: "doc".into(),
+        relation: Relation::References,
+        qualifier: None,
+    });
+    let changes = Changes::from([("target".to_string(), Some(changed))]);
+    view.refresh(&key, "a", &changes, &Changes::new(), &cancel)
+        .unwrap();
+    let incoming = Posting::Incoming(Relation::References, "target".into());
+    assert!(view.lookup(&key, "a", &incoming, 10).unwrap().is_empty());
+    cancel.store(true, Ordering::Relaxed);
+    assert_eq!(
+        view.refresh(&key, "a", &changes, &Changes::new(), &cancel)
+            .unwrap_err(),
+        Error::Cancelled
+    );
+    let old = Posting::Path("old".into());
+    assert_eq!(view.lookup(&key, "a", &old, 10).unwrap(), ["doc", "target"]);
 }
