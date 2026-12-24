@@ -83,7 +83,7 @@ pub(super) fn run_with(args: &[String], mut observer: Option<&mut dyn Observer>)
             "Usage: aethyme knowledge <operation>
 
   brief <task>              Compact evidence and pinned next requests
-  coverage [--json]         Which tracked source files have knowledge (read only)
+  coverage [--json] [<dir>] Which tracked source files have knowledge (read only)
   publish --allow-write [--confirm <digest>]
                             Preview, then apply, the selected passages
   ask <record-id> ...       Print the approval question to show the owner

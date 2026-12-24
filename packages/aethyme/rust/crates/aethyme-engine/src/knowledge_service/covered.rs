@@ -12,18 +12,36 @@ mod tests;
 const AREAS: usize = 15;
 
 pub(super) fn command(args: &[String]) -> Value {
-    let text = match &args[1..] {
-        [] => true,
-        [flag] if flag == "--json" => false,
-        _ => return error("invalid"),
-    };
-    let Some(root) = std::env::current_dir().ok().and_then(|cwd| {
-        let top = cwd.ancestors().find(|p| p.join(".git").exists());
-        top.map(Path::to_path_buf)
-    }) else {
+    let (mut text, mut named) = (true, Vec::new());
+    for arg in &args[1..] {
+        match arg.as_str() {
+            "--json" => text = false,
+            flag if flag.starts_with('-') => return error("invalid"),
+            directory => named.push(directory),
+        }
+    }
+    let found = std::env::current_dir().ok().and_then(|cwd| {
+        let top = cwd.ancestors().find(|p| p.join(".git").exists())?;
+        Some((top.to_path_buf(), cwd.strip_prefix(top).ok()?.to_path_buf()))
+    });
+    let Some((root, here)) = found else {
         return error("unavailable");
     };
-    match report(&root) {
+    // Directories are given from where the command runs.
+    let mut scope = Vec::new();
+    for directory in named {
+        let parts = here.join(directory);
+        let parts = parts.components().filter(|c| c.as_os_str() != ".");
+        let mut inside = Vec::new();
+        for part in parts {
+            match part {
+                std::path::Component::Normal(name) => inside.push(name.to_string_lossy()),
+                _ => return error("invalid"),
+            }
+        }
+        scope.push(inside.join("/"));
+    }
+    match report(&root, &scope) {
         Ok(mut result) => {
             if text {
                 result["text"] = json!(render::text(&result));
@@ -34,7 +52,7 @@ pub(super) fn command(args: &[String]) -> Value {
     }
 }
 
-fn report(root: &Path) -> Result<Value, &'static str> {
+fn report(root: &Path, scope: &[String]) -> Result<Value, &'static str> {
     let _span = crate::phase_spans::span("knowledge_coverage");
     let served = companion::select(root).unwrap_or_else(|| root.to_path_buf());
     let snapshot = store::load(&served).map_err(|_| "unavailable")?;
@@ -51,7 +69,7 @@ fn report(root: &Path) -> Result<Value, &'static str> {
         .iter()
         .filter(|(id, scope)| snapshot.entries.contains_key(*id) && !scope.paths.is_empty())
         .count();
-    let listing = files::list(root)?;
+    let listing = files::list(root, scope)?;
     let covered: std::collections::BTreeSet<String> = listing
         .source
         .iter()
@@ -62,7 +80,9 @@ fn report(root: &Path) -> Result<Value, &'static str> {
         })
         .cloned()
         .collect();
-    let (history, mut areas) = history::measure(root, &listing.source, &covered);
+    let (history, mut areas) = history::measure(root, &listing.source, &covered, &listing.lines);
+    let lines: usize = listing.lines.values().sum();
+    let covered_lines: usize = covered.iter().filter_map(|f| listing.lines.get(f)).sum();
     let records = snapshot.entries.values().filter(|e| e.resource.is_some());
     let areas_total = areas.len();
     areas.truncate(AREAS);
@@ -71,6 +91,9 @@ fn report(root: &Path) -> Result<Value, &'static str> {
         "catalogue":{"records":records.count(),"records_with_paths":tied},
         "source_files":listing.source.len(),"covered_files":covered.len(),
         "percent":history::percent(covered.len(), listing.source.len()),
+        "source_lines":lines,"covered_lines":covered_lines,
+        "percent_lines":history::percent(covered_lines, lines),
+        "directories":scope,
         "left_out":listing.left_out,"history":history,
         "uncovered_areas":areas,"areas_total":areas_total});
     result["next_step"] = json!(render::next_step(&result));

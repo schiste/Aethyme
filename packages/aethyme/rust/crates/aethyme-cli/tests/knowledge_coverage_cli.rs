@@ -51,6 +51,7 @@ fn counts_source_without_a_catalogue_and_ranks_by_merges_when_there_are_any() {
     assert_eq!(result["source_files"], 3, "{report}");
     assert_eq!(result["covered_files"], 0);
     assert_eq!(result["percent"], 0.0);
+    assert_eq!(result["source_lines"], 3);
     assert_eq!(result["catalogue"]["records"], 0);
     assert_eq!(result["reading_enabled"], false);
     for (reason, count) in [
@@ -80,6 +81,10 @@ fn counts_source_without_a_catalogue_and_ranks_by_merges_when_there_are_any() {
     assert_eq!(history["touching_source"], 1);
     assert_eq!(report["result"]["uncovered_areas"][0]["path"], "src");
     assert_eq!(report["result"]["uncovered_areas"][0]["changes"], 1);
+    // Run from `src`: its own files only.
+    let scoped = coverage(&root.join("src"), &["--json", "."]);
+    let scoped: Value = serde_json::from_str(&scoped).unwrap();
+    assert_eq!(scoped["result"]["source_files"], 2, "{scoped}");
     let text = coverage(&root.join("src"), &[]);
     assert!(
         text.contains("0 of 3 tracked source files (0.0%)"),
@@ -98,6 +103,8 @@ fn counts_the_files_a_record_governs() {
     assert_eq!(result["source_files"], 4, "{report}");
     assert_eq!(result["covered_files"], 3);
     assert_eq!(result["percent"], 75.0);
+    assert_eq!(result["covered_lines"], 3);
+    assert_eq!(result["percent_lines"], 75.0);
     assert_eq!(result["catalogue"]["records_with_paths"], 3);
     assert_eq!(result["history"]["touching_source"], 1);
     assert_eq!(result["history"]["touching_covered"], 1);

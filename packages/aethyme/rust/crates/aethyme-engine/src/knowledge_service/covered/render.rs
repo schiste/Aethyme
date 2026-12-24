@@ -29,10 +29,13 @@ pub(super) fn text(report: &Value) -> String {
     let unit = history["unit"].as_str().unwrap_or("commits");
     let mut lines = vec![
         format!(
-            "Knowledge coverage: {} of {} tracked source files ({}).",
+            "Knowledge coverage: {} of {} tracked source files ({}), {} of {} lines ({}).",
             n(&report["covered_files"]),
             n(&report["source_files"]),
-            share(&report["percent"])
+            share(&report["percent"]),
+            n(&report["covered_lines"]),
+            n(&report["source_lines"]),
+            share(&report["percent_lines"])
         ),
         format!(
             "Catalogue: {} records, {} tied to paths. Reading is {}.",
@@ -72,12 +75,13 @@ pub(super) fn text(report: &Value) -> String {
             areas.len(),
             n(&report["areas_total"])
         ));
-        lines.push(format!("  {unit:>7}  files  directory"));
+        lines.push(format!("  {unit:>7}  files    lines  directory"));
         lines.extend(areas.iter().map(|area| {
             format!(
-                "  {:>7}  {:>5}  {}",
+                "  {:>7}  {:>5}  {:>7}  {}",
                 n(&area["changes"]),
                 n(&area["files"]),
+                n(&area["lines"]),
                 area["path"].as_str().unwrap_or(".")
             )
         }));

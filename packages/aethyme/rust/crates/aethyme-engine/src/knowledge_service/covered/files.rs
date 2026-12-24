@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct Listing {
     pub source: BTreeSet<String>,
+    /// Lines of each source file as it is in the checkout.
+    pub lines: BTreeMap<String, usize>,
     /// Count per reason, so nothing is left out silently.
     pub left_out: BTreeMap<&'static str, usize>,
 }
@@ -18,21 +20,41 @@ const CODE: &[&str] = &[
     "swift", "tf", "ts", "tsx", "vue", "zig", "zsh",
 ];
 
-pub(super) fn list(root: &Path) -> Result<Listing, &'static str> {
+pub(super) fn list(root: &Path, scope: &[String]) -> Result<Listing, &'static str> {
     let _span = crate::phase_spans::span("knowledge_coverage_files");
     let tracked = git(root, &["ls-files", "-z"])?;
     let declared = declared(root)?;
     let mut listing = Listing {
         source: BTreeSet::new(),
+        lines: BTreeMap::new(),
         left_out: ["tests", "fixtures", "generated", "vendored", "not_code"]
             .map(|reason| (reason, 0))
             .into(),
     };
     for path in tracked.split(|&b| b == 0).filter(|p| !p.is_empty()) {
         let path = String::from_utf8_lossy(path).into_owned();
+        let under = |dir: &String| {
+            dir.is_empty()
+                || path
+                    .strip_prefix(dir.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        if !scope.is_empty() && !scope.iter().any(under) {
+            continue;
+        }
         match declared.get(&path).copied().or_else(|| excluded(&path)) {
             Some(reason) => *listing.left_out.entry(reason).or_default() += 1,
             None => {
+                let file = root.join(&path);
+                // A link or a missing file counts as a file without lines.
+                let bytes = std::fs::symlink_metadata(&file)
+                    .is_ok_and(|meta| meta.is_file())
+                    .then(|| std::fs::read(&file).ok())
+                    .flatten()
+                    .unwrap_or_default();
+                let ended = bytes.iter().filter(|&&b| b == b'\n').count();
+                let open = usize::from(bytes.last().is_some_and(|&b| b != b'\n'));
+                listing.lines.insert(path.clone(), ended + open);
                 listing.source.insert(path);
             }
         }

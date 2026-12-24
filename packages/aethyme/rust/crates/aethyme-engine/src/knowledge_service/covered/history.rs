@@ -46,16 +46,19 @@ pub(super) fn measure(
     root: &Path,
     source: &BTreeSet<String>,
     covered: &BTreeSet<String>,
+    lines: &BTreeMap<String, usize>,
 ) -> (Value, Vec<Value>) {
     let _span = crate::phase_spans::span("knowledge_coverage_history");
     let read = changes(root);
     let available = read.is_some();
     let (unit, changes) = read.unwrap_or(("commits", Vec::new()));
-    // Directory to (uncovered files, changes touching one of them).
-    let mut areas = BTreeMap::<&str, (usize, usize)>::new();
+    // Directory to (uncovered files, changes touching one, uncovered lines).
+    let mut areas = BTreeMap::<&str, (usize, usize, usize)>::new();
     let area = |path: &str| path.rfind('/').unwrap_or_default();
     for path in source.difference(covered) {
-        areas.entry(&path[..area(path)]).or_default().0 += 1;
+        let entry = areas.entry(&path[..area(path)]).or_default();
+        entry.0 += 1;
+        entry.2 += lines.get(path).copied().unwrap_or_default();
     }
     let (mut touching_source, mut touching_covered) = (0, 0);
     for files in &changes {
@@ -78,14 +81,15 @@ pub(super) fn measure(
         }
     }
     let mut ranked: Vec<_> = areas.into_iter().collect();
-    ranked.sort_by(|a, b| (b.1.1, b.1.0, a.0).cmp(&(a.1.1, a.1.0, b.0)));
+    ranked.sort_by(|a, b| (b.1.1, b.1.2, a.0).cmp(&(a.1.1, a.1.2, b.0)));
     let history = json!({"available":available,"unit":unit,"limit":LIMIT,"examined":changes.len(),
         "touching_source":touching_source,"touching_covered":touching_covered,
         "percent":percent(touching_covered, touching_source)});
     let areas = ranked
         .into_iter()
-        .map(|(dir, (files, changes))| {
-            json!({"path":if dir.is_empty() {"."} else {dir},"files":files,"changes":changes})
+        .map(|(dir, (files, changes, lines))| {
+            let path = if dir.is_empty() { "." } else { dir };
+            json!({"path":path,"files":files,"lines":lines,"changes":changes})
         })
         .collect();
     (history, areas)
