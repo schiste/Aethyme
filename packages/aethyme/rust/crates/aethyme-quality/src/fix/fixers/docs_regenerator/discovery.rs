@@ -12,7 +12,9 @@ impl DocsRegenerator {
     pub fn find_directories_missing_folder_doc(&self) -> Vec<PathBuf> {
         let mut missing = Vec::new();
         for entry in walk::rglob_all(&self.repo_path) {
-            if !entry.is_dir {
+            // A symlinked directory may lead anywhere; the real one is
+            // walked on its own if it is inside the repository.
+            if !entry.is_dir || entry.path.is_symlink() {
                 continue;
             }
             let dirpath = &entry.path;

@@ -323,4 +323,24 @@ mod tests {
         let proposals = collect_group(&tmp, FixSelection::All, FixSelection::All).unwrap();
         assert!(proposals.is_empty());
     }
+
+    #[test]
+    #[cfg(unix)]
+    fn symlinks_are_neither_documented_nor_read() {
+        let tmp = tmpdir("docs-links");
+        let repo = tmp.join("repo");
+        write(&tmp, "outside/secret.py", "\"\"\"Outside summary.\"\"\"\n");
+        write(&repo, "src/module.py", "def func(): pass");
+        std::os::unix::fs::symlink(tmp.join("outside"), repo.join("linked")).unwrap();
+        std::os::unix::fs::symlink(tmp.join("outside/secret.py"), repo.join("src/link.py"))
+            .unwrap();
+        let fixer = DocsRegenerator::new(&repo);
+        assert_eq!(
+            fixer.find_directories_missing_folder_doc(),
+            vec![repo.join("src")]
+        );
+        let document = fixer.generate_folder_doc(&repo.join("src"));
+        assert!(document.contains("`link.py`"), "{document}");
+        assert!(!document.contains("Outside summary"), "{document}");
+    }
 }
