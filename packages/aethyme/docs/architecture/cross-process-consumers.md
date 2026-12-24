@@ -3703,6 +3703,20 @@ are running ...", with exit 6 (environment); a refusal waiting cannot resolve
 exits as refused. Renaming the pool, the file or the key breaks hosts that set
 or read them.
 
+Changed 2026-12-24 (short install lane). A second host capacity pool,
+`aethyme-prepare-installs-short` (limit 1, 1 unit, memory-pressure admission),
+takes a preparation whose latest finished run with the same input digest
+succeeded with under 30 seconds of step time, read from the records in
+`.aethyme/run/preparation`. It is tried without waiting; otherwise the request
+queues in `aethyme-prepare-installs` as before. A nested preparation reuses a
+slot of either pool, and a lost lease is replaced in its own pool. Older
+binaries do not know the pool: they never use it, and a nested older binary
+under a short-lane parent takes an ordinary slot. Output contract (additive):
+`install_slot.lane` (`ordinary`/`short`) and the `limit_source` value
+`short_lane`; `other_holders` counts both pools. New counters (zero timing)
+`install_slot_short_lane_admitted` and `install_slot_short_lane_fallback`; new
+span `install_lane_history`. Renaming the pool breaks hosts that read it.
+
 Changed 2026-12-23 (install-slot wait). The slot wait lasts up to the whole
 `--wait`, counted from when the shared cache was granted; it used to get only
 what the cache wait had left. One prepare can therefore wait `--wait` for the

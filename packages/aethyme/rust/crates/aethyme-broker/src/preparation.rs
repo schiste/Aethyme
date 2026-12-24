@@ -27,6 +27,8 @@ pub(crate) mod cache_activity;
 pub(crate) mod cache_measurement;
 #[path = "preparation_install_cap.rs"]
 pub(crate) mod install_cap;
+#[path = "preparation_install_history.rs"]
+mod install_history;
 #[path = "preparation_lease_keeper.rs"]
 mod lease_keeper;
 #[path = "preparation_outcome_recovery.rs"]
@@ -2971,6 +2973,7 @@ impl Broker {
                     wait,
                     // Set when this preparation runs inside another's step.
                     parent_slot.as_deref(),
+                    install_history::known_short(self.main_root(), &digest),
                     || renew_cache_for_install_slot(coordinator.as_mut(), grant.as_mut(), now_ms()),
                 ) {
                     Ok((slot, report)) => (Some(slot), Some(report)),
@@ -8657,6 +8660,7 @@ mod tests {
             &worktree,
             Duration::ZERO,
             None,
+            false,
             || Ok(()),
         )
         .unwrap();
@@ -8680,6 +8684,7 @@ mod tests {
             &worktree,
             Duration::from_secs(10),
             None,
+            false,
             || {
                 renew_cache_for_install_slot(Some(&mut coordinator), Some(&mut grant), now)?;
                 // The slot becomes available only after a real wait callback.
