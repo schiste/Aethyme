@@ -87,14 +87,3 @@ fn is_aethyme_source_checkout(root: &Path) -> bool {
 fn first_non_empty(lines: &[String]) -> Option<String> {
     lines.iter().find(|line| !line.trim().is_empty()).cloned()
 }
-
-pub(super) fn short_commit(commit: &str) -> &str {
-    &commit[..12.min(commit.len())]
-}
-
-pub(super) fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
-}

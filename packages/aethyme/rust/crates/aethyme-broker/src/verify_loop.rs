@@ -5,17 +5,18 @@ use crate::{Broker, BrokerOpError, DoctorReport, GitRepo, QuickTestReport};
 use std::path::Path;
 use std::process::Command;
 
+mod formatting;
 mod report_types;
 mod source_run;
 mod steps;
 
+use formatting::now_ms;
+use formatting::short_commit;
 pub use report_types::VerifyLoopCommandReport;
 pub use report_types::VerifyLoopReport;
 pub use report_types::VerifyLoopStep;
 pub use report_types::VerifyLoopStepStatus;
-use source_run::now_ms;
 use source_run::run_source_tests;
-use source_run::short_commit;
 
 #[cfg(test)]
 mod tests {
