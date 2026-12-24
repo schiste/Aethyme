@@ -1,7 +1,5 @@
 //! Recognising browsers and the orphans tools leave.
 
-use super::*;
-
 /// Chrome, Chromium and "Chrome for Testing" processes, including helpers.
 pub(crate) fn is_browser(command: &str) -> bool {
     let lower = command.to_ascii_lowercase();

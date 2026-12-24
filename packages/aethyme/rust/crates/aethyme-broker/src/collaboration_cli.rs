@@ -71,6 +71,7 @@ use capture::capture_abort;
 use capture::capture_receipt;
 use capture::capture_recover;
 use capture::with_schema;
+#[cfg(test)]
 use context::attach_selected_brief;
 use context::brief_attach;
 use context::context;

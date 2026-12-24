@@ -1,7 +1,5 @@
 //! The schema migrations, in order.
 
-use super::*;
-
 /// Schema steps after the version 1 layout (`meta` only), applied in
 /// order. Step 17 adds separately indexed historical imports and rehearsals. The floor is
 /// raised to [`MIN_COMPATIBLE_SCHEMA`].

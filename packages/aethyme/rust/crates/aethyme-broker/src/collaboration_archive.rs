@@ -156,6 +156,7 @@ use records::encode;
 use records::object;
 use records::snapshot_record;
 use records::text;
+#[cfg(test)]
 use retain_contribution::retain_contribution_inner;
 pub(crate) use retain_contribution::retain_contribution_with;
 use retain_snapshot::PublishedBlobs;

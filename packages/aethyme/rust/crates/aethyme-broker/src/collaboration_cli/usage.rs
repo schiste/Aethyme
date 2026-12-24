@@ -1,7 +1,5 @@
 //! The usage text.
 
-use super::*;
-
 pub const USAGE: &str = "\
 aethyme collab — opt-in Local collaboration (experimental)
 

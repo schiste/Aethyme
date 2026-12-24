@@ -21,6 +21,7 @@ use encoding::invalid_file_operations;
 use encoding::lower_hex_nibble;
 use file_operations::parse_file_operations;
 pub(super) use revise::revise;
+#[cfg(test)]
 use revise::revise_with_root;
 
 const SCHEMA: &str = "aethyme.collab-contribution-revise/experimental-v0";

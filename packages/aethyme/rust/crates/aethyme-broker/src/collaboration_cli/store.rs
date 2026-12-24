@@ -3,7 +3,7 @@
 use super::*;
 
 /// The policy, when collaboration is enabled.
-struct Enabled {
+pub(super) struct Enabled {
     pub(super) project: ProjectKey,
 }
 

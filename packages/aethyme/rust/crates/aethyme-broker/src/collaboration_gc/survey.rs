@@ -3,7 +3,7 @@
 use super::*;
 
 /// Everything a plan is computed from.
-struct Survey {
+pub(super) struct Survey {
     pub(super) blockers: Vec<GcBlocker>,
     pub(super) retained: BTreeMap<RetentionClass, ClassTotal>,
     pub(super) protected_bytes: u64,

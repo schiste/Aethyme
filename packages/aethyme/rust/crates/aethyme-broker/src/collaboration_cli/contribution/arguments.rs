@@ -2,7 +2,7 @@
 
 use super::*;
 
-struct ParsedArgs<'a> {
+pub(super) struct ParsedArgs<'a> {
     pub(super) operation_id: OperationId,
     pub(super) brief_file: Option<&'a str>,
     pub(super) file_operations: Option<&'a str>,

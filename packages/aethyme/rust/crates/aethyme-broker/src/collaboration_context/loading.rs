@@ -3,7 +3,7 @@
 use super::*;
 
 /// A contribution's changed paths and its brief, read from the archive.
-struct Loaded {
+pub(super) struct Loaded {
     pub(super) changed: Vec<Vec<u8>>,
     pub(super) brief: Option<(String, Brief)>,
 }

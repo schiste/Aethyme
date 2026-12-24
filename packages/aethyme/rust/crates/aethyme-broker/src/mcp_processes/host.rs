@@ -1,7 +1,5 @@
 //! The host probe that reads the running system.
 
-use super::*;
-
 pub(crate) struct SystemHost;
 
 #[cfg(unix)]
