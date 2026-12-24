@@ -99,7 +99,8 @@ pub(crate) fn emit_json_summary(
         print!("\"placeholders_seen\":{},", link.placeholders_seen);
         print!("\"placeholders_resolved\":{},", link.placeholders_resolved);
         print!("\"edges_rewritten\":{},", link.edges_rewritten);
-        print!("\"orphans_removed\":{}", link.orphans_removed);
+        print!("\"orphans_removed\":{},", link.orphans_removed);
+        print!("\"source_model_ms\":{}", link.source_model_ms);
         print!("}}");
     }
     print!("}}");

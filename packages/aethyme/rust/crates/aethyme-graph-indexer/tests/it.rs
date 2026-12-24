@@ -41,6 +41,10 @@ mod filesystem;
 mod link_bindings;
 #[path = "link_cli.rs"]
 mod link_cli;
+#[path = "link_false_edges.rs"]
+mod link_false_edges;
+#[path = "link_kept_edges.rs"]
+mod link_kept_edges;
 #[path = "linker.rs"]
 mod linker;
 #[path = "package_resolution.rs"]

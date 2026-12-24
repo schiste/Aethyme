@@ -23,10 +23,20 @@ pub(in crate::linker) fn local_import_bindings(
         if let Some(target) =
             global_index.resolve_imports_edge(source_path, placeholder, edge.attributes())
         {
-            bindings
-                .entry(p.name().to_string())
-                .or_default()
-                .push(target);
+            // `import a.b` offers the module as `a.b`; `a.f()` is not in it.
+            let key = match edge.attributes() {
+                EdgeAttributes::Imports {
+                    import_path,
+                    is_namespace: true,
+                    ..
+                } if Language::of(source_path) == Language::Python
+                    && import_path.split_once('.').map(|(first, _)| first) == Some(p.name()) =>
+                {
+                    import_path.to_string()
+                }
+                _ => p.name().to_string(),
+            };
+            bindings.entry(key).or_default().push(target);
         }
     }
 
