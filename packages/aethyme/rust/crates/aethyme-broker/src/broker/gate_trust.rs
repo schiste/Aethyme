@@ -3,10 +3,16 @@
 //! `.aethyme/gates.toml` and `.aethyme/prepare.toml` travel with the
 //! repository, and the broker runs their commands as the operator whenever an
 //! agent submits, runs gates, commits through the installed hook, or prepares
-//! a session. A freshly cloned repository could therefore make the broker run
-//! arbitrary shell. Nothing repository-defined runs until a human on this
-//! machine has approved the exact policy with `aethyme broker advanced trust`, which
-//! refuses without a terminal so an agent cannot approve itself.
+//! a session. They run only once a human on this machine has approved the
+//! exact policy with `aethyme broker advanced trust`, which refuses without a
+//! terminal so an agent cannot approve itself.
+//!
+//! The commands of `.aethyme/environments.toml` are different: by default
+//! they run without approval, so bringing up an environment in a repository
+//! you did not write runs its commands as you. A repository can require the
+//! same approval with `[environments] require_approval = true`; see
+//! [`environment`]. Either way approval covers command text, not the scripts
+//! it calls.
 //!
 //! The record is host state, keyed by the repository's canonical Git common
 //! directory, so every worktree and linked checkout of one clone shares it and
@@ -14,9 +20,10 @@
 //! policy, never the commands themselves.
 //!
 //! A repository whose broker database already holds gate history was already
-//! running these commands before this check existed; it is trusted with its
-//! current policy the first time the check sees it, and that is recorded as an
-//! event rather than asked for again.
+//! running gate and prepare commands before this check existed; it is trusted
+//! with its current policy the first time the check sees it, and that is
+//! recorded as an event rather than asked for again. Environment commands are
+//! never trusted this way.
 
 use std::path::{Path, PathBuf};
 
@@ -30,6 +37,11 @@ use crate::preparation::PreparationConfig;
 use crate::store::BrokerStore;
 
 use super::BrokerOpError;
+
+pub(crate) mod environment;
+mod reports;
+
+pub use reports::{GateTrustReport, GateTrustStatus, PolicySource, TrustedPolicy};
 
 /// Test-only escape. When set to `1`, `aethyme broker advanced trust` records trust
 /// without a terminal or a prompt, and an untrusted policy is allowed to run
@@ -162,20 +174,15 @@ pub(crate) fn policy_at_commit(repo: &GitRepo, commit: &str) -> Result<GatePolic
     Ok(GatePolicy::from_parts(&gates, prepare.as_ref()))
 }
 
-/// One approved policy digest.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TrustedPolicy {
-    pub policy_sha256: String,
-    pub trusted_at_ms: i64,
-    /// `interactive`, `test_escape`, `grandfathered` or `quick_test`.
-    pub source: String,
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct TrustRecord {
     schema_version: u32,
     repository: String,
     trusted: Vec<TrustedPolicy>,
+    /// Approved environment components. Apart from `trusted`, so the gate
+    /// bound and grandfathering are unaffected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    environment_commands: Vec<environment::Unit>,
 }
 
 /// Where one repository's trust record lives.
@@ -505,42 +512,6 @@ pub(crate) fn integration_tip_policy(main_root: &Path) -> Option<GatePolicy> {
     policy_at_commit(&repo, &tip).ok()
 }
 
-/// One policy source a human is asked to approve.
-#[derive(Debug, Clone, Serialize)]
-pub struct PolicySource {
-    /// `checkout` (the files at `--repo`) or `integration_tip`.
-    pub source: &'static str,
-    pub trusted: bool,
-    #[serde(flatten)]
-    pub policy: GatePolicy,
-}
-
-/// `aethyme broker advanced trust status`.
-#[derive(Debug, Clone, Serialize)]
-pub struct GateTrustStatus {
-    pub schema_version: u32,
-    pub repository: String,
-    pub record_path: String,
-    /// Every source that runs commands is trusted.
-    pub trusted: bool,
-    pub sources: Vec<PolicySource>,
-    pub trusted_policies: Vec<TrustedPolicy>,
-    pub next_action: Option<String>,
-}
-
-/// `aethyme broker advanced trust`.
-#[derive(Debug, Clone, Serialize)]
-pub struct GateTrustReport {
-    pub schema_version: u32,
-    pub repository: String,
-    pub record_path: String,
-    pub source: String,
-    /// Sources recorded by this call; empty when everything was already
-    /// trusted or nothing runs commands.
-    pub recorded: Vec<String>,
-    pub sources: Vec<PolicySource>,
-}
-
 /// The main checkout of the repository containing `dir`, and the root of the
 /// checkout `dir` is in.
 fn locate(dir: &Path) -> Result<(PathBuf, PathBuf), BrokerOpError> {
@@ -572,6 +543,7 @@ fn policy_sources(
                 .iter()
                 .any(|entry| entry.policy_sha256 == policy.policy_sha256),
             policy,
+            units: Vec::new(),
         })
         .collect())
 }
@@ -583,7 +555,8 @@ pub(crate) fn status(dir: &Path) -> Result<GateTrustStatus, BrokerOpError> {
     let trusted_policies = read_record(&path)?
         .map(|record| record.trusted)
         .unwrap_or_default();
-    let sources = policy_sources(&main_root, &checkout_root, &trusted_policies)?;
+    let mut sources = policy_sources(&main_root, &checkout_root, &trusted_policies)?;
+    sources.extend(environment::sources(&main_root, &checkout_root)?);
     let trusted = sources.iter().all(|source| source.trusted);
     Ok(GateTrustStatus {
         schema_version: RECORD_SCHEMA_VERSION,
@@ -598,18 +571,27 @@ pub(crate) fn status(dir: &Path) -> Result<GateTrustStatus, BrokerOpError> {
 
 /// Record every untrusted source of the repository containing `dir`.
 /// The caller has already shown them to a human and obtained approval.
-pub(crate) fn trust(dir: &Path, source: &str) -> Result<GateTrustReport, BrokerOpError> {
+pub(crate) fn trust(
+    dir: &Path,
+    source: &str,
+    shown: &[PolicySource],
+) -> Result<GateTrustReport, BrokerOpError> {
     let current = status(dir)?;
     let main_root = PathBuf::from(&current.repository);
-    let recorded = current
-        .sources
+    let sources = environment::as_shown(current.sources, shown).ok_or_else(|| {
+        BrokerOpError::InvalidCoordinatedOperation {
+            reason: "the commands changed after they were shown, so nothing was recorded; \
+                     run the command again and read them"
+                .into(),
+        }
+    })?;
+    let recorded = sources
         .iter()
         .filter(|entry| !entry.trusted)
         .map(|entry| entry.policy.policy_sha256.clone())
         .collect::<Vec<_>>();
     if !recorded.is_empty() {
-        let refs = recorded.iter().map(String::as_str).collect::<Vec<_>>();
-        record_trust(&main_root, &refs, source)?;
+        environment::record_pending(&main_root, dir, &sources, source)?;
         if let Ok(Some(mut store)) = BrokerStore::open_current_in_repo(&main_root) {
             for digest in &recorded {
                 crate::warn_unrecorded(

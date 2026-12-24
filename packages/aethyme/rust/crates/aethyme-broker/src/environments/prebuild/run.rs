@@ -3,7 +3,7 @@
 use super::{
     Decision, GateInputs, OutcomeReporter, PrebuildReport, PrebuildRun, PrebuildState, RUNS_KEPT,
     Status, artifact_of, checkout_at, cut, decide, gate, home, host_last_activity,
-    host_memory_used_pct, local_minutes, memory_gate, recover, short,
+    host_memory_used_pct, local_minutes, memory_gate, recover, short, unapproved,
 };
 use crate::environments::cache::{
     BuildJob, EnsuredTemplate, TemplateJob, build_digest, template_digest,
@@ -81,6 +81,10 @@ pub(super) fn run_one(
                 short(&tip)
             )
         })?;
+    let components = std::slice::from_ref(component);
+    if let Err(refusal) = lifecycle.require_approval(None, Some(main_root), main_root, components) {
+        return Ok(unapproved(report, state, &refusal, force));
+    }
     let artifact = artifact_of(spec, component)?;
     let digest = match artifact {
         PrebuildArtifact::Template => template_digest(&checkout, component)?,

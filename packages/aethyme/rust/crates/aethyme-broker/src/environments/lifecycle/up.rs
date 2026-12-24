@@ -17,6 +17,7 @@ impl Lifecycle {
         options: &UpOptions,
     ) -> Result<EnvironmentRecord, LifecycleError> {
         let _operation = self.operation_lock(&snapshot.env_id)?;
+        self.require_up_approval(snapshot, worktree, main_root)?;
         // A warm up starts what exists; a cold one provisions (#1239). An
         // environment already up with this snapshot does nothing to time.
         let metric = match self.store.get(&snapshot.env_id)? {

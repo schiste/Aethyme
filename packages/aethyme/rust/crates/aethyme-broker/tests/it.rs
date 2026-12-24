@@ -79,6 +79,8 @@ mod doctor_debris;
 mod e1_browser;
 #[path = "e1_composition.rs"]
 mod e1_composition;
+#[path = "env_trust_cli.rs"]
+mod env_trust_cli;
 #[path = "exec_guard_cli.rs"]
 mod exec_guard_cli;
 #[path = "external_events.rs"]

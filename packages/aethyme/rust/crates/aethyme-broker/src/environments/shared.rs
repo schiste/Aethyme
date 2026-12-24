@@ -47,6 +47,7 @@ use std::fs::File;
 use std::path::PathBuf;
 use std::time::Duration;
 
+mod approval;
 mod blue_green;
 mod consumers;
 mod declared;
@@ -70,6 +71,7 @@ mod sync;
 
 pub use consumers::consumer_variables;
 use declared::declared_spec_for_owner;
+pub(crate) use declared::file_at_ref;
 pub use declared::{declared_file, default_branch_file};
 use directories::home;
 pub use exports::is_shared_export_of;

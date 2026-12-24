@@ -117,6 +117,7 @@ impl Lifecycle {
                 until_ms: last + interval,
             });
         }
+        self.require_revision_approval(main_root, repository, name, &sha, host)?;
         self.swap_revision(
             main_root, repository, name, host, wait, &env_id, &sha, stateful,
         )
