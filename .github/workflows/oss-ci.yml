@@ -34,7 +34,13 @@ jobs:
           cd packages/aethyme/rust
           cargo run -q -p aethyme-graph-indexer --bin aethyme-graph-index -- \
             --repo-root "$corpus" --repo-name corpus --engine-version ci 2>&1 | sed 's/^/CORPUS:/'
+      - name: Lint the indexer
+        if: always()
+        run: |
+          cd packages/aethyme/rust
+          cargo clippy -p aethyme-graph-indexer --all-targets -- -D warnings
       - name: Trace the linker fixtures
+        if: always()
         run: |
           cd packages/aethyme/rust
           cargo test -p aethyme-graph-indexer --no-fail-fast -- --nocapture --test-threads=1
