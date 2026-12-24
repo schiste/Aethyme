@@ -40,6 +40,29 @@ pub(in crate::explore) fn location_under(base: &Path, root: &Path) -> PathBuf {
         .join(format!("{}.bin", &digest[..32]))
 }
 
+pub(super) fn definition_of(node: &Node) -> Option<Definition> {
+    let kind = match node {
+        Node::Function(_) => "function",
+        Node::Method(_) => "method",
+        Node::Class(_) => "class",
+        Node::Struct(_) => "struct",
+        Node::Enum(_) => "enum",
+        Node::Interface(_) => "interface",
+        Node::Trait(_) => "trait",
+        Node::TypeAlias(_) => "type",
+        Node::GlobalVariable(_) => "variable",
+        _ => return None,
+    };
+    let name = node.name()?;
+    let range = node.source_range()?;
+    Some(Definition {
+        name: name.rsplit(['.', ':']).next().unwrap_or(name).to_string(),
+        kind: kind.into(),
+        start_line: range.start_line(),
+        end_line: range.end_line(),
+    })
+}
+
 #[cfg(all(test, unix))]
 mod location_tests {
     use super::*;
@@ -94,27 +117,4 @@ mod location_tests {
             );
         }
     }
-}
-
-pub(super) fn definition_of(node: &Node) -> Option<Definition> {
-    let kind = match node {
-        Node::Function(_) => "function",
-        Node::Method(_) => "method",
-        Node::Class(_) => "class",
-        Node::Struct(_) => "struct",
-        Node::Enum(_) => "enum",
-        Node::Interface(_) => "interface",
-        Node::Trait(_) => "trait",
-        Node::TypeAlias(_) => "type",
-        Node::GlobalVariable(_) => "variable",
-        _ => return None,
-    };
-    let name = node.name()?;
-    let range = node.source_range()?;
-    Some(Definition {
-        name: name.rsplit(['.', ':']).next().unwrap_or(name).to_string(),
-        kind: kind.into(),
-        start_line: range.start_line(),
-        end_line: range.end_line(),
-    })
 }

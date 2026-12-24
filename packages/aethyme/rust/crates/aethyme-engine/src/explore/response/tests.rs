@@ -175,7 +175,7 @@ fn the_trust_verdict_follows_which_sources_agree() {
         &'static str,
         &'static str,
     );
-    let rows: Vec<Row> = vec![
+    let rows: [Row; 9] = [
         (
             vec![queries()],
             vec![strong_text()],
@@ -364,7 +364,7 @@ fn detail_and_depth_set_the_caps() {
 #[test]
 fn every_store_failure_has_a_status_and_a_reason() {
     use crate::store::redb::graph_store::GraphStoreError as E;
-    let rows: Vec<(E, &str, &str)> = vec![
+    let rows: [(E, &str, &str); 7] = [
         (
             E::MissingGraphStore {
                 path: PathBuf::from("x"),
