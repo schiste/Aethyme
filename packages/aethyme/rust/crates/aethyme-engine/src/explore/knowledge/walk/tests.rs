@@ -66,6 +66,15 @@ fn task_briefs_keep_direct_matches_ahead_of_related_pages() {
     let rows = result["citations"].as_array().unwrap();
     let ids: Vec<_> = rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["root", "peer", "other"]);
+    // An approved record does not displace a better match, and wins a tie.
+    c.facts[5].authoritative = true;
+    let ranked = rank::search(&c, "queue retries limits", "reading-list", 3);
+    assert_eq!(ranked["citations"][0]["id"], "root");
+    assert_eq!(ranked["citations"][2]["id"], "other");
+    c.facts[5].item.title = "queue retries".into();
+    let tied = rank::search(&c, "queue retries limits", "reading-list", 3);
+    assert_eq!(tied["citations"][1]["id"], "other");
+    assert_eq!(tied["citations"][2]["id"], "peer");
     let single = rank::search(&c, "root", "reading-list", 3);
     assert_eq!(single["citations"][0]["id"], "root");
     assert_eq!(single["citations"][1]["via"]["hops"], 1);

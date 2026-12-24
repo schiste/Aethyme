@@ -137,8 +137,8 @@ qualifies when the request names its ID or path, shares two words with its
 title or ID name, shares two particular words with it including one from the
 title or ID name, or shares any three particular words. A single word selects
 nothing. Qualifying records are ordered by text match first. Approval only
-breaks a tie. Explicit brief and request operations still order approved
-records before any score.
+breaks a tie. An explicit brief uses the same order. Other request operations
+order approved records before any score.
 
 knowledge_context carries status, manifest revision when available and
 untrusted_evidence. A maximum of three citation objects share 3072 bytes.
