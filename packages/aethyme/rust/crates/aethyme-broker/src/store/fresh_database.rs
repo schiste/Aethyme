@@ -105,8 +105,6 @@ mod unix {
     mod size_bounds;
     mod stage_creation;
     mod verification;
-    #[cfg(test)]
-    use header::Header;
 
     use binding_identity::validate_binding_identity;
     use current_open::open_verified_current;
