@@ -15,10 +15,12 @@
 //! The `bootstrap_repo` helper does all three.
 
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::layout::{AETHYME_DIR, GRAPH_SUBDIR, INDEX_SUBDIR, engine_version_path};
+
+mod errors;
+pub use errors::{BootstrapError, EngineVersionReadError};
 
 /// The exact `.gitattributes` content the storage layer expects to
 /// live at `<repo>/.aethyme/graph/.gitattributes`. Three lines:
@@ -115,37 +117,3 @@ pub struct BootstrapPaths {
     pub gitattributes: PathBuf,
     pub engine_version_file: PathBuf,
 }
-
-#[derive(Debug)]
-pub enum BootstrapError {
-    EmptyEngineVersion,
-    Io(io::Error),
-}
-
-impl std::fmt::Display for BootstrapError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::EmptyEngineVersion => f.write_str("bootstrap: engine_version must not be empty"),
-            Self::Io(e) => write!(f, "bootstrap I/O: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for BootstrapError {}
-
-#[derive(Debug)]
-pub enum EngineVersionReadError {
-    Empty,
-    Io(io::Error),
-}
-
-impl std::fmt::Display for EngineVersionReadError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Empty => f.write_str("engine-version file is empty after trimming"),
-            Self::Io(e) => write!(f, "engine-version read I/O: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for EngineVersionReadError {}
