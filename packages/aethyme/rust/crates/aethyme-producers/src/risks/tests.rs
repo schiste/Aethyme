@@ -1,4 +1,4 @@
-use aethyme_graph_schema::{Node, NodeId};
+use aethyme_graph_schema::Node;
 use aethyme_graph_storage::Fragment;
 
 use super::*;
