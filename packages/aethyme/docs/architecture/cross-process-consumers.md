@@ -295,10 +295,21 @@ These need no variable:
 | `knowledge_recheck` | span | A prompt checking what the agent was shown |
 | `knowledge_catalogue` | span | Reading the catalogue and selecting records, inside a moment |
 | `knowledge_paths_index` | span | Reading or rebuilding the governed-path index |
+| `knowledge_marker`, `knowledge_marker_write`, `knowledge_parse_verified` | span | Looking up and writing the marker of a checked revision, and parsing the records it covers (`knowledge_parse` is absent then) |
+| `knowledge_state`, `knowledge_branch` | span | Opening what the agent was shown, and checking the session's branch |
+| `knowledge_manifest`, `knowledge_shard_read`, `knowledge_digest`, `knowledge_parse`, `knowledge_validate` | span | Parts of one catalogue read. Each is a total: parse sums every record |
+| `knowledge_snapshot`, `knowledge_rules`, `knowledge_visibility`, `knowledge_match`, `knowledge_rank`, `knowledge_source_check` | span | Catalogue read, delivery rules, public projection, match gate, ranking and freshness inside `knowledge_catalogue` |
 | `knowledge_start_delivered`, `knowledge_touch_delivered`, `knowledge_refusal_delivered`, `knowledge_recheck_delivered` | counter | Text was added at that moment |
 | `knowledge_touch_ungoverned` | counter | An edit or claim that no record governs |
 | `knowledge_paths_rebuilt` | counter | The index was rebuilt |
 | `knowledge_paths_invalid` | counter | `delivery.json` was refused |
+
+`<host cache>/knowledge-verified/` holds one marker file per build and
+catalogue revision whose records were found canonical. Hooks, `brief` and other
+reads then skip that one check. Shard digests, structure, visibility,
+`people_only` and source freshness are still checked on every read. Writes,
+`verify` and publish ignore the markers. Deleting the directory is always safe,
+and it is emptied once it holds 64 files. Older binaries ignore it.
 
 `leases claim --json` adds `knowledge_context` (`untrusted`, `text`) when a
 record governs the claimed path. In `broker start --json` that field now has

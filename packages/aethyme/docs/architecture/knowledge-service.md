@@ -174,6 +174,12 @@ small index, and the catalogue only when a record governs the path. The
 budget is a hook p95 under 100 ms, from `duration_ms` of the `hook.*` rows in
 `.aethyme/logs/command-metrics.jsonl`. It has not been measured on a host yet.
 
+Every read loads and digests every shard. Checking that each record is in
+canonical form was most of that time, so it is done once per build and
+catalogue revision: a marker in the host cache records the answer and later
+reads only parse. A new revision, a new build or a missing or altered marker
+checks every record again. No record content is cached.
+
 The spans are knowledge_start, knowledge_touch, knowledge_refusal,
 knowledge_recheck and knowledge_paths_index, with knowledge_catalogue for
 the catalogue query. The counters are listed in the
