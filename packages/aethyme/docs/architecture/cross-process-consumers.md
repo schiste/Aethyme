@@ -3703,6 +3703,21 @@ are running ...", with exit 6 (environment); a refusal waiting cannot resolve
 exits as refused. Renaming the pool, the file or the key breaks hosts that set
 or read them.
 
+Changed 2026-12-24 (short install lane). A second host capacity pool,
+`aethyme-prepare-installs-short` (limit 1, 1 unit, memory-pressure admission),
+takes a preparation whose latest finished run with the same input digest
+succeeded with under 30 seconds of step time, read from the records in
+`.aethyme/run/preparation`. It is tried without waiting; otherwise the request
+queues in `aethyme-prepare-installs` as before. Critical memory pressure closes
+it (counter `install_slot_short_lane_closed_by_memory`). A nested preparation reuses a
+slot of either pool, and a lost lease is replaced in its own pool. Older
+binaries do not know the pool: they never use it, and a nested older binary
+under a short-lane parent takes an ordinary slot. Output contract (additive):
+`install_slot.lane` (`ordinary`/`short`) and the `limit_source` value
+`short_lane`; `other_holders` counts both pools. New counters (zero timing)
+`install_slot_short_lane_admitted` and `install_slot_short_lane_fallback`; new
+span `install_lane_history`. Renaming the pool breaks hosts that read it.
+
 Changed 2026-12-23 (install-slot wait). The slot wait lasts up to the whole
 `--wait`, counted from when the shared cache was granted; it used to get only
 what the cache wait had left. One prepare can therefore wait `--wait` for the
@@ -8822,6 +8837,14 @@ than the CLI. Deleting the file only repeats the probe. The shim exports
 `hook_shim_lead_ms`: the time from the shim's start to the start of the CLI's
 own clock, which `duration_ms` leaves out. It is absent when the named
 process is not the CLI's parent, on other platforms and with older plugins.
+
+### Hooks ask once which checkout they are in (2026-12-24)
+
+The `SessionStart`, `PreToolUse`, `PostToolUse` and `Stop` hooks now remember
+the answers of `rev-parse --show-toplevel` and `--git-common-dir` for their own
+lifetime, as broker commands do. Each use checks the checkout's `.git` entry
+again. No field is new. Expected effect: `rev_parse` in
+`git_child_by_subcommand` of `hook.SessionStart` falls from over 30.
 
 ### The trash deleter no longer finds itself using an entry (2026-12-22)
 
