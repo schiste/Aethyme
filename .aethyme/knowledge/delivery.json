@@ -436,6 +436,7 @@
     "document_area-gate-trust_R9XCNA9626": {
       "paths": [
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/gate_trust.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/broker/gate_trust/",
         "packages/aethyme/rust/crates/aethyme-broker/src/gates.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/preparation.rs"
       ]
