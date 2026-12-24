@@ -203,11 +203,13 @@ fn traversal_is_bounded_and_says_when_it_stopped() {
     assert!(walk::expand(&c, &seeds, "read").via.is_empty());
     assert!(walk::expand(&c, &BTreeSet::new(), "why").via.is_empty());
 
-    let many = vec!["b"; 4097];
+    let absent: Vec<String> = (0..4097).map(|n| format!("x{n}")).collect();
+    let many: Vec<&str> = absent.iter().map(String::as_str).collect();
     let over = chain(vec![plain("a", &many), plain("c", &[])]);
     assert!(walk::expand(&over, &seeds, "why").truncated);
-    let mut fan = vec![plain("a", &["twin"; 100])];
-    fan.extend((0..100).map(|_| plain("twin", &[])));
+    // One link to a name that thousands of records share spends it too.
+    let mut fan = vec![plain("a", &["twin"])];
+    fan.extend((0..4097).map(|_| plain("twin", &[])));
     assert!(walk::expand(&chain(fan), &seeds, "why").truncated);
 
     let targets: Vec<String> = (0..300).map(|n| format!("t{n}")).collect();

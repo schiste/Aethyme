@@ -156,7 +156,7 @@ fn a_preview_writes_nothing_and_its_confirmation_writes_the_catalogue() {
     assert_eq!(text["result"]["preview"], true);
     assert_eq!(text["result"]["commit"], head);
     assert_eq!(text["revision"], "initial");
-    assert!(text["result"]["candidate_revision"].is_string());
+    assert!(text["result"].get("candidate_revision").is_none());
     assert_eq!(files(&root), ["selection.json".to_owned()].into());
     assert_eq!(std::fs::read(root.join(SELECTION)).unwrap(), input);
     assert_eq!(

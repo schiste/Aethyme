@@ -39,7 +39,9 @@ fn reading_operations_are_pinned_paged_and_bounded() {
         let reply = read(op, at(id));
         assert_eq!(reply["ok"], true, "{op}: {reply}");
         assert_eq!(reply["revision"], revision.as_str(), "{op}");
-        assert_eq!(reply["result"]["citations"][0]["id"], id, "{op}");
+        // Impact and neighborhood may list a dependent record first.
+        let cited = reply["result"]["citations"].as_array().unwrap();
+        assert!(cited.iter().any(|c| c["id"] == id), "{op}: {reply}");
     }
     assert_eq!(read("verify", json!({"revision":revision}))["status"], "ok");
     assert_eq!(read("verify", json!({"revision":"old"}))["status"], "stale");

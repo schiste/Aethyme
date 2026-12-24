@@ -34,6 +34,8 @@ fn the_command_line_child() {
         begun: 0,
         finished: Vec::new(),
     };
+    // libtest has written the test name without ending its line.
+    println!();
     let code = if std::env::var_os("CLI_OBSERVED").is_some() {
         meter::observed(&args, &root, &mut recorder)
     } else {
@@ -123,6 +125,12 @@ fn usage_and_argument_errors_need_no_switch() {
 
 #[test]
 fn request_mode_answers_one_bounded_line() {
+    if !isolated(
+        concat!(module_path!(), "::request_mode_answers_one_bounded_line"),
+        ALL,
+    ) {
+        return;
+    }
     let (_dir, root, _ids) = catalogue();
     let ok = cli(&root, &["request"], ALL, &line("capabilities", json!({})));
     assert_eq!(ok.code, 0);
@@ -149,6 +157,15 @@ fn request_mode_answers_one_bounded_line() {
 
 #[test]
 fn mcp_mode_serves_frames_until_the_stream_ends() {
+    if !isolated(
+        concat!(
+            module_path!(),
+            "::mcp_mode_serves_frames_until_the_stream_ends"
+        ),
+        ALL,
+    ) {
+        return;
+    }
     let (_dir, root, _ids) = catalogue();
     let frames = [
         json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
@@ -193,6 +210,15 @@ fn mcp_mode_serves_frames_until_the_stream_ends() {
 
 #[test]
 fn html_mode_renders_an_artifact_and_nothing_else() {
+    if !isolated(
+        concat!(
+            module_path!(),
+            "::html_mode_renders_an_artifact_and_nothing_else"
+        ),
+        ALL,
+    ) {
+        return;
+    }
     let (_dir, root, ids) = catalogue();
     let revision = store::load(&root).unwrap().revision;
     let ask = json!({"revision":revision,"request":ids[0]});
@@ -206,6 +232,15 @@ fn html_mode_renders_an_artifact_and_nothing_else() {
 
 #[test]
 fn named_commands_print_text_for_a_reader_and_report_to_the_observer() {
+    if !isolated(
+        concat!(
+            module_path!(),
+            "::named_commands_print_text_for_a_reader_and_report_to_the_observer"
+        ),
+        ALL,
+    ) {
+        return;
+    }
     let (_dir, root, ids) = catalogue();
     let mut env = ALL.to_vec();
     env.push(("CLI_OBSERVED", "1"));
