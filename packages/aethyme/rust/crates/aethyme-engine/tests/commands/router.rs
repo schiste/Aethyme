@@ -75,7 +75,7 @@ fn graph_commands_render_text_and_ordered_json() {
 
     let help = ok(&router(&["graph", "node", "--help"]));
     assert!(
-        help.contains("usage: aethyme graph overview <repo_path> [--json"),
+        help.contains("aethyme graph node <repo_path> <target>"),
         "{help}"
     );
 }

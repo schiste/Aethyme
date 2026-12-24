@@ -80,4 +80,18 @@ mod tests {
         assert_eq!(file_path_from_id("dir:repo:src"), None);
         assert_eq!(file_path_from_id("fn:repo:src/a.py:issue"), None);
     }
+
+    #[test]
+    fn the_library_front_end_answers_help_and_names_a_missing_subcommand() {
+        let run = |args: &[&str]| {
+            let owned: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            super::run(&owned)
+        };
+        for flag in ["--help", "-h"] {
+            assert!(run(&[flag]).is_ok(), "{flag}");
+        }
+        let missing = run(&[]).unwrap_err();
+        assert_eq!(missing.exit_code(), 2);
+        assert!(missing.message().starts_with("missing query subcommand"));
+    }
 }

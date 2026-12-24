@@ -269,4 +269,21 @@ mod tests {
             2_000_000
         ));
     }
+
+    #[test]
+    fn a_path_that_is_no_repository_directory_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        fs::write(&file, "x").unwrap();
+        for (path, why) in [
+            (
+                dir.path().join("absent"),
+                "Repository path does not exist: ",
+            ),
+            (file, "Repository path is not a directory: "),
+        ] {
+            let error = discover_repo(&path).unwrap_err();
+            assert!(error.starts_with(why), "{error}");
+        }
+    }
 }
