@@ -1,7 +1,5 @@
 //! Session and automation note rows.
 
-use super::*;
-
 /// One bounded local message between two broker sessions in this repository.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SessionNote {

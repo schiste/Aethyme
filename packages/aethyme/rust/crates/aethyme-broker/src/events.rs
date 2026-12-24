@@ -48,6 +48,7 @@ pub(crate) use gate_payloads::gate_cache_hit_payload;
 pub use gate_payloads::gate_cached_payload;
 pub use gate_payloads::gate_result_payload;
 pub use holder_payloads::session_holder_bound_payload;
+#[cfg(test)]
 use holder_payloads::session_holder_bound_payload_with_task_lease;
 pub(crate) use holder_payloads::session_holder_task_lease_downgraded_payload;
 pub(crate) use holder_payloads::session_holder_task_lease_heartbeat_payload;

@@ -10,7 +10,9 @@ mod incident_rows;
 mod incident_transitions;
 
 use gate_proofs::proof;
+use incident_rows::COLUMNS;
 use incident_rows::check_oid;
+use incident_rows::from_row;
 use incident_rows::get;
 
 #[cfg(test)]

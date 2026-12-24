@@ -2,11 +2,11 @@
 
 use super::*;
 
-const STACK_SELECT: &str = "SELECT session_id, parent_session_id, parent_branch, parent_tip, \
+pub(super) const STACK_SELECT: &str = "SELECT session_id, parent_session_id, parent_branch, parent_tip, \
      base_branch, parent_state, last_parent_tip, parent_pr_number, parent_merged_head, \
      parent_merge_commit, retargeted_at, created_at, updated_at FROM session_stacks";
 
-fn stack_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionStack> {
+pub(super) fn stack_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionStack> {
     let state: String = row.get(5)?;
     Ok(SessionStack {
         session_id: row.get(0)?,

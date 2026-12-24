@@ -40,6 +40,7 @@ pub(crate) use cohort_types::CleanupCohortScanState;
 pub(crate) use request_enqueue::enqueue_checkout_cleanup_in_tx;
 use request_enqueue::enqueue_checkout_cleanup_in_tx_at;
 use request_enqueue::latest_session_finish_marked_kept;
+use row_replacement::STORED_ANCESTORS_SQL;
 use row_replacement::replace_cleanup_cohort_row;
 use row_replacement::sync_cleanup_cohort_groups;
 pub(crate) use row_writes::CleanupCohortRowWrite;
