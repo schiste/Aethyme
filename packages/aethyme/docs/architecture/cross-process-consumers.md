@@ -7626,7 +7626,7 @@ broker faults turned the slowdown into repeated work:
   the same thread outside both, so the host quarantined the lease, and every
   one of 193 such preparations shared none of its outputs ("the shared-cache
   lease could not be renewed"). A keeper thread with its own host-resource
-  connection now renews the lease every 40 s from before the first step
+  connection now renews the lease every 10 s from before the first step
   until the outputs are shared.
   - Span `prepare_lease_keeper_renew`: one renewal by the keeper.
   - Counter `prepare_lease_keeper_renew_failed`: the keeper could not open
