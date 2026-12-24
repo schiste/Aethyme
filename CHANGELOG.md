@@ -4,6 +4,16 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [Unreleased]
+
+### Removed
+
+- **No more release build for Intel Macs** (`x86_64-apple-darwin`). 0.8.288 is the last version with one. An installed copy keeps working; to run a newer version, build from source with `cargo install --locked` for `aethyme-cli` and `aethyme-engine`. `install.sh`, `self-update` and the Homebrew formula say so instead of failing on a missing download. Apple Silicon, Linux and Windows are unchanged, and their installed copies update as before. GitHub gave the release too few free macOS machines, and the Intel archives were downloaded at most twice per release.
+
+### Fixed
+
+- **`install.sh` under Rosetta 2 installs the Apple Silicon build** instead of the Intel one.
+
 ## [0.8.288] - 2026-12-24
 
 A locked host database no longer fails a waiting `prepare`, a failed `git fetch` no longer blocks a repository, and agents get commands to set up repository knowledge. Effects on real use have not been measured yet unless a number is given.

@@ -20,9 +20,12 @@ pub const GRAPH_REFRESH_PLAN_SCHEMA_VERSION: u32 = 1;
 /// up to 0.8.24 require every listed archive to be a `.tar.gz`; a manifest
 /// listing a `.zip` would make each of them refuse the release. Keep this set
 /// to tarball targets until no supported updater predates zip support.
+///
+/// Intel Macs are no longer listed (see `intel_mac`). `validate` compares a
+/// manifest only with its own `supported_platforms`, never with this list, so
+/// updaters accept releases with and without any one target.
 pub const RELEASE_TARGETS: &[&str] = &[
     "aarch64-apple-darwin",
-    "x86_64-apple-darwin",
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
     "x86_64-unknown-linux-musl",
