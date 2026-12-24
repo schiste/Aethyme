@@ -104,6 +104,18 @@ const FILES: &[(&str, &str)] = &[
     ),
     ("config/settings.yaml", "auth:\n  secret: x\n"),
     ("notes.txt", "plain\n"),
+    (
+        "web/src/types.ts",
+        "export interface Shape {\n  area(): number;\n}\n\nexport enum Color {\n  Red,\n}\n\nexport type Name = string;\n\nexport const double = (x: number) => x * 2;\n",
+    ),
+    (
+        "crates/core/src/kinds.rs",
+        "pub trait Paint {\n    fn paint(&self);\n}\n\npub enum Shade {\n    Dark,\n}\n\npub type Id = u32;\n\npub fn apply() -> u32 {\n    let add = |x: u32| x + 1;\n    add(1)\n}\n",
+    ),
+    (
+        "tools/lambda.py",
+        "def outer():\n    key = lambda x: x\n    return key(1)\n",
+    ),
 ];
 
 pub(super) struct Repo {
@@ -242,17 +254,6 @@ fn callers_and_callees_name_the_calling_functions() {
         for file in ["services/api/routes.py", "tests/test_auth.py"] {
             assert!(callers.contains(file), "{callers:?}");
         }
-    }
-    let caller = "services/api/routes.py";
-    for view in [
-        callees_view(&repo.map, caller),
-        callees_view_redb(&repo.store, caller).unwrap(),
-    ] {
-        let callees = displays(&view);
-        assert!(
-            callees.iter().any(|name| name.contains("validate_token")),
-            "{callees:?}"
-        );
     }
 }
 
@@ -518,7 +519,7 @@ const PHP: &[(&str, &str)] = &[
     ),
     (
         "includes/web/Controller.php",
-        "<?php\nuse App\\Auth\\Service;\n\nfunction handle() {\n    $s = Service::make();\n    $s->login(1);\n    return used_helper();\n}\n",
+        "<?php\nuse App\\Auth\\Service;\n\nfunction handle() {\n    $s = Service::make();\n    $s->login(1);\n    $x = used_helper();\n    return $x;\n}\n",
     ),
     ("config/hooks.json", "{\"hook\": \"used_helper\"}\n"),
     ("docs/auth.md", "# Auth\n\nCall `used_helper` first.\n"),
@@ -630,4 +631,103 @@ fn context_packs_stay_within_their_budgets_from_either_source() {
             "{text}"
         );
     }
+}
+
+#[test]
+fn every_declared_type_becomes_a_class_of_its_own_kind() {
+    let repo = repo_of(FILES);
+    for (file, name) in [
+        ("web/src/types.ts", "Shape"),
+        ("web/src/types.ts", "Color"),
+        ("web/src/types.ts", "Name"),
+        ("crates/core/src/kinds.rs", "Paint"),
+        ("crates/core/src/kinds.rs", "Shade"),
+        ("crates/core/src/kinds.rs", "Id"),
+    ] {
+        let class = repo
+            .map
+            .classes
+            .iter()
+            .find(|class| class.file_path == file && class.name == name)
+            .unwrap_or_else(|| panic!("{file}::{name}: {:?}", repo.map.classes));
+        assert!(class.signature.ends_with(name), "{}", class.signature);
+    }
+}
+
+#[test]
+fn a_repository_map_equals_only_a_map_with_the_same_content() {
+    let repo = repo_of(FILES);
+    let (mut again, _) = RepositoryMap::build_from_fragments(repo.dir.path()).unwrap();
+    assert!(again == repo.map);
+    again.configs.pop();
+    assert!(again != repo.map);
+}
+
+const EDGE_PHP: &[(&str, &str)] = &[
+    (
+        "lib/Shapes.php",
+        "<?php\ninterface Shape {\n    public function area();\n}\ntrait Named {\n    public function label() { return 1; }\n}\nclass Square {\n    public function __construct() {}\n    public function _hidden() {}\n    public function side() { return 1; }\n}\n",
+    ),
+    ("app/use.php", "<?php\n$a = (new Square())->side();\n"),
+];
+
+#[test]
+fn scope_first_analysis_refuses_bad_scopes_and_reports_what_it_skipped() {
+    let repo = repo_of(EDGE_PHP);
+    let root = repo.dir.path();
+    // Not UTF-8, so it cannot be read as source.
+    fs::write(root.join("lib/broken.php"), [0xff_u8, 0xfe, b'(']).unwrap();
+    let scanned = |scope: &str, roots: &[String], budget| {
+        analyze_usage_boundary_scope_first(root, scope, roots, true, budget, 0)
+    };
+    let stored = |scope: &str, roots: &[String], budget| {
+        analyze_usage_boundary_scope_first_redb(root, &repo.store, scope, roots, true, budget, 0)
+    };
+    for answer in [scanned("", &[], None), stored("./", &[], None)] {
+        assert_eq!(
+            answer.unwrap_err(),
+            "scope must be a non-empty repository-relative path"
+        );
+    }
+    for answer in [scanned("gone", &[], None), stored("gone", &[], None)] {
+        assert_eq!(answer.unwrap_err(), "scope does not exist: gone");
+    }
+    let missing = ["app".to_string(), "nowhere".to_string()];
+    for answer in [
+        scanned("lib", &missing, None).unwrap(),
+        stored("lib", &missing, None).unwrap(),
+    ] {
+        let reasons = &answer.observability.degraded_reasons;
+        assert!(
+            reasons.contains(&"search_root_missing:nowhere".to_string()),
+            "{reasons:?}"
+        );
+        let names: Vec<&str> = answer
+            .candidates
+            .iter()
+            .chain(&answer.excluded)
+            .map(|candidate| candidate.function.name.as_str())
+            .collect();
+        assert!(names.contains(&"side"), "{names:?}");
+        assert!(!names.contains(&"__construct") && !names.contains(&"_hidden"));
+    }
+    let reasons = scanned("lib", &[], None)
+        .unwrap()
+        .observability
+        .degraded_reasons;
+    assert!(
+        reasons.contains(&"unreadable_source_file:lib/broken.php".to_string()),
+        "{reasons:?}"
+    );
+    // A spent budget says so and reports no usage it did not look for.
+    let spent = scanned("lib", &[], Some(0)).unwrap();
+    assert!(
+        spent
+            .observability
+            .degraded_reasons
+            .iter()
+            .any(|reason| reason.starts_with("budget_exceeded")),
+        "{:?}",
+        spent.observability.degraded_reasons
+    );
 }

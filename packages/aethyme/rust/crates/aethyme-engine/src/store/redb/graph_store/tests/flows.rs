@@ -67,7 +67,11 @@ fn forwarding_chain_follows_a_cycle_once_and_stops_at_its_depth() {
     let temp = tempfile::tempdir().unwrap();
     let store = GraphStore::open(temp.path()).unwrap();
     let mut session = store.begin_index().unwrap();
-    let hop = |n: usize| surface(SurfaceKind::ProxySurface, PROXY, &format!("hop{n:02}"));
+    // Distinct words, so a query for one name matches no other.
+    let names = [
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
+    ];
+    let hop = |n: usize| surface(SurfaceKind::ProxySurface, PROXY, names[n]);
     let hub = surface(SurfaceKind::ProxySurface, AUTH, "hub");
     insert_surface(&mut session, &hub).unwrap();
     for n in 0..8 {
@@ -96,7 +100,7 @@ fn forwarding_chain_follows_a_cycle_once_and_stops_at_its_depth() {
         insert_edge(&mut session, &edge).unwrap();
     }
     session.commit().unwrap();
-    let line = store.forwarding_chain_for_surface("hop00").unwrap();
+    let line = store.forwarding_chain_for_surface("alpha").unwrap();
     assert_eq!(line.steps.len(), 4);
     let fan = store.forwarding_chain_for_surface("hub").unwrap();
     assert_eq!(fan.steps.len(), 32);
@@ -115,7 +119,7 @@ fn behavior_tests_are_found_from_the_surface_and_from_its_file() {
             .collect::<Vec<_>>()
     };
     assert_eq!(tests(&g.route), std::slice::from_ref(&g.behavior));
-    assert_eq!(tests("checkToken"), Vec::<String>::new());
+    assert_eq!(tests("SessionStore"), Vec::<String>::new());
 }
 
 #[test]

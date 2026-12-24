@@ -3,9 +3,11 @@
 use std::fs;
 
 use super::*;
+use crate::graph::anchors::{resolve_anchors, resolve_anchors_redb};
 use crate::graph::navigation::{graph_overview_view, graph_overview_view_redb};
 use crate::graph::overview::{build_repo_overview, repo_overview_seed};
 use crate::graph::signals::{evaluate_graph_signals, evaluate_graph_signals_redb};
+use crate::model::task::TaskInput;
 use crate::store::redb::graph_store::{GraphStore, ReadOnlyGraphStore};
 
 const REPO: &str = "demo";
@@ -330,5 +332,37 @@ fn signals_count_the_entrypoints_and_crossings_of_the_layout() {
             "{:?}",
             signals.entrypoint_clarity
         );
+    }
+}
+
+#[test]
+fn config_anchors_favour_the_manifest_that_owns_the_named_area() {
+    let layout = layout();
+    for (text, first) in [
+        (
+            "which manifest manages the main code entrypoint in the app area",
+            "app/Cargo.toml",
+        ),
+        (
+            "which project config owns the main code entrypoint in lib",
+            "lib/Cargo.toml",
+        ),
+        (
+            "which config owns the core settings",
+            "app/core/settings.yaml",
+        ),
+    ] {
+        let task = TaskInput::from_task_text(text);
+        for anchors in [
+            resolve_anchors(&layout.map, &task, 6),
+            resolve_anchors_redb(&layout.store, &task, 6).unwrap(),
+        ] {
+            let configs: Vec<&str> = anchors
+                .iter()
+                .filter(|anchor| anchor.reason.contains("config anchor"))
+                .filter_map(|anchor| anchor.file.as_deref())
+                .collect();
+            assert!(configs.contains(&first), "{text}: {anchors:?}");
+        }
     }
 }

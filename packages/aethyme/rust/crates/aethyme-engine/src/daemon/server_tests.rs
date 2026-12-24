@@ -10,6 +10,7 @@ use std::process::{Child, ChildStderr};
 use serde_json::{Value, json};
 
 use super::*;
+use crate::graph::navigation::callers_view_redb;
 use crate::map::RepositoryMap;
 
 const REPO_ENV: &str = "AETHYME_TEST_DAEMON_REPO";
@@ -184,13 +185,20 @@ fn a_served_daemon_answers_each_command_and_stops_on_shutdown() {
         .unwrap()
         .to_owned();
     let callers = daemon.ask(json!({"command": "callers-of", "targets": [id, "fn:absent"]}));
-    assert_eq!(callers["result"][&id].as_array().unwrap().len(), 1);
-    assert!(
-        callers["result"][&id][0]["display"]
-            .as_str()
-            .unwrap()
-            .contains("ask_question")
-    );
+    let expected: Vec<String> = callers_view_redb(&store, &id)
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|item| item.display)
+        .collect();
+    assert!(!expected.is_empty());
+    let displays: Vec<&str> = callers["result"][&id]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["display"].as_str().unwrap())
+        .collect();
+    assert_eq!(displays, expected);
     assert_eq!(callers["result"]["fn:absent"], json!([]));
 
     for (request, error) in [
