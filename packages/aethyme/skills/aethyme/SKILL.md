@@ -82,6 +82,8 @@ AETHYME_JSON="$(mktemp -t aethyme-explore.XXXXXX.json)"
   publication, advisories, recovery.
 - `references/policy.md`: commit format, branch and review practice, generated
   files, reporting knowledge changes and trial telemetry, verifying a deploy.
+- `references/knowledge.md`: setting up product knowledge (`knowledge
+  coverage` and `publish`), writing notes, approval and upkeep.
 
 ## When Not To Use Aethyme
 

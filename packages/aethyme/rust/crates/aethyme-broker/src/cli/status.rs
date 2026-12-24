@@ -1907,6 +1907,8 @@ pub(super) fn run_init(parsed: Parsed) -> Result<(), UsageError> {
             "{}",
             crate::render_readiness_text(&report.readiness).trim_end()
         );
+        out!();
+        out!("Product knowledge: `aethyme knowledge coverage` shows which source has it.");
     }
     if !report.certified() {
         return Err(UsageError::Message("initialization failed".into()));

@@ -11,9 +11,20 @@ use std::time::Duration;
 /// Read once per process and main checkout.
 static BY_ROOT: Mutex<BTreeMap<PathBuf, bool>> = Mutex::new(BTreeMap::new());
 
-/// Give the engine's knowledge gates this repository setting.
+/// Give the engine's knowledge gates this repository setting, and publication
+/// this checkout's scratch directory.
 pub fn install() {
     aethyme_engine::knowledge_service::switch::install(enabled_for);
+    aethyme_engine::knowledge_service::publish::install(scratch_for);
+}
+
+/// The scratch directory of the session whose worktree is `root`.
+fn scratch_for(root: &Path) -> Option<PathBuf> {
+    let _span = crate::phase_telemetry::span("knowledge_publish_scratch");
+    let broker = crate::Broker::open_snapshot(root).ok()?;
+    let worktree = root.to_string_lossy();
+    let session = broker.store_ref().session_for_worktree(&worktree).ok()??;
+    broker.session_scratch_dir(session.id)
 }
 
 fn enabled_for(root: &Path) -> bool {

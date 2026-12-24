@@ -3,6 +3,9 @@ exit: 0
 Usage: aethyme knowledge <operation>
 
   brief <task>              Compact evidence and pinned next requests
+  coverage [--json]         Which tracked source files have knowledge (read only)
+  publish --allow-write [--confirm <digest>]
+                            Preview, then apply, the selected passages
   ask <record-id> ...       Print the approval question to show the owner
   approve|reject <number>   Record the owner's answer; the owner runs it, not an agent
   apply                     Apply the owner's typed approvals in this checkout

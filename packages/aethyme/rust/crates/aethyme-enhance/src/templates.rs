@@ -18,6 +18,8 @@ pub const REF_GRAPH_TASK_MD: &str =
     include_str!("../../../../skills/aethyme/references/graph-task.md");
 pub const REF_DEAD_CODE_MD: &str =
     include_str!("../../../../skills/aethyme/references/dead-code.md");
+pub const REF_KNOWLEDGE_MD: &str =
+    include_str!("../../../../skills/aethyme/references/knowledge.md");
 /// Commit format, branch and review practice, and generated-file upkeep:
 /// the detail the generated root guidance compresses to a few lines
 /// (recovery plan P4.5).
@@ -47,6 +49,7 @@ pub const AETHYME_SKILL_FILES: &[(&str, &str, bool)] = &[
     ("references/dead-code.md", REF_DEAD_CODE_MD, false),
     ("references/explore.md", REF_EXPLORE_MD, false),
     ("references/graph-task.md", REF_GRAPH_TASK_MD, false),
+    ("references/knowledge.md", REF_KNOWLEDGE_MD, false),
     ("references/policy.md", REF_POLICY_MD, false),
 ];
 
@@ -66,6 +69,7 @@ mod tests {
         assert!(!REF_EXPLORE_MD.is_empty());
         assert!(!REF_GRAPH_TASK_MD.is_empty());
         assert!(!REF_DEAD_CODE_MD.is_empty());
+        assert!(REF_KNOWLEDGE_MD.contains("aethyme knowledge coverage"));
         assert!(REF_POLICY_MD.contains("## Commit Hygiene"));
         assert!(REF_POLICY_MD.contains("## Branch And Review Practices"));
         assert!(!AETHYME_EXPLORE.is_empty());

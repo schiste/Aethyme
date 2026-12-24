@@ -1,0 +1,75 @@
+//! Run curation in the clone: preview, then apply there so the result can be
+//! compared record by record before anything leaves it.
+use super::*;
+use crate::knowledge_service::curate;
+
+pub(super) fn build(
+    clone: &Path,
+    base: &store::Snapshot,
+    selection: &Value,
+) -> Result<Value, Refusal> {
+    let run = |selection: &Value, token: &str| -> Result<Value, &'static str> {
+        let parsed = serde_json::from_value(selection.clone()).map_err(|_| "invalid")?;
+        curate::run(clone, base, parsed, token)
+    };
+    let refused = |status: &'static str| -> Refusal {
+        let detail = match status {
+            "unchanged" => "Every selected passage already matches the catalogue.",
+            "denied" => "A domain's policy differs from the public one curation writes.",
+            _ => {
+                "Curation refused the selection. Commit every selected file; each passage is 1 to 80 lines of a tracked .md file, at most 4096 bytes."
+            }
+        };
+        (status, detail)
+    };
+    let mut reply = run(selection, "preview").map_err(refused)?;
+    let candidate = reply["result"]["candidate_revision"].clone();
+    let applied = run(
+        &reply["result"]["selection"],
+        candidate.as_str().unwrap_or_default(),
+    )
+    .map_err(refused)?;
+    keeps_approvals(clone, base)?;
+    reply["result"]["diff"] = applied["result"]["diff"].clone();
+    Ok(reply)
+}
+
+/// Curation turns an approved record back into a draft when its wording
+/// changes. One command must not do that, so it is refused here.
+fn keeps_approvals(clone: &Path, base: &store::Snapshot) -> Result<(), Refusal> {
+    let after = store::load(clone).map_err(|_| ("unavailable", "The candidate cannot be read."))?;
+    let approved = |entry: &store::Entry| {
+        entry
+            .resource
+            .as_ref()
+            .is_some_and(|resource| resource.authoritative())
+    };
+    let kept = base.entries.iter().all(|(id, old)| {
+        !approved(old)
+            || after.entries.get(id).is_some_and(|new| {
+                approved(new) && store::wording(old).ok() == store::wording(new).ok()
+            })
+    }) && after
+        .entries
+        .iter()
+        .all(|(id, new)| !approved(new) || base.entries.get(id).is_some_and(approved));
+    kept.then_some(()).ok_or((
+        "blocked",
+        "The selection changes the wording of an approved record. Restore it; only the owner's review can replace approved wording.",
+    ))
+}
+
+pub(super) fn reply(mut curated: Value, head: &str, digest: &str, applied: bool) -> Value {
+    let result = &mut curated["result"];
+    result["commit"] = json!(head);
+    result["digest"] = json!(digest);
+    result["preview"] = json!(!applied);
+    let candidate = result
+        .as_object_mut()
+        .and_then(|map| map.remove("candidate_revision"));
+    // Once applied, the catalogue here is at the candidate.
+    if applied && let Some(candidate) = candidate {
+        curated["revision"] = candidate;
+    }
+    curated
+}
