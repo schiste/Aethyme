@@ -21,7 +21,7 @@ Area: `broker/retire.rs`, `broker/retire_deadline.rs`, `broker/retire/`,
 - The snapshot is one ref, `refs/aethyme/snapshots/<session-id>`, holding
   index, untracked and working-tree state. Ignored files are never read, so
   they are discarded with the checkout.
-- Adopted checkouts go through the same lane,
+- Adopted checkouts inside a broker pool go through the same lane,
   `retire_adopted_checkouts_after_days` after the close (default 3, 0 is off).
   They are proven from disk, have no deadline, and lose ignored files too.
 

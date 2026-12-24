@@ -4,18 +4,21 @@ Last Updated: 2026-12-24
 
 ## Closing a session without finish
 
-An automatic close can remove the checkout in the same maintenance pass or ask
-the retirement lane to, so anything a close path leaves unsaved or ignored is
-at stake.
+An automatic close can remove the checkout in the same maintenance pass, or
+ask the retirement lane to. Uncommitted work is snapshotted first, but ignored
+files are lost.
 
 Area: `session_auto_close.rs` and the close lanes in `broker/leases.rs`.
 
 - Lanes: landed, merged pull request, no work, and the abandonment window. The
-  abandonment window may first push unlanded commits to a rescue ref.
+  abandonment window may first push commits that no remote holds to a rescue
+  ref.
 - The running-work check runs for the merged and no-work lanes, and for
-  sessions with a task binding or a moved-on holder. There a running gate keeps
-  the session, and unreadable evidence does too; receipts proven dead are
-  ignored, and some lanes also skip outcomes that were only lost.
+  sessions with a task binding or a moved-on holder. There a running gate, an
+  unresolved operation or unreadable evidence keeps the session, and so does a
+  submission in flight except when a task binding is the only reason for the
+  check. Writes whose owner is proven gone and receipts from an earlier boot or
+  quiet for at least 24 h are ignored; the landed lanes may skip lost outcomes.
 - A landed proof that runs out of time keeps its session; its budget doubles
   on each consecutive timeout.
 - The close records why (`close_reason`, pull requests, head) and leaves a

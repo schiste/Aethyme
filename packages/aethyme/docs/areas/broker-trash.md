@@ -5,11 +5,12 @@ Last Updated: 2026-12-24
 ## Moving a checkout into the trash
 
 The deleter unlinks whatever is moved here. Retirement and parking save only a
-Git snapshot, so ignored files are lost; every other caller must first prove
-content is delivered, archived or regenerable.
+Git snapshot, so ignored files are lost; other callers move only content that
+is delivered, archived, regenerable or broker scratch.
 
 Area: `checkout_trash.rs`; callers in `broker/cleanup.rs`, `broker/retire.rs`,
-`broker/park.rs`, `broker/strip.rs` and `auto_cleanup.rs`.
+`broker/park.rs`, `broker/strip.rs`, `broker/scratch.rs`, `session_scratch.rs`
+and `auto_cleanup.rs`.
 
 - The move is a `renameat` inside the same pool; for a checkout, its Git
   registration is dropped too, and the branch ref is never touched.
