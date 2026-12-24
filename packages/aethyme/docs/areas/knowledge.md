@@ -5,8 +5,8 @@ Last Updated: 2026-12-24
 ## Reading a published quote
 
 `search`, `read`, `brief` and automatic delivery check a quote against its file
-and withhold changed text. Today `export` and editorial `inspect` return the
-stored text unchecked.
+and withhold changed text. Today `export`, `search-batch` and editorial
+`inspect` return the stored text unchecked.
 
 Area: `aethyme-engine/src/explore/knowledge/freshness.rs`, its callers, and
 `explore/knowledge/collections.rs` for `export`.

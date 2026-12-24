@@ -39,6 +39,7 @@ Area: `aethyme-quality/src/walk*` and `detectors/`.
 - The ability-coverage search for permission files has no skip rules.
 - The crate is frozen: it takes fixes, not features.
 
-Proof: `walk.rs`, `skip_rules_match_python` covers the skip rule only; no test
-shows which detectors apply it.
+Proof: `walk.rs`, `skip_rules_match_python` (the rule); `detectors/mod.rs`,
+`detectors_skip_undecodable_empty_and_excluded_files` (no finding comes from
+`node_modules`).
 Detail: comment on `should_skip_file` in `walk/skip.rs`.

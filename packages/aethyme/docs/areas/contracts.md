@@ -9,7 +9,7 @@ it; give a must-understand field a new `FieldSpec::capability`, or old carrying
 readers misread it.
 
 Area: `aethyme-contracts/src/experimental_v0/record.rs`, `record/decode.rs` and
-the typed `decode.rs` and `codec.rs` readers.
+the typed `*decode.rs` and `codec.rs` readers.
 
 - The contribution revision, project identity, project association and symbol
   identity readers refuse unknown fields.

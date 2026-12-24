@@ -19,8 +19,8 @@ Area: `aethyme-graph-schema/src/node.rs`, `edge_struct/attributes.rs`,
   `Node` says `tests/node_enum.rs` does. The discriminant tests only compare
   `NodeKind` and `EdgeKind` with their `ALL_*` lists.
 
-Proof: none for the variant order; `tests/determinism.rs` covers the `NodeKind`
-and `EdgeKind` encodings only.
+Proof: none for the `Node` or `EdgeAttributes` order; `tests/determinism.rs`
+pins the `NodeKind` and `EdgeKind` tags and the bytes of one `Function`.
 Detail: comments on `Node` in `node.rs`.
 
 ## Node identity
