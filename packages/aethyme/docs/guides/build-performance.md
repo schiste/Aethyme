@@ -167,3 +167,32 @@ the signal and times as indicative only. Command:
   ``crate `hashbrown` required to be available in rlib format``. The failure
   did not reproduce on either retry. If you see it, `cargo clean -p <crate>`
   or `RUSTC_WRAPPER= cargo …` works around it.
+
+## Git identity lives in the binaries only
+
+Two build scripts read Git: `aethyme-cli/build.rs` and `aethyme-engine/build.rs`.
+They rerun when HEAD, the index or a tracked file changes, and Cargo then
+recompiles every target of their package. So the two packages hold only the
+shipped binaries, their tests and examples:
+
+- the engine library is the package `aethyme-engine-core`, whose manifest is
+  `crates/aethyme-engine/src/Cargo.toml`. Dependents name it `aethyme-engine`,
+  and Rust code still uses `aethyme_engine`. Its unit tests run with
+  `cargo test -p aethyme-engine-core --lib`; `-p aethyme-engine` is the
+  `aethyme-engine-cli` binary, its integration tests and the examples.
+- each `main` first calls `aethyme_engine::build_identity::install`, and the
+  libraries read `build_identity::current()`. A process that installs nothing
+  gets an identity of its own that matches no other process.
+
+`.github/scripts/rust_checks/build_identity.py` refuses a library that embeds
+the identity again. To see what a commit still rebuilds, build twice with an
+empty commit in between, in a disposable clone:
+
+```bash
+cargo build --locked --workspace --bins
+git commit --allow-empty -m probe
+cargo build --locked --workspace --bins -v 2>&1 | grep -E '^ *(Fresh|Dirty|Compiling) aethyme-'
+```
+
+`aethyme-engine-core` and `aethyme-broker` must be `Fresh`; `aethyme-engine`
+and `aethyme-cli` are rebuilt and linked. No wall-clock gain has been measured.

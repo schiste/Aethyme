@@ -51,7 +51,7 @@ M0 adds a client_delivery coverage sample per response. Exclude timing from
 semantic parity comparisons. From packages/aethyme run
 
 ```sh
-scripts/with-host-capacity.sh --units 2 -- cargo test --manifest-path rust/Cargo.toml -j1 -p aethyme-engine --lib knowledge_service -- --test-threads=1
+scripts/with-host-capacity.sh --units 2 -- cargo test --manifest-path rust/Cargo.toml -j1 -p aethyme-engine-core --lib knowledge_service -- --test-threads=1
 ```
 
 Run M1 paired Playground checks before enabling. Operational retries, client
