@@ -433,6 +433,11 @@ fn main_with_args(args: &[String]) -> ExitCode {
                 if env::var("AETHYME_KNOWLEDGE_WARM_SCOPE").as_deref() == Ok("1") {
                     aethyme_broker::enable_repository_identity_memory();
                 }
+            } else {
+                // Other events ask Git, as broker commands do, but only once
+                // per checkout: a session start asked the same two questions
+                // 30 times.
+                aethyme_broker::enable_repository_identity_memory();
             }
             let running_build_banner = build_banner();
             ExitCode::from(aethyme_broker::agent_hook::run_with_build_banner(

@@ -8823,6 +8823,14 @@ than the CLI. Deleting the file only repeats the probe. The shim exports
 own clock, which `duration_ms` leaves out. It is absent when the named
 process is not the CLI's parent, on other platforms and with older plugins.
 
+### Hooks ask once which checkout they are in (2026-12-24)
+
+The `SessionStart`, `PreToolUse`, `PostToolUse` and `Stop` hooks now remember
+the answers of `rev-parse --show-toplevel` and `--git-common-dir` for their own
+lifetime, as broker commands do. Each use checks the checkout's `.git` entry
+again. No field is new. Expected effect: `rev_parse` in
+`git_child_by_subcommand` of `hook.SessionStart` falls from over 30.
+
 ### The trash deleter no longer finds itself using an entry (2026-12-22)
 
 A single-threaded trash drain opened an entry and then listed the host's open
