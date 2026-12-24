@@ -1382,14 +1382,20 @@ fn an_unusable_lock_or_journal_stops_before_any_write() {
     );
 }
 
+/// The repository's own gates, already at the current schema, are kept by the
+/// enrollment and run against its commit.
 #[test]
 fn a_commit_that_fails_its_gate_is_never_published() {
-    let stopped = Stopped::after("committed");
+    let stopped = Stopped::prepared("committed", |fixture| {
+        let gate = "schema = 1\n\n[[gate]]\nname = \"refuses\"\ncommand = \"false\"\n";
+        std::fs::create_dir_all(fixture.seed.join(".aethyme")).unwrap();
+        std::fs::write(fixture.seed.join(".aethyme/gates.toml"), gate).unwrap();
+        git(&fixture.seed, &["add", ".aethyme/gates.toml"]);
+        git(&fixture.seed, &["commit", "-qm", "a gate that refuses"]);
+        git(&fixture.seed, &["push", "-q", "origin", "main"]);
+        git(&fixture.clone, &["pull", "-q", "origin", "main"]);
+    });
     let before = stopped.remote_main();
-    let gate = "[[gate]]\nname = \"refuses\"\ncommand = \"false\"\n";
-    let config = stopped.fixture.clone.join(".aethyme");
-    std::fs::create_dir_all(&config).unwrap();
-    std::fs::write(config.join("gates.toml"), gate).unwrap();
 
     let error = stopped.resume_refused();
     assert!(

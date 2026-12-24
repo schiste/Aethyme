@@ -260,6 +260,24 @@ fn a_link_or_directory_where_a_file_is_planned_is_never_written_through() {
     assert_eq!(read(&repo, "a.txt").as_deref(), Some("old a\n"));
 }
 
+/// A name that leaves no room for the transaction suffix cannot be staged, so
+/// nothing is replaced.
+#[test]
+fn an_artifact_path_that_cannot_be_inspected_stops_before_replacing() {
+    let (_temporary, repo) = fixture();
+    let long = "n".repeat(240);
+    std::fs::write(repo.join(&long), "old\n").unwrap();
+    let (change, output) = reviewed(&repo, &long, RepositoryTreeAction::Update, Some("new\n"));
+    let run = Run {
+        marker: None,
+        ..Run::default()
+    };
+    let error = execute(&repo, &[change], &[output], run, || Ok(())).unwrap_err();
+    assert!(error.contains("inspect transaction artifact"), "{error}");
+    assert_eq!(read(&repo, &long).as_deref(), Some("old\n"));
+    assert!(!journal_file(&repo).exists());
+}
+
 #[test]
 fn failed_verification_keeps_a_journal_that_restores_every_file() {
     let (_temporary, repo) = fixture();

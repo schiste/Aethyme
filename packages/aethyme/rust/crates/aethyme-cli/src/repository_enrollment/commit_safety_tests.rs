@@ -213,6 +213,9 @@ fn outputs_match_only_the_exact_reviewed_files() {
     assert_eq!(matches(&change("dir/out", None, "100644")), Ok(false));
     assert_eq!(matches(&change("absent", Some("x"), "100644")), Ok(false));
     assert_eq!(matches(&change("dir", Some("x"), "100644")), Ok(false));
+    let mut any_mode = plain.clone();
+    any_mode.file_mode = None;
+    assert_eq!(matches(&any_mode), Ok(true));
     let executable = change("dir/out", Some("reviewed\n"), "100755");
     assert_eq!(matches(&executable), Ok(false));
     set_mode(&written, 0o755);
