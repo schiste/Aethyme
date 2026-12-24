@@ -8,32 +8,49 @@
 
 use crate::{BrokerOpError, MergeStatus};
 
+mod reasons;
+
+pub use reasons::fallback_reason_for_exit;
+pub use reasons::reason_for_broker_error;
+#[cfg(test)]
+use reasons::variant_reason;
+
 /// The command did what it was asked.
 pub const SUCCESS: u8 = 0;
+
 /// An unclassified failure: the pre-existing meaning of a non-zero exit.
 pub const FAILED: u8 = 1;
+
 /// The command line itself was wrong; see `--help`.
 pub const USAGE: u8 = 2;
+
 /// A policy, lease, confirmation or state precondition refused the request.
 /// Nothing was changed; fix the precondition, then retry.
 pub const REFUSED: u8 = 3;
+
 /// Verification ran and did not pass (a gate or graph integrity check).
 pub const VERIFICATION_FAILED: u8 = 4;
+
 /// A remote write may or may not have happened. Inspect external state and
 /// reconcile; never retry blindly.
 pub const OUTCOME_UNKNOWN: u8 = 5;
+
 /// The host could not run the command: a missing tool, path or remote base,
 /// an I/O failure outside the broker's control, or a host-wide resource that
 /// stayed busy for the whole wait budget.
 pub const ENVIRONMENT: u8 = 6;
+
 /// `leases wait`: the holder was gone past the stale grace and the broker
 /// granted the release (#359). The path is free, as with `SUCCESS`
 /// (released), but nobody let go of it.
 pub const LEASE_WAIT_GRANTED: u8 = 10;
+
 /// `leases wait`: the holder declined the release request.
 pub const LEASE_WAIT_DECLINED: u8 = 11;
+
 /// `leases wait`: the path was still held when `--timeout` ran out.
 pub const LEASE_WAIT_TIMED_OUT: u8 = 12;
+
 /// `leases wait`: the requester session closed while the holder still held
 /// the path, cancelling the release request.
 pub const LEASE_WAIT_CANCELLED: u8 = 13;
@@ -153,68 +170,6 @@ pub fn for_broker_error(error: &BrokerOpError) -> u8 {
             }
         }
         _ => FAILED,
-    }
-}
-
-/// The stable `outcome_reason` code for a typed broker error: its variant
-/// name in snake case, one wrapped enum level deep (`Git(TimedOut {..})` is
-/// `git_timed_out`). Only the identifiers of the type are read, never a
-/// field value, so the set is bounded by the enum's variants and a path, id
-/// or message can not reach a metrics row.
-pub fn reason_for_broker_error(error: &BrokerOpError) -> String {
-    variant_reason(&format!("{error:?}"))
-}
-
-fn variant_reason(debug: &str) -> String {
-    fn ident(text: &str) -> &str {
-        let end = text
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(text.len());
-        &text[..end]
-    }
-    fn snake(name: &str) -> String {
-        let mut out = String::new();
-        for (index, c) in name.chars().enumerate() {
-            if c.is_ascii_uppercase() {
-                if index > 0 {
-                    out.push('_');
-                }
-                out.push(c.to_ascii_lowercase());
-            } else {
-                out.push(c);
-            }
-        }
-        out
-    }
-    let outer = ident(debug);
-    let mut reason = snake(outer);
-    if let Some(rest) = debug[outer.len()..].strip_prefix('(') {
-        let inner = ident(rest);
-        if inner.starts_with(|c: char| c.is_ascii_uppercase())
-            && !matches!(inner, "Some" | "None" | "Ok" | "Err")
-        {
-            reason.push('_');
-            reason.push_str(&snake(inner));
-        }
-    }
-    reason.truncate(64);
-    if reason.is_empty() {
-        "unclassified".into()
-    } else {
-        reason
-    }
-}
-
-/// The reason code for a non-success exit that no typed error classified:
-/// the exit class itself, so a row never lacks one.
-pub fn fallback_reason_for_exit(exit: u8) -> &'static str {
-    match exit {
-        USAGE => "usage",
-        REFUSED => "refused_unclassified",
-        VERIFICATION_FAILED => "verification_failed",
-        OUTCOME_UNKNOWN => "outcome_unknown_unclassified",
-        ENVIRONMENT => "environment_unclassified",
-        _ => "failed_unclassified",
     }
 }
 
