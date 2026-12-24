@@ -1,0 +1,46 @@
+name: tmp knowledge speed
+# Temporary: measures hooks and publish on this branch. Removed before review.
+on:
+  push:
+    branches: [agent/make-knowledge-delivery-and-publishing-c]
+    paths: [.github/workflows/tmp-knowledge-speed.yml]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-rust-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: packages/aethyme/rust
+          prefix-key: tmp-knowledge-speed
+      - name: Build both releases, then measure them on one machine
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/before" "$(git merge-base HEAD origin/main)"
+          cp rust-toolchain.toml "$RUNNER_TEMP/before/"
+          build() {
+            CARGO_TARGET_DIR="$RUNNER_TEMP/target-$2" cargo build --release --locked \
+              --manifest-path "$1/packages/aethyme/rust/Cargo.toml" -p aethyme-cli --bin aethyme
+          }
+          build "$RUNNER_TEMP/before" before
+          build "$PWD" after
+          python3 .github/tmp-knowledge-speed/measure.py \
+            "$RUNNER_TEMP/target-before/release/aethyme" \
+            "$RUNNER_TEMP/target-after/release/aethyme" 40 5
+          for round in 1 2; do
+            for side in before after; do
+              dir="$PWD"
+              if [[ $side == before ]]; then dir="$RUNNER_TEMP/before"; fi
+              echo "RESULT publish_limits_test side=$side round=$round"
+              CARGO_TARGET_DIR="$RUNNER_TEMP/target-$side" cargo test --release --locked \
+                --manifest-path "$dir/packages/aethyme/rust/Cargo.toml" -p aethyme-cli --test it \
+                publishes_512_documents 2>&1 | grep -E '^test |test result'
+            done
+          done
