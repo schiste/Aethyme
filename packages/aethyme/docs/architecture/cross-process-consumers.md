@@ -6950,6 +6950,22 @@ writer and the connection is outside a transaction. Retries reuse the same
 request and waiter ticket within the original deadline. Each pause counts
 as one poll tick. A zero-wait acquisition still returns the database error.
 
+Opening the host resource database takes its write lock only when the schema
+text this binary knows is not the one recorded in `PRAGMA user_version` (span
+`host_resource_schema_apply`). Older binaries ignore that value and still
+apply their schema on every open. `submit prepare --wait` also covers the
+opens themselves: while the database is locked it tries again until the wait
+ends (span `host_resource_open_retry`, one per pause), renewing the shared
+cache lease it holds before each further try. Counter
+`resource_lease_renewal_busy`: a cache lease renewal lost to a locked database
+while the lease was still valid, in the wait, a measurement or a running step;
+the preparation goes on and the next renewal catches up.
+Releasing the cache lease waits out a lock the same way for up to 30 s (span
+`host_resource_release_retry`, one per pause). If the lock outlasts that after
+the last step, the finished preparation is still recorded (counter
+`prepare_finished_lease_left`) and the lease is reclaimed once its holder has
+exited.
+
 `preparation_judged_interrupted` is counted by two paths: the full status and
 this check. While a preparation is still `in_progress`, the status
 `next_action` points to a read-only status check. Wait before polling.
@@ -7635,7 +7651,8 @@ broker faults turned the slowdown into repeated work:
   audit's paths are printed as a warning.
   - Counter `prepare_step_ownership_audit_ignored`: a succeeding step whose
     audit found tracked paths changed outside its leases.
-- **The cache lease is renewed from its own thread.** The 30 s
+- **The cache lease is renewed from its own thread.** The 120 s (30 s
+  before 2026-12-24)
   shared-cache lease was renewed only by the step heartbeat (while a command
   ran) and the output-sharing pass. The census before and after each step
   (up to 205 s and 84 s that day), storage checks and record writes run on
