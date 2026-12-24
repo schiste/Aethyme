@@ -8,6 +8,55 @@ use std::time::{Duration, UNIX_EPOCH};
 const SOURCE_ROOT_ENV: &str = "AETHYME_BUILD_SOURCE_ROOT";
 const FIXTURE_CARGO_CONFIG: &str =
     "[env]\nAETHYME_BUILD_SOURCE_ROOT = { value = \".\", relative = true, force = true }\n";
+/// The modules the engine's build script loads from `build_script/`, written
+/// beside a fixture copy of it. The CLI script loads none of them.
+const ENGINE_BUILD_SCRIPT_MODULES: [(&str, &str); 9] = [
+    (
+        "diff_index.rs",
+        include_str!("../../aethyme-engine/build_script/diff_index.rs"),
+    ),
+    (
+        "file_watch.rs",
+        include_str!("../../aethyme-engine/build_script/file_watch.rs"),
+    ),
+    (
+        "git_env.rs",
+        include_str!("../../aethyme-engine/build_script/git_env.rs"),
+    ),
+    (
+        "git_run.rs",
+        include_str!("../../aethyme-engine/build_script/git_run.rs"),
+    ),
+    (
+        "local_config.rs",
+        include_str!("../../aethyme-engine/build_script/local_config.rs"),
+    ),
+    (
+        "locations.rs",
+        include_str!("../../aethyme-engine/build_script/locations.rs"),
+    ),
+    (
+        "ref_watch.rs",
+        include_str!("../../aethyme-engine/build_script/ref_watch.rs"),
+    ),
+    (
+        "revision.rs",
+        include_str!("../../aethyme-engine/build_script/revision.rs"),
+    ),
+    (
+        "watch_paths.rs",
+        include_str!("../../aethyme-engine/build_script/watch_paths.rs"),
+    ),
+];
+
+fn write_build_script_modules(script_dir: &Path) {
+    let modules = script_dir.join("build_script");
+    fs::create_dir_all(&modules).unwrap();
+    for (name, source) in ENGINE_BUILD_SCRIPT_MODULES {
+        fs::write(modules.join(name), source).unwrap();
+    }
+}
+
 fn checked(command: &mut Command) -> String {
     let output: Output = command.output().expect("spawn fixture command");
     assert!(
@@ -488,6 +537,7 @@ fn shared_cache_tracks_stable_revision_without_unrelated_git_metadata_rebuilds()
         )
         .unwrap();
         fs::write(package_root.join("build.rs"), script).unwrap();
+        write_build_script_modules(&package_root);
         fs::write(
             package_root.join("src/main.rs"),
             {
@@ -509,6 +559,7 @@ fn shared_cache_tracks_stable_revision_without_unrelated_git_metadata_rebuilds()
                 "packages/probe/Cargo.lock",
                 ".cargo/config.toml",
                 "packages/probe/build.rs",
+                "packages/probe/build_script",
                 "packages/probe/src/main.rs",
             ],
         );
@@ -1335,6 +1386,7 @@ fn shallow_metadata_does_not_change_the_stable_source_identity() {
         )
         .unwrap();
         fs::write(package_root.join("build.rs"), script).unwrap();
+        write_build_script_modules(&package_root);
         fs::write(
             package_root.join("src/main.rs"),
             {
@@ -1450,6 +1502,7 @@ fn symlinked_tracked_ancestor_uses_fallback_without_watching_its_target() {
         )
         .unwrap();
         fs::write(package_root.join("build.rs"), script).unwrap();
+        write_build_script_modules(&package_root);
         fs::write(
             package_root.join("src/main.rs"),
             {
@@ -1519,6 +1572,7 @@ fn build_scripts_keep_empty_identity_exports_when_git_is_unavailable() {
     for (name, script, commit_variable, legacy_alias_variable) in scripts {
         let source = temp.path().join(format!("{name}.rs"));
         fs::write(&source, script).unwrap();
+        write_build_script_modules(temp.path());
         let mut executable = temp.path().join(name);
         if cfg!(windows) {
             executable.set_extension("exe");
