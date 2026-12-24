@@ -1536,6 +1536,9 @@ fn only_the_cache_saving_jobs_prune_superseded_cache_entries() {
     ));
     // A rerun of the platform job must not start a second rerun workflow.
     assert!(rerun.join("\n").contains("github.run_attempt == 1"));
+    // The result of a job without a runner is not one to rely on.
+    assert!(rerun.iter().any(|line| line.trim()
+        == "if: ${{ always() && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 }}"));
     let job = block(&warm, "  warm-tests:");
     assert!(job.contains(&"      actions: write"));
     let at = |step: &str| {
