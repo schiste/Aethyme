@@ -4076,12 +4076,14 @@ uncovered directories ranked by how many of the last 200 first-parent merges
 that touched a covered file, and one next step. Source is a tracked file with
 a code extension. Tests, fixtures, generated and vendored files are left out
 by path, or by the `linguist-generated` / `linguist-vendored` attributes, and
-counted. The list shows 15 directories and reports the total. A named directory
+counted. It reports the documents the selection lists and the 512 that one
+publish takes. The list shows 15 directories and reports the total. A named directory
 that holds no tracked file is an error.
 
 ```
 Knowledge coverage: 3 of 4 tracked source files (75.0%), 3 of 4 lines (75.0%).
 Catalogue: 3 records, 3 tied to paths. Reading is off.
+Documents: 3 of the 512 one publish takes.
 Left out: 0 tests, 0 fixtures, 0 generated, 0 vendored, 8 not code.
 Recent changes: 1 of 1 that touched source also touched a covered file (100.0%); read the last 2 first-parent commits, limit 200.
 

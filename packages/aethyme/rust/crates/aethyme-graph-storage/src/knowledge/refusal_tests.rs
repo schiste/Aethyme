@@ -386,7 +386,7 @@ fn oversized_files_and_shards_are_refused() {
     for entry in entries {
         base.entries.insert(entry.node.id.clone(), entry);
     }
-    refused(base.shards(), "domain exceeds shard limit");
+    refused(base.shards(), "domain exceeds shard limit of 32 MiB");
 }
 
 #[test]

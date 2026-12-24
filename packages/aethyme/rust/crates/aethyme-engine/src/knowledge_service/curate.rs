@@ -27,6 +27,10 @@ pub(super) struct Selection {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     subdomains: Vec<Subdomain>,
     documents: Vec<Document>,
+    /// Set by `publish`, whose selection is a file in the user's own checkout.
+    /// A request keeps the smaller limit.
+    #[serde(skip)]
+    pub(super) publishing: bool,
     /// Published records to leave exactly as they are. Only `publish` sets it.
     #[serde(skip)]
     pub(super) held: BTreeSet<String>,
@@ -73,12 +77,12 @@ pub(super) fn invoke(root: &Path, snapshot: &store::Snapshot, args: &[String]) -
     let mut bytes = Vec::new();
     std::io::stdin()
         .lock()
-        .take(65537)
+        .take(limits::REQUEST_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "invalid")?;
-    if bytes.len() > 65536 {
-        return Err("invalid");
-    }
+    let action = "`aethyme knowledge publish` takes a larger selection.";
+    let (size, allowed) = (bytes.len(), limits::REQUEST_BYTES);
+    limits::check("bytes on standard input (at least)", size, allowed, action)?;
     let selection = serde_json::from_slice(&bytes).map_err(|_| "invalid")?;
     run(root, snapshot, selection, token)
 }
@@ -118,8 +122,10 @@ pub(super) fn run(
 
 fn map_error(e: String) -> &'static str {
     if e == "revision mismatch" {
-        "stale"
-    } else {
-        "invalid"
+        return "stale";
     }
+    if e.contains("limit") || e.contains("budget") {
+        limits::note(e);
+    }
+    "invalid"
 }
