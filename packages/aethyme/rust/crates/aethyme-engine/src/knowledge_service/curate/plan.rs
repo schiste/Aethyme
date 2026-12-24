@@ -47,6 +47,10 @@ pub(super) fn build(
     let mut extracts = Vec::new();
     let mut sources = BTreeMap::new();
     for doc in &choice.documents {
+        let id = &ids[&doc.slug];
+        if choice.held.contains(id) && snapshot.entries.contains_key(id) {
+            continue;
+        }
         let domain = homes
             .get(doc.home.as_ref().unwrap_or(&choice.domain))
             .ok_or("invalid")?;

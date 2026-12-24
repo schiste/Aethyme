@@ -51,6 +51,39 @@ span `knowledge_switch` covers that read, which is in-process Git unless
 `[git] in_process` is off. The counter `knowledge_switch_invalid` records a
 value that is not a boolean.
 
+## Knowledge coverage and publication
+
+Contract decision: introduce
+
+`aethyme knowledge coverage --json` prints `schema_version` 1, `ok`, `status`
+and `result`: `reading_enabled`, `catalogue` (`records`,
+`records_with_paths`), `source_files`, `covered_files`, `percent`,
+`source_lines`, `covered_lines`, `percent_lines`, `directories`, `left_out`
+(`tests`, `fixtures`, `generated`, `vendored`, `not_code`), `history`
+(`available`, `unit` `merges` or `commits`, `limit`, `examined`,
+`touching_source`, `touching_covered`, `percent`), `uncovered_areas` (at most
+15 of `path`, `files`, `lines`, `changes`), `areas_total` and `next_step`. Without
+`--json` the command prints text for people, which is not a contract.
+
+`aethyme knowledge publish --allow-write [--confirm <digest>] --json` prints
+the curation reply with `result.commit` and `result.digest` in place of
+`candidate_revision`; `revision` is the manifest revision of the checkout after
+the command. `result.moved` lists `id`, `path`, `was`, `now`;
+`result.needs_decision` lists `id`, `path`, `lines`, `why`, `old`, `new`; a
+confirmation adds `result.unreferenced_shards`. A preview with nothing to
+publish but records to decide has status `unchanged` and no digest. A refusal adds `detail` to the usual `status` and `remediation`.
+The pending preview is `<git dir>/aethyme/knowledge-publish/<digest>.json` of
+the checkout, private to this command, mode 0600, removed on confirmation or
+after 24 hours. The clone is a randomly named 0700 directory in the session
+scratch directory, or the system temporary directory without a session.
+
+Spans: `knowledge_coverage`, `knowledge_coverage_files`,
+`knowledge_coverage_history`, `knowledge_publish`, `knowledge_publish_scratch`,
+`knowledge_publish_clone`, `knowledge_publish_copy`,
+`knowledge_publish_drift`, `knowledge_publish_sweep` and the existing
+`knowledge_curate`. Command rows are `knowledge.coverage` and
+`knowledge.publish`.
+
 ## K5 scope advice
 
 With `AETHYME_KNOWLEDGE_K5=1`, full broker status readers must consult

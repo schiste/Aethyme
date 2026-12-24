@@ -43,6 +43,13 @@ The setting applies to the `aethyme` command on Unix. `aethyme-engine-cli` and
 Windows follow the variables only. Releases up to 0.8.283 ignore the table;
 their `certify` warns that the key is unknown.
 
+## Set up knowledge in a repository
+
+`aethyme knowledge coverage` shows which source files have knowledge and where
+to start. `aethyme knowledge publish` previews and applies the selected
+passages. The [skill reference](../../skills/aethyme/references/knowledge.md),
+deployed to every repository, has the steps and the writing rules.
+
 ## Retire old trial bundles
 
 Each installed trial bundle takes a few hundred MB. Keep the active one and

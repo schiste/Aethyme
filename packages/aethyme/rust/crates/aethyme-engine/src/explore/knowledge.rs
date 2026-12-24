@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 mod drift;
-mod freshness;
+pub(crate) mod freshness;
 mod index;
 pub(crate) use index::batch::run as search_batch;
 pub(crate) use index::brief::project as brief_search;
