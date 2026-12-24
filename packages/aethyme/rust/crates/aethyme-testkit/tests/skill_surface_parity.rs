@@ -58,6 +58,23 @@ fn claude_and_codex_skill_trees_stay_byte_identical() {
     );
 }
 
+/// Deploy writes a reference that is missing, and the release then stops on a
+/// file it did not expect (v0.8.288). The texts may differ on purpose.
+#[test]
+fn every_shipped_reference_has_a_copy_in_this_repository() {
+    let repository = repo_root();
+    let shipped = skill_files(&repository.join("packages/aethyme/skills/aethyme/references"));
+    let copies = skill_files(&repository.join(".claude/skills/aethyme/references"));
+    let missing: Vec<_> = shipped
+        .keys()
+        .filter(|path| !copies.contains_key(*path))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "copy these shipped references into .claude and .codex: {missing:?}"
+    );
+}
+
 #[test]
 fn explore_wrapper_matches_the_package_template_and_mentions_only_native_fallback() {
     let repository = repo_root();
