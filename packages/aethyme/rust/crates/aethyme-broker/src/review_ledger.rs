@@ -23,10 +23,23 @@
 //! counter has to be decremented by whoever finishes, and nothing guarantees
 //! anyone does; a query over states cannot leak a slot.
 
-use serde::{Deserialize, Serialize};
-
 use crate::review_backend::InFlightReview;
 use crate::review_trigger::ReviewSpend;
+use serde::{Deserialize, Serialize};
+
+mod last_refusal;
+mod queries;
+mod refusal;
+mod states;
+mod verdicts;
+mod waiver;
+
+pub use last_refusal::last_refusal;
+pub use queries::expired;
+pub use queries::in_flight;
+pub use queries::spend_by_type;
+pub use queries::waiver_for;
+use waiver::flatten;
 
 /// Where one requested review has got to.
 ///
@@ -68,54 +81,6 @@ pub enum ReviewRequestState {
     Waived,
 }
 
-impl ReviewRequestState {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Requested => "requested",
-            Self::Running => "running",
-            Self::Satisfied => "satisfied",
-            Self::Failed => "failed",
-            Self::Recorded => "recorded",
-            Self::Abandoned => "abandoned",
-            Self::Waived => "waived",
-        }
-    }
-
-    pub fn parse(label: &str) -> Option<Self> {
-        match label {
-            "requested" => Some(Self::Requested),
-            "running" => Some(Self::Running),
-            "satisfied" => Some(Self::Satisfied),
-            "failed" => Some(Self::Failed),
-            "recorded" => Some(Self::Recorded),
-            "abandoned" => Some(Self::Abandoned),
-            "waived" => Some(Self::Waived),
-            _ => None,
-        }
-    }
-
-    /// Whether this state occupies one of the router's concurrency slots.
-    ///
-    /// Only the states where someone may still be working. A satisfied or
-    /// abandoned review holds nothing, and treating it as if it did would
-    /// starve a repository one review at a time until nothing dispatched.
-    pub fn occupies_a_slot(self) -> bool {
-        matches!(self, Self::Requested | Self::Running)
-    }
-
-    /// Whether the router may ask for this review again.
-    ///
-    /// Exactly one state qualifies. The unique index means a row is otherwise
-    /// permanent for its head, so this is the only thing standing between a
-    /// `gh` call that failed and a dimension that is never reviewed again --
-    /// [`crate::spend_by_type`] therefore leaves a revivable row out of the
-    /// spend it reports, and [`crate::BrokerStore::record_review_request`]
-    /// reuses the row rather than colliding with it.
-    pub fn is_revivable(self) -> bool {
-        matches!(self, Self::Abandoned)
-    }
-}
-
 /// The provider's typed conclusion about one completed review.
 ///
 /// This is intentionally separate from [`ReviewRequestState`]. `Satisfied`
@@ -135,29 +100,6 @@ pub enum ReviewVerdict {
     Commented,
 }
 
-impl ReviewVerdict {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Pass => "pass",
-            Self::Fail => "fail",
-            Self::ChangesRequested => "changes_requested",
-            Self::Commented => "commented",
-        }
-    }
-
-    /// Parse the stable CLI/database spelling. Provider-native aliases are
-    /// accepted at the boundary and normalized to the shared vocabulary.
-    pub fn parse(value: &str) -> Option<Self> {
-        Some(match value {
-            "pass" | "passed" | "approve" | "approved" => Self::Pass,
-            "fail" | "failed" | "reject" | "rejected" => Self::Fail,
-            "changes_requested" | "request_changes" => Self::ChangesRequested,
-            "commented" | "comment" => Self::Commented,
-            _ => return None,
-        })
-    }
-}
-
 /// The identity of the system that produced a completion.
 ///
 /// `backend` on [`ReviewRequest`] remains the route Aethyme selected. This is
@@ -170,6 +112,146 @@ pub struct ReviewerIdentity {
     /// unknown rather than guessed from a backend label.
     #[serde(default)]
     pub model: Option<String>,
+}
+
+/// Why a provider would not do the review it was asked for.
+///
+/// Scraped, not typed: no provider returns a machine-readable reason, so this
+/// is pattern matching over prose that a provider may reword tomorrow. Two
+/// consequences shape the type. The raw text is kept *beside* the
+/// classification rather than replaced by it, so a misfire costs precision and
+/// never the evidence. And [`Self::Unknown`] is an ordinary outcome, not a bug:
+/// "a provider refused, here is what it said" already answers the question this
+/// exists to answer -- why a gate will not clear -- even when nothing matched.
+///
+/// #173: the refusal was discarded entirely, so quota exhaustion looked exactly
+/// like "not requested yet" and like "still running". Ten pull requests in
+/// `Aeptus/mockup` sat unmergeable for about 48 hours on 2026-09-11, and the
+/// cause was only ever found by someone who already suspected it.
+// `Ord` so a class can key a configuration map: `[..on_refusal]` is written
+// per class, and a BTreeMap keeps the parsed table in a stable order for
+// round-tripping and for error messages that name several classes at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalClass {
+    /// The budget is spent. Waiting helps only when it refills.
+    QuotaExhausted,
+    /// Too many requests too quickly. Waiting helps.
+    RateLimited,
+    /// The provider failed rather than declined. Retrying may help.
+    ProviderError,
+    /// Refused, and nothing in the text said why.
+    Unknown,
+}
+
+/// What a provider said when it would not do the review, and what that means.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewRefusal {
+    pub class: RefusalClass,
+    /// The provider's own words, bounded and flattened to one line.
+    pub text: String,
+}
+
+/// How much of a refusal is kept.
+///
+/// A provider can answer with an HTML error page, and the ledger's `detail` is
+/// rendered into a pull-request comment. Enough to recognise the refusal, not
+/// enough to bury the row it explains.
+const REFUSAL_TEXT_LIMIT: usize = 300;
+
+/// Who excused a review dimension, and why.
+///
+/// A waiver is the one ledger outcome no machine produces, so it is the one
+/// that must carry a person. `ReviewRefusal` records what a provider said;
+/// this records what somebody decided, and the two are kept in the same
+/// `detail` column for the same reason -- every existing reader of a review row
+/// already renders `detail`, so a decision stored anywhere else is a decision
+/// the operator reading the pull request never sees.
+///
+/// `reason` is stored as text rather than as the SHA-256 digest the broker's
+/// coordinated operations use for their `--reason`. Those digests exist to
+/// prove an authorization was given without retaining it; a waiver's reason is
+/// the opposite -- it is addressed to the next person who asks why this
+/// dimension is green, and a digest would answer them with nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewWaiver {
+    /// The operator's own identity, as `--agent` or `AETHYME_AGENT` gave it.
+    pub who: String,
+    /// Why this dimension does not have to happen for this head.
+    pub reason: String,
+}
+
+/// How a waiver is spelled in `detail`, and what tells it apart from a refusal.
+const WAIVER_PREFIX: &str = "waived by ";
+
+/// What is recorded when the operator could not be identified.
+///
+/// Never an error: refusing to waive because `AETHYME_AGENT` is unset would
+/// send the operator to `review state --state satisfied`, which is the
+/// unattributable escape hatch this type exists to replace. An anonymous
+/// waiver that says so is strictly better evidence than a forged review.
+const WAIVER_UNKNOWN_WHO: &str = "an unidentified operator";
+
+/// One row of the ledger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewRequest {
+    pub id: i64,
+    pub repository: String,
+    pub pr_number: i64,
+    pub review_type: String,
+    /// The stable row identity. For a requested row it is the requested head;
+    /// for an unsolicited completion it is the completion head, which lets a
+    /// later request for that exact commit reconcile with this row.
+    pub head_commit: String,
+    /// The commit Aethyme asked the reviewer to inspect. This is nullable for
+    /// an unsolicited completion, where no request fact exists.
+    #[serde(default)]
+    pub requested_for_commit: Option<String>,
+    /// The base commit this review was requested against.
+    ///
+    /// `None` for a row written before the ledger recorded one. Read as "the
+    /// base cannot be proven unchanged" rather than "unchanged", so a
+    /// `head_and_base` dimension re-reviews instead of trusting a comparison
+    /// nobody made (#172).
+    #[serde(default)]
+    pub base_commit: Option<String>,
+    /// Who was asked, as `ReviewBackend`'s label. Kept as text because the
+    /// answer to "why was there no review" has to survive a policy change that
+    /// removes the backend the row names.
+    pub backend: String,
+    /// The lifecycle event that caused the request, or `unsolicited` for a
+    /// provider completion that arrived without an Aethyme request.
+    #[serde(default)]
+    pub trigger: Option<crate::ReviewTrigger>,
+    pub state: ReviewRequestState,
+    pub detail: Option<String>,
+    /// The time Aethyme recorded the request. Unsolicited completions have no
+    /// request and therefore keep this null.
+    #[serde(default)]
+    pub requested_at: Option<i64>,
+    /// The time the provider reported a completion, when one exists.
+    #[serde(default)]
+    pub completed_at: Option<i64>,
+    /// The commit the provider actually reviewed. It is independent from the
+    /// request binding because a provider can complete work for another head.
+    #[serde(default)]
+    pub completed_for_commit: Option<String>,
+    #[serde(default)]
+    pub verdict: Option<ReviewVerdict>,
+    #[serde(default)]
+    pub reviewer: Option<ReviewerIdentity>,
+    pub updated_at: i64,
+}
+
+/// One review the router has stopped waiting for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExpiredReview {
+    pub id: i64,
+    pub review_type: String,
+    pub pull_request: i64,
+    /// What the row's `detail` becomes, phrased for whoever reads the ledger
+    /// months later and was not here when it happened.
+    pub why: String,
 }
 
 #[cfg(test)]
@@ -251,451 +333,6 @@ mod completion_fact_tests {
         assert_eq!(row.verdict, None);
         assert_eq!(row.reviewer, None);
     }
-}
-
-/// Why a provider would not do the review it was asked for.
-///
-/// Scraped, not typed: no provider returns a machine-readable reason, so this
-/// is pattern matching over prose that a provider may reword tomorrow. Two
-/// consequences shape the type. The raw text is kept *beside* the
-/// classification rather than replaced by it, so a misfire costs precision and
-/// never the evidence. And [`Self::Unknown`] is an ordinary outcome, not a bug:
-/// "a provider refused, here is what it said" already answers the question this
-/// exists to answer -- why a gate will not clear -- even when nothing matched.
-///
-/// #173: the refusal was discarded entirely, so quota exhaustion looked exactly
-/// like "not requested yet" and like "still running". Ten pull requests in
-/// `Aeptus/mockup` sat unmergeable for about 48 hours on 2026-09-11, and the
-/// cause was only ever found by someone who already suspected it.
-// `Ord` so a class can key a configuration map: `[..on_refusal]` is written
-// per class, and a BTreeMap keeps the parsed table in a stable order for
-// round-tripping and for error messages that name several classes at once.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RefusalClass {
-    /// The budget is spent. Waiting helps only when it refills.
-    QuotaExhausted,
-    /// Too many requests too quickly. Waiting helps.
-    RateLimited,
-    /// The provider failed rather than declined. Retrying may help.
-    ProviderError,
-    /// Refused, and nothing in the text said why.
-    Unknown,
-}
-
-impl RefusalClass {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::QuotaExhausted => "quota_exhausted",
-            Self::RateLimited => "rate_limited",
-            Self::ProviderError => "provider_error",
-            Self::Unknown => "unknown",
-        }
-    }
-
-    pub fn parse(label: &str) -> Option<Self> {
-        match label {
-            "quota_exhausted" => Some(Self::QuotaExhausted),
-            "rate_limited" => Some(Self::RateLimited),
-            "provider_error" => Some(Self::ProviderError),
-            "unknown" => Some(Self::Unknown),
-            _ => None,
-        }
-    }
-
-    /// Read a classification out of what the provider said.
-    ///
-    /// Ordered most specific first, because the vocabularies overlap: a
-    /// provider that refuses on a spent budget often says when the budget
-    /// refills, and "retry after" is rate-limit vocabulary. Reading a
-    /// refill-bound wait as a retriable one is the error that sends an
-    /// operator straight back to the same wall, so the budget wins the tie.
-    pub fn classify(text: &str) -> Self {
-        let text = text.to_ascii_lowercase();
-        const QUOTA: &[&str] = &[
-            "quota",
-            "usage limit",
-            "credit balance",
-            "insufficient credit",
-            "out of credit",
-            "billing",
-        ];
-        const RATE: &[&str] = &[
-            "rate limit",
-            "too many requests",
-            "429",
-            "retry after",
-            "slow down",
-        ];
-        const ERROR: &[&str] = &[
-            "internal server error",
-            "service unavailable",
-            "bad gateway",
-            "timed out",
-            "timeout",
-            "connection reset",
-            "500",
-            "502",
-            "503",
-        ];
-        if QUOTA.iter().any(|needle| text.contains(needle)) {
-            return Self::QuotaExhausted;
-        }
-        if RATE.iter().any(|needle| text.contains(needle)) {
-            return Self::RateLimited;
-        }
-        if ERROR.iter().any(|needle| text.contains(needle)) {
-            return Self::ProviderError;
-        }
-        Self::Unknown
-    }
-}
-
-/// What a provider said when it would not do the review, and what that means.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewRefusal {
-    pub class: RefusalClass,
-    /// The provider's own words, bounded and flattened to one line.
-    pub text: String,
-}
-
-/// How much of a refusal is kept.
-///
-/// A provider can answer with an HTML error page, and the ledger's `detail` is
-/// rendered into a pull-request comment. Enough to recognise the refusal, not
-/// enough to bury the row it explains.
-const REFUSAL_TEXT_LIMIT: usize = 300;
-
-impl ReviewRefusal {
-    /// Build a refusal from what a failed provider call left behind.
-    ///
-    /// `stderr` first: a CLI that fails says why on stderr, and stdout in that
-    /// case is usually a partial or empty payload. Falling back to stdout
-    /// covers the providers that report refusals as ordinary output.
-    pub fn from_provider_output(stdout: &str, stderr: &str, fallback: &str) -> Self {
-        let source = [stderr, stdout, fallback]
-            .into_iter()
-            .map(str::trim)
-            .find(|candidate| !candidate.is_empty())
-            .unwrap_or("");
-        Self {
-            class: RefusalClass::classify(source),
-            text: flatten(source),
-        }
-    }
-
-    /// The ledger `detail` for this refusal: classification, then evidence.
-    ///
-    /// One string rather than two columns because every reader of a review row
-    /// already renders `detail` -- the pull-request comment, the run report,
-    /// the ledger dump. A column nothing displays would state the cause in a
-    /// place the operator in #173 was never going to look. [`Self::parse`]
-    /// reads it back, so this stays a typed outcome rather than prose.
-    pub fn detail(&self) -> String {
-        if self.text.is_empty() {
-            return self.class.label().to_string();
-        }
-        format!("{}: {}", self.class.label(), self.text)
-    }
-
-    /// Recover a refusal from a `detail` written by [`Self::detail`].
-    ///
-    /// `None` for any other detail -- the column carries rule names and
-    /// debounce windows too, and reporting one of those as an `unknown`
-    /// refusal would invent a provider refusal that never happened.
-    pub fn parse(detail: &str) -> Option<Self> {
-        let (label, text) = match detail.split_once(": ") {
-            Some((label, text)) => (label, text),
-            None => (detail, ""),
-        };
-        Some(Self {
-            class: RefusalClass::parse(label)?,
-            text: text.to_string(),
-        })
-    }
-}
-
-/// One line, bounded, with the truncation visible.
-fn flatten(text: &str) -> String {
-    let single: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if single.chars().count() <= REFUSAL_TEXT_LIMIT {
-        return single;
-    }
-    let kept: String = single.chars().take(REFUSAL_TEXT_LIMIT).collect();
-    format!("{kept}…")
-}
-
-/// Who excused a review dimension, and why.
-///
-/// A waiver is the one ledger outcome no machine produces, so it is the one
-/// that must carry a person. `ReviewRefusal` records what a provider said;
-/// this records what somebody decided, and the two are kept in the same
-/// `detail` column for the same reason -- every existing reader of a review row
-/// already renders `detail`, so a decision stored anywhere else is a decision
-/// the operator reading the pull request never sees.
-///
-/// `reason` is stored as text rather than as the SHA-256 digest the broker's
-/// coordinated operations use for their `--reason`. Those digests exist to
-/// prove an authorization was given without retaining it; a waiver's reason is
-/// the opposite -- it is addressed to the next person who asks why this
-/// dimension is green, and a digest would answer them with nothing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewWaiver {
-    /// The operator's own identity, as `--agent` or `AETHYME_AGENT` gave it.
-    pub who: String,
-    /// Why this dimension does not have to happen for this head.
-    pub reason: String,
-}
-
-/// How a waiver is spelled in `detail`, and what tells it apart from a refusal.
-const WAIVER_PREFIX: &str = "waived by ";
-
-/// What is recorded when the operator could not be identified.
-///
-/// Never an error: refusing to waive because `AETHYME_AGENT` is unset would
-/// send the operator to `review state --state satisfied`, which is the
-/// unattributable escape hatch this type exists to replace. An anonymous
-/// waiver that says so is strictly better evidence than a forged review.
-const WAIVER_UNKNOWN_WHO: &str = "an unidentified operator";
-
-impl ReviewWaiver {
-    /// Build a waiver, bounding both fields the way a refusal bounds its text.
-    pub fn new(who: Option<&str>, reason: &str) -> Self {
-        let who = who.map(str::trim).filter(|who| !who.is_empty());
-        Self {
-            who: who.map_or_else(|| WAIVER_UNKNOWN_WHO.to_string(), flatten),
-            reason: flatten(reason),
-        }
-    }
-
-    /// The ledger `detail` for this waiver.
-    pub fn detail(&self) -> String {
-        format!("{WAIVER_PREFIX}{}: {}", self.who, self.reason)
-    }
-
-    /// Recover a waiver from a `detail` written by [`Self::detail`].
-    ///
-    /// `None` for anything else. The column also carries refusals, rule names
-    /// and debounce windows, and reading one of those as a waiver would invent
-    /// a human decision that nobody made -- the precise failure this type is
-    /// here to prevent, inverted.
-    pub fn parse(detail: &str) -> Option<Self> {
-        let rest = detail.strip_prefix(WAIVER_PREFIX)?;
-        let (who, reason) = rest.split_once(": ")?;
-        if who.trim().is_empty() || reason.trim().is_empty() {
-            return None;
-        }
-        Some(Self {
-            who: who.to_string(),
-            reason: reason.to_string(),
-        })
-    }
-}
-
-/// The waiver excusing one dimension at exactly this head, if there is one.
-///
-/// Scoped on all three of repository-local rows, `review_type` and `head`
-/// together. A waiver recorded against an earlier head is not returned and
-/// cannot be: that is what makes this a per-dimension, per-head decision rather
-/// than a standing exemption, and it is why nothing has to remember to withdraw
-/// one when the branch moves.
-pub fn waiver_for(rows: &[ReviewRequest], review_type: &str, head: &str) -> Option<ReviewWaiver> {
-    rows.iter()
-        .filter(|row| row.review_type == review_type && row.head_commit == head)
-        .filter(|row| row.state == ReviewRequestState::Waived)
-        .find_map(|row| ReviewWaiver::parse(row.detail.as_deref()?))
-}
-
-/// One row of the ledger.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewRequest {
-    pub id: i64,
-    pub repository: String,
-    pub pr_number: i64,
-    pub review_type: String,
-    /// The stable row identity. For a requested row it is the requested head;
-    /// for an unsolicited completion it is the completion head, which lets a
-    /// later request for that exact commit reconcile with this row.
-    pub head_commit: String,
-    /// The commit Aethyme asked the reviewer to inspect. This is nullable for
-    /// an unsolicited completion, where no request fact exists.
-    #[serde(default)]
-    pub requested_for_commit: Option<String>,
-    /// The base commit this review was requested against.
-    ///
-    /// `None` for a row written before the ledger recorded one. Read as "the
-    /// base cannot be proven unchanged" rather than "unchanged", so a
-    /// `head_and_base` dimension re-reviews instead of trusting a comparison
-    /// nobody made (#172).
-    #[serde(default)]
-    pub base_commit: Option<String>,
-    /// Who was asked, as `ReviewBackend`'s label. Kept as text because the
-    /// answer to "why was there no review" has to survive a policy change that
-    /// removes the backend the row names.
-    pub backend: String,
-    /// The lifecycle event that caused the request, or `unsolicited` for a
-    /// provider completion that arrived without an Aethyme request.
-    #[serde(default)]
-    pub trigger: Option<crate::ReviewTrigger>,
-    pub state: ReviewRequestState,
-    pub detail: Option<String>,
-    /// The time Aethyme recorded the request. Unsolicited completions have no
-    /// request and therefore keep this null.
-    #[serde(default)]
-    pub requested_at: Option<i64>,
-    /// The time the provider reported a completion, when one exists.
-    #[serde(default)]
-    pub completed_at: Option<i64>,
-    /// The commit the provider actually reviewed. It is independent from the
-    /// request binding because a provider can complete work for another head.
-    #[serde(default)]
-    pub completed_for_commit: Option<String>,
-    #[serde(default)]
-    pub verdict: Option<ReviewVerdict>,
-    #[serde(default)]
-    pub reviewer: Option<ReviewerIdentity>,
-    pub updated_at: i64,
-}
-
-/// What has been spent per dimension, for [`crate::schedule`].
-///
-/// `last_requested_commit` is the most recently requested or externally
-/// completed head, by the timestamp available for that fact. Including a
-/// completed unsolicited row prevents the scheduler from asking twice for a
-/// review the provider already performed, while its row still makes clear
-/// that no Aethyme request existed.
-///
-/// Revivable rows are not spend. `schedule` skips a dimension whose last
-/// request is bound to the current head, so counting a review nobody was ever
-/// asked to do would turn one failed `gh` call into a dimension that is never
-/// reviewed again for that head.
-pub fn spend_by_type(rows: &[ReviewRequest]) -> std::collections::BTreeMap<String, ReviewSpend> {
-    let mut spend: std::collections::BTreeMap<String, ReviewSpend> =
-        std::collections::BTreeMap::new();
-    for row in rows {
-        if row.state.is_revivable() {
-            continue;
-        }
-        let entry = spend.entry(row.review_type.clone()).or_default();
-        entry.requested_count += 1;
-        let at = row
-            .requested_at
-            .or(row.completed_at)
-            .unwrap_or(row.updated_at);
-        if entry.last_requested_ms.is_none_or(|last| at >= last) {
-            entry.last_requested_ms = Some(at);
-            entry.last_requested_commit = row
-                .requested_for_commit
-                .clone()
-                .or_else(|| row.completed_for_commit.clone())
-                .or_else(|| Some(row.head_commit.clone()));
-            entry.last_requested_base = row.base_commit.clone();
-        }
-    }
-    spend
-}
-
-/// One review the router has stopped waiting for.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ExpiredReview {
-    pub id: i64,
-    pub review_type: String,
-    pub pull_request: i64,
-    /// What the row's `detail` becomes, phrased for whoever reads the ledger
-    /// months later and was not here when it happened.
-    pub why: String,
-}
-
-/// The open reviews the router should stop waiting for.
-///
-/// A slot is released by whoever reports the outcome, and nothing guarantees
-/// anyone does. The in-flight count is derived from states rather than a
-/// counter precisely so a crash cannot leak a slot -- but a row that stays
-/// `running` forever leaks one just as effectively, and a repository that has
-/// quietly stopped dispatching reviews looks exactly like a repository whose
-/// policy asks for none.
-///
-/// The window is per route because `max_concurrent` is: a security review that
-/// legitimately takes hours and a docs review that should take minutes cannot
-/// share one number without the short one waiting on the long one's patience.
-/// `0` disables expiry for that route, for an operator who would rather wedge
-/// than re-ask.
-///
-/// Pure, and separate from the write, so the executor can show what it would
-/// expire before it expires anything.
-pub fn expired(
-    policy: &crate::ReviewRoutingPolicy,
-    rows: &[ReviewRequest],
-    now: i64,
-) -> Vec<ExpiredReview> {
-    rows.iter()
-        .filter(|row| row.state.occupies_a_slot())
-        .filter_map(|row| {
-            let minutes = policy.route_for(&row.review_type).stale_after_minutes;
-            if minutes == 0 {
-                return None;
-            }
-            let window = i64::from(minutes) * 60_000;
-            // From the last time anything happened to this row, not from when
-            // it was requested: a reviewer that reported `running` an hour ago
-            // is working, and restarting it would duplicate that hour.
-            let idle = now.saturating_sub(row.updated_at);
-            if idle < window {
-                return None;
-            }
-            Some(ExpiredReview {
-                id: row.id,
-                review_type: row.review_type.clone(),
-                pull_request: row.pr_number,
-                why: format!(
-                    "no report in {minutes} minutes while {}; the router stopped waiting",
-                    row.state.label()
-                ),
-            })
-        })
-        .collect()
-}
-
-/// The reviews still occupying a slot, for [`crate::dispatch_review`].
-pub fn in_flight(rows: &[ReviewRequest]) -> Vec<InFlightReview> {
-    rows.iter()
-        .filter(|row| row.state.occupies_a_slot())
-        .map(|row| InFlightReview {
-            review_type: row.review_type.clone(),
-            pull_request: row.pr_number,
-        })
-        .collect()
-}
-
-/// How the most recent attempt at one dimension ended, when it ended in a
-/// classified refusal.
-///
-/// Deliberately only the *most recent* row. A quota refusal from last week says
-/// nothing about the provider's budget today, and a routing edge that read it
-/// would pin the dimension to the expensive backend for good. Once any later
-/// attempt exists -- requested, running, or completed -- the refusal is history
-/// and this returns `None`, so the edge un-takes itself the moment the provider
-/// answers again (#175).
-///
-/// An `unknown` refusal returns `Some(RefusalClass::Unknown)` rather than
-/// `None`: it genuinely refused, and whether that is worth an escape is the
-/// policy's decision to make, not this function's.
-pub fn last_refusal(rows: &[ReviewRequest], review_type: &str) -> Option<RefusalClass> {
-    let latest = rows
-        .iter()
-        .filter(|row| row.review_type == review_type)
-        .max_by_key(|row| {
-            (
-                row.requested_at
-                    .or(row.completed_at)
-                    .unwrap_or(row.updated_at),
-                row.id,
-            )
-        })?;
-    if latest.state != ReviewRequestState::Abandoned {
-        return None;
-    }
-    ReviewRefusal::parse(latest.detail.as_deref()?).map(|refusal| refusal.class)
 }
 
 #[cfg(test)]
