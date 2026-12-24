@@ -45,7 +45,7 @@ pub(crate) struct LeaseKeeper {
 #[cfg(test)]
 static TEST_INTERVAL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Test hook: renew every `interval` instead of every third of the lifetime.
+/// Test hook: renew every `interval` instead of at the usual interval.
 #[cfg(test)]
 pub(crate) fn set_test_interval(interval: Duration) {
     TEST_INTERVAL_MS.store(
@@ -62,12 +62,13 @@ fn interval_for(ttl_seconds: u64) -> Duration {
             return Duration::from_millis(override_ms);
         }
     }
-    Duration::from_secs((ttl_seconds / 3).max(1))
+    Duration::from_secs((ttl_seconds / 3).max(1)).min(super::PREPARATION_RENEWAL_INTERVAL)
 }
 
 impl LeaseKeeper {
-    /// Renew `grant` in the host resource database at `db_path` every third
-    /// of `ttl_seconds` until stopped.
+    /// Renew `grant` in the host resource database at `db_path` until
+    /// stopped: every third of `ttl_seconds`, and at least every
+    /// [`super::PREPARATION_RENEWAL_INTERVAL`].
     pub(crate) fn start(db_path: PathBuf, grant: HostResourceGrant, ttl_seconds: u64) -> Self {
         let (stop, stopped) = mpsc::channel::<()>();
         let interval = interval_for(ttl_seconds);

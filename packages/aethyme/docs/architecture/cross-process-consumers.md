@@ -6927,6 +6927,11 @@ cache lease it holds before each further try. Counter
 `resource_lease_renewal_busy`: a cache lease renewal lost to a locked database
 while the lease was still valid, in the wait, a measurement or a running step;
 the preparation goes on and the next renewal catches up.
+Releasing the cache lease waits out a lock the same way for up to 30 s (span
+`host_resource_release_retry`, one per pause). If the lock outlasts that after
+the last step, the finished preparation is still recorded (counter
+`prepare_finished_lease_left`) and the lease is reclaimed once its holder has
+exited.
 
 `preparation_judged_interrupted` is counted by two paths: the full status and
 this check. While a preparation is still `in_progress`, the status

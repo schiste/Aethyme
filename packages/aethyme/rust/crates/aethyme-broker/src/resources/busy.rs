@@ -4,6 +4,8 @@ use std::time::{Duration, Instant};
 
 use super::*;
 
+mod release;
+
 /// Pause between tries to open a busy database.
 const OPEN_RETRY_PAUSE: Duration = Duration::from_millis(500);
 

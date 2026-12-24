@@ -61,6 +61,8 @@ pub const PREPARATION_REPORT_SCHEMA_VERSION: u32 = 2;
 const PREPARATION_LEASE_TTL_SECONDS: u64 = 120;
 /// How often the preparing thread renews the cache lease and install slot.
 const PREPARATION_RENEWAL_INTERVAL: Duration = Duration::from_secs(10);
+/// How long releasing a preparation's lease waits out a locked database.
+const PREPARATION_RELEASE_WAIT: Duration = Duration::from_secs(30);
 const PREPARATION_STORAGE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const PREPARATION_CACHE_CONFIG_MAX_BYTES: u64 = 1024 * 1024;
 /// How often a `prepare` waiting on the shared cache repeats its notice.
@@ -849,11 +851,7 @@ fn acquire_preparation_cache_once(
     if !unsettled {
         return Ok((grant, SharedCacheMode::Shared, None));
     }
-    coordinator.release(
-        &grant.lease.lease_id,
-        grant.lease.generation,
-        &grant.ownership_token,
-    )?;
+    coordinator.release_waiting(&grant, PREPARATION_RELEASE_WAIT)?;
     Ok((
         alone(coordinator, &mut notice)?,
         SharedCacheMode::Exclusive,
@@ -953,11 +951,7 @@ fn release_held_grant(
     grant: &mut Option<crate::HostResourceGrant>,
 ) -> Result<(), PreparationError> {
     if let Some(held) = grant.as_ref() {
-        coordinator.release(
-            &held.lease.lease_id,
-            held.lease.generation,
-            &held.ownership_token,
-        )?;
+        coordinator.release_waiting(held, PREPARATION_RELEASE_WAIT)?;
         grant.take();
     }
     Ok(())
@@ -3605,7 +3599,16 @@ impl Broker {
                 );
             }
         }
-        release_grant(&mut coordinator, &mut grant)?;
+        match release_grant(&mut coordinator, &mut grant) {
+            // Every step finished: a lock must not discard the result. The
+            // lease is reclaimed once this process, its holder, is gone.
+            Err(PreparationError::HostResource(error)) if error.is_busy() => {
+                grant.take();
+                crate::phase_telemetry::add("prepare_finished_lease_left", Duration::ZERO);
+                warn_preparation_cleanup_failure("release host resource lease", &error);
+            }
+            released => released?,
+        }
         drop(exclusive_section_span);
         drop(lease_held_span);
         let shared_cache_operations = cache_activity_guard
@@ -7915,7 +7918,7 @@ fn quarantine_grant_best_effort(
 }
 
 fn warn_preparation_cleanup_failure(action: &str, error: &impl std::fmt::Display) {
-    eprintln!("warning: could not {action} after preparation refusal: {error}");
+    eprintln!("warning: could not {action} after the preparation: {error}");
 }
 
 fn preparation_storage_with(
@@ -8022,10 +8025,7 @@ fn release_grant(
 ) -> Result<(), PreparationError> {
     match (coordinator.as_mut(), grant.as_ref()) {
         (Some(coordinator), Some(leased_grant)) => {
-            let lease_id = leased_grant.lease.lease_id.clone();
-            let generation = leased_grant.lease.generation;
-            let ownership_token = leased_grant.ownership_token.clone();
-            coordinator.release(&lease_id, generation, &ownership_token)?;
+            coordinator.release_waiting(leased_grant, PREPARATION_RELEASE_WAIT)?;
             grant.take();
         }
         (Some(_), None) | (None, None) => {}
