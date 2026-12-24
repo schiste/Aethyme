@@ -486,6 +486,37 @@ fn only_the_judged_folder_may_be_moved() {
     assert!(broker.trash_pool_for(&session, &path).is_none());
 }
 
+/// A reviewed resolve renames an adopted checkout into its pool's trash. Git's
+/// removal deleted the whole tree while holding the repository's lock.
+#[test]
+fn a_reviewed_resolve_moves_an_adopted_checkout_to_the_trash() {
+    let mut fixture = fixture("");
+    let path = fixture.pool.join("resolved");
+    let session = fixture.adopted(&path, |worktree| {
+        std::fs::write(worktree.join("kept.txt"), "work\n").unwrap();
+        git(worktree, &["add", "kept.txt"]);
+        git(worktree, &["commit", "-qm", "work"]);
+    });
+    let plan = fixture
+        .broker
+        .cleanup_resolve_retirement_plan(session.id, true)
+        .unwrap();
+    fixture
+        .broker
+        .cleanup_resolve_retirement_apply(session.id, &plan.digest, true)
+        .unwrap();
+    assert!(!path.exists());
+    let trash = fixture.pool.join(crate::checkout_trash::TRASH_DIR);
+    let moved = std::fs::read_dir(&trash)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| crate::checkout_trash::is_broker_entry_name_for(name, session.id))
+        .collect::<Vec<_>>();
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert!(trash.join(&moved[0]).join("kept.txt").is_file());
+}
+
 /// A checkout refused only for a busy JJ workspace lock is judged again
 /// within minutes, however often that happened.
 #[test]

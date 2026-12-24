@@ -5038,8 +5038,8 @@ impl Broker {
     /// The broker-owned pool holding `worktree`, proved by the broker's own
     /// records (the legacy root or a root whose marker names this
     /// repository), when `session` was spawned by the broker, or when the
-    /// retirement judgement on this thread admitted exactly this adopted
-    /// checkout ([`super::retire::adopted_move_admitted`]). `None` for any
+    /// retirement judgement or verified archive on this thread admitted exactly
+    /// this adopted checkout ([`super::retire::adopted_move_admitted`]). `None` for any
     /// other adopted checkout or anything outside a pool: those are never
     /// renamed into a trash.
     pub(crate) fn trash_pool_for(&self, session: &Session, worktree: &Path) -> Option<PathBuf> {
@@ -5894,7 +5894,33 @@ impl Broker {
                             .chain(plan.unlanded_commits.iter().cloned())
                             .collect(),
                     );
+                    // Somebody else made an adopted checkout, so its row does
+                    // not admit the move. The owner reviewed this plan and it
+                    // was made again under this claim: admit exactly the
+                    // folder it is about. Without that, Git deleted the whole
+                    // tree here, for up to 10 minutes, while every start and
+                    // submit waited on the claim.
+                    let adopted = session.origin == SessionOrigin::Adopted;
+                    let jj_workspace = adopted && worktree_path.join(".jj").exists();
+                    let identity = adopted
+                        .then(|| self.main_git_common_dir().ok())
+                        .flatten()
+                        .and_then(|common_dir| {
+                            super::retire::AdoptedIdentity::read(
+                                &self.repo,
+                                &common_dir,
+                                &worktree_path,
+                            )
+                            .ok()
+                        });
+                    let _adopted_move = identity.map(|identity| {
+                        super::retire::AdoptedMoveScope::enter(session_id, identity)
+                    });
                     self.remove_checkout_through_trash(session, &worktree_path, force)?;
+                    if jj_workspace {
+                        // Its workspace name is not the broker's to derive.
+                        crate::jj_orphan_workspaces::request_pass_soon(self.main_root());
+                    }
                 } else if super::retire::in_finish_retirement(session_id) {
                     // `finish` just proved this checkout clean and delivered
                     // under this claim: one rename into the trash instead of

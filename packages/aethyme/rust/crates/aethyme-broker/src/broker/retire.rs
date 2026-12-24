@@ -5699,7 +5699,7 @@ mod archive_lookup;
 mod lane;
 mod lane_days;
 pub(crate) use adopted::AdoptedRetirementReport;
-pub(super) use adopted_scope::adopted_move_admitted;
+pub(super) use adopted_scope::{AdoptedIdentity, AdoptedMoveScope, adopted_move_admitted};
 use archive_lookup::ArchiveLookup;
 pub(crate) use lane::{
     RETIRE_LANE_IDLE_ADVICE_AT, RetirementLaneRecord, retirement_lane_lock_path,
