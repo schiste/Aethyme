@@ -315,7 +315,10 @@ fn caller_lines(relative: &str, text: &str) -> Vec<(usize, String)> {
         if line.starts_with("#[cfg(test)]") {
             break;
         }
-        if line.starts_with("const USAGE: &str") {
+        if line
+            .trim_start_matches("pub(super) ")
+            .starts_with("const USAGE: &str")
+        {
             in_usage = true;
         }
         if in_usage {
