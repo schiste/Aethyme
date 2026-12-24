@@ -651,8 +651,8 @@ mod tests {
         let (repo, outside) = repo_and_outside("patch-race");
         let link = repo.join("late.txt");
         std::os::unix::fs::symlink(outside.join("keep.txt"), &link).unwrap();
-        assert!(contained::read(&link).is_err());
-        assert!(contained::write(&link, "new").is_err());
+        assert!(crate::nofollow::read(&link).is_err());
+        assert!(crate::nofollow::write(&link, "new").is_err());
         assert_eq!(kept(&outside), "old");
     }
 }
