@@ -7,81 +7,12 @@ use crate::{Broker, BrokerOpError, GitRepo, PreparationState};
 use serde::Serialize;
 use std::path::Path;
 
-#[derive(Serialize)]
-struct Advance {
-    schema: &'static str,
-    session_id: i64,
-    preparation: Option<PreparationState>,
-    pushed_head: Option<String>,
-    pull_request: Option<crate::SessionPullRequest>,
-    state: &'static str,
-    stage: &'static str,
-    reason: String,
-    next_action: String,
-    operation_id: Option<i64>,
-    review_status: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    preverification: Option<&'static str>,
-    #[serde(skip)]
-    code: u8,
-}
+mod outcome;
+mod preverify;
 
-impl Advance {
-    fn new(session_id: i64) -> Self {
-        Self {
-            schema: "aethyme.broker-advance/v1",
-            session_id,
-            preparation: None,
-            pushed_head: None,
-            pull_request: None,
-            state: "ready",
-            stage: "state",
-            reason: String::new(),
-            next_action: format!("aethyme broker status --session {session_id}"),
-            operation_id: None,
-            review_status: None,
-            preverification: None,
-            code: exit::SUCCESS,
-        }
-    }
-
-    fn stop(&mut self, code: u8, reason: impl Into<String>, next: String) {
-        self.state = match code {
-            exit::OUTCOME_UNKNOWN => "outcome_unknown",
-            exit::REFUSED => "blocked",
-            _ => "failed",
-        };
-        self.code = code;
-        self.reason = reason.into();
-        self.next_action = next;
-    }
-
-    fn error(&mut self, error: BrokerOpError) {
-        let id = self.session_id;
-        let diagnostic = match self.stage {
-            "prepare" => format!("aethyme broker submit prepare status --session {id} --json"),
-            "publish" => format!("aethyme broker push --session {id} --plan --json"),
-            _ => format!("aethyme broker status --session {id} --json"),
-        };
-        let mut code = exit::for_broker_error(&error);
-        let operation_id = match &error {
-            BrokerOpError::CoordinatedOperationBlocked { operation_id, .. }
-            | BrokerOpError::CoordinatedOperationTimedOut { operation_id, .. } => {
-                code = exit::OUTCOME_UNKNOWN;
-                Some(*operation_id)
-            }
-            BrokerOpError::PrePushHookTimedOut { operation_id, .. } => Some(*operation_id),
-            _ => None,
-        };
-        let diagnostic = if let Some(operation_id) = operation_id {
-            self.operation_id = Some(operation_id);
-            format!("aethyme broker advanced operations list --session {id} --json")
-        } else {
-            diagnostic
-        };
-        self.stop(code, error.to_string(), diagnostic);
-    }
-}
+use outcome::Advance;
+use preverify::launch_preverify;
+pub(super) use preverify::run_preverify;
 
 pub(super) fn run_advance(parsed: Parsed) -> Result<(), UsageError> {
     let id = parsed.session.ok_or_else(|| {
@@ -289,78 +220,5 @@ fn advance(
         .as_ref()
         .and_then(|value| value["status"].as_str())
         .map(str::to_owned);
-    Ok(())
-}
-
-fn launch_preverify(checkout: &Path, session: i64, head: &str, base: &str) -> &'static str {
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-
-    let _span = crate::phase_telemetry::span("gate_preverify_launch");
-    let Ok(program) = std::env::current_exe() else {
-        return "unavailable";
-    };
-    let worker = Command::new(program)
-        .args([
-            "broker",
-            "submit",
-            "preverify",
-            head,
-            base,
-            "--session",
-            &session.to_string(),
-            "--json",
-        ])
-        .current_dir(checkout)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn();
-    let Ok(mut worker) = worker else {
-        return "unavailable";
-    };
-    std::thread::spawn(move || {
-        crate::warn_unrecorded("reap the early-verification worker", worker.wait());
-    });
-    "scheduled"
-}
-
-pub(super) fn run_preverify(parsed: Parsed) -> Result<(), UsageError> {
-    let id = parsed
-        .session
-        .ok_or_else(|| UsageError::Message("submit preverify requires --session <id>".into()))?;
-    if parsed.read_only_snapshot {
-        return Err(super::read_only_refusal(
-            &parsed,
-            "broker submit preverify",
-            "run it from the live session worktree",
-        ));
-    }
-    if parsed.no_cache {
-        return Err(UsageError::Message(
-            "submit preverify uses the reusable gate cache".into(),
-        ));
-    }
-    let _span = crate::phase_telemetry::span("gate_preverify");
-    let result = open_broker(false).and_then(|mut broker| {
-        Ok(broker.preverify_published_head(id, &parsed.positional[1], &parsed.positional[2])?)
-    });
-    let result = match result {
-        Ok(result) => result,
-        Err(error) => {
-            crate::phase_telemetry::attach(
-                "early_verification",
-                serde_json::json!({ "state": "error" }),
-            );
-            return Err(error);
-        }
-    };
-    crate::phase_telemetry::attach("early_verification", result.metric_details());
-    if parsed.json {
-        out!("{}", serde_json::to_string_pretty(&result)?);
-    } else {
-        out!("Early verification {}", result.state());
-    }
     Ok(())
 }

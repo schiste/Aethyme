@@ -21,16 +21,30 @@
 //! if it were a measurement is how "3.2 MB reclaimable" came to sit next to
 //! "37.4 GB retained" with nobody noticing which of the two had been checked.
 
+use crate::BrokerOpError;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::BrokerOpError;
+mod next;
+mod records;
+mod scans;
+mod storage;
+mod totals;
+mod verdict;
+
+pub use next::budget_verdict;
+pub(crate) use storage::load_size_records;
+pub(crate) use storage::load_size_records_until;
+pub(crate) use storage::save_size_records;
+#[cfg(test)]
+pub(crate) use storage::size_records_path;
 
 pub const SIZE_RECORD_SCHEMA_VERSION: u32 = 1;
 
 /// Where measurements are written down, relative to the main checkout.
 const SIZE_RECORDS_RELPATH: &str = ".aethyme/worktree-sizes.json";
+
 const HEALTH_SIZE_RECORD_READ_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Whether a pass may walk the disk to find out how big something is.
@@ -43,19 +57,6 @@ pub enum SizeScan {
     /// Walk every tree and record what the walk found. This is the expensive
     /// path, and the only one whose totals are complete.
     Measure,
-}
-
-impl SizeScan {
-    pub fn measures(self) -> bool {
-        matches!(self, Self::Measure)
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Recorded => "recorded",
-            Self::Measure => "measure",
-        }
-    }
 }
 
 /// One directory, as large as it was when somebody last walked it.
@@ -74,85 +75,6 @@ pub struct SizeRecords {
     pub records: BTreeMap<String, SizeRecord>,
 }
 
-impl Default for SizeRecords {
-    fn default() -> Self {
-        Self {
-            schema_version: SIZE_RECORD_SCHEMA_VERSION,
-            records: BTreeMap::new(),
-        }
-    }
-}
-
-impl SizeRecords {
-    pub fn get(&self, path: &str) -> Option<SizeRecord> {
-        self.records.get(path).copied()
-    }
-
-    pub fn record(&mut self, path: &str, bytes: u64, measured_at_ms: i64) {
-        self.record_usage(path, bytes, None, measured_at_ms);
-    }
-
-    pub fn record_usage(
-        &mut self,
-        path: &str,
-        bytes: u64,
-        inodes: Option<u64>,
-        measured_at_ms: i64,
-    ) {
-        self.records.insert(
-            path.to_string(),
-            SizeRecord {
-                bytes,
-                inodes,
-                measured_at_ms,
-            },
-        );
-    }
-
-    /// Forget measurements for paths the broker no longer tracks, returning
-    /// how many went.
-    ///
-    /// Only a pass that enumerated everything may call this: a routine check
-    /// sees whichever subset it was asked about, and pruning against that
-    /// would throw away exactly the records it could not afford to remeasure.
-    pub fn retain_paths(&mut self, live: &BTreeSet<String>) -> usize {
-        let before = self.records.len();
-        self.records.retain(|path, _| live.contains(path));
-        before.saturating_sub(self.records.len())
-    }
-
-    /// The one path a routine pass should spend its measurement budget on.
-    ///
-    /// Paths missing either measurement come first, because a missing
-    /// observation is what makes a total a floor and closing that gap is worth
-    /// more than refreshing a figure that is merely old. After those, the
-    /// oldest complete record past `ttl_ms`.
-    /// `None` when every path carries a record younger than the TTL, which is
-    /// the steady state: warming stops on its own once it is done.
-    ///
-    /// Ties resolve to the earlier entry in `paths`, so a caller passing them
-    /// in a stable order gets a stable rotation rather than measuring the same
-    /// directory forever.
-    pub fn next_to_measure(&self, paths: &[String], now_ms: i64, ttl_ms: i64) -> Option<String> {
-        let mut due: Option<(i64, &String)> = None;
-        for path in paths {
-            let measured_at = match self.records.get(path) {
-                // Missing bytes or inodes. Ranked ahead of every real timestamp.
-                None => i64::MIN,
-                Some(record) if record.inodes.is_none() => i64::MIN,
-                Some(record) if now_ms.saturating_sub(record.measured_at_ms) >= ttl_ms => {
-                    record.measured_at_ms
-                }
-                Some(_) => continue,
-            };
-            if due.is_none_or(|(best, _)| measured_at < best) {
-                due = Some((measured_at, path));
-            }
-        }
-        due.map(|(_, path)| path.clone())
-    }
-}
-
 /// A byte total together with what it leaves out.
 ///
 /// The counts are not decoration. A total with `unmeasured > 0` is a floor:
@@ -167,27 +89,6 @@ pub struct MeasuredTotal {
     /// The oldest measurement that went into `bytes`, so a reader can tell a
     /// fresh total from one assembled out of month-old records.
     pub oldest_measured_at_ms: Option<i64>,
-}
-
-impl MeasuredTotal {
-    pub fn complete(&self) -> bool {
-        self.unmeasured == 0
-    }
-
-    pub fn add_measured(&mut self, bytes: u64, measured_at_ms: i64) {
-        self.bytes = self.bytes.saturating_add(bytes);
-        self.measured += 1;
-        self.oldest_measured_at_ms = Some(match self.oldest_measured_at_ms {
-            Some(oldest) => oldest.min(measured_at_ms),
-            None => measured_at_ms,
-        });
-    }
-
-    /// Count a directory whose size nobody knows. Deliberately adds no bytes:
-    /// guessing here is what turns a floor into a wrong measurement.
-    pub fn add_unmeasured(&mut self) {
-        self.unmeasured += 1;
-    }
 }
 
 /// What a byte total can conclude about `retained_bytes_budget`.
@@ -206,117 +107,6 @@ pub enum BudgetVerdict {
     /// stops meaning anything -- the gap that decides the answer is exactly
     /// the part nobody looked at.
     Unknown,
-}
-
-impl BudgetVerdict {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Unset => "unset",
-            Self::Within => "within",
-            Self::Over => "over",
-            Self::Unknown => "unknown",
-        }
-    }
-
-    /// Whether the verdict is an answer rather than an admission.
-    pub fn conclusive(self) -> bool {
-        !matches!(self, Self::Unknown)
-    }
-
-    /// Whether the budget is known to be exceeded. Only `Over` says so;
-    /// `Unknown` must never read as "fine".
-    pub fn exceeded(self) -> bool {
-        matches!(self, Self::Over)
-    }
-}
-
-/// Judge a total against the budget, refusing to answer when it cannot.
-///
-/// The asymmetry is the point. Over-budget survives an incomplete total
-/// because unmeasured bytes are still bytes; under-budget does not, because
-/// the one thing that could overturn it is the thing that was skipped.
-pub fn budget_verdict(total: &MeasuredTotal, budget: u64) -> BudgetVerdict {
-    if budget == 0 {
-        return BudgetVerdict::Unset;
-    }
-    // One definition of the boundary, shared with the ordering rule.
-    if crate::reclaim_order::over_budget(total.bytes, budget) {
-        return BudgetVerdict::Over;
-    }
-    if total.complete() {
-        BudgetVerdict::Within
-    } else {
-        BudgetVerdict::Unknown
-    }
-}
-
-pub(crate) fn size_records_path(main_root: &Path) -> PathBuf {
-    main_root.join(SIZE_RECORDS_RELPATH)
-}
-
-/// Read what has been measured so far.
-///
-/// Records are a cache, not a ledger. A missing, unreadable, or unparseable
-/// file means the same thing an empty set does -- nothing has been measured --
-/// and treating it as an error would let a corrupt cache break every
-/// `broker status` on the machine.
-pub(crate) fn load_size_records(main_root: &Path) -> SizeRecords {
-    std::fs::read(size_records_path(main_root))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<SizeRecords>(&bytes).ok())
-        .filter(|records| records.schema_version == SIZE_RECORD_SCHEMA_VERSION)
-        .unwrap_or_default()
-}
-
-/// Read the size cache for a bounded health pass. A partial or oversized
-/// cache is unknown, not an empty inventory: callers must defer the checks
-/// that depend on these records.
-pub(crate) fn load_size_records_until(main_root: &Path, deadline: Instant) -> Option<SizeRecords> {
-    let path = size_records_path(main_root);
-    let bytes = match crate::preparation::read_bounded_regular_file_for_liveness(
-        &path,
-        HEALTH_SIZE_RECORD_READ_LIMIT_BYTES as u64,
-        deadline,
-    ) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return Some(SizeRecords::default()),
-        Err(_) => return None,
-    };
-    Some(
-        serde_json::from_slice::<SizeRecords>(&bytes)
-            .ok()
-            .filter(|records| records.schema_version == SIZE_RECORD_SCHEMA_VERSION)
-            .unwrap_or_default(),
-    )
-}
-
-/// Write measurements back, replacing the file in one rename.
-///
-/// A half-written cache would be discarded on the next read anyway, but a
-/// torn file also loses every record that *was* good, and each of those cost a
-/// full walk to obtain.
-pub(crate) fn save_size_records(
-    main_root: &Path,
-    records: &SizeRecords,
-) -> Result<(), BrokerOpError> {
-    let path = size_records_path(main_root);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| crate::BrokerError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-    let temporary = path.with_extension("json.tmp");
-    let bytes = serde_json::to_vec_pretty(records)?;
-    std::fs::write(&temporary, &bytes).map_err(|source| crate::BrokerError::Io {
-        path: temporary.clone(),
-        source,
-    })?;
-    std::fs::rename(&temporary, &path).map_err(|source| crate::BrokerError::Io {
-        path: path.clone(),
-        source,
-    })?;
-    Ok(())
 }
 
 #[cfg(test)]
