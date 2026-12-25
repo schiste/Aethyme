@@ -1,7 +1,5 @@
 //! Built-in names of build output and the manifests that prove it.
 
-use super::*;
-
 /// Fallback classification for ignored files and artifact-root symlinks.
 /// Each directory is recognised by its exact name and the
 /// evidence that proves what it is (#588). A name alone proves nothing:

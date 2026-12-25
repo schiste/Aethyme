@@ -24,7 +24,7 @@ pub(super) struct GateWitnessSnapshot {
 }
 
 /// A witness with its recorded checkout resolved once per read.
-struct ResolvedGateWitness {
+pub(super) struct ResolvedGateWitness {
     pub(super) witness: crate::gates::RunningGateWitness,
     pub(super) checkout: Option<ResolvedWorktreePath>,
 }

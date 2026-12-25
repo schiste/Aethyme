@@ -1,5 +1,6 @@
 //! Limits of proof Git calls and the seam that replaces them in tests.
 
+#[cfg(test)]
 use super::*;
 
 /// The most output one proof-3 listing may print before it counts as failed.

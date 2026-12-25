@@ -1,7 +1,5 @@
 //! Which lane re-proves checkout ownership.
 
-use super::*;
-
 /// What a closed checkout cohort will authorize. Marker review removes only
 /// artifact-use markers, so it tolerates a renumbered mount on a witness saved
 /// without volume UUIDs and never advances the index.

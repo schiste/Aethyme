@@ -1,7 +1,5 @@
 //! Time spent in each removal check.
 
-use super::*;
-
 /// How many checks of one kind ran and how long they took together.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CheckTiming {

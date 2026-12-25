@@ -1,7 +1,5 @@
 //! Keys and limits of the keep and priority memos.
 
-use super::*;
-
 /// Meta key of the remembered keep verdicts for closed checkouts kept for a
 /// reason only a change lifts: ignored leftovers, uncommitted changes,
 /// unmarked tracked deletions, commits not contained (see

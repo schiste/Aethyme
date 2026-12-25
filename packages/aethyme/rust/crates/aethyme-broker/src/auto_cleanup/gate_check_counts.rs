@@ -1,7 +1,5 @@
 //! Counts of the gate checks a pass made.
 
-use super::*;
-
 /// Keep-reason prefixes of the gate check. Each contains the
 /// `a gate may be running` needle, so all three keep code `gate_running`.
 pub(crate) const GATE_RUNNING_OWN_SESSION: &str = "a gate may be running (own session)";

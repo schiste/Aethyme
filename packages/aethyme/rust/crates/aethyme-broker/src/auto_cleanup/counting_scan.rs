@@ -1,7 +1,5 @@
 //! Scanning status output for a record that keeps a checkout.
 
-use super::*;
-
 /// The early-stop test for a streamed `status -z` listing, read
 /// incrementally: each call scans only the bytes after the last complete
 /// field it read, so a long listing costs one pass, not one per read.

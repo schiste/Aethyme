@@ -1,7 +1,5 @@
 //! Reading porcelain status records.
 
-use super::*;
-
 /// The records of a `git status --porcelain=v1 -z` listing as
 /// `(status letters, path)`, complete fields only (a listing cut mid-record
 /// yields the records before the cut); a rename's or copy's source field is
