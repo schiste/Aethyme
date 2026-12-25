@@ -25,7 +25,7 @@ thread_local! {
 
 /// Restores the previous proof-3 listing seams when dropped.
 #[cfg(test)]
-pub(crate) struct ProofGitSeam(pub(super) Option<PathBuf>, Option<usize>);
+pub(crate) struct ProofGitSeam(Option<PathBuf>, Option<usize>);
 
 #[cfg(test)]
 impl Drop for ProofGitSeam {

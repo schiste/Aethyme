@@ -206,8 +206,6 @@ use proof_git_run::run_proof_git;
 use proof_git_seam::PROOF_GIT_OUTPUT_LIMIT;
 #[cfg(test)]
 use proof_git_seam::PROOF_GIT_OUTPUT_LIMIT_FOR_TEST;
-/// Closed checkouts whose leaked artifact-use markers one apply pass may
-/// reconcile; the rest wait for the next pass.
 #[cfg(test)]
 use proof_git_seam::PROOF_GIT_PROGRAM_FOR_TEST;
 use proof_git_seam::PROOF_IGNORED_ENTRY_LIMIT;
@@ -430,6 +428,8 @@ use git_removal_time::note_git_removal_time;
 pub(crate) use git_removal_time::take_git_removal_time;
 use path_absent_checks::ensure_auto_cleanup_path_absent;
 
+/// Closed checkouts whose leaked artifact-use markers one apply pass may
+/// reconcile; the rest wait for the next pass.
 const AUTO_RECONCILE_MAX_CHECKOUTS_PER_PASS: usize = 16;
 
 /// Bound discovery of ignored roots before whole-checkout cleanup considers
