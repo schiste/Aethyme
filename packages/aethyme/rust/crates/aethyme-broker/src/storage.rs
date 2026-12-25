@@ -22,6 +22,7 @@ pub(crate) use apply_removal::storage_apply_with_context;
 pub use apply_types::{
     StorageAppliedItem, StorageApplyFailure, StorageApplyReport, StorageRecoveryArchiveGroup,
 };
+use bookkeeping_checks::is_broker_bookkeeping;
 use cache_bindings::{discover_additional_worktree_cache_bindings, worktree_volume_cache_paths};
 use cache_inspection_verdict::inspect_preparation_cache_with_liveness;
 use cache_key_checks::{
@@ -38,12 +39,14 @@ use candidate_apply_removal::{
     apply_preparation_candidate_with_optional_binding,
     apply_preparation_candidate_with_optional_binding_and_observer,
 };
+use candidate_removal::{apply_candidate, apply_primary_candidate};
 use candidate_shape_checks::{is_enrolled_primary_checkout, validate_preparation_candidate_shape};
 use candidates::{EntryBuilder, candidates_for_root};
 use context::{
     capture_storage_context_for_path, validate_storage_context,
     worktree_volume_cache_bindings_for_context,
 };
+use empty_root_removal::remove_empty_root;
 pub use error::StorageError;
 use git_storage::inspect_git_storage;
 #[cfg(test)]
@@ -84,6 +87,10 @@ pub use report_types::{
 use retired_store_layout::retired_preparation_store_layout;
 use root_inspection::inspect_root;
 use root_layout::{DiskObservation, MarkerObservation, StorageRootLayout};
+#[cfg(test)]
+use root_listing::storage_root_entries_with_limit;
+use root_listing::{storage_layout_with_context, storage_root_entries};
+use root_marker::{host_policy, read_marker};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use rotation_accounting::account_journal_rotation_recovery;
 use rotation_accounting::account_rotation_recovery;
@@ -110,6 +117,8 @@ pub(crate) use sweep_report::{PreparationCacheCoverageDeferral, PreparationCache
 
 mod apply_removal;
 mod apply_types;
+mod attribution;
+mod attribution_types;
 mod bookkeeping_checks;
 mod cache_bindings;
 mod cache_inspection_verdict;
@@ -120,8 +129,10 @@ mod candidate_removal;
 mod candidate_shape_checks;
 mod candidates;
 mod context;
+mod decision_digest;
 mod empty_root_removal;
 mod error;
+mod fs_checks;
 mod git_storage;
 mod kinds;
 mod live_keys;
@@ -131,6 +142,7 @@ mod liveness_checks;
 mod observed_empty_checks;
 mod owner_inspection;
 mod owner_retention_checks;
+mod path_normalising;
 mod plan_types;
 mod planning;
 mod primary_checkout;
@@ -138,6 +150,7 @@ mod primary_inspection;
 mod recovery_archives;
 mod report_types;
 mod retired_store_layout;
+mod root_checks;
 mod root_inspection;
 mod root_layout;
 mod root_listing;
@@ -150,14 +163,23 @@ mod sweep_coverage_removal;
 mod sweep_lease;
 mod sweep_recovery;
 mod sweep_report;
+mod values;
 
-use bookkeeping_checks::is_broker_bookkeeping;
-use candidate_removal::{apply_candidate, apply_primary_candidate};
-use empty_root_removal::remove_empty_root;
+use attribution::attribute_root;
+pub use attribution::storage_attribute;
 #[cfg(test)]
-use root_listing::storage_root_entries_with_limit;
-use root_listing::{storage_layout_with_context, storage_root_entries};
-use root_marker::{host_policy, read_marker};
+pub(crate) use attribution::storage_attribute_with_context;
+#[cfg(test)]
+use attribution::write_attributed_marker;
+use attribution_types::{Attribution, ThisRepository};
+pub use attribution_types::{
+    STORAGE_ATTRIBUTION_SCHEMA_VERSION, StorageAttribution, StorageAttributionReport,
+};
+use decision_digest::{DecisionRootMetadata, decision_digest};
+use fs_checks::{filesystem_kind, has_git_marker, is_real_directory, is_regular_file};
+use path_normalising::{absolute_path, normalise, normalise_absolute};
+use root_checks::{foreign_worktree_blocker, is_direct_child, is_infrastructure, path_is_inside};
+use values::{age_days, empty_reconciliation, is_sha256, now_ms};
 
 pub const STORAGE_PLAN_SCHEMA_VERSION: u32 = 3;
 
@@ -716,502 +738,6 @@ fn apply_preparation_candidate_with_binding_and_observer(
         Some(binding),
         observer,
     )
-}
-
-pub const STORAGE_ATTRIBUTION_SCHEMA_VERSION: u32 = 1;
-
-/// Whether one host worktree root with no ownership marker can be proved to
-/// belong to the invoking repository, and whether this run recorded it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StorageAttribution {
-    pub root: PathBuf,
-    pub attributable: bool,
-    /// True only when this run wrote the marker.
-    pub marked: bool,
-    /// Git worktrees under the root that this repository has registered.
-    pub registered_worktree_count: usize,
-    pub reason: String,
-}
-
-/// `broker gc storage attribute`: the host roots with no ownership marker,
-/// judged against the invoking repository (#257).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StorageAttributionReport {
-    pub schema_version: u32,
-    pub storage_root: PathBuf,
-    pub repository_root: PathBuf,
-    pub repository_key: String,
-    /// Whether markers were written (`--apply`) or only reported.
-    pub applied: bool,
-    pub roots: Vec<StorageAttribution>,
-}
-
-/// The invoking repository as attribution evidence: its host-storage key and
-/// every worktree path its Git registrations name.
-struct ThisRepository {
-    main_root: PathBuf,
-    key: String,
-    registered: BTreeSet<PathBuf>,
-}
-
-impl ThisRepository {
-    fn observe(main_root: &Path) -> Result<Self, StorageError> {
-        let repo = GitRepo::discover(main_root)?;
-        let key = crate::host_state::repository_key(main_root, Some(&repo.git_common_dir()?));
-        let registered = repo
-            .worktree_paths()?
-            .iter()
-            .map(|path| normalise(path))
-            .collect();
-        Ok(Self {
-            main_root: normalise(main_root),
-            key,
-            registered,
-        })
-    }
-}
-
-enum Attribution {
-    ThisRepository { registered: usize },
-    Unattributable(String),
-}
-
-/// Prove ownership from Git, never from a guess. A root belongs to this
-/// repository when every Git worktree directly under it is one this
-/// repository registered, and there is at least one, or when its name is
-/// exactly the key this repository's broker would create it under. A single
-/// worktree registered elsewhere, or none at all under a foreign name, leaves
-/// it unattributable: a marker is what later lets cleanup remove strays, so
-/// writing one on weaker evidence would authorize removing someone else's
-/// directories.
-fn attribute_root(root: &Path, this: &ThisRepository) -> Attribution {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return Attribution::Unattributable("its entries cannot be listed".into());
-    };
-    let mut worktrees = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if is_real_directory(&path)
-            && !is_infrastructure(&entry.file_name())
-            && has_git_marker(&path)
-        {
-            worktrees.push(normalise(&path));
-        }
-    }
-    worktrees.sort();
-    let foreign: Vec<&PathBuf> = worktrees
-        .iter()
-        .filter(|path| !this.registered.contains(*path))
-        .collect();
-    if let Some(first) = foreign.first() {
-        return Attribution::Unattributable(format!(
-            "{} of its {} Git worktrees {} not registered in this repository (first: {})",
-            foreign.len(),
-            worktrees.len(),
-            if foreign.len() == 1 { "is" } else { "are" },
-            first.display()
-        ));
-    }
-    let named_for_this = root
-        .file_name()
-        .is_some_and(|name| name.to_string_lossy() == this.key);
-    if worktrees.is_empty() && !named_for_this {
-        return Attribution::Unattributable(
-            "it holds no Git worktree and its name is not this repository's key, so nothing ties it to a repository".into(),
-        );
-    }
-    Attribution::ThisRepository {
-        registered: worktrees.len(),
-    }
-}
-
-/// Report, and with `apply` record, which unmarked host worktree roots belong
-/// to the repository containing `path_inside_repo`.
-///
-/// Writing a marker removes nothing. It lets the reviewed, digest-confirmed
-/// `gc storage` plan reconcile the root against this repository's Git
-/// registrations and session ledger, as it does every root the broker created
-/// since markers existed. The proof is re-taken immediately before each
-/// write, and an existing marker is never replaced.
-pub fn storage_attribute(
-    path_inside_repo: &Path,
-    apply: bool,
-) -> Result<StorageAttributionReport, StorageError> {
-    let context = capture_storage_context_for_path(path_inside_repo)?;
-    storage_attribute_with_context(path_inside_repo, apply, &context)
-}
-
-pub(crate) fn storage_attribute_with_context(
-    path_inside_repo: &Path,
-    apply: bool,
-    context: &crate::broker::BrokerStorageContext,
-) -> Result<StorageAttributionReport, StorageError> {
-    let checkout = GitRepo::discover(path_inside_repo)?;
-    let main_root = checkout.main_root()?;
-    validate_storage_context(&main_root, context)?;
-    let storage_layout = storage_layout_with_context(&main_root, context)?;
-    let storage_root = normalise(&absolute_path(&main_root, storage_layout.path()));
-    let this = ThisRepository::observe(&main_root)?;
-    let paths = storage_root_entries(&storage_root, &storage_layout)?;
-    let mut roots = Vec::new();
-    for path in paths {
-        // Only an unmarked root is in question. A checkout sitting where a
-        // root belongs is reported by the storage plan, not attributed.
-        if !is_real_directory(&path)
-            || is_infrastructure(path.file_name().unwrap_or_default())
-            || has_git_marker(&path)
-        {
-            continue;
-        }
-        let path = normalise(&path);
-        let observation = read_marker(&path);
-        if observation.status == StorageMarkerStatus::Valid {
-            continue;
-        }
-        if observation.status == StorageMarkerStatus::Invalid {
-            roots.push(StorageAttribution {
-                root: path,
-                attributable: false,
-                marked: false,
-                registered_worktree_count: 0,
-                reason: format!(
-                    "{}; an existing marker is never replaced, so repair or remove it by hand",
-                    observation
-                        .error
-                        .unwrap_or_else(|| "its ownership marker is invalid".into())
-                ),
-            });
-            continue;
-        }
-        let attribution = match attribute_root(&path, &this) {
-            Attribution::ThisRepository { registered } => {
-                let reason = if registered == 0 {
-                    "its name is this repository's worktree-root key".to_string()
-                } else {
-                    format!(
-                        "all {registered} of its Git {} registered in this repository",
-                        if registered == 1 {
-                            "worktree is"
-                        } else {
-                            "worktrees are"
-                        }
-                    )
-                };
-                let marked = if apply {
-                    write_attributed_marker(&path, &this).map_err(|source| StorageError::Io {
-                        path: path.join(WORKTREE_ROOT_MARKER),
-                        source,
-                    })?
-                } else {
-                    false
-                };
-                StorageAttribution {
-                    root: path,
-                    attributable: true,
-                    marked,
-                    registered_worktree_count: registered,
-                    reason,
-                }
-            }
-            Attribution::Unattributable(reason) => StorageAttribution {
-                root: path,
-                attributable: false,
-                marked: false,
-                registered_worktree_count: 0,
-                reason,
-            },
-        };
-        roots.push(attribution);
-    }
-    Ok(StorageAttributionReport {
-        schema_version: STORAGE_ATTRIBUTION_SCHEMA_VERSION,
-        storage_root,
-        repository_root: this.main_root.clone(),
-        repository_key: this.key.clone(),
-        applied: apply,
-        roots,
-    })
-}
-
-/// Write the marker the broker would have written when it created `root`.
-/// `Ok(false)` when a marker appeared in the meantime: it is left untouched,
-/// because the hard link that publishes the new one never replaces a file.
-fn write_attributed_marker(root: &Path, this: &ThisRepository) -> std::io::Result<bool> {
-    // Re-take the proof at the moment of writing: a worktree registered
-    // elsewhere may have been added since the report was read.
-    if !matches!(
-        attribute_root(root, this),
-        Attribution::ThisRepository { .. }
-    ) {
-        return Ok(false);
-    }
-    let marker = WorktreeRootMarker {
-        schema_version: WORKTREE_ROOT_SCHEMA_VERSION,
-        repository_key: this.key.clone(),
-        repository_root: this.main_root.clone(),
-    };
-    let mut bytes = serde_json::to_vec_pretty(&marker).map_err(std::io::Error::other)?;
-    bytes.push(b'\n');
-    let temporary = root.join(format!(
-        ".aethyme-worktree-root.{}.{}.tmp",
-        std::process::id(),
-        now_ms()
-    ));
-    {
-        use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-    }
-    let published = crate::host_state::protect_host_state_path(&temporary, false)
-        .and_then(|()| std::fs::hard_link(&temporary, root.join(WORKTREE_ROOT_MARKER)));
-    let _ = std::fs::remove_file(&temporary);
-    match published {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct DecisionRootMetadata<'a> {
-    storage_root_layout: Option<&'static str>,
-    preparation_cache_root_identity: Option<&'a [u8]>,
-    preparation_cache_root_nonce: Option<&'a str>,
-    worktree_volume_cache_bindings: &'a [crate::broker::PreparationCacheRootBinding],
-    additional_worktree_volume_cache_bindings: &'a [crate::broker::PreparationCacheRootBinding],
-}
-
-fn decision_digest(
-    storage_root: &Path,
-    root_metadata: DecisionRootMetadata<'_>,
-    orphan_worktree_roots_days: u32,
-    candidates: &[StorageCandidate],
-    primary_candidates: &[StoragePrimaryCandidate],
-    preparation_candidates: &[StoragePreparationCandidate],
-) -> String {
-    #[derive(serde::Serialize)]
-    struct DecisionCandidate<'a> {
-        kind: StorageCandidateKind,
-        path: &'a Path,
-        root_path: &'a Path,
-        repository_key: &'a str,
-        repository_root: &'a Path,
-        git_marker: bool,
-        marker_sha256: &'a str,
-    }
-    #[derive(serde::Serialize)]
-    struct Decision<'a> {
-        storage_root: &'a Path,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        storage_root_layout: Option<&'static str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        preparation_cache_root_identity: Option<&'a [u8]>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        preparation_cache_root_nonce: Option<&'a str>,
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        worktree_volume_cache_roots: Vec<DecisionWorktreeVolumeCacheRoot<'a>>,
-        orphan_worktree_roots_days: u32,
-        candidates: Vec<DecisionCandidate<'a>>,
-        primary_candidates: Vec<DecisionPrimaryCandidate<'a>>,
-        preparation_candidates: Vec<DecisionPreparationCandidate<'a>>,
-    }
-    #[derive(serde::Serialize)]
-    struct DecisionPreparationCandidate<'a> {
-        path: &'a Path,
-        repository: &'a str,
-        key: &'a str,
-    }
-    #[derive(serde::Serialize)]
-    struct DecisionPrimaryCandidate<'a> {
-        path: &'a Path,
-        checkout_path: &'a Path,
-        repository_key: &'a str,
-        name: &'a str,
-    }
-    #[derive(serde::Serialize)]
-    struct DecisionWorktreeVolumeCacheRoot<'a> {
-        placement_root: &'a Path,
-        placement_identity: &'a [u8],
-        repository_key: &'a str,
-        repository_root: &'a Path,
-        cache_root: &'a Path,
-        cache_root_identity: &'a [u8],
-        cache_namespace: &'a Path,
-        cache_namespace_identity: Option<&'a [u8]>,
-        cache_namespace_nonce: Option<&'a str>,
-    }
-    let worktree_volume_cache_roots = root_metadata
-        .worktree_volume_cache_bindings
-        .iter()
-        .chain(
-            root_metadata
-                .additional_worktree_volume_cache_bindings
-                .iter(),
-        )
-        .filter_map(|binding| {
-            let guard = binding.root_guard.as_ref()?;
-            let placement = guard.placement_root.as_ref()?;
-            Some(DecisionWorktreeVolumeCacheRoot {
-                placement_root: &placement.path,
-                placement_identity: &placement.identity,
-                repository_key: &placement.marker.repository_key,
-                repository_root: &placement.marker.repository_root,
-                cache_root: &guard.root_path,
-                cache_root_identity: &guard.root_identity,
-                cache_namespace: &binding.path,
-                cache_namespace_identity: binding.identity.as_deref(),
-                cache_namespace_nonce: binding.instance_nonce.as_deref(),
-            })
-        })
-        .collect();
-    let bytes = serde_json::to_vec(&Decision {
-        storage_root,
-        storage_root_layout: root_metadata.storage_root_layout,
-        preparation_cache_root_identity: root_metadata.preparation_cache_root_identity,
-        preparation_cache_root_nonce: root_metadata.preparation_cache_root_nonce,
-        worktree_volume_cache_roots,
-        orphan_worktree_roots_days,
-        candidates: candidates
-            .iter()
-            .map(|candidate| DecisionCandidate {
-                kind: candidate.kind,
-                path: &candidate.path,
-                root_path: &candidate.root_path,
-                repository_key: &candidate.repository_key,
-                repository_root: &candidate.repository_root,
-                git_marker: candidate.git_marker,
-                marker_sha256: &candidate.marker_sha256,
-            })
-            .collect(),
-        preparation_candidates: preparation_candidates
-            .iter()
-            .map(|candidate| DecisionPreparationCandidate {
-                path: &candidate.path,
-                repository: &candidate.repository,
-                key: &candidate.key,
-            })
-            .collect(),
-        primary_candidates: primary_candidates
-            .iter()
-            .map(|candidate| DecisionPrimaryCandidate {
-                path: &candidate.path,
-                checkout_path: &candidate.checkout_path,
-                repository_key: &candidate.repository_key,
-                name: &candidate.name,
-            })
-            .collect(),
-    })
-    .expect("storage decision digest inputs are serializable");
-    format!("{:x}", Sha256::digest(bytes))
-}
-
-fn empty_reconciliation() -> StorageReconciliation {
-    StorageReconciliation {
-        schema_version: STORAGE_RECONCILIATION_SCHEMA_VERSION,
-        on_disk_count: 0,
-        git_registered_count: 0,
-        ledger_claimed_count: 0,
-        retired_count: 0,
-        entries: Vec::new(),
-    }
-}
-
-fn filesystem_kind(path: &Path) -> StorageFilesystemKind {
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        return StorageFilesystemKind::Other;
-    };
-    if metadata.file_type().is_symlink() {
-        StorageFilesystemKind::Symlink
-    } else if metadata.is_dir() {
-        StorageFilesystemKind::Directory
-    } else if metadata.is_file() {
-        StorageFilesystemKind::File
-    } else {
-        StorageFilesystemKind::Other
-    }
-}
-
-fn has_git_marker(path: &Path) -> bool {
-    std::fs::symlink_metadata(path.join(".git")).is_ok()
-}
-
-/// Name a checkout that sits where a worktree root belongs, and say what it
-/// holds, so the operator can publish its work before moving or removing it.
-fn foreign_worktree_blocker(path: &Path) -> String {
-    let branch = crate::git::GitRepo::discover(path)
-        .ok()
-        .and_then(|checkout| checkout.current_branch().ok())
-        .unwrap_or_else(|| "an unknown branch".into());
-    format!(
-        "{} is a Git worktree on {branch} placed directly in the worktree container, not a worktree root; it is never swept. Publish any work it holds, then `git worktree move` it under its repository's root or `git worktree remove` it",
-        path.display()
-    )
-}
-
-fn is_regular_file(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
-}
-
-fn is_real_directory(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
-}
-
-fn is_infrastructure(name: &std::ffi::OsStr) -> bool {
-    name.to_string_lossy().starts_with('.')
-}
-
-fn is_direct_child(path: &Path, root: &Path) -> bool {
-    let path = normalise(path);
-    let root = normalise(root);
-    path.parent() == Some(root.as_path())
-}
-
-fn normalise(path: &Path) -> PathBuf {
-    path.canonicalize()
-        .unwrap_or_else(|_| absolute_path(Path::new("/"), path))
-}
-
-fn normalise_absolute(path: &Path, base: &Path) -> PathBuf {
-    let path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base.join(path)
-    };
-    normalise(&path)
-}
-
-fn absolute_path(base: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base.join(path)
-    }
-}
-
-fn path_is_inside(root: &Path, candidate: &Path) -> bool {
-    normalise(candidate).starts_with(normalise(root))
-}
-
-fn age_days(path: &Path, now: i64) -> Option<u32> {
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-    let timestamp = modified.duration_since(UNIX_EPOCH).ok()?.as_millis() as i64;
-    let days = now.saturating_sub(timestamp) / DAY_MS;
-    Some(u32::try_from(days).unwrap_or(u32::MAX))
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-fn is_sha256(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 #[cfg(test)]
