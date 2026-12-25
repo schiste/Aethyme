@@ -52,6 +52,7 @@ mod reporter;
 mod stale_record_removal;
 
 pub(crate) use install::install;
+#[cfg(test)]
 pub(crate) use install::install_with;
 use install::with_reporter;
 pub(crate) use operation_end::leave;

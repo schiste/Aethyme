@@ -27,7 +27,6 @@ mod lane;
 mod layout_removal;
 mod world;
 
-pub(crate) use lane::not_due;
 pub(crate) use layout_removal::release_layout_of_removed_checkout;
 use world::quiet_window;
 
