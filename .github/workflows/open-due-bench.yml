@@ -31,10 +31,14 @@ jobs:
           for side in before after; do
             tree="$GITHUB_WORKSPACE"
             [ "$side" = before ] && tree="$RUNNER_TEMP/base"
+            # One target directory would hand the second tree the first build.
+            [ "$side" = before ] && export CARGO_TARGET_DIR="$RUNNER_TEMP/target-before"
+            [ "$side" = after ] && export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/packages/aethyme/rust/target"
             cargo build --locked --release --manifest-path "$tree/packages/aethyme/rust/Cargo.toml" \
               -p aethyme-cli --bin aethyme -p aethyme-engine --bin aethyme-engine-cli
             mkdir -p "$HOME/bins/$side"
             cp "$CARGO_TARGET_DIR/release/aethyme" "$CARGO_TARGET_DIR/release/aethyme-engine-cli" "$HOME/bins/$side/"
+            sha256sum "$HOME/bins/$side/aethyme"
           done
       - name: Measure
         run: |
