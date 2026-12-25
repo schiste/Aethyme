@@ -1,5 +1,8 @@
 //! The outcome of one move, and the test hooks of the migration.
 
+#[cfg(test)]
+use super::*;
+
 /// How one archive's move ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Moved {
