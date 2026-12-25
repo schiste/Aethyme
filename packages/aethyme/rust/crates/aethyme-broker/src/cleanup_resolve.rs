@@ -22,6 +22,18 @@
 //! Protected standalone ignored files and links are archived; strict-policy
 //! leftovers leave the worktree in place.
 
+use crate::error::BrokerError;
+use crate::git::GitRepo;
+use crate::retention::MIN_RECOVERY_ARCHIVE_RETENTION_MS;
+use crate::types::SessionOrigin;
+use crate::{Broker, BrokerOpError, CleanupDisposition};
+pub(crate) use restore::{
+    ArchiveRestore, restore_incomplete, restore_incomplete_marker, restore_recovery_archive,
+    restore_staging_path,
+};
+#[cfg(test)]
+pub(crate) use restore::{FAIL_AFTER_ADD_FOR_TEST, FAIL_UNDO_FOR_TEST};
+use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Read, Seek, Write};
@@ -30,537 +42,71 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use sha2::{Digest, Sha256};
-
-use crate::error::BrokerError;
-use crate::git::GitRepo;
-use crate::retention::MIN_RECOVERY_ARCHIVE_RETENTION_MS;
-use crate::types::SessionOrigin;
-use crate::{Broker, BrokerOpError, CleanupDisposition};
-
+mod ancestry_memo;
+mod archive_layout;
+mod digest_inputs;
+mod manifest_types;
+mod plan_entry_types;
+mod plan_types;
 mod restore;
+mod schema_versions;
 mod stale_partial;
-pub(crate) use restore::{
-    ArchiveRestore, restore_incomplete, restore_incomplete_marker, restore_recovery_archive,
-    restore_staging_path,
-};
-#[cfg(test)]
-pub(crate) use restore::{FAIL_AFTER_ADD_FOR_TEST, FAIL_UNDO_FOR_TEST};
 
-pub const CLEANUP_RESOLVE_SCHEMA_VERSION: u32 = 3;
-const LEGACY_CLEANUP_RESOLVE_SCHEMA_VERSION: u32 = 2;
-const LEGACY_RECOVERY_ARCHIVE_SCHEMA_VERSION: u32 = 1;
-const PREVIOUS_RECOVERY_ARCHIVE_SCHEMA_VERSION: u32 = 2;
-const PREVIOUS_BUNDLE_RECOVERY_ARCHIVE_SCHEMA_VERSION: u32 = 3;
-const RECOVERY_ARCHIVE_SCHEMA_VERSION: u32 = 4;
-const RETIREMENT_RECOVERY_ARCHIVE_SCHEMA_VERSION: u32 = 5;
-const PINNED_RETIREMENT_RECOVERY_ARCHIVE_SCHEMA_VERSION: u32 = 6;
-const RETIREMENT_ARCHIVE_RECORD_SCHEMA_VERSION: u32 = 2;
-const PINNED_RETIREMENT_ARCHIVE_RECORD_SCHEMA_VERSION: u32 = 3;
-const RETIREMENT_ARCHIVE_RECORD_FILE: &str = "retirement.json";
-const MAX_RETIREMENT_ARCHIVE_RECORD_BYTES: u64 = 64 * 1024;
-const AUTO_COMPACTION_STAGING_RESERVE: Duration = Duration::from_secs(10);
-const MAX_RECOVERY_BUNDLE_BYTES: u64 = 1024 * 1024 * 1024;
-const MAX_RECOVERY_BUNDLE_STDERR_BYTES: usize = 64 * 1024;
-const MAX_RECOVERY_BUNDLE_METADATA_OUTPUT_BYTES: usize = 64 * 1024;
-const MAX_RECOVERY_ARCHIVE_PREREQUISITE_REFS: usize = 128;
+pub(crate) use ancestry_memo::PlanAncestryMemo;
+use archive_layout::AUTO_COMPACTION_STAGING_RESERVE;
+use archive_layout::BUNDLE_FILE;
+use archive_layout::IGNORED_DIRECTORY;
+pub(crate) use archive_layout::MANIFEST_FILE;
+use archive_layout::MAX_RECOVERY_ARCHIVE_PREREQUISITE_REFS;
+use archive_layout::MAX_RECOVERY_BUNDLE_BYTES;
+use archive_layout::MAX_RECOVERY_BUNDLE_METADATA_OUTPUT_BYTES;
+use archive_layout::MAX_RECOVERY_BUNDLE_STDERR_BYTES;
+use archive_layout::MAX_RECOVERY_README_BYTES;
+use archive_layout::MAX_WORKTREE_SPECIAL_SCAN_DEPTH;
+use archive_layout::MAX_WORKTREE_SPECIAL_SCAN_ENTRIES;
+pub(crate) use archive_layout::POOL_RECOVERY_ARCHIVE_DIRECTORY;
+use archive_layout::POOL_RECOVERY_ARCHIVE_MARKER;
+use archive_layout::README_FILE;
+use archive_layout::RECOVERY_ARCHIVE_DIRECTORY;
+use archive_layout::STAGED_PATCH_FILE;
+use archive_layout::UNSTAGED_PATCH_FILE;
+use archive_layout::UNTRACKED_DIRECTORY;
+use digest_inputs::DigestInputV2;
+use digest_inputs::DigestInputV3;
+use digest_inputs::DigestInputV4;
+use digest_inputs::DigestInputV5;
+pub use digest_inputs::RecoveryRootProof;
+use digest_inputs::RetirementContentIdentityInputV1;
+use digest_inputs::RetirementDigestInputV1;
+use digest_inputs::RetirementDigestInputV2;
+use manifest_types::IgnoredPolicyProof;
+use manifest_types::PatchRecord;
+pub(crate) use manifest_types::RecoveryArchivePrerequisiteRef;
+use manifest_types::RecoveryBundleIntegrity;
+use manifest_types::RecoveryManifest;
+use manifest_types::RetirementArchiveRecord;
+pub use plan_entry_types::ArchivedFile;
+pub(crate) use plan_entry_types::CleanupResolveRetirementContext;
+pub use plan_entry_types::IgnoredPath;
+pub use plan_entry_types::IgnoredPathClassification;
+pub use plan_types::CleanupResolveOutcome;
+pub use plan_types::CleanupResolvePlan;
+pub use plan_types::RecoveryLandingAssessment;
+pub use plan_types::RecoveryLandingState;
+pub use schema_versions::CLEANUP_RESOLVE_SCHEMA_VERSION;
+use schema_versions::LEGACY_CLEANUP_RESOLVE_SCHEMA_VERSION;
+use schema_versions::LEGACY_RECOVERY_ARCHIVE_SCHEMA_VERSION;
+use schema_versions::MAX_RETIREMENT_ARCHIVE_RECORD_BYTES;
+use schema_versions::PINNED_RETIREMENT_ARCHIVE_RECORD_SCHEMA_VERSION;
+use schema_versions::PINNED_RETIREMENT_RECOVERY_ARCHIVE_SCHEMA_VERSION;
+use schema_versions::PREVIOUS_BUNDLE_RECOVERY_ARCHIVE_SCHEMA_VERSION;
+use schema_versions::PREVIOUS_RECOVERY_ARCHIVE_SCHEMA_VERSION;
+use schema_versions::RECOVERY_ARCHIVE_SCHEMA_VERSION;
+use schema_versions::RETIREMENT_ARCHIVE_RECORD_FILE;
+use schema_versions::RETIREMENT_ARCHIVE_RECORD_SCHEMA_VERSION;
+use schema_versions::RETIREMENT_RECOVERY_ARCHIVE_SCHEMA_VERSION;
 
-/// Directory beneath the host state directory holding one subdirectory of
-/// archives per repository.
-const RECOVERY_ARCHIVE_DIRECTORY: &str = "recovery-archives";
-/// The broker-owned directory beside a pool's checkouts holding the
-/// retirement lane's archives, one subdirectory per repository key. Pool
-/// scanners treat dot-named entries as infrastructure and never as
-/// checkouts.
-pub(crate) const POOL_RECOVERY_ARCHIVE_DIRECTORY: &str = ".aethyme-recovery-archives";
-/// The marker naming the repository a pool archive directory belongs to.
-const POOL_RECOVERY_ARCHIVE_MARKER: &str = ".aethyme-recovery-archives-root.json";
-const BUNDLE_FILE: &str = "commits.bundle";
-const STAGED_PATCH_FILE: &str = "staged.patch";
-const UNSTAGED_PATCH_FILE: &str = "unstaged.patch";
-const UNTRACKED_DIRECTORY: &str = "untracked";
-const IGNORED_DIRECTORY: &str = "ignored";
-pub(crate) const MANIFEST_FILE: &str = "manifest.json";
-const README_FILE: &str = "README.md";
-const MAX_RECOVERY_README_BYTES: u64 = 64 * 1024;
-const MAX_WORKTREE_SPECIAL_SCAN_ENTRIES: usize = 250_000;
-const MAX_WORKTREE_SPECIAL_SCAN_DEPTH: usize = 128;
 static ARCHIVE_STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-/// One path from Git's collapsed ignored-root listing and the classification
-/// assigned by the current cleanup policy.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IgnoredPath {
-    pub path: String,
-    pub classification: IgnoredPathClassification,
-}
-
-/// The disposition of an ignored root in the reviewed cleanup plan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IgnoredPathClassification {
-    DisposableDirectory,
-    DisposableOutput,
-    PreservedFile,
-}
-
-/// One untracked or protected ignored path the archive preserves.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ArchivedFile {
-    /// Relative to the worktree root.
-    pub path: String,
-    pub bytes: u64,
-    /// SHA-256 of the file's content, or of `symlink\0<target>` for a link.
-    pub sha256: String,
-    /// A symbolic link is archived as the link, never as what it points at.
-    pub symlink: bool,
-    /// Unix permission bits for a regular file. `None` for symlinks and on
-    /// platforms that cannot represent Unix file modes.
-    #[serde(default)]
-    pub mode: Option<u32>,
-}
-
-/// What a confirmed resolve would preserve, and the digest that authorizes it.
-pub(crate) struct CleanupResolveRetirementContext {
-    delivery_targets: Vec<String>,
-    live_checkouts: Vec<(i64, crate::auto_cleanup::ResolvedWorktreePath)>,
-    ancestry_memo: PlanAncestryMemo,
-    deadline: Option<Instant>,
-}
-
-impl CleanupResolveRetirementContext {}
-
-/// A memo scoped to one captured retirement-planning context. Its keys are
-/// exact commit IDs, so results cannot leak across plans or changing refs.
-/// Apply-time validation deliberately uses the uncached Git helper below.
-#[derive(Default)]
-pub(crate) struct PlanAncestryMemo {
-    delivery_targets: Vec<String>,
-    deadline: Option<Instant>,
-    results: RefCell<HashMap<(String, String), bool>>,
-}
-
-impl PlanAncestryMemo {
-    fn for_delivery_targets(delivery_targets: &[String], deadline: Option<Instant>) -> Self {
-        Self {
-            delivery_targets: delivery_targets.to_vec(),
-            deadline,
-            results: RefCell::default(),
-        }
-    }
-
-    pub(crate) fn check(
-        &self,
-        repository: &GitRepo,
-        ancestor: &str,
-        descendant: &str,
-    ) -> Result<bool, String> {
-        self.check_until(repository, ancestor, descendant, None)
-    }
-
-    pub(crate) fn check_until(
-        &self,
-        repository: &GitRepo,
-        ancestor: &str,
-        descendant: &str,
-        deadline: Option<Instant>,
-    ) -> Result<bool, String> {
-        let deadline = match (self.deadline, deadline) {
-            (Some(context), Some(call)) => Some(context.min(call)),
-            (Some(context), None) => Some(context),
-            (None, Some(call)) => Some(call),
-            (None, None) => None,
-        };
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline)
-            || !self
-                .delivery_targets
-                .iter()
-                .any(|target| target == descendant)
-        {
-            return repository
-                .is_ancestor_checked(ancestor, descendant)
-                .map_err(|error| error.to_string());
-        }
-        self.check_with(ancestor, descendant, || {
-            repository
-                .is_ancestor_checked(ancestor, descendant)
-                .map_err(|error| error.to_string())
-        })
-    }
-
-    fn check_with(
-        &self,
-        ancestor: &str,
-        descendant: &str,
-        check: impl FnOnce() -> Result<bool, String>,
-    ) -> Result<bool, String> {
-        let key = (ancestor.to_owned(), descendant.to_owned());
-        if let Some(result) = self.results.borrow().get(&key) {
-            return Ok(*result);
-        }
-
-        match check() {
-            Ok(result) => {
-                self.results.borrow_mut().insert(key, result);
-                Ok(result)
-            }
-            Err(error) => Err(error),
-        }
-    }
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct CleanupResolvePlan {
-    pub schema_version: u32,
-    /// Binds repository, branch, checkout and preserved content. Ordinary
-    /// schema-4 confirmations leave delivery snapshots outside this stable
-    /// content digest; retirement confirmations additionally bind the exact
-    /// delivery-target vector and root-availability proof. Replan on upgrade.
-    pub digest: String,
-    pub session_id: i64,
-    /// Current recorded origin of this exact cleanup target. Batch retirement
-    /// confirmations bind it alongside the path and per-item content digest.
-    pub target_origin: SessionOrigin,
-    /// Archive format selected by the reviewed operation. Retirement uses a
-    /// new schema so older binaries refuse it rather than ignore its retention
-    /// promise.
-    pub recovery_archive_schema_version: u32,
-    /// Immutable minimum age before GC may propose this archive, in ms.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub minimum_archive_retention_ms: Option<u64>,
-    /// The exact explicit mode captured by a retirement plan.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub retirement_allow_adopted: Option<bool>,
-    /// Present for automatic retirement and binds the persisted checkout-owner
-    /// witness into the durable archive receipt.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub retirement_witness_sha256: Option<String>,
-    pub repository_path: String,
-    pub worktree_path: String,
-    pub branch_ref: String,
-    /// The registered session branch tip captured with the worktree HEAD.
-    pub branch_tip: Option<String>,
-    /// The symbolic branch currently checked out in the worktree. `None`
-    /// means HEAD is detached; when present, its captured tip equals `head`.
-    pub checkout_branch_ref: Option<String>,
-    pub checkout_branch_tip: Option<String>,
-    /// Root refs and the delivery snapshot's proof of whether each needs a
-    /// recovery bundle. Landed roots remain recorded without bloating bundles.
-    pub recovery_root_proofs: Vec<RecoveryRootProof>,
-    pub disposition: CleanupDisposition,
-    /// Why cleanup alone refuses this worktree.
-    pub reason: String,
-    pub head: String,
-    /// The commits cleanup judges against; the bundle excludes all of them.
-    pub delivery_targets: Vec<String>,
-    /// A landing verdict, or an explicit note that recovery planning skipped
-    /// the expensive exact-content search.
-    pub landing: RecoveryLandingAssessment,
-    /// Commits no delivery target holds, newest first. Empty means no bundle.
-    pub unlanded_commits: Vec<String>,
-    pub staged_patch_bytes: u64,
-    pub staged_patch_sha256: String,
-    pub unstaged_patch_bytes: u64,
-    pub unstaged_patch_sha256: String,
-    pub untracked_files: Vec<ArchivedFile>,
-    pub untracked_bytes: u64,
-    /// Every Git ignored root and the policy classification used to decide
-    /// whether it is archived or discarded as generated output.
-    pub ignored_paths: Vec<IgnoredPath>,
-    /// Protected standalone ignored files and links, stored under `ignored/`.
-    pub ignored_files: Vec<ArchivedFile>,
-    pub ignored_bytes: u64,
-    /// Digest of the strict/regenerable policy inputs bound into `digest`.
-    pub ignored_policy_sha256: String,
-    /// The directory the archive will be written beneath.
-    pub archive_root: PathBuf,
-    pub apply_command: String,
-    /// The existing discard path, named so the choice is explicit.
-    pub discard_command: String,
-}
-
-/// Recovery's landing-proof assessment. The known verdict keeps its legacy
-/// JSON shape; recovery planning records its intentional omission separately.
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(untagged)]
-pub enum RecoveryLandingAssessment {
-    Verdict(crate::LandingVerdict),
-    NotEvaluatedForRecovery { state: RecoveryLandingState },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RecoveryLandingState {
-    NotEvaluatedForRecovery,
-}
-
-/// What a confirmed resolve did.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct CleanupResolveOutcome {
-    pub plan: CleanupResolvePlan,
-    /// The verified archive. It is kept even when the removal below fails.
-    pub archive: PathBuf,
-    pub worktree_removed: bool,
-    /// Why removal failed after the archive was verified.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cleanup_error: Option<String>,
-}
-
-/// Schema v2's exact digest input is retained to validate archives written by
-/// v0.8.37. Do not add fields or reorder this serialization.
-#[derive(serde::Serialize)]
-struct DigestInputV2<'a> {
-    schema_version: u32,
-    session_id: i64,
-    worktree_path: &'a str,
-    disposition: &'a str,
-    head: &'a str,
-    delivery_targets: &'a [String],
-    unlanded_commits: &'a [String],
-    staged_patch_sha256: &'a str,
-    unstaged_patch_sha256: &'a str,
-    untracked_files: &'a [ArchivedFile],
-    ignored_paths: &'a [IgnoredPath],
-    ignored_files: &'a [ArchivedFile],
-    ignored_policy: &'a IgnoredPolicyProof<'a>,
-}
-
-/// Frozen schema-3 digest serialization. Do not reorder or add fields.
-#[derive(serde::Serialize)]
-struct DigestInputV3<'a> {
-    schema_version: u32,
-    recovery_archive_schema_version: u32,
-    max_recovery_bundle_bytes: u64,
-    session_id: i64,
-    worktree_path: &'a str,
-    disposition: &'a str,
-    head: &'a str,
-    delivery_targets: &'a [String],
-    unlanded_commits: &'a [String],
-    staged_patch_sha256: &'a str,
-    unstaged_patch_sha256: &'a str,
-    untracked_files: &'a [ArchivedFile],
-    ignored_paths: &'a [IgnoredPath],
-    ignored_files: &'a [ArchivedFile],
-    ignored_policy: &'a IgnoredPolicyProof<'a>,
-}
-
-#[derive(serde::Serialize)]
-struct DigestInputV4<'a> {
-    schema_version: u32,
-    recovery_archive_schema_version: u32,
-    max_recovery_bundle_bytes: u64,
-    session_id: i64,
-    worktree_path: &'a str,
-    disposition: &'a str,
-    head: &'a str,
-    delivery_targets: &'a [String],
-    unlanded_commits: &'a [String],
-    staged_patch_sha256: &'a str,
-    unstaged_patch_sha256: &'a str,
-    untracked_files: &'a [ArchivedFile],
-    ignored_paths: &'a [IgnoredPath],
-    ignored_files: &'a [ArchivedFile],
-    ignored_policy: &'a IgnoredPolicyProof<'a>,
-}
-
-/// V5 binds canonical repository identity, preserved content and checkout
-/// identity, while delivery targets, disposition and commit-ancestry results
-/// remain the original evidence snapshot in the manifest. Never add those
-/// evidence fields here.
-#[derive(serde::Serialize)]
-struct DigestInputV5<'a> {
-    schema_version: u32,
-    recovery_archive_schema_version: u32,
-    max_recovery_bundle_bytes: u64,
-    session_id: i64,
-    repository_path: &'a str,
-    worktree_path: &'a str,
-    branch_ref: &'a str,
-    branch_tip: Option<&'a str>,
-    head: &'a str,
-    staged_patch_sha256: &'a str,
-    unstaged_patch_sha256: &'a str,
-    untracked_files: &'a [ArchivedFile],
-    ignored_paths: &'a [IgnoredPath],
-    ignored_files: &'a [ArchivedFile],
-    ignored_policy: &'a IgnoredPolicyProof<'a>,
-}
-
-/// A commit root that must survive checkout removal, and whether the reviewed
-/// delivery snapshot already makes that exact object recoverable.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RecoveryRootProof {
-    pub ref_name: String,
-    pub object_id: String,
-    pub available_from_delivery: bool,
-}
-
-/// Stable source identity for restarting owned partial staging when only
-/// the delivery snapshot has advanced. It intentionally excludes delivery
-/// targets and root availability, but binds the source files and root OIDs.
-#[derive(serde::Serialize)]
-struct RetirementContentIdentityInputV1<'a> {
-    schema_version: u32,
-    recovery_archive_schema_version: u32,
-    session_id: i64,
-    repository_path: &'a str,
-    worktree_path: &'a str,
-    target_origin: &'a str,
-    allow_adopted: bool,
-    minimum_archive_retention_ms: u64,
-    owner_witness_sha256: Option<&'a str>,
-    branch_ref: &'a str,
-    branch_tip: Option<&'a str>,
-    checkout_branch_ref: Option<&'a str>,
-    checkout_branch_tip: Option<&'a str>,
-    head: &'a str,
-    staged_patch_bytes: u64,
-    staged_patch_sha256: &'a str,
-    unstaged_patch_bytes: u64,
-    unstaged_patch_sha256: &'a str,
-    untracked_files: &'a [ArchivedFile],
-    untracked_bytes: u64,
-    ignored_paths: &'a [IgnoredPath],
-    ignored_files: &'a [ArchivedFile],
-    ignored_bytes: u64,
-    ignored_policy_sha256: &'a str,
-    recovery_root_identities: Vec<(&'a str, &'a str)>,
-}
-
-#[derive(serde::Serialize)]
-struct RetirementDigestInputV1<'a> {
-    content_digest: &'a str,
-    recovery_archive_schema_version: u32,
-    minimum_archive_retention_ms: u64,
-    target_origin: &'a str,
-    allow_adopted: bool,
-    owner_witness_sha256: Option<&'a str>,
-    delivery_targets_sha256: &'a str,
-    recovery_root_proofs_sha256: &'a str,
-}
-
-/// Schema v6 confirmations bind immutable checkout contents and root names,
-/// while the captured delivery envelope remains archive evidence that can be
-/// refreshed after a forward-only delivery move.
-#[derive(serde::Serialize)]
-struct RetirementDigestInputV2<'a> {
-    content_digest: &'a str,
-    recovery_archive_schema_version: u32,
-    minimum_archive_retention_ms: u64,
-    target_origin: &'a str,
-    allow_adopted: bool,
-    owner_witness_sha256: Option<&'a str>,
-    checkout_branch_ref: Option<&'a str>,
-    checkout_branch_tip: Option<&'a str>,
-    recovery_root_identities: Vec<(&'a str, &'a str)>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RecoveryArchivePrerequisiteRef {
-    pub ref_name: String,
-    pub object_id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RetirementArchiveRecord {
-    schema_version: u32,
-    session_id: i64,
-    plan_digest: String,
-    target_origin: String,
-    allow_adopted: bool,
-    minimum_archive_retention_ms: u64,
-    archive_created_at_ms: i64,
-    content_identity_sha256: String,
-    owner_witness_sha256: Option<String>,
-    delivery_targets_sha256: String,
-    worktree_path: String,
-    branch_ref: String,
-    branch_tip: Option<String>,
-    checkout_branch_ref: Option<String>,
-    checkout_branch_tip: Option<String>,
-    recovery_root_proofs_sha256: String,
-    head: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    delivery_targets: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    prerequisite_refs: Option<Vec<RecoveryArchivePrerequisiteRef>>,
-}
-
-#[derive(serde::Serialize)]
-struct IgnoredPolicyProof<'a> {
-    strict: bool,
-    regenerable: &'a [String],
-}
-
-#[derive(serde::Serialize)]
-struct PatchRecord<'a> {
-    file: &'static str,
-    bytes: u64,
-    sha256: &'a str,
-}
-
-/// `manifest.json`: everything needed to tell what the archive holds and
-/// whether it is intact, without the broker database that produced it.
-#[derive(serde::Serialize)]
-struct RecoveryManifest<'a> {
-    schema_version: u32,
-    plan_digest: &'a str,
-    created_at_ms: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    minimum_archive_retention_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    retirement_record_sha256: Option<&'a str>,
-    aethyme_version: &'static str,
-    repository: String,
-    session_id: i64,
-    task: Option<&'a str>,
-    worktree_path: &'a str,
-    branch_ref: &'a str,
-    branch_tip: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    checkout_branch_ref: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    checkout_branch_tip: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    recovery_root_proofs_sha256: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    recovery_root_proofs: Option<&'a [RecoveryRootProof]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    delivery_targets_sha256: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    prerequisite_refs: Option<&'a [RecoveryArchivePrerequisiteRef]>,
-    disposition: &'a str,
-    head: &'a str,
-    /// Where `head` diverged from the primary checkout, when Git can say.
-    base: Option<String>,
-    delivery_targets: &'a [String],
-    landing: &'a RecoveryLandingAssessment,
-    bundle: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    bundle_bytes: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    bundle_sha256: Option<&'a str>,
-    unlanded_commits: &'a [String],
-    staged_patch: PatchRecord<'a>,
-    unstaged_patch: PatchRecord<'a>,
-    untracked_directory: &'static str,
-    untracked_files: &'a [ArchivedFile],
-    ignored_directory: &'static str,
-    ignored_paths: &'a [IgnoredPath],
-    ignored_files: &'a [ArchivedFile],
-    ignored_policy_sha256: &'a str,
-}
-
-struct RecoveryBundleIntegrity {
-    bytes: u64,
-    sha256: String,
-}
 
 /// Directory disposal is authorized by the bound policy and freshly checked
 /// classification. Keep every standalone ignored path in the proof, even when
@@ -1069,6 +615,7 @@ impl Drop for ArchiveIgnoredDirectoriesScope {
 /// Files at most archived out of ignored directories nothing catalogues as
 /// regenerable, per checkout.
 const MAX_PRESERVED_IGNORED_DIRECTORY_FILES: usize = 20_000;
+
 /// Bytes at most archived out of such directories, per checkout.
 const MAX_PRESERVED_IGNORED_DIRECTORY_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -3087,6 +2634,7 @@ type HasSize<'a> = &'a dyn Fn(&Path) -> bool;
 /// caller's size walks. A listing that used it all left none, so nothing it
 /// reached was ever walked until some listing completed.
 const LISTING_SHARE: (u32, u32) = (3, 4);
+
 /// The part of that share, of the same whole, that entries with no size yet
 /// may use ahead of the rotation: the rotation always keeps the larger part.
 const LISTING_FIRST_SHARE: (u32, u32) = (1, 4);
@@ -3125,7 +2673,9 @@ fn same_path(left: &Path, right: &Path) -> bool {
 }
 
 const MAX_RECOVERY_ARCHIVE_TREE_ENTRIES: usize = 250_000;
+
 const MAX_RECOVERY_ARCHIVE_TREE_DEPTH: usize = 128;
+
 const MAX_RECOVERY_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Check the known archive payload plus the configured reserve requirement

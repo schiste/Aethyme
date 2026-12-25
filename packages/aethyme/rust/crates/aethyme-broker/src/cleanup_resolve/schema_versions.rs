@@ -1,0 +1,27 @@
+//! Schema versions and the retirement archive record file.
+
+use super::*;
+
+pub const CLEANUP_RESOLVE_SCHEMA_VERSION: u32 = 3;
+
+pub(super) const LEGACY_CLEANUP_RESOLVE_SCHEMA_VERSION: u32 = 2;
+
+pub(super) const LEGACY_RECOVERY_ARCHIVE_SCHEMA_VERSION: u32 = 1;
+
+pub(super) const PREVIOUS_RECOVERY_ARCHIVE_SCHEMA_VERSION: u32 = 2;
+
+pub(super) const PREVIOUS_BUNDLE_RECOVERY_ARCHIVE_SCHEMA_VERSION: u32 = 3;
+
+pub(super) const RECOVERY_ARCHIVE_SCHEMA_VERSION: u32 = 4;
+
+pub(super) const RETIREMENT_RECOVERY_ARCHIVE_SCHEMA_VERSION: u32 = 5;
+
+pub(super) const PINNED_RETIREMENT_RECOVERY_ARCHIVE_SCHEMA_VERSION: u32 = 6;
+
+pub(super) const RETIREMENT_ARCHIVE_RECORD_SCHEMA_VERSION: u32 = 2;
+
+pub(super) const PINNED_RETIREMENT_ARCHIVE_RECORD_SCHEMA_VERSION: u32 = 3;
+
+pub(super) const RETIREMENT_ARCHIVE_RECORD_FILE: &str = "retirement.json";
+
+pub(super) const MAX_RETIREMENT_ARCHIVE_RECORD_BYTES: u64 = 64 * 1024;
