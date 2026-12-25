@@ -9,15 +9,29 @@
 //! An unreadable or invalid file stops the pass instead of falling back to
 //! defaults: the defaults may be more aggressive than what the owner wrote.
 
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+mod defaults;
+mod layering;
+mod loading;
+mod tick;
+mod tiers;
+
+use defaults::TIER0;
+use defaults::tier1_defaults;
+use defaults::tier2_defaults;
+use layering::layer;
+use layering::tighten;
+pub use tick::TickDecision;
+pub use tick::decide_tick;
 
 /// The janitor's configuration file in the host state directory.
 pub const CONFIG_FILE: &str = "janitor.toml";
 
 const GIB: u64 = 1024 * 1024 * 1024;
+
 const HOUR_MS: u64 = 60 * 60 * 1000;
 
 /// The tiers, mildest first. A tier's work includes every milder tier's.
@@ -30,16 +44,6 @@ pub enum Tier {
     Low,
     /// Below the tier 2 threshold: shortest scratch idle time, notification.
     Critical,
-}
-
-impl Tier {
-    pub fn number(self) -> u8 {
-        match self {
-            Self::Routine => 0,
-            Self::Low => 1,
-            Self::Critical => 2,
-        }
-    }
 }
 
 /// Ages and idle times one tier sets; unset values inherit the milder tier's.
@@ -126,198 +130,6 @@ pub struct Policy {
     pub repositories: bool,
     tiers: [Ages; 3],
     pub roots: RootsConfig,
-}
-
-impl Default for Policy {
-    fn default() -> Self {
-        Self::from_file(ConfigFile::default()).expect("defaults are valid")
-    }
-}
-
-/// The legacy script's tier 0 values, unchanged.
-const TIER0: Ages = Ages {
-    cache_days: 30,
-    scratch_idle_hours: 72,
-    task_output_days: 7,
-    derived_data_days: 14,
-    cargo_days: 60,
-    toolchain_days: 14,
-};
-
-fn tier1_defaults() -> TierAges {
-    TierAges {
-        cache_days: Some(3),
-        scratch_idle_hours: Some(12),
-        derived_data_days: Some(1),
-        toolchain_days: Some(3),
-        ..TierAges::default()
-    }
-}
-
-fn tier2_defaults() -> TierAges {
-    TierAges {
-        scratch_idle_hours: Some(3),
-        ..TierAges::default()
-    }
-}
-
-/// `over` overrides `base` field by field.
-fn layer(base: TierAges, over: TierAges) -> TierAges {
-    TierAges {
-        cache_days: over.cache_days.or(base.cache_days),
-        scratch_idle_hours: over.scratch_idle_hours.or(base.scratch_idle_hours),
-        task_output_days: over.task_output_days.or(base.task_output_days),
-        derived_data_days: over.derived_data_days.or(base.derived_data_days),
-        cargo_days: over.cargo_days.or(base.cargo_days),
-        toolchain_days: over.toolchain_days.or(base.toolchain_days),
-    }
-}
-
-/// A tier never keeps longer than a milder tier: each value is the minimum
-/// of its own and the milder tier's.
-fn tighten(milder: Ages, own: TierAges) -> Ages {
-    let pick = |own: Option<u64>, milder: u64| own.map_or(milder, |value| value.min(milder));
-    Ages {
-        cache_days: pick(own.cache_days, milder.cache_days),
-        scratch_idle_hours: pick(own.scratch_idle_hours, milder.scratch_idle_hours),
-        task_output_days: pick(own.task_output_days, milder.task_output_days),
-        derived_data_days: pick(own.derived_data_days, milder.derived_data_days),
-        cargo_days: pick(own.cargo_days, milder.cargo_days),
-        toolchain_days: pick(own.toolchain_days, milder.toolchain_days),
-    }
-}
-
-impl Policy {
-    pub fn from_file(file: ConfigFile) -> Result<Self, String> {
-        let tier1_gb = file.tier1_below_gb.unwrap_or(25);
-        let tier2_gb = file.tier2_below_gb.unwrap_or(10);
-        if tier2_gb > tier1_gb {
-            return Err(format!(
-                "tier2_below_gb ({tier2_gb}) must not exceed tier1_below_gb ({tier1_gb})"
-            ));
-        }
-        let routine_hours = file.routine_interval_hours.unwrap_or(24);
-        if !(1..=24 * 30).contains(&routine_hours) {
-            return Err("routine_interval_hours must be 1..=720".into());
-        }
-        let budget = file.pass_budget_seconds.unwrap_or(900);
-        if !(10..=3600).contains(&budget) {
-            return Err("pass_budget_seconds must be 10..=3600".into());
-        }
-        let notify_hours = file.notify_interval_hours.unwrap_or(6);
-        if !(1..=24 * 7).contains(&notify_hours) {
-            return Err("notify_interval_hours must be 1..=168".into());
-        }
-        let own0 = file.tier0;
-        let tier0 = Ages {
-            cache_days: own0.cache_days.unwrap_or(TIER0.cache_days),
-            scratch_idle_hours: own0.scratch_idle_hours.unwrap_or(TIER0.scratch_idle_hours),
-            task_output_days: own0.task_output_days.unwrap_or(TIER0.task_output_days),
-            derived_data_days: own0.derived_data_days.unwrap_or(TIER0.derived_data_days),
-            cargo_days: own0.cargo_days.unwrap_or(TIER0.cargo_days),
-            toolchain_days: own0.toolchain_days.unwrap_or(TIER0.toolchain_days),
-        };
-        let tier1 = tighten(tier0, layer(tier1_defaults(), file.tier1));
-        let tier2 = tighten(tier1, layer(tier2_defaults(), file.tier2));
-        for ages in [tier0, tier1, tier2] {
-            // A zero age would remove what is being written right now.
-            if ages.cache_days == 0
-                || ages.scratch_idle_hours == 0
-                || ages.task_output_days == 0
-                || ages.derived_data_days == 0
-                || ages.cargo_days == 0
-                || ages.toolchain_days == 0
-            {
-                return Err("every age and idle time must be at least 1".into());
-            }
-        }
-        for (name, path) in [
-            ("roots.home", &file.roots.home),
-            ("roots.agent_temp", &file.roots.agent_temp),
-            ("roots.volume", &file.roots.volume),
-        ] {
-            if path.as_ref().is_some_and(|path| !path.is_absolute()) {
-                return Err(format!("{name} must be an absolute path"));
-            }
-        }
-        Ok(Self {
-            tier1_below_bytes: tier1_gb.saturating_mul(GIB),
-            tier2_below_bytes: tier2_gb.saturating_mul(GIB),
-            routine_interval_ms: routine_hours * HOUR_MS,
-            pass_budget: Duration::from_secs(budget),
-            notify: file.notify.unwrap_or(true),
-            notify_interval_ms: notify_hours * HOUR_MS,
-            tool_gc: file.tool_gc.unwrap_or(true),
-            repositories: file.repositories.unwrap_or(true),
-            tiers: [tier0, tier1, tier2],
-            roots: file.roots,
-        })
-    }
-
-    /// The policy from `<host state>/janitor.toml`, or the defaults when the
-    /// file does not exist. `Err` says why an existing file was refused.
-    pub fn load(host_state: &Path) -> Result<Self, String> {
-        let path = host_state.join(CONFIG_FILE);
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
-            }
-            Err(error) => return Err(format!("read {}: {error}", path.display())),
-        };
-        Self::parse(&text).map_err(|error| format!("{}: {error}", path.display()))
-    }
-
-    pub fn parse(text: &str) -> Result<Self, String> {
-        let file: ConfigFile = toml::from_str(text).map_err(|error| error.to_string())?;
-        Self::from_file(file)
-    }
-
-    /// The tier a free-space reading selects. Unknown free space is no
-    /// pressure: the routine still runs, nothing escalates.
-    pub fn tier(&self, free_bytes: Option<u64>) -> Tier {
-        match free_bytes {
-            Some(free) if free < self.tier2_below_bytes => Tier::Critical,
-            Some(free) if free < self.tier1_below_bytes => Tier::Low,
-            _ => Tier::Routine,
-        }
-    }
-
-    pub fn ages(&self, tier: Tier) -> Ages {
-        self.tiers[usize::from(tier.number())]
-    }
-}
-
-/// What a scheduled tick does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TickDecision {
-    /// Nothing: free space is fine and the routine ran recently. The tick
-    /// cost one `statvfs` and one small receipt read.
-    Idle,
-    /// The full tier 0 routine (and any escalation the tier asks for).
-    Routine,
-    /// Pressure: the tier's own rules, without the daily package-manager GC.
-    Escalate,
-}
-
-/// The cheap-tick decision: escalate whenever free space is under a
-/// threshold, run the routine when it is due, otherwise do nothing. A clock
-/// that went backwards makes the routine due.
-pub fn decide_tick(
-    policy: &Policy,
-    tier: Tier,
-    last_routine_ms: Option<u64>,
-    now_ms: u64,
-) -> TickDecision {
-    let due = last_routine_ms.is_none_or(|last| {
-        now_ms < last || now_ms.saturating_sub(last) >= policy.routine_interval_ms
-    });
-    match (due, tier) {
-        (true, _) => TickDecision::Routine,
-        (false, Tier::Routine) => TickDecision::Idle,
-        (false, _) => TickDecision::Escalate,
-    }
 }
 
 #[cfg(test)]
