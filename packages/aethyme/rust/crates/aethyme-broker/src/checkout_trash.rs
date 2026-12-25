@@ -33,19 +33,6 @@
 //! checkout is in Git, in a verified recovery archive, or catalogued
 //! regenerable output may move it here.
 
-use std::collections::BTreeMap;
-use std::ffi::CString;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
-
-mod environment_removal;
-mod identity_checks;
-mod limits;
-mod lock_checks;
-
 pub(crate) use environment_removal::BestEffortEnvironmentsScope;
 use environment_removal::destroy_environments;
 pub(crate) use identity_checks::IdentityMismatch;
@@ -69,6 +56,47 @@ use limits::TRASH_LOCATION_CHECK_EVERY;
 use limits::TRASH_MARKER;
 use limits::TRASH_MARKER_CONTENT;
 pub(crate) use lock_checks::foreign_worktree_lock;
+use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+mod dir_handles;
+mod empty_trash_removal;
+mod entry_state_checks;
+mod environment_removal;
+mod identity_checks;
+mod limits;
+mod lock_checks;
+mod names;
+mod open_checks;
+mod open_errors;
+mod trash_dir;
+
+pub(crate) use dir_handles::fstat;
+pub(crate) use dir_handles::fstatat_nofollow;
+pub(crate) use dir_handles::open_dir_nofollow;
+pub(crate) use dir_handles::openat_dir_nofollow;
+use empty_trash_removal::remove_trash_if_empty;
+pub(crate) use entry_state_checks::TrashEntryState;
+pub(crate) use entry_state_checks::entry_created_ms;
+pub(crate) use entry_state_checks::stale_unconfirmable;
+pub(crate) use entry_state_checks::trash_entry_state;
+pub(crate) use names::TrashRows;
+pub(crate) use names::TrashedCheckout;
+pub(crate) use names::c_name;
+use names::c_path;
+pub(crate) use names::checked;
+pub(crate) use open_checks::open_trash;
+pub(crate) use open_checks::open_trash_classified;
+pub(crate) use open_errors::TrashOpenError;
+pub(crate) use open_errors::errno_cause;
+pub(crate) use trash_dir::TrashDir;
+pub(crate) use trash_dir::is_directory;
+pub(crate) use trash_dir::new_entry_name;
 
 static TRASH_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -85,394 +113,6 @@ thread_local! {
     /// [`BestEffortEnvironmentsScope`]).
     static ENVIRONMENTS_BEST_EFFORT: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
-}
-
-/// Recorded trash entries: trash directory path, then entry name.
-pub(crate) type TrashRows = BTreeMap<PathBuf, BTreeMap<String, TrashRow>>;
-
-/// A checkout moved into the trash.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TrashedCheckout {
-    pub(crate) trash_dir: PathBuf,
-    pub(crate) entry: String,
-    pub(crate) row: TrashRow,
-    /// The Git registration (worktree admin directory) is gone. When it could
-    /// not be removed, `git worktree prune` drops it later: it names a path
-    /// that no longer exists.
-    pub(crate) registration_removed: bool,
-}
-
-impl TrashedCheckout {
-    #[cfg(test)]
-    pub(crate) fn path(&self) -> PathBuf {
-        self.trash_dir.join(&self.entry)
-    }
-}
-
-pub(crate) fn c_name(name: &str) -> std::io::Result<CString> {
-    CString::new(name).map_err(|_| std::io::Error::other("a name holds a NUL byte"))
-}
-
-fn c_path(path: &Path) -> std::io::Result<CString> {
-    CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::other("a path holds a NUL byte"))
-}
-
-pub(crate) fn checked(result: libc::c_int) -> std::io::Result<libc::c_int> {
-    if result < 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(result)
-    }
-}
-
-/// Open a directory without following a symlink at its last component.
-pub(crate) fn open_dir_nofollow(path: &Path) -> std::io::Result<OwnedFd> {
-    let path = c_path(path)?;
-    // SAFETY: `path` is NUL-terminated and outlives the call.
-    let fd = checked(unsafe {
-        libc::open(
-            path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    })?;
-    // SAFETY: `fd` was just returned by `open` and is owned by nobody else.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-/// Open `name` inside `dir` as a directory, never following a symlink.
-pub(crate) fn openat_dir_nofollow(dir: RawFd, name: &str) -> std::io::Result<OwnedFd> {
-    let name = c_name(name)?;
-    // SAFETY: `name` is NUL-terminated and `dir` is an open descriptor.
-    let fd = checked(unsafe {
-        libc::openat(
-            dir,
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    })?;
-    // SAFETY: as above.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-pub(crate) fn fstat(fd: RawFd) -> std::io::Result<libc::stat> {
-    // SAFETY: an all-zero stat is a valid output buffer.
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `fd` is open and `stat` is writable.
-    checked(unsafe { libc::fstat(fd, &mut stat) })?;
-    Ok(stat)
-}
-
-pub(crate) fn fstatat_nofollow(dir: RawFd, name: &str) -> std::io::Result<libc::stat> {
-    let name = c_name(name)?;
-    // SAFETY: an all-zero stat is a valid output buffer.
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `name` is NUL-terminated, `dir` open, `stat` writable.
-    checked(unsafe { libc::fstatat(dir, name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) })?;
-    Ok(stat)
-}
-
-pub(crate) fn is_directory(stat: &libc::stat) -> bool {
-    stat.st_mode & libc::S_IFMT == libc::S_IFDIR
-}
-
-/// The broker trash of one pool, opened and verified.
-pub(crate) struct TrashDir {
-    pool: OwnedFd,
-    trash: OwnedFd,
-    path: PathBuf,
-}
-
-impl TrashDir {
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// The trash directory's own descriptor (opened without following links).
-    pub(crate) fn trash_fd(&self) -> RawFd {
-        self.trash.as_raw_fd()
-    }
-}
-
-/// A fresh trash entry name for `session_id`, in the one format the deleter
-/// accepts ([`is_broker_entry_name`]).
-pub(crate) fn new_entry_name(session_id: i64) -> String {
-    format!(
-        "{:013}-{session_id}-{}-{}",
-        crate::clock::epoch_ms().max(0),
-        std::process::id(),
-        TRASH_NONCE.fetch_add(1, Ordering::Relaxed)
-    )
-}
-
-/// Why a failed system call failed, as a counter-safe cause name: the
-/// process ran out of descriptors, the volume is full or read-only, the
-/// filesystem does not support the call, permission was denied, and so on.
-/// Never a path or an id, so it can name a metric key.
-pub(crate) fn errno_cause(error: &std::io::Error) -> &'static str {
-    let Some(errno) = error.raw_os_error() else {
-        return if error.kind() == std::io::ErrorKind::Unsupported {
-            "unsupported"
-        } else {
-            "unknown"
-        };
-    };
-    // Comparisons, not a `match`: several of these share a value on one
-    // platform (`ENOTSUP` and `EOPNOTSUPP` on Linux) and differ on another.
-    if errno == libc::EMFILE || errno == libc::ENFILE {
-        "too_many_open_files"
-    } else if errno == libc::ENOSPC || errno == libc::EDQUOT {
-        "no_space"
-    } else if errno == libc::ENOTSUP
-        || errno == libc::EOPNOTSUPP
-        || errno == libc::ENOSYS
-        || errno == libc::EINVAL
-    {
-        "unsupported"
-    } else if errno == libc::EACCES || errno == libc::EPERM {
-        "denied"
-    } else if errno == libc::EROFS {
-        "read_only"
-    } else if errno == libc::ENOENT {
-        "not_found"
-    } else if errno == libc::EEXIST || errno == libc::ENOTEMPTY {
-        "exists"
-    } else if errno == libc::EBUSY {
-        "busy"
-    } else if errno == libc::EIO {
-        "io"
-    } else if errno == libc::EXDEV {
-        "crosses_device"
-    } else if errno == libc::ENOTDIR || errno == libc::ELOOP {
-        "not_a_directory"
-    } else if errno == libc::EINTR {
-        "interrupted"
-    } else {
-        "other"
-    }
-}
-
-/// Why [`open_trash_classified`] refused: the message, and its cause as a
-/// counter-safe name ([`errno_cause`], or `not_private` / `foreign_marker`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TrashOpenError {
-    pub(crate) message: String,
-    pub(crate) cause: &'static str,
-}
-
-impl TrashOpenError {
-    fn io(context: &str, error: &std::io::Error) -> Self {
-        Self {
-            message: format!("{context}: {error}"),
-            cause: errno_cause(error),
-        }
-    }
-}
-
-/// Open the trash of `pool`, creating it fresh (mode 0700, with the marker)
-/// when it does not exist. An existing one is used only when it is a real
-/// directory (no symlink is followed), owned by this user, closed to group
-/// and others, and holds the broker's marker.
-pub(crate) fn open_trash(pool: &Path) -> Result<TrashDir, String> {
-    open_trash_classified(pool).map_err(|error| error.message)
-}
-
-/// [`open_trash`], keeping why it refused as a cause.
-pub(crate) fn open_trash_classified(pool: &Path) -> Result<TrashDir, TrashOpenError> {
-    let pool_fd = open_dir_nofollow(pool).map_err(|error| {
-        TrashOpenError::io(&format!("cannot open the pool {}", pool.display()), &error)
-    })?;
-    let name = c_name(TRASH_DIR).map_err(|error| TrashOpenError::io("bad name", &error))?;
-    // SAFETY: `name` is NUL-terminated and `pool_fd` is open.
-    let created = match checked(unsafe { libc::mkdirat(pool_fd.as_raw_fd(), name.as_ptr(), 0o700) })
-    {
-        Ok(_) => true,
-        Err(error) if error.raw_os_error() == Some(libc::EEXIST) => false,
-        Err(error) => return Err(TrashOpenError::io("cannot create the trash", &error)),
-    };
-    let trash_fd = openat_dir_nofollow(pool_fd.as_raw_fd(), TRASH_DIR)
-        .map_err(|error| TrashOpenError::io("the trash is not a real directory", &error))?;
-    let stat = fstat(trash_fd.as_raw_fd())
-        .map_err(|error| TrashOpenError::io("cannot inspect the trash", &error))?;
-    // SAFETY: `geteuid` has no preconditions.
-    let uid = unsafe { libc::geteuid() };
-    if !is_directory(&stat) || stat.st_uid != uid || stat.st_mode & 0o077 != 0 {
-        return Err(TrashOpenError {
-            message: "the trash is not a private directory owned by this user".into(),
-            cause: "not_private",
-        });
-    }
-    let marker = c_name(TRASH_MARKER).map_err(|error| TrashOpenError::io("bad name", &error))?;
-    if created {
-        // SAFETY: `marker` is NUL-terminated and `trash_fd` is open.
-        let fd = checked(unsafe {
-            libc::openat(
-                trash_fd.as_raw_fd(),
-                marker.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        })
-        .map_err(|error| TrashOpenError::io("cannot mark the trash", &error))?;
-        // SAFETY: `fd` was just opened and is owned here.
-        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-        std::io::Write::write_all(&mut file, TRASH_MARKER_CONTENT.as_bytes())
-            .map_err(|error| TrashOpenError::io("cannot mark the trash", &error))?;
-    } else {
-        // SAFETY: as above, read-only.
-        let fd = checked(unsafe {
-            libc::openat(
-                trash_fd.as_raw_fd(),
-                marker.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        })
-        .map_err(|error| TrashOpenError {
-            message: "the trash directory lacks the broker's marker".to_string(),
-            cause: if error.raw_os_error() == Some(libc::ENOENT) {
-                "foreign_marker"
-            } else {
-                errno_cause(&error)
-            },
-        })?;
-        // SAFETY: `fd` was just opened and is owned here.
-        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-        let mut content = String::new();
-        std::io::Read::read_to_string(&mut file, &mut content)
-            .map_err(|error| TrashOpenError::io("cannot read the trash marker", &error))?;
-        if content != TRASH_MARKER_CONTENT {
-            return Err(TrashOpenError {
-                message: "the trash directory's marker is not the broker's".into(),
-                cause: "foreign_marker",
-            });
-        }
-    }
-    Ok(TrashDir {
-        pool: pool_fd,
-        trash: trash_fd,
-        path: pool.join(TRASH_DIR),
-    })
-}
-
-/// Remove a trash that holds nothing but its marker, through its
-/// descriptors: an emptied pool is left as it was found. `rmdir` refuses a
-/// directory that gained anything meanwhile.
-fn remove_trash_if_empty(trash: &TrashDir) {
-    let only_marker = std::fs::read_dir(trash.path()).is_ok_and(|listing| {
-        listing
-            .filter_map(Result::ok)
-            .all(|entry| entry.file_name() == TRASH_MARKER)
-    });
-    if !only_marker {
-        return;
-    }
-    let (Ok(marker), Ok(name)) = (c_name(TRASH_MARKER), c_name(TRASH_DIR)) else {
-        return;
-    };
-    // SAFETY: both names are NUL-terminated and both descriptors are open
-    // directories; neither call follows a symlink.
-    let removed = unsafe {
-        libc::unlinkat(trash.trash.as_raw_fd(), marker.as_ptr(), 0);
-        libc::unlinkat(trash.pool.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) == 0
-    };
-    if !removed {
-        // Something was moved in meanwhile: mark the trash again so it stays
-        // usable (`O_EXCL` leaves an existing marker alone).
-        // SAFETY: as above; the descriptor returned is closed at once.
-        unsafe {
-            let fd = libc::openat(
-                trash.trash.as_raw_fd(),
-                marker.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            );
-            if fd >= 0 {
-                let mut file = std::fs::File::from_raw_fd(fd);
-                crate::warn_unrecorded(
-                    "mark the checkout trash again",
-                    std::io::Write::write_all(&mut file, TRASH_MARKER_CONTENT.as_bytes()),
-                );
-            }
-        }
-    }
-}
-
-/// When the entry `name` was created (its leading epoch milliseconds).
-pub(crate) fn entry_created_ms(name: &str) -> Option<i64> {
-    name.split('-').next()?.parse().ok()
-}
-
-/// Whether a pending row can never be confirmed by the deleter (its
-/// creator's start time is unknown) and is older than a day.
-pub(crate) fn stale_unconfirmable(name: &str, row: &TrashRow, now_ms: i64) -> bool {
-    row.pending
-        && row.creator_started_ms <= 0
-        && entry_created_ms(name)
-            .is_some_and(|created| now_ms.saturating_sub(created) > STALE_PENDING_AFTER_MS)
-}
-
-/// What one look at the trash finds for a row's entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TrashEntryState {
-    /// A real directory with the recorded device and inode.
-    Matches,
-    /// The trash exists, already marked as the broker's, on the device the
-    /// row recorded, and holds no entry by that name: the rename never
-    /// happened (or the entry is long gone), so nothing exists to delete.
-    Missing,
-    /// Something else is there (another inode, a file or a link), or the
-    /// recorded inode on another device (the volume was mounted again): it
-    /// is never deleted.
-    Mismatch(IdentityMismatch),
-    /// The trash cannot be read as it was: absent (an unmounted volume, a
-    /// cleared temporary directory), unmarked, foreign, not named
-    /// [`TRASH_DIR`], on another device with no entry by that name, or the
-    /// look failed. Nothing is concluded.
-    TrashUnavailable,
-}
-
-/// [`TrashEntryState`] of `name` in `trash_dir`, the directory the row is
-/// recorded under. Unlike [`open_trash`] it never creates the trash: a trash
-/// created now (on an empty mount point, say) would make every entry look
-/// missing.
-pub(crate) fn trash_entry_state(trash_dir: &Path, name: &str, row: &TrashRow) -> TrashEntryState {
-    if trash_dir.file_name().and_then(|name| name.to_str()) != Some(TRASH_DIR) {
-        return TrashEntryState::TrashUnavailable;
-    }
-    let Some(pool) = trash_dir.parent() else {
-        return TrashEntryState::TrashUnavailable;
-    };
-    let Ok(pool_fd) = open_dir_nofollow(pool) else {
-        return TrashEntryState::TrashUnavailable;
-    };
-    let Ok(trash_fd) = openat_dir_nofollow(pool_fd.as_raw_fd(), TRASH_DIR) else {
-        return TrashEntryState::TrashUnavailable;
-    };
-    let Ok(trash) = fstat(trash_fd.as_raw_fd()) else {
-        return TrashEntryState::TrashUnavailable;
-    };
-    // SAFETY: `geteuid` has no preconditions.
-    let uid = unsafe { libc::geteuid() };
-    #[allow(clippy::unnecessary_cast)]
-    let on_recorded_device = trash.st_dev as u64 == row.device;
-    if !is_directory(&trash)
-        || trash.st_uid != uid
-        || trash.st_mode & 0o077 != 0
-        || fstatat_nofollow(trash_fd.as_raw_fd(), TRASH_MARKER).is_err()
-    {
-        return TrashEntryState::TrashUnavailable;
-    }
-    match fstatat_nofollow(trash_fd.as_raw_fd(), name) {
-        Ok(stat) => match identity_mismatch(&stat, row) {
-            None if on_recorded_device => TrashEntryState::Matches,
-            None => TrashEntryState::TrashUnavailable,
-            Some(cause) => TrashEntryState::Mismatch(cause),
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && on_recorded_device => {
-            TrashEntryState::Missing
-        }
-        Err(_) => TrashEntryState::TrashUnavailable,
-    }
 }
 
 /// Why a trash row recorded on another device than its trash's current one
