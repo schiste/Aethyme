@@ -54,14 +54,36 @@ pub(crate) use catchup_types::StaleTrashReconcile;
 pub(crate) use catchup_types::TrashCatchupBounds;
 pub(crate) use catchup_types::TrashCatchupEnd;
 pub(crate) use catchup_types::TrashCatchupReport;
+pub(super) use commit_scopes::ArchivedCommitsScope;
+use commit_scopes::RunProcessUseScope;
 use drain_budget::next_trash_growing_runs;
 use drain_budget::retirement_sweep_deadline;
 use drain_budget::trash_drain_deadline;
 use drain_options::DrainOptions;
 use drain_options::trash_row_devices;
+pub(crate) use finish_keeps::FINISH_KEEPS_KEY;
+pub(crate) use finish_keeps::FinishKeep;
+use finish_keeps::bounded_detail;
+pub(super) use finish_scope::FinishRetirementScope;
+pub(super) use finish_scope::in_finish_retirement;
+pub(super) use identity_scopes::CheckoutIdentityProvenScope;
+pub(super) use identity_scopes::SnapshotCoversScope;
+pub(crate) use keep_limits::ProcessUseFailure;
+use keep_limits::RETIRE_INLINE_BUDGET;
+use keep_limits::RETIRE_INLINE_MIN_BUDGET;
+use keep_limits::RETIRE_KEEP_BACKOFF_MS;
+use keep_limits::RETIRE_KEEP_DETAIL_MAX;
+use keep_limits::RETIRE_KEEPS_MAX;
+use keep_limits::RETIRE_PROCESS_USE_BUDGET;
+use keep_limits::RETIRE_PROCESS_USE_RETRY_LIMIT;
+use keep_limits::WORKSPACE_LOCK_BUSY_BACKOFF_MS;
+pub(crate) use keep_limits::process_use_failure;
 pub(crate) use lane::{
     RETIRE_LANE_IDLE_ADVICE_AT, RetirementLaneRecord, retirement_lane_lock_path,
 };
+pub(super) use lane_scope::RetirementLaneScope;
+pub(super) use lane_scope::in_retirement_lane;
+pub(super) use live_paths::resolve_live_paths_for_lane;
 pub(crate) use meta_keys::ARCHIVED_SESSIONS_KEY;
 use meta_keys::CHECKOUT_LANE_LOCK_REAPED_AT_KEY;
 use meta_keys::CHECKOUT_RETIREMENT_CLEANED_CURSOR_KEY;
@@ -81,6 +103,7 @@ pub(crate) use meta_keys::CHECKOUT_RETIREMENT_UNSANDBOXED_LAP_KEY;
 pub(crate) use meta_keys::KEEP_DECISION_VERSION;
 use meta_keys::UNSANDBOXED_LAP_RECORD_GAP_MS;
 pub(crate) use meta_keys::retirement_trashed_session_ids_in;
+pub(super) use orphan_scope::OrphanRemovalScope;
 use pass_limits::LANE_LOCK_REAP_MAX_ATTEMPTS;
 use pass_limits::LANE_LOCK_REAP_MIN_AGE;
 pub(crate) use pass_limits::RETIRE_ARCHIVE_MAX_BYTES;
@@ -121,6 +144,8 @@ pub(crate) use schedule_limits::TRASH_GROWING_RUNS_ADVICE_AT;
 use schedule_limits::archive_bound_due;
 use schedule_limits::closed_lap_first;
 use schedule_limits::open_paths_allowance;
+use snapshot_git::git_bytes_with_input;
+use snapshot_git::restore_snapshot_into;
 use std::time::Instant;
 
 mod adopted;
@@ -134,43 +159,50 @@ mod drain_options;
 mod finish_keeps;
 mod finish_scope;
 mod identity_scopes;
+mod keep_codes;
 mod keep_limits;
+mod keep_records;
 mod lane;
 mod lane_days;
 mod lane_scope;
 mod live_paths;
 mod meta_keys;
 mod orphan_scope;
+mod outcomes;
 mod pass_limits;
 mod pass_shares;
+mod process_use_checks;
+mod reports;
+mod restore_notes;
+mod restore_types;
+mod restored_dependencies;
+mod run_state;
 mod schedule_limits;
 mod snapshot_git;
 
-pub(super) use commit_scopes::ArchivedCommitsScope;
-use commit_scopes::RunProcessUseScope;
-pub(crate) use finish_keeps::FINISH_KEEPS_KEY;
-pub(crate) use finish_keeps::FinishKeep;
-use finish_keeps::bounded_detail;
-pub(super) use finish_scope::FinishRetirementScope;
-pub(super) use finish_scope::in_finish_retirement;
-pub(super) use identity_scopes::CheckoutIdentityProvenScope;
-pub(super) use identity_scopes::SnapshotCoversScope;
-pub(crate) use keep_limits::ProcessUseFailure;
-use keep_limits::RETIRE_INLINE_BUDGET;
-use keep_limits::RETIRE_INLINE_MIN_BUDGET;
-use keep_limits::RETIRE_KEEP_BACKOFF_MS;
-use keep_limits::RETIRE_KEEP_DETAIL_MAX;
-use keep_limits::RETIRE_KEEPS_MAX;
-use keep_limits::RETIRE_PROCESS_USE_BUDGET;
-use keep_limits::RETIRE_PROCESS_USE_RETRY_LIMIT;
-use keep_limits::WORKSPACE_LOCK_BUSY_BACKOFF_MS;
-pub(crate) use keep_limits::process_use_failure;
-pub(super) use lane_scope::RetirementLaneScope;
-pub(super) use lane_scope::in_retirement_lane;
-pub(super) use live_paths::resolve_live_paths_for_lane;
-pub(super) use orphan_scope::OrphanRemovalScope;
-use snapshot_git::git_bytes_with_input;
-use snapshot_git::restore_snapshot_into;
+use keep_codes::kept_counter;
+use keep_codes::remembered_keep;
+pub(crate) use keep_records::RetireKeep;
+use keep_records::keep_is_current;
+use keep_records::keep_is_report_only;
+pub(crate) use outcomes::RetireOutcome;
+pub(super) use outcomes::retire_hard_stop;
+pub(crate) use reports::CheckoutRetirementProgress;
+pub(crate) use reports::CheckoutRetirementReport;
+use reports::checkout_keep_key;
+pub(super) use reports::run_git_text;
+pub(super) use restore_notes::peek_last_checkout_restore;
+use restore_notes::snapshot_next_action;
+pub(crate) use restore_notes::take_last_checkout_restore;
+pub(crate) use restore_types::CheckoutRestored;
+pub(crate) use restore_types::SnapshotRestore;
+pub(crate) use restored_dependencies::is_operation_archive;
+pub(crate) use restored_dependencies::restore_incomplete_reason;
+#[cfg(not(test))]
+use run_state::RETIRE_INSPECTION_MIN_LEFT;
+#[cfg(test)]
+use run_state::RETIRE_INSPECTION_MIN_LEFT;
+pub(crate) use run_state::RetireRun;
 
 #[cfg(test)]
 thread_local! {
@@ -223,15 +255,6 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
-/// A hard stop of the retirement decision: counted, never overridden.
-pub(super) fn retire_hard_stop(code: &'static str) -> Result<RetireOutcome, BrokerOpError> {
-    crate::phase_telemetry::add(
-        super::retire_deadline::hard_stop_counter(code),
-        std::time::Duration::ZERO,
-    );
-    Ok(RetireOutcome::Kept(code))
-}
-
 thread_local! {
     /// The session whose checkout `finish` is removing on this thread, after
     /// proving it clean and delivered under the lifecycle claim.
@@ -261,749 +284,9 @@ fn run_before_retire_claim() {
 #[cfg(not(test))]
 fn run_before_retire_claim() {}
 
-/// How one retirement attempt ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RetireOutcome {
-    /// Its content is in Git: moved into the trash without an archive.
-    RetiredClean,
-    /// Removed past its deadline, with the transient keeps it overrode
-    /// recorded (`checkout_retirement.forced`).
-    RetiredForced,
-    /// Kept for now; the code names the precondition (counter
-    /// `checkout_retirement_kept_<code>`).
-    Kept(&'static str),
-}
-
-impl RetireOutcome {
-    fn counter(self) -> &'static str {
-        match self {
-            Self::RetiredClean => "checkout_retirement_retired_clean",
-            Self::RetiredForced => "checkout_retirement_retired_forced",
-            Self::Kept(code) => kept_counter(code),
-        }
-    }
-
-    fn retired(self) -> bool {
-        !matches!(self, Self::Kept(_))
-    }
-}
-
-/// The phase counter of one keep, by code.
-fn kept_counter(code: &'static str) -> &'static str {
-    match code {
-        "not_closed" => "checkout_retirement_kept_not_closed",
-        "adopted" => "checkout_retirement_kept_adopted",
-        "adopted_recent" => "checkout_retirement_kept_adopted_recent",
-        "adopted_foreign_tool" => "checkout_retirement_kept_adopted_foreign_tool",
-        "adopted_outside_pool" => "checkout_retirement_kept_adopted_outside_pool",
-        "adopted_unregistered" => "checkout_retirement_kept_adopted_unregistered",
-        "adopted_nested_worktree" => "checkout_retirement_kept_adopted_nested_worktree",
-        "adopted_pinned" => "checkout_retirement_kept_adopted_pinned",
-        "checkout_missing" => "checkout_retirement_kept_checkout_missing",
-        "not_owned" => "checkout_retirement_kept_not_owned",
-        "ownership_unknown" => "checkout_retirement_kept_ownership_unknown",
-        "open_session" => "checkout_retirement_kept_open_session",
-        "open_session_unknown" => "checkout_retirement_kept_open_session_unknown",
-        "lease_held" => "checkout_retirement_kept_lease_held",
-        "lease_unknown" => "checkout_retirement_kept_lease_unknown",
-        "gate_running" => "checkout_retirement_kept_gate_running",
-        "gates_unknown" => "checkout_retirement_kept_gates_unknown",
-        "operation_unresolved" => "checkout_retirement_kept_operation_unresolved",
-        "operations_unknown" => "checkout_retirement_kept_operations_unknown",
-        "operation_in_progress" => "checkout_retirement_kept_operation_in_progress",
-        "operation_state_unknown" => "checkout_retirement_kept_operation_state_unknown",
-        "process_using_checkout" => "checkout_retirement_kept_process_using_checkout",
-        "process_use_unknown" => "checkout_retirement_kept_process_use_unknown",
-        "lifecycle_busy" => "checkout_retirement_kept_lifecycle_busy",
-        "changed_session" => "checkout_retirement_kept_changed_session",
-        "changed_head" => "checkout_retirement_kept_changed_head",
-        "trash_refused" => "checkout_retirement_kept_trash_refused",
-        "workspace_lock_busy" => "checkout_retirement_kept_workspace_lock_busy",
-        "deadline" => "checkout_retirement_kept_deadline",
-        "volume_turn_error" => "checkout_retirement_kept_volume_turn_error",
-        "volume_turn_unavailable" => "checkout_retirement_kept_volume_turn_unavailable",
-        "holder_alive" => "checkout_retirement_kept_holder_alive",
-        "holder_unknown" => "checkout_retirement_kept_holder_unknown",
-        "leftover_superseded" => "checkout_retirement_kept_leftover_superseded",
-        "artifact_use_contended" => "checkout_retirement_kept_artifact_use_contended",
-        "artifact_use_unknown" => "checkout_retirement_kept_artifact_use_unknown",
-        "artifact_use_unproven" => "checkout_retirement_kept_artifact_use_unproven",
-        "worktree_locked" => "checkout_retirement_kept_worktree_locked",
-        "snapshot_nested_repository" => "checkout_retirement_kept_snapshot_nested_repository",
-        "snapshot_index_flags" => "checkout_retirement_kept_snapshot_index_flags",
-        "snapshot_submodule_unsaved" => "checkout_retirement_kept_snapshot_submodule_unsaved",
-        "snapshot_too_large" => "checkout_retirement_kept_snapshot_too_large",
-        "snapshot_deadline" => "checkout_retirement_kept_snapshot_deadline",
-        "snapshot_failed" => "checkout_retirement_kept_snapshot_failed",
-        "snapshot_environment_denied" => "checkout_retirement_kept_snapshot_environment_denied",
-        "sandboxed_context" => "checkout_retirement_kept_sandboxed_context",
-        "changed_tree" => "checkout_retirement_kept_changed_tree",
-        "environments_unavailable" => "checkout_retirement_kept_environments_unavailable",
-        "would_force" => "checkout_retirement_kept_would_force",
-        "would_remove_dirty" => "checkout_retirement_kept_would_remove_dirty",
-        "force_paced" => "checkout_retirement_kept_force_paced",
-        _ => "checkout_retirement_kept_other",
-    }
-}
-
-/// Keeps about the checkout's content or ownership, which only a change to
-/// its HEAD or index (or time) lifts: remembered, so the next lap does not
-/// plan them again. Every other keep (a process, a lease, a gate, an open
-/// session, contention, time) is asked again on the next run.
-fn remembered_keep(code: &str) -> bool {
-    matches!(
-        code,
-        // Conditions that hold run after run until the checkout or its
-        // records change (0.8.146 on the busiest repository re-examined 16
-        // to 18 `operation_state_unknown`, 2 to 3 `ownership_unknown`, one
-        // `lease_held` and one `operation_unresolved` every run), shown by
-        // `broker status` while remembered.
-        "operation_state_unknown"
-            | "ownership_unknown"
-            | "lease_held"
-            | "operation_unresolved"
-            | "operation_in_progress"
-            | "not_owned"
-            | "adopted"
-            | "adopted_recent"
-            | "adopted_foreign_tool"
-            | "adopted_outside_pool"
-            | "adopted_unregistered"
-            | "adopted_nested_worktree"
-            | "adopted_pinned"
-            | "trash_refused"
-            // Contention, not a verdict: remembered only for
-            // [`WORKSPACE_LOCK_BUSY_BACKOFF_MS`].
-            | "workspace_lock_busy"
-            // A report-only deadline verdict and a snapshot that cannot be
-            // taken cost a whole judgement each; they back off like the rest.
-            | "would_force"
-            | "would_remove_dirty"
-            | "worktree_locked"
-            | "snapshot_nested_repository"
-            | "snapshot_index_flags"
-            | "snapshot_submodule_unsaved"
-            | "snapshot_too_large"
-            | "snapshot_failed"
-            // The environment refused the snapshot's write: judged again
-            // after the back-off, from whatever context runs next.
-            | "snapshot_environment_denied"
-    )
-}
-
-/// One remembered keep.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct RetireKeep {
-    /// HEAD and index modification time when it was kept.
-    pub key: String,
-    pub reason: String,
-    pub at_ms: i64,
-    pub attempts: u32,
-    /// One of those attempts ran out of time.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub out_of_time: bool,
-    /// Why, in the words of the step that refused (a plan refusal, an
-    /// archive or cleanup error), bounded; shown per session by
-    /// `broker gc plan --json`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-    /// [`KEEP_DECISION_VERSION`] when it was kept; 0 for a record that
-    /// predates the field.
-    #[serde(default)]
-    pub version: u32,
-}
-
-/// Whether a remembered keep still stands under the current decision. One
-/// made by an older decision, or for a reason the decision no longer
-/// produces ([`CodeClass::Obsolete`](super::retire_deadline::CodeClass)), is
-/// not replayed.
-fn keep_is_current(keep: &RetireKeep) -> bool {
-    use super::retire_deadline::{CodeClass, classify};
-    keep.version >= KEEP_DECISION_VERSION && classify(&keep.reason) != CodeClass::Obsolete
-}
-
-/// Whether a keep records a report-only verdict: what enforcement would have
-/// done, not a refusal. Once enforcement is on it is judged again at once.
-fn keep_is_report_only(keep: &RetireKeep) -> bool {
-    matches!(keep.reason.as_str(), "would_force" | "would_remove_dirty")
-}
-
-/// Evidence one retirement run takes once and shares with every session it
-/// judges: no per-session re-reading of the live sessions, and one host-wide
-/// open-file observation for the whole run (a judgement past its slice takes
-/// another before its move).
-pub(crate) struct RetireRun {
-    open_paths: Vec<(i64, crate::auto_cleanup::ResolvedWorktreePath)>,
-    /// The run's open-file observation: `None` until the first checkout
-    /// reaches the process-use precondition, then reused for every later
-    /// one however old (the deleter re-checks before deleting anything).
-    /// An observation that could not be taken completely is the error.
-    process_use: Option<Result<std::rc::Rc<crate::reclaim::OpenFileSnapshot>, String>>,
-    /// When [`Self::process_use`] was observed.
-    process_use_taken_at: Option<Instant>,
-    deadline: Instant,
-    /// Inline retirement at close.
-    inline: bool,
-    /// The refusing step's own words for the last keep, if it had any.
-    keep_detail: Option<String>,
-    /// The host-wide lock a judgement holds for its whole length so one
-    /// Git inspection at a time runs on the checkouts' volume (the
-    /// retirement lane process sets it); `None` judges without it.
-    volume_turn: Option<PathBuf>,
-    /// Checkouts this run removed past their deadline, capped at
-    /// [`super::retire_deadline::FORCED_PER_RUN`].
-    pub(super) forced: usize,
-}
-
-/// The least lap time left for a lane slice to start a judgement.
-#[cfg(not(test))]
-const RETIRE_INSPECTION_MIN_LEFT: std::time::Duration = std::time::Duration::from_secs(60);
-
-#[cfg(test)]
-const RETIRE_INSPECTION_MIN_LEFT: std::time::Duration = std::time::Duration::from_secs(1);
-
-impl RetireRun {
-    /// The run's sweep deadline.
-    pub(super) fn deadline(&self) -> Instant {
-        self.deadline
-    }
-
-    /// How old the run's open-file observation is (`None`: not taken yet).
-    pub(super) fn process_use_age(&self) -> Option<std::time::Duration> {
-        self.process_use_taken_at.map(|taken| taken.elapsed())
-    }
-
-    /// Make the run's open-file observation look `by` older.
-    #[cfg(test)]
-    pub(super) fn age_process_use_for_test(&mut self, by: std::time::Duration) {
-        self.process_use_taken_at = self
-            .process_use_taken_at
-            .and_then(|taken| taken.checked_sub(by));
-    }
-
-    /// The keep code when `worktree` overlaps the checkout of an open
-    /// session other than `session_id`, or its overlap is unknown.
-    pub(super) fn open_session_keep(
-        &self,
-        session_id: i64,
-        worktree: &Path,
-    ) -> Option<&'static str> {
-        let candidate = crate::auto_cleanup::ResolvedWorktreePath::resolve(worktree);
-        for (open_id, open_path) in &self.open_paths {
-            if *open_id == session_id {
-                continue;
-            }
-            match crate::auto_cleanup::live_worktree_overlap(&candidate, open_path) {
-                crate::auto_cleanup::LiveOverlapEvidence::Disjoint => {}
-                crate::auto_cleanup::LiveOverlapEvidence::Overlap => return Some("open_session"),
-                crate::auto_cleanup::LiveOverlapEvidence::Unknown => {
-                    return Some("open_session_unknown");
-                }
-            }
-        }
-        None
-    }
-
-    /// The run's open-file observation, taken on first use within
-    /// [`RETIRE_PROCESS_USE_BUDGET`] (never past the run's deadline).
-    pub(super) fn process_use(
-        &mut self,
-    ) -> Result<std::rc::Rc<crate::reclaim::OpenFileSnapshot>, String> {
-        if self.process_use.is_none() {
-            let budget = self
-                .deadline
-                .saturating_duration_since(Instant::now())
-                .min(RETIRE_PROCESS_USE_BUDGET);
-            let started = Instant::now();
-            let mut observed = crate::session_holder::retirement_run_process_use_snapshot(budget);
-            let elapsed = started.elapsed();
-            crate::phase_telemetry::add("checkout_retirement_process_snapshot", elapsed);
-            if matches!(
-                observed,
-                crate::reclaim::OpenFileSnapshot::Incomplete { .. }
-            ) {
-                match process_use_failure(elapsed, budget) {
-                    // `lsof` ran out of time (on the busiest repository, 10.4
-                    // to 10.9 s against 10 s under a load of 24 to 74, while
-                    // the same run's later observations took 1.7 to 4.7 s):
-                    // one retry with a longer limit, when the run has room,
-                    // instead of a lap that judges nothing.
-                    ProcessUseFailure::TimedOut => {
-                        let retry_budget = self
-                            .deadline
-                            .saturating_duration_since(Instant::now())
-                            .min(RETIRE_PROCESS_USE_RETRY_LIMIT);
-                        if retry_budget > RETIRE_PROCESS_USE_BUDGET {
-                            crate::phase_telemetry::add(
-                                "checkout_retirement_process_snapshot_retried",
-                                std::time::Duration::ZERO,
-                            );
-                            let retry_started = Instant::now();
-                            observed =
-                                crate::session_holder::retirement_run_process_use_snapshot_with_limit(
-                                    retry_budget,
-                                    RETIRE_PROCESS_USE_RETRY_LIMIT,
-                                );
-                            crate::phase_telemetry::add(
-                                "checkout_retirement_process_snapshot_retry",
-                                retry_started.elapsed(),
-                            );
-                            if matches!(observed, crate::reclaim::OpenFileSnapshot::Complete(_)) {
-                                crate::phase_telemetry::add(
-                                    "checkout_retirement_process_snapshot_retry_recovered",
-                                    std::time::Duration::ZERO,
-                                );
-                            }
-                        }
-                    }
-                    // Refused at once (a sandboxed caller's worker): no retry
-                    // can see more; the run stops at the first checkout that
-                    // needs it, and the lane is left to an unsandboxed runner.
-                    ProcessUseFailure::Refused => {
-                        crate::phase_telemetry::add(
-                            "checkout_retirement_process_listing_refused",
-                            std::time::Duration::ZERO,
-                        );
-                    }
-                }
-            }
-            self.process_use_taken_at = Some(Instant::now());
-            self.process_use = Some(match observed {
-                crate::reclaim::OpenFileSnapshot::Incomplete { reason, .. } => {
-                    crate::phase_telemetry::add(
-                        "checkout_retirement_process_snapshot_unavailable",
-                        std::time::Duration::ZERO,
-                    );
-                    Err(reason)
-                }
-                complete => Ok(std::rc::Rc::new(complete)),
-            });
-        }
-        self.process_use
-            .clone()
-            .unwrap_or_else(|| Err("process use was not observed".into()))
-    }
-}
-
-impl Broker {
-    /// After a restore: mark the session's preparation stale for the
-    /// outputs its preparation declares (none of them is archived) and leave
-    /// the same notice as an idle strip. Returns the prepare command, or
-    /// `None` when the repository declares no preparation.
-    pub(super) fn flag_restored_dependencies(
-        &self,
-        path: &Path,
-        session_id: i64,
-    ) -> Option<String> {
-        let declared: Vec<String> = crate::preparation::load_config(path)
-            .ok()
-            .flatten()?
-            .steps
-            .iter()
-            .flat_map(|step| step.outputs.iter())
-            .map(|output| output.trim_end_matches(['/', '\\']).to_string())
-            .filter(|output| !output.is_empty())
-            .collect();
-        if declared.is_empty() {
-            return None;
-        }
-        crate::warn_unrecorded(
-            "mark a restored session's preparation stale",
-            crate::preparation::mark_stripped(self.main_root(), session_id, &declared)
-                .map_err(|error| error.to_string()),
-        );
-        let notice = super::strip_idle::write_restore_notice(path, session_id, &declared);
-        crate::phase_telemetry::add(
-            if notice == super::strip_idle::NoticeOutcome::Written {
-                "checkout_restore_notice_written"
-            } else {
-                "checkout_restore_notice_not_written"
-            },
-            std::time::Duration::ZERO,
-        );
-        Some(crate::preparation::prepare_command(session_id))
-    }
-}
-
-/// Whether `archive` is an operation archive (`<id>-operation-…`, schema
-/// `aethyme-operation-archive-v1`), which restore does not read.
-pub(crate) fn is_operation_archive(archive: &Path) -> bool {
-    archive
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.split_once('-'))
-        .is_some_and(|(_, rest)| rest.starts_with("operation-"))
-}
-
-/// Why nothing is adopted at `path`: a restore there did not complete.
-pub(crate) fn restore_incomplete_reason(path: &Path) -> String {
-    format!(
-        "a restore into {} did not complete and its partial checkout could not be removed; \
-         inspect {}, remove it with `git worktree remove --force`, delete {}, then retry",
-        path.display(),
-        crate::cleanup_resolve::restore_staging_path(path).display(),
-        crate::cleanup_resolve::restore_incomplete_marker(path).display()
-    )
-}
-
-/// What a restore for reuse put back, for the command's output.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub(crate) struct CheckoutRestored {
-    pub path: PathBuf,
-    pub archive: PathBuf,
-    pub branch: String,
-    /// The archived HEAD the checkout is at.
-    pub head: String,
-    pub branch_recreated: bool,
-    pub bundle_used: bool,
-    /// Set when the branch was not at the archived HEAD: the checkout is
-    /// detached there.
-    pub detached: Option<DetachedRestore>,
-    /// The one command that rebuilds the dependencies a restore never
-    /// brings back, when the repository declares its preparation.
-    pub next_action: Option<String>,
-    /// Set when the checkout came back from its snapshot, not an archive.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub snapshot: Option<SnapshotRestore>,
-}
-
-/// How restoring a checkout from its snapshot ended.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub(crate) struct SnapshotRestore {
-    /// `restored`, `base_moved`, `snapshot_restore_conflicted`,
-    /// `snapshot_restore_verify_failed` or `snapshot_restore_failed`.
-    pub status: &'static str,
-    /// The checkout was not at the snapshot's HEAD: the state was applied on
-    /// the branch's new tip.
-    pub base_moved: bool,
-    /// The snapshot's HEAD is not on the session branch: the checkout is at
-    /// H, on a `<branch>-restored` branch or detached, not on the branch tip.
-    pub off_branch: bool,
-    /// Paths the apply could not merge.
-    pub conflicted: Vec<String>,
-    /// What to do when the edits did not come back whole.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_action: Option<String>,
-    /// The branch this restore itself created (the session branch it
-    /// recreated, or `<branch>-restored`); a failed restore deletes it again.
-    /// Never a branch that was there before.
-    #[serde(skip)]
-    pub created_branch: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub(crate) struct DetachedRestore {
-    pub branch_tip: String,
-    pub archived_head: String,
-    /// Keeps the restored state on a new branch; compare it with the branch
-    /// before choosing.
-    pub reconcile_command: String,
-    pub compare_command: String,
-}
-
-impl CheckoutRestored {
-    fn new(
-        path: &Path,
-        archive: &Path,
-        branch: &str,
-        restored: &crate::cleanup_resolve::ArchiveRestore,
-    ) -> Self {
-        let quoted = format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
-        Self {
-            path: path.to_path_buf(),
-            archive: archive.to_path_buf(),
-            branch: branch.to_string(),
-            head: restored.head.clone(),
-            branch_recreated: restored.branch_recreated,
-            bundle_used: restored.bundle_used,
-            detached: restored
-                .detached_branch_tip
-                .as_ref()
-                .map(|tip| DetachedRestore {
-                    branch_tip: tip.clone(),
-                    archived_head: restored.head.clone(),
-                    reconcile_command: format!("git -C {quoted} switch -c '{branch}-restored'"),
-                    compare_command: format!(
-                        "git -C {quoted} log --oneline --left-right {}...{tip}",
-                        restored.head
-                    ),
-                }),
-            next_action: None,
-            snapshot: None,
-        }
-    }
-
-    fn new_from_snapshot(
-        path: &Path,
-        snapshot_ref: &str,
-        branch: &str,
-        branch_recreated: bool,
-        snapshot: SnapshotRestore,
-    ) -> Self {
-        Self {
-            path: path.to_path_buf(),
-            archive: PathBuf::from(snapshot_ref),
-            branch: branch.to_string(),
-            head: String::new(),
-            branch_recreated,
-            bundle_used: false,
-            detached: None,
-            next_action: None,
-            snapshot: Some(snapshot),
-        }
-    }
-
-    /// The lines printed after a restore; the detached case first and loud.
-    pub(crate) fn lines(&self) -> Vec<String> {
-        let mut lines = Vec::new();
-        if let Some(detached) = &self.detached {
-            lines.push(format!(
-                "WARNING: branch {} moved since the checkout was archived (tip {}); the restored \
-                 checkout is DETACHED at the archived HEAD {}.",
-                self.branch, detached.branch_tip, detached.archived_head
-            ));
-            lines.push(format!("  compare:   {}", detached.compare_command));
-            lines.push(format!("  reconcile: {}", detached.reconcile_command));
-        }
-        if let Some(snapshot) = &self.snapshot {
-            if snapshot.off_branch {
-                lines.push(format!(
-                    "WARNING: the saved commits are not on branch {}; the checkout is at the saved HEAD, not the branch tip.",
-                    self.branch
-                ));
-            }
-            match snapshot.status {
-                "restored" => {}
-                "base_moved" => lines.push(format!(
-                    "WARNING: branch {} moved since the checkout was removed; its saved edits were applied on the new tip and could not be verified.",
-                    self.branch
-                )),
-                status => lines.push(format!(
-                    "WARNING: {status}: the saved edits did not apply cleanly{}; the snapshot ref {} is kept.",
-                    if snapshot.conflicted.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" ({})", snapshot.conflicted.join(", "))
-                    },
-                    self.archive.display()
-                )),
-            }
-            if let Some(next) = &snapshot.next_action {
-                lines.push(format!("  next: {next}"));
-            }
-        }
-        lines.push(format!(
-            "Restored the checkout at {} from {}{}.",
-            self.path.display(),
-            self.archive.display(),
-            if self.branch_recreated {
-                format!(" (branch {} recreated)", self.branch)
-            } else {
-                String::new()
-            }
-        ));
-        if let Some(next) = &self.next_action {
-            lines.push(format!(
-                "Dependencies are not restored; prepare the session again before building or testing: {next}"
-            ));
-        }
-        lines
-    }
-}
-
 thread_local! {
     static LAST_CHECKOUT_RESTORE: std::cell::RefCell<Option<CheckoutRestored>> =
         const { std::cell::RefCell::new(None) };
-}
-
-/// The restore the last [`Broker::recreate_retired_checkout`] on this
-/// thread performed, if any (taken once).
-pub(crate) fn take_last_checkout_restore() -> Option<CheckoutRestored> {
-    LAST_CHECKOUT_RESTORE.with(|cell| cell.borrow_mut().take())
-}
-
-/// The restore the last one on this thread performed, left in place for
-/// [`take_last_checkout_restore`] (the reuse command reads it after the
-/// parked-checkout restore that made it reported it too).
-pub(super) fn peek_last_checkout_restore() -> Option<CheckoutRestored> {
-    LAST_CHECKOUT_RESTORE.with(|cell| cell.borrow().clone())
-}
-
-/// The next step after restoring a checkout from its snapshot, `None` when
-/// nothing needs doing.
-#[allow(clippy::too_many_arguments)]
-fn snapshot_next_action(
-    status: &str,
-    path: &Path,
-    snapshot_ref: &str,
-    branch: &str,
-    head: Option<&str>,
-    base_moved: bool,
-    off_branch: bool,
-    restored_branch: Option<&str>,
-) -> Option<String> {
-    let mut steps = Vec::new();
-    if !matches!(status, "restored" | "base_moved") {
-        steps.push(format!(
-            "resolve the conflicts in {}, or inspect the saved state with `git log -p {snapshot_ref}`",
-            path.display()
-        ));
-    }
-    if off_branch {
-        let place = restored_branch.map_or_else(
-            || "detached at the saved HEAD".to_string(),
-            |name| format!("on branch {name}"),
-        );
-        steps.push(format!(
-            "the saved commits are not on {branch}; the checkout is {place}: compare with `git log --oneline {branch}..{}` before choosing",
-            head.unwrap_or("HEAD")
-        ));
-    } else if base_moved && let Some(head) = head {
-        steps.push(format!(
-            "branch {branch} moved past the saved HEAD {head}; to keep the saved state on its own branch run `git switch -c {branch}-restored {head}`"
-        ));
-    }
-    (!steps.is_empty()).then(|| steps.join("; "))
-}
-
-/// What one retirement run did.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct CheckoutRetirementReport {
-    pub examined: usize,
-    pub retired_clean: usize,
-    /// Checkouts removed past their deadline.
-    pub retired_forced: usize,
-    /// The run's open-file observation could not be taken completely: the
-    /// lap stopped at the checkout that needed it, and the run is retried
-    /// soon instead of keeping every later checkout as unknown.
-    pub process_use_unavailable: bool,
-    pub kept: std::collections::BTreeMap<String, usize>,
-    /// Kept checkouts not judged again this run (remembered keep, same key).
-    pub keep_memo_skips: usize,
-    /// Checkouts the closed lap judged this run.
-    pub closed_examined: usize,
-    /// Why the closed lap stopped: `deadline`, `lap_complete` (the cursor
-    /// wrapped), `process_use_unknown`, `archive_deferred`,
-    /// `volume_turn_unavailable`, `volume_turn_error`, `cut_short` or
-    /// `inspection_deferred` (all judged again first by the next run); `not_reached_open_paths` when the open
-    /// sessions' paths could not be resolved in time and the lap never ran.
-    pub closed_stop: &'static str,
-    /// The closed lap ran before the strip passes (a large closed backlog).
-    pub closed_lap_first: bool,
-    /// Open sessions whose paths the run resolved, and how long it took.
-    pub open_sessions: usize,
-    pub open_paths_ms: u64,
-    /// Sessions whose checkout is in the trash, recorded as cleaned.
-    pub reconciled_trashed: usize,
-    pub lap_complete: bool,
-    /// The lap over cleaned sessions' leftover folders reached its end.
-    pub cleaned_lap_complete: bool,
-    /// Of the retired checkouts, leftover folders of sessions already
-    /// recorded as cleaned.
-    pub retired_cleaned_leftovers: usize,
-    /// Of all of the above, the closed adopted checkouts.
-    pub adopted: AdoptedRetirementReport,
-    pub trash: crate::checkout_trash::TrashDrainReport,
-    /// How many times the open sessions' paths were resolved (once per run).
-    pub open_path_resolutions: usize,
-    /// The strip pass that ran before the judgement lap.
-    pub strip: super::strip::CheckoutStripReport,
-    /// The idle strip of open sessions that ran after it.
-    pub idle_strip: super::strip_idle::IdleStripReport,
-    /// What the park step did (see [`super::park`]).
-    pub park: super::park::ParkReport,
-    /// Session scratch directories retired (moved into the trash) or kept.
-    pub scratch: super::scratch::ScratchRetireReport,
-}
-
-/// Progress kept across runs for `broker status`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct CheckoutRetirementProgress {
-    pub trash_pending: usize,
-    pub kept: usize,
-    pub stalled_runs: u32,
-    pub reported_trash_entries: Vec<String>,
-    #[serde(default)]
-    pub unrecognized_trash_entries: Vec<String>,
-    /// Refs under `refs/aethyme/retired/` still pinning reflog-only commits.
-    #[serde(default)]
-    pub retired_pins: usize,
-    /// Pending trash entries over a day old nothing but `gc apply` confirms.
-    #[serde(default)]
-    pub stale_pending_trash_entries: Vec<String>,
-    /// The last run could not take its open-file observation.
-    #[serde(default)]
-    pub process_use_unavailable: bool,
-    /// Trash entries the last deleter run left alone because a process
-    /// still used them.
-    #[serde(default)]
-    pub trash_entries_in_use: usize,
-    /// When the oldest trash entry still recorded after the last run was
-    /// moved in (epoch ms).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trash_oldest_entry_ms: Option<i64>,
-    /// Runs in a row after which more trash entries were recorded than after
-    /// the run before.
-    #[serde(default)]
-    pub trash_growing_runs: u32,
-    /// Names of the trash entries the last deleter run passed over because
-    /// a process still used them (at most 256). The next run leaves them out
-    /// of its backlog decision.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub trash_in_use_entries: Vec<String>,
-    /// The last run's strip pass (regenerable directories renamed out of
-    /// closed checkouts).
-    #[serde(default)]
-    pub strip: super::strip::CheckoutStripProgress,
-}
-
-/// Run Git in `dir`, bounded by the general Git limit, and return stdout.
-pub(super) fn run_git_text(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let mut command = crate::git::git_command();
-    command.args(args).current_dir(dir);
-    match crate::bounded_output::output_limited(
-        &mut command,
-        crate::git::git_timeout(),
-        64 * 1024 * 1024,
-    ) {
-        Ok(crate::bounded_output::LimitedOutput::Completed(output)) if output.status.success() => {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        }
-        Ok(crate::bounded_output::LimitedOutput::Completed(output)) => Err(format!(
-            "git {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )),
-        Ok(_) => Err(format!("git {}: stopped at its limit", args.join(" "))),
-        Err(error) => Err(format!("git {}: {error}", args.join(" "))),
-    }
-}
-
-/// The key a remembered keep is bound to: the checkout's HEAD and index
-/// modification time, read from its files.
-fn checkout_keep_key(worktree: &Path) -> Option<String> {
-    let Some(git_dir) = crate::git::checked_worktree_git_dir(worktree)
-        .ok()
-        .flatten()
-    else {
-        // A folder with no usable Git registration (its `.git` file is gone
-        // or names a missing directory): its own modification time, which
-        // changes when an entry is added or removed at its top.
-        let modified = std::fs::symlink_metadata(worktree)
-            .and_then(|metadata| metadata.modified())
-            .ok()?
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_nanos();
-        return Some(format!("unregistered:{modified}"));
-    };
-    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
-    let index_mtime = std::fs::metadata(git_dir.join("index"))
-        .and_then(|metadata| metadata.modified())
-        .ok()
-        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |since| since.as_nanos());
-    Some(format!("{}:{index_mtime}", head.trim()))
 }
 
 impl Broker {
