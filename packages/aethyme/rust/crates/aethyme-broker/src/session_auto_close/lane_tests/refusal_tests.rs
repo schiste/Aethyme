@@ -103,7 +103,9 @@ impl Case {
 /// Put a file where the artifact-use locks and markers live.
 fn block_artifact_use(main_root: &std::path::Path) {
     let runtime = main_root.join(".aethyme/run/artifact-use");
-    let _ = std::fs::remove_dir_all(&runtime);
+    if runtime.exists() {
+        std::fs::remove_dir_all(&runtime).unwrap();
+    }
     std::fs::create_dir_all(runtime.parent().unwrap()).unwrap();
     std::fs::write(&runtime, "in the way").unwrap();
 }
@@ -236,7 +238,9 @@ fn a_lock_or_marker_that_cannot_be_used_keeps_the_session() {
         ".aethyme/run/session-operation-{}.lock",
         case.session.id
     ));
-    let _ = std::fs::remove_file(&lock);
+    if lock.exists() {
+        std::fs::remove_file(&lock).unwrap();
+    }
     std::fs::create_dir_all(&lock).unwrap();
     let mut table = Table::default();
     assert_eq!(
@@ -469,7 +473,8 @@ fn what_happens_between_the_second_look_and_the_close_keeps_the_session() {
 #[test]
 fn a_retirement_pass_reports_each_session_it_could_not_judge() {
     type Setup = fn(&mut Case) -> Option<Box<dyn std::any::Any>>;
-    let cases: [(&str, Setup, fn(i64) -> Deferred); 6] = [
+    type Expected = fn(i64) -> Deferred;
+    let cases: [(&str, Setup, Expected); 6] = [
         (
             "unreadable holder",
             |case| {

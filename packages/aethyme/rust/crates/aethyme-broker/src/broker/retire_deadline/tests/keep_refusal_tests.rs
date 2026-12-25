@@ -108,7 +108,9 @@ fn a_checkout_that_is_elsewhere_or_unreadable_is_kept() {
     // The running-gate records cannot be read.
     let mut case = Closed::new();
     let gates = crate::gates::running_dir(case.broker.main_root());
-    let _ = std::fs::remove_dir_all(&gates);
+    if gates.exists() {
+        std::fs::remove_dir_all(&gates).unwrap();
+    }
     std::fs::create_dir_all(gates.parent().unwrap()).unwrap();
     std::fs::write(&gates, "in the way").unwrap();
     case.assert_kept("gates_unknown");
@@ -198,7 +200,9 @@ fn cleanup_keeps_a_checkout_whose_commit_lane_or_artifact_state_is_unsafe() {
     drop(lock);
 
     let runtime = case.broker.main_root().join(".aethyme/run/artifact-use");
-    let _ = std::fs::remove_dir_all(&runtime);
+    if runtime.exists() {
+        std::fs::remove_dir_all(&runtime).unwrap();
+    }
     std::fs::create_dir_all(runtime.parent().unwrap()).unwrap();
     std::fs::write(&runtime, "in the way").unwrap();
     for force in [false, true] {
