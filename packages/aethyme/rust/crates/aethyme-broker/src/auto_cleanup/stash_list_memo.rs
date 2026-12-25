@@ -29,170 +29,27 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// How long an answer is trusted whatever the key says.
-const MEMO_MAX_AGE: Duration = Duration::from_secs(60);
+mod listing;
+mod ref_state;
+mod store;
+#[cfg(test)]
+use store::CLOCK_SKEW;
 
 #[cfg(test)]
-thread_local! {
-    /// Test seam: time added to this thread's reading of the clock.
-    static CLOCK_SKEW: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
-}
-
-fn now() -> Instant {
-    #[cfg(test)]
-    return Instant::now() + CLOCK_SKEW.with(std::cell::Cell::get);
-    #[cfg(not(test))]
-    Instant::now()
-}
-
-/// Entries kept; a process judges a handful of repositories.
-const MEMO_MAX_ENTRIES: usize = 64;
-
-/// What a stat of one file said: its identity and size, or that it is absent.
-type FileStamp = Option<(u64, u64, u64, i128)>;
-
-struct Entry {
-    key: Vec<FileStamp>,
-    listing: String,
-    at: Instant,
-}
-
-fn memo() -> &'static Mutex<HashMap<PathBuf, Entry>> {
-    static MEMO: OnceLock<Mutex<HashMap<PathBuf, Entry>>> = OnceLock::new();
-    MEMO.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// The stash listing of the repository at `main_root`: remembered while the
-/// stash set provably did not change, otherwise `list()` (the real `git
-/// stash list`), whose answer is then remembered.
-pub(super) fn stash_listing(
-    main_root: &Path,
-    list: impl FnOnce() -> Result<String, String>,
-) -> Result<String, String> {
-    // A test that runs the proof listings through its own program must see
-    // every call: the memo is process-wide, and a hit would skip that program.
-    #[cfg(test)]
-    if super::proof_git_seam_active() {
-        return list();
-    }
-    // Read before the listing: a stash made while Git runs changes the key
-    // the next call reads, so it can only cost a re-listing.
-    let key = stash_key(main_root);
-    if let Some(key) = key.as_ref() {
-        let guard = memo()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = guard.get(main_root)
-            && entry.key == *key
-            && now().saturating_duration_since(entry.at) < MEMO_MAX_AGE
-        {
-            crate::phase_telemetry::add("proof_stash_list_memo_hit", Duration::ZERO);
-            return Ok(entry.listing.clone());
-        }
-    }
-    crate::phase_telemetry::add("proof_stash_list_memo_miss", Duration::ZERO);
-    let listing = {
-        let _span = crate::phase_telemetry::span("proof_stash_list");
-        list()?
-    };
-    let mut guard = memo()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    match key {
-        Some(key) => {
-            if guard.len() >= MEMO_MAX_ENTRIES && !guard.contains_key(main_root) {
-                let current = now();
-                guard.retain(|_, entry| current.saturating_duration_since(entry.at) < MEMO_MAX_AGE);
-                if guard.len() >= MEMO_MAX_ENTRIES {
-                    guard.clear();
-                }
-            }
-            guard.insert(
-                main_root.to_path_buf(),
-                Entry {
-                    key,
-                    listing: listing.clone(),
-                    at: now(),
-                },
-            );
-        }
-        None => {
-            guard.remove(main_root);
-        }
-    }
-    Ok(listing)
-}
-
-/// The change signal of the stash set, `None` when it cannot be proved.
-fn stash_key(main_root: &Path) -> Option<Vec<FileStamp>> {
-    let common = main_root.join(".git");
-    if !std::fs::metadata(&common).ok()?.is_dir() {
-        return None;
-    }
-    let files: Vec<PathBuf> = match ref_backend(&common)? {
-        RefBackend::Files => vec![
-            common.join("logs/refs/stash"),
-            common.join("refs/stash"),
-            common.join("packed-refs"),
-        ],
-        RefBackend::Reftable => vec![common.join("reftable/tables.list")],
-    };
-    let reftable = files.len() == 1;
-    let mut key = Vec::with_capacity(files.len());
-    for file in files {
-        match std::fs::metadata(&file) {
-            Ok(metadata) => key.push(Some(stamp(&metadata)?)),
-            // Absence is a value for the files backend; the reftable list
-            // always exists, so its absence is something unexpected.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !reftable => {
-                key.push(None);
-            }
-            Err(_) => return None,
-        }
-    }
-    Some(key)
-}
-
-enum RefBackend {
-    Files,
-    Reftable,
-}
-
-/// The ref storage of the repository at `common`; `None` when unknown.
-fn ref_backend(common: &Path) -> Option<RefBackend> {
-    let config = std::fs::read_to_string(common.join("config")).ok()?;
-    let declared = config.lines().find_map(|line| {
-        let (name, value) = line.split_once('=')?;
-        name.trim()
-            .eq_ignore_ascii_case("refstorage")
-            .then(|| value.trim().to_ascii_lowercase())
-    });
-    let reftable_dir = common.join("reftable").is_dir();
-    match declared.as_deref() {
-        Some("reftable") => Some(RefBackend::Reftable),
-        None if reftable_dir => Some(RefBackend::Reftable),
-        None => Some(RefBackend::Files),
-        Some("files") if !reftable_dir => Some(RefBackend::Files),
-        Some(_) => None,
-    }
-}
-
+use listing::stash_key;
+pub(super) use listing::stash_listing;
+use ref_state::RefBackend;
+use ref_state::ref_backend;
 #[cfg(unix)]
-fn stamp(metadata: &std::fs::Metadata) -> Option<(u64, u64, u64, i128)> {
-    use std::os::unix::fs::MetadataExt;
-    Some((
-        metadata.dev(),
-        metadata.ino(),
-        metadata.size(),
-        i128::from(metadata.mtime()) * 1_000_000_000 + i128::from(metadata.mtime_nsec()),
-    ))
-}
-
-/// Without device and inode numbers the key is not proof: always a miss.
+use ref_state::stamp;
 #[cfg(not(unix))]
-fn stamp(_: &std::fs::Metadata) -> Option<(u64, u64, u64, i128)> {
-    None
-}
+use ref_state::stamp;
+use store::Entry;
+use store::FileStamp;
+use store::MEMO_MAX_AGE;
+use store::MEMO_MAX_ENTRIES;
+use store::memo;
+use store::now;
 
 #[cfg(test)]
 mod tests {
