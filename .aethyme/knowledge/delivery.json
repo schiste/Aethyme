@@ -89,6 +89,7 @@
     "document_area-session-close_MZVS08SM3Q": {
       "paths": [
         "packages/aethyme/rust/crates/aethyme-broker/src/session_auto_close.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/session_auto_close/",
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/leases.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/leases/"
       ]

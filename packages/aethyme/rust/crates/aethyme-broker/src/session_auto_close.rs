@@ -17,482 +17,58 @@
 
 use serde_json::{Value, json};
 
+mod close_payloads;
+mod early_close;
+mod explanations;
+mod lane_payloads;
+mod merge_facts;
+mod merge_report;
+mod reason_text;
+mod refusal_action;
+mod restore_notice;
+
+pub(crate) use close_payloads::with_close_reason;
+pub(crate) use close_payloads::with_rescue_ref;
+pub(crate) use close_payloads::with_work_class;
+pub(crate) use early_close::with_early_close;
+pub(crate) use explanations::close_note;
+pub(crate) use explanations::closed_session_refusal;
+pub(crate) use explanations::explain_automatic_close;
+pub(crate) use lane_payloads::abandonment_close_payload;
+pub(crate) use lane_payloads::landed_close_payload;
+pub(crate) use merge_facts::PullRequestMerges;
+use reason_text::close_reason_text;
+use reason_text::continuation;
+pub(crate) use refusal_action::clear_refusal_action;
+pub(crate) use refusal_action::set_refusal_action;
+#[cfg(test)]
+pub(crate) use refusal_action::set_refusal_action_for_test;
+pub(crate) use refusal_action::take_refusal_action;
+pub(crate) use restore_notice::RestoreRequired;
+pub(crate) use restore_notice::closed_checkout_notice;
+pub(crate) use restore_notice::restore_required;
+
 /// Sender of the note left for an automatically closed session.
 pub(crate) const NOTE_SENDER: &str = "automation:session-auto-close";
+
 /// One unread close note per session at most.
 pub(crate) const NOTE_FINGERPRINT: &str = "session-auto-close";
 
 /// Every recorded pull request merged and the HEAD is proven landed.
 pub(crate) const CLOSE_REASON_MERGED_PULL_REQUEST: &str = "merged_pull_request_landed";
+
 /// The HEAD is proven landed (by ancestry, a representation or content).
 pub(crate) const CLOSE_REASON_LANDED: &str = "landed";
+
 /// The abandonment window elapsed and no pull request was ever recorded.
 pub(crate) const CLOSE_REASON_INACTIVE_NO_PULL_REQUEST: &str = "inactive_no_pull_request";
+
 /// The abandonment window elapsed for a session with a pull request.
 pub(crate) const CLOSE_REASON_INACTIVE: &str = "inactive";
+
 /// Closed by `session_no_work_abandoned_after_hours`: the session never did
 /// any work (HEAD still its diff base, clean checkout) and its holder is gone.
 pub(crate) const CLOSE_REASON_INACTIVE_NO_WORK: &str = "inactive_no_work";
-
-/// `payload` with its `close_reason` replaced by `close_reason`.
-pub(crate) fn with_close_reason(payload: &str, close_reason: &str) -> String {
-    let mut value: Value =
-        serde_json::from_str(payload).unwrap_or_else(|_| Value::Object(Default::default()));
-    if let Value::Object(fields) = &mut value {
-        fields.insert("close_reason".into(), json!(close_reason));
-    }
-    value.to_string()
-}
-
-/// `payload` with `work_class` set: what the abandonment window's per-class
-/// gate found the session's work to be when it closed (`landed`,
-/// `pushed_unmerged`, `unpushed`).
-pub(crate) fn with_work_class(payload: &str, work_class: &str) -> String {
-    let mut value: Value =
-        serde_json::from_str(payload).unwrap_or_else(|_| Value::Object(Default::default()));
-    if let Value::Object(fields) = &mut value {
-        fields.insert("work_class".into(), json!(work_class));
-    }
-    value.to_string()
-}
-
-/// `payload` with `rescue` set: the remote ref that holds the session's
-/// unpushed head, pushed and read back before the close.
-pub(crate) fn with_rescue_ref(
-    payload: &str,
-    remote: &str,
-    reference: &str,
-    commit: &str,
-) -> String {
-    let mut value: Value =
-        serde_json::from_str(payload).unwrap_or_else(|_| Value::Object(Default::default()));
-    if let Value::Object(fields) = &mut value {
-        fields.insert(
-            "rescue".into(),
-            json!({
-                "remote": remote,
-                "ref": reference,
-                "commit": commit,
-                "restore": format!("git fetch {remote} {reference}"),
-            }),
-        );
-    }
-    value.to_string()
-}
-
-/// The checks of the early-close rule a close before the class window
-/// passed, in the order they ran, as recorded on its `session.abandoned`
-/// event (`early_close`).
-pub(crate) const EARLY_CLOSE_CHECKS: [&str; 7] = [
-    "no_operation_in_progress",
-    "no_stash_on_branch",
-    "head_and_branch_contained",
-    "no_staged_change",
-    "no_unstaged_change",
-    "no_hidden_index_entries",
-    "no_untracked_file",
-];
-
-/// Mark a close payload as an early close: before the work-class window,
-/// because nothing on the session could be lost.
-pub(crate) fn with_early_close(payload: &str) -> String {
-    let mut value: Value =
-        serde_json::from_str(payload).unwrap_or_else(|_| Value::Object(Default::default()));
-    if let Value::Object(fields) = &mut value {
-        fields.insert(
-            "early_close".into(),
-            json!({
-                "rule": "nothing_on_the_session_can_be_lost",
-                "checks": EARLY_CLOSE_CHECKS,
-            }),
-        );
-    }
-    value.to_string()
-}
-
-/// The pull requests recorded for one session, from
-/// `BrokerStore::session_pull_request_merges`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct PullRequestMerges {
-    pub links: Vec<(String, i64, Option<i64>)>,
-}
-
-impl PullRequestMerges {
-    pub(crate) fn read(store: &crate::BrokerStore, session_id: i64) -> Option<Self> {
-        store
-            .session_pull_request_merges(session_id)
-            .ok()
-            .map(|links| Self { links })
-    }
-
-    /// At least one pull request is recorded, and every one of them merged.
-    pub(crate) fn all_merged(&self) -> bool {
-        !self.links.is_empty() && self.links.iter().all(|(_, _, merged)| merged.is_some())
-    }
-
-    /// When the last recorded pull request merged; `None` unless all merged.
-    pub(crate) fn latest_merged_at(&self) -> Option<i64> {
-        if !self.all_merged() {
-            return None;
-        }
-        self.links.iter().filter_map(|(_, _, merged)| *merged).max()
-    }
-
-    /// A whitespace-free digest of every recorded pull request and its merge
-    /// time: a change signal for memos that depend on them.
-    pub(crate) fn fingerprint(&self) -> String {
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        for (repository, number, merged_at) in &self.links {
-            hasher.update(format!("{repository}#{number}@{merged_at:?};").as_bytes());
-        }
-        let digest = hasher.finalize();
-        digest
-            .iter()
-            .take(8)
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
-    }
-
-    pub(crate) fn to_json(&self) -> Value {
-        Value::Array(
-            self.links
-                .iter()
-                .map(|(repository, number, merged_at)| {
-                    json!({
-                        "repository": repository,
-                        "number": number,
-                        "merged_at": merged_at,
-                    })
-                })
-                .collect(),
-        )
-    }
-}
-
-/// The `session.abandoned` payload for a landed-lane close.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn landed_close_payload(
-    close_reason: &str,
-    idle_ms: i64,
-    window_ms: i64,
-    pid_alive: Option<bool>,
-    retirement_basis: &str,
-    proof: &crate::broker::LandedProof,
-    pull_requests: &PullRequestMerges,
-    holder_evidence: &str,
-    moved_on_to: Option<i64>,
-) -> String {
-    json!({
-        "holder_evidence": holder_evidence,
-        "holder_moved_on_to_session": moved_on_to,
-        "idle_ms": idle_ms,
-        "abandon_after_ms": window_ms,
-        "pid_alive": pid_alive,
-        "retirement_basis": retirement_basis,
-        "close_reason": close_reason,
-        "head": proof.head,
-        "upstream_tip": proof.upstream_tip,
-        "landing_evidence": proof.evidence,
-        "pull_requests": pull_requests.to_json(),
-        "checkout_deleted": false,
-    })
-    .to_string()
-}
-
-/// The `session.abandoned` payload for an abandonment-window close: the
-/// existing fields plus the close reason and whether the session's HEAD
-/// held commits the default branch does not (`None`: not established).
-pub(crate) fn abandonment_close_payload(
-    base_payload: &str,
-    pull_requests: Option<&PullRequestMerges>,
-    head: Option<&str>,
-    unlanded_commits: Option<bool>,
-    holder_evidence: &str,
-    moved_on_to: Option<i64>,
-) -> String {
-    let mut payload: Value =
-        serde_json::from_str(base_payload).unwrap_or_else(|_| Value::Object(Default::default()));
-    if let Value::Object(fields) = &mut payload {
-        let close_reason = match pull_requests {
-            Some(merges) if merges.links.is_empty() => CLOSE_REASON_INACTIVE_NO_PULL_REQUEST,
-            _ => CLOSE_REASON_INACTIVE,
-        };
-        fields.insert("close_reason".into(), json!(close_reason));
-        if let Some(merges) = pull_requests {
-            fields.insert("pull_requests".into(), merges.to_json());
-        }
-        fields.insert("head".into(), json!(head));
-        fields.insert("unlanded_commits".into(), json!(unlanded_commits));
-        fields.insert("checkout_deleted".into(), json!(false));
-        fields.insert("holder_evidence".into(), json!(holder_evidence));
-        fields.insert("holder_moved_on_to_session".into(), json!(moved_on_to));
-    }
-    payload.to_string()
-}
-
-/// Why the payload says the session was closed, in words.
-fn close_reason_text(payload: &Value) -> String {
-    let reason = close_reason_basis(payload);
-    let rescue = payload.get("rescue").and_then(|rescue| {
-        Some(format!(
-            "; its head {} was pushed to {} on {} before the close (restore it with `{}`)",
-            rescue
-                .get("commit")?
-                .as_str()?
-                .chars()
-                .take(12)
-                .collect::<String>(),
-            rescue.get("ref")?.as_str()?,
-            rescue.get("remote")?.as_str()?,
-            rescue.get("restore")?.as_str()?,
-        ))
-    });
-    let reason = format!("{reason}{}", rescue.unwrap_or_default());
-    match (
-        payload.get("holder_evidence").and_then(Value::as_str),
-        payload
-            .get("holder_moved_on_to_session")
-            .and_then(Value::as_i64),
-    ) {
-        (Some("moved_on"), Some(newer)) => format!(
-            "{reason}; its agent process was still running but had moved on to session \
-             {newer}, and nothing was using this checkout"
-        ),
-        (Some("lease_expired"), _) => {
-            format!("{reason}; its agent process was still running but its task lease had expired")
-        }
-        _ => reason,
-    }
-}
-
-fn close_reason_basis(payload: &Value) -> String {
-    let idle_hours = payload
-        .get("idle_ms")
-        .and_then(Value::as_i64)
-        .map(|ms| ms / 3_600_000);
-    let idle = match idle_hours {
-        Some(hours) if hours >= 48 => format!("{} days", hours / 24),
-        Some(hours) => format!("{hours} hours"),
-        None => "a long time".into(),
-    };
-    let pull_requests = payload
-        .get("pull_requests")
-        .and_then(Value::as_array)
-        .map(|links| {
-            links
-                .iter()
-                .filter_map(|link| link.get("number").and_then(Value::as_i64))
-                .map(|number| format!("#{number}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .unwrap_or_default();
-    let head = payload
-        .get("head")
-        .and_then(Value::as_str)
-        .map(|head| head.chars().take(12).collect::<String>());
-    match payload.get("close_reason").and_then(Value::as_str) {
-        Some(CLOSE_REASON_MERGED_PULL_REQUEST) => format!(
-            "every pull request recorded for it merged ({pull_requests}), its HEAD {} is on \
-             the default branch, its checkout was clean and it was inactive for {idle}",
-            head.unwrap_or_default()
-        ),
-        Some(CLOSE_REASON_LANDED) => format!(
-            "its HEAD {} is on the default branch, its checkout was clean and it was inactive \
-             for {idle}",
-            head.unwrap_or_default()
-        ),
-        Some(CLOSE_REASON_INACTIVE_NO_PULL_REQUEST) => format!(
-            "no pull request was recorded for it and it was inactive for {idle} with no live \
-             agent{}",
-            if payload.get("unlanded_commits").and_then(Value::as_bool) == Some(true) {
-                "; its commits are not on the default branch yet, so its branch is kept and \
-                 they are bundled into a recovery archive before its checkout is retired"
-            } else {
-                ""
-            }
-        ),
-        Some(CLOSE_REASON_INACTIVE_NO_WORK) => format!(
-            "it never committed past its diff base, its checkout was clean, its agent was \
-             gone and it was inactive for {idle}"
-        ),
-        _ => format!("it was inactive for {idle} with no live agent"),
-    }
-}
-
-/// How to go on after an automatic close, depending on whether the checkout
-/// is still on disk. The checkout gets no grace period: the broker retires
-/// it soon after the close (committed work stays on the session branch;
-/// anything else goes into a verified recovery archive first).
-fn continuation(worktree_path: &str) -> String {
-    match std::fs::symlink_metadata(worktree_path) {
-        Ok(_) => format!(
-            "Its checkout {worktree_path} is still on disk for now; the broker retires it shortly \
-             (committed work stays on the session branch, anything uncommitted goes into a \
-             recovery archive first). To continue there, run \
-             `aethyme broker start --reuse --task \"<task>\" --short-name \"<name>\"` from \
-             inside that checkout"
-        ),
-        Err(_) => format!(
-            "Its checkout has been retired. Committed work is on the session branch; anything \
-             uncommitted was kept in a recovery archive. To continue, run \
-             `aethyme broker start --reuse {worktree_path} --task \"<task>\" --short-name \
-             \"<name>\"`: it recreates the checkout from the session branch, or names the \
-             archive and its restore steps when one holds leftovers"
-        ),
-    }
-}
-
-/// The note left for a session the broker just closed automatically.
-pub(crate) fn close_note(session_id: i64, worktree_path: &str, payload: &str) -> String {
-    let payload = serde_json::from_str::<Value>(payload).unwrap_or(Value::Null);
-    format!(
-        "The broker closed session {session_id} automatically: {}. Closing deleted nothing. \
-         {}.",
-        close_reason_text(&payload),
-        continuation(worktree_path)
-    )
-}
-
-/// What a session command refused on a closed session adds, when the
-/// broker closed that session itself; `None` for a session closed by
-/// `finish` or by an operator.
-pub(crate) fn explain_automatic_close(
-    store: &crate::BrokerStore,
-    session_id: i64,
-) -> Option<String> {
-    let event = store.latest_session_abandoned_event(session_id).ok()??;
-    let worktree_path = store.session(session_id).ok()?.worktree_path;
-    let payload = event
-        .payload_json
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .unwrap_or(Value::Null);
-    Some(format!(
-        "the broker closed session {session_id} automatically because {}; closing deleted \
-         nothing. {}",
-        close_reason_text(&payload),
-        continuation(&worktree_path)
-    ))
-}
-
-/// The refusal a session command prints for a closed session.
-pub(crate) fn closed_session_refusal(store: &crate::BrokerStore, session_id: i64) -> String {
-    let refusal = match explain_automatic_close(store, session_id) {
-        Some(explanation) => format!(
-            "session {session_id} is already closed; it cannot start new session work: \
-             {explanation}"
-        ),
-        None => format!("session {session_id} is already closed; it cannot start new session work"),
-    };
-    match restore_required(store, session_id) {
-        Some(action) => {
-            // `--json` refusals carry the action as data too.
-            REFUSAL_ACTION.with(|cell| *cell.borrow_mut() = Some(action.json()));
-            crate::phase_telemetry::add(
-                "closed_session_refusal_restore_required",
-                std::time::Duration::ZERO,
-            );
-            format!("{refusal}; {}", action.text())
-        }
-        None => refusal,
-    }
-}
-
-/// The `restore_required` action of a session whose checkout was retired
-/// and left a tombstone: where, and the one command that restores it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RestoreRequired {
-    pub session_id: i64,
-    pub path: std::path::PathBuf,
-    pub command: String,
-}
-
-impl RestoreRequired {
-    pub(crate) fn text(&self) -> String {
-        format!(
-            "restore_required: its checkout was retired with all its work saved; restore it at the same path with `{}`",
-            self.command
-        )
-    }
-
-    /// The structured form `--json` errors carry under `error.action`.
-    pub(crate) fn json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "code": "restore_required",
-            "session_id": self.session_id,
-            "path": self.path,
-            "command": self.command,
-        })
-    }
-}
-
-thread_local! {
-    /// The structured action of the last refusal built on this thread, for
-    /// the `--json` error envelope.
-    static REFUSAL_ACTION: std::cell::RefCell<Option<serde_json::Value>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Leave `action` as this thread's structured refusal action.
-#[cfg(test)]
-pub(crate) fn set_refusal_action_for_test(action: serde_json::Value) {
-    REFUSAL_ACTION.with(|cell| *cell.borrow_mut() = Some(action));
-}
-
-/// Leave `action` as this thread's structured refusal action: a JSON-mode
-/// error then carries it as `error.action` (a preparation refused for a busy
-/// shared cache says when to retry, instead of leaving the agent to poll).
-pub(crate) fn set_refusal_action(action: serde_json::Value) {
-    REFUSAL_ACTION.with(|cell| *cell.borrow_mut() = Some(action));
-}
-
-/// Forget any structured refusal action left on this thread.
-pub(crate) fn clear_refusal_action() {
-    REFUSAL_ACTION.with(|cell| *cell.borrow_mut() = None);
-}
-
-/// Take the structured action of the last refusal built on this thread.
-pub(crate) fn take_refusal_action() -> Option<serde_json::Value> {
-    REFUSAL_ACTION.with(|cell| cell.borrow_mut().take())
-}
-
-/// For a session whose checkout was retired and left a tombstone: the
-/// `restore_required` action and its one command.
-pub(crate) fn restore_required(
-    store: &crate::BrokerStore,
-    session_id: i64,
-) -> Option<RestoreRequired> {
-    let session = store.session(session_id).ok()?;
-    let path = std::path::Path::new(&session.worktree_path);
-    crate::broker::is_checkout_tombstone(path).then(|| RestoreRequired {
-        session_id,
-        path: path.to_path_buf(),
-        command: crate::broker::restore_command(path),
-    })
-}
-
-/// For a command run from a checkout without `--session`: when the latest
-/// session of this checkout is closed and the broker closed it itself, the
-/// explanation; the command itself is not refused here.
-pub(crate) fn closed_checkout_notice(
-    store: &crate::BrokerStore,
-    worktree_path: &str,
-) -> Option<String> {
-    let session = store
-        .latest_session_for_worktree_any_state(worktree_path)
-        .ok()??;
-    if session.cleanup_state == crate::SessionCleanupState::Open {
-        return None;
-    }
-    explain_automatic_close(store, session.id).map(|explanation| {
-        format!(
-            "this checkout's session {} is closed: {explanation}",
-            session.id
-        )
-    })
-}
 
 #[cfg(test)]
 mod tests {
