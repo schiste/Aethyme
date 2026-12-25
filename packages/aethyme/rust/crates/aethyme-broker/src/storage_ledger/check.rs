@@ -96,11 +96,6 @@ const PACE: Duration = Duration::from_millis(200);
 /// Reclaim at command start stops after this long.
 pub const RECLAIM_TIME: Duration = Duration::from_millis(500);
 
-#[cfg(not(unix))]
-fn total_bytes(_path: &Path) -> Option<u64> {
-    None
-}
-
 #[cfg(test)]
 thread_local! {
     /// Test hook: runs on an archive's path once every check before its

@@ -43,7 +43,7 @@ pub(super) struct Listed {
 
 /// What a listing records of one entry, to prove a tree unchanged.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Shape {
+pub(super) enum Shape {
     Directory,
     File(Stamp),
     Link(PathBuf),
@@ -72,5 +72,20 @@ impl Listing {
             shape.insert(file.relative.clone(), Shape::File(file.stamp));
         }
         shape
+    }
+}
+
+#[cfg(not(unix))]
+pub(super) fn stamp(metadata: &fs::Metadata) -> Stamp {
+    let modified_ns = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_nanos() as i128);
+    Stamp {
+        bytes: metadata.len(),
+        modified_ns,
+        changed_ns: 0,
+        inode: 0,
     }
 }

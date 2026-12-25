@@ -1,7 +1,5 @@
 //! The outcome of one move, and the test hooks of the migration.
 
-use super::*;
-
 /// How one archive's move ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Moved {

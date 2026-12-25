@@ -1,7 +1,5 @@
 //! What a preparation cache sweep reports.
 
-use super::*;
-
 /// Inventory the shared preparation cache, and decide which entries are dead.
 ///
 /// An entry is named after the key its repository computed: a content hash of

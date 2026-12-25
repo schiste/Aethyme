@@ -18,6 +18,7 @@ use crate::gc::{PinnedTreeRemoval, TreeRemoval, remove_condemned_tree_with_progr
 use crate::reclaim::is_artefact_directory_with_extras;
 use crate::{BrokerStore, GitRepo};
 pub use apply_removal::storage_apply;
+#[cfg(test)]
 pub(crate) use apply_removal::storage_apply_with_context;
 pub use apply_types::{
     StorageAppliedItem, StorageApplyFailure, StorageApplyReport, StorageRecoveryArchiveGroup,
@@ -56,7 +57,6 @@ pub use kinds::{
     StorageSource,
 };
 use live_keys::current_preparation_keys;
-#[cfg(test)]
 use live_roots::preparation_live_root_children;
 use live_roots::{preparation_live_roots, preparation_live_roots_with_reader};
 #[cfg(test)]
@@ -74,6 +74,7 @@ use planning::build_apply_plan;
 #[cfg(test)]
 use planning::build_plan;
 pub use planning::storage_plan;
+#[cfg(test)]
 pub(crate) use planning::storage_plan_with_context;
 use primary_checkout::inspect_primary_checkout;
 use primary_inspection::{

@@ -116,9 +116,8 @@ pub use selection::{resolve, resolve_with, select_storage_root};
 use source_removal::{remove_source, remove_source_markers};
 use tree_copy::{copy_markers, copy_tree, manifest_repository, source_unchanged};
 use tree_reading::{for_each_file, hash_file, list_tree};
-#[cfg(unix)]
 use tree_stamps::stamp;
-use tree_stamps::{Entry, Listed, Listing, Stamp};
+use tree_stamps::{Entry, Listed, Listing};
 
 /// Recovery archives' directory in host state and on a storage root.
 pub const RECOVERY_ARCHIVE_DIRECTORY: &str = "recovery-archives";
@@ -177,11 +176,6 @@ const MIGRATING_PREFIX: &str = ".aethyme-migrating-";
 /// Reasons named one by one in the pass report, at most.
 const NAMED_REASONS: usize = 20;
 
-#[cfg(not(unix))]
-fn owned_by_this_user(_metadata: &fs::Metadata) -> bool {
-    true
-}
-
 #[cfg(test)]
 thread_local! {
     /// Tests: treat every file system as local or not.
@@ -200,21 +194,6 @@ thread_local! {
     /// Tests: fail this many device flushes.
     pub(crate) static FLUSH_FAILURES_FOR_TEST: std::cell::Cell<u32> =
         const { std::cell::Cell::new(0) };
-}
-
-#[cfg(not(unix))]
-fn stamp(metadata: &fs::Metadata) -> Stamp {
-    let modified_ns = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |since| since.as_nanos() as i128);
-    Stamp {
-        bytes: metadata.len(),
-        modified_ns,
-        changed_ns: 0,
-        inode: 0,
-    }
 }
 
 #[cfg(test)]

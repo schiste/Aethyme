@@ -26,7 +26,7 @@ pub(super) fn lock_then_read(target: &Path) -> (Option<ProfileLocks>, u64) {
 }
 
 /// Cargo's build locks on a target's profiles, held by this worker.
-struct ProfileLocks(#[allow(dead_code)] Vec<fs::File>);
+pub(super) struct ProfileLocks(#[allow(dead_code)] Vec<fs::File>);
 
 /// Take every profile's `.cargo-lock` (Cargo's build lock) without
 /// waiting; `None` when a build holds one or one cannot be opened. A profile

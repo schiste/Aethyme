@@ -1,7 +1,5 @@
 //! Counting rotation recovery in the report.
 
-use super::*;
-
 /// Apply exact progress from a rotation-debt recovery performed under the
 /// repository's preparation-cache lease. Return true only when no debt was
 /// found and the generic cache candidate may proceed through its own checks.

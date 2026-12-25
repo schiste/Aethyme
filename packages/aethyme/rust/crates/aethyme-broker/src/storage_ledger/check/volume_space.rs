@@ -24,3 +24,8 @@ fn total_bytes(path: &Path) -> Option<u64> {
         Some(u64::from(stat.f_blocks).saturating_mul(u64::from(stat.f_frsize)))
     }
 }
+
+#[cfg(not(unix))]
+fn total_bytes(_path: &Path) -> Option<u64> {
+    None
+}

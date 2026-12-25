@@ -1,7 +1,5 @@
 //! Recognising cache keys, shared stores and the repository.
 
-use super::*;
-
 pub(super) fn is_lowercase_hex(value: &str, length: usize) -> bool {
     value.len() == length
         && value

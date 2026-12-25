@@ -44,3 +44,8 @@ pub fn qualify(path: &Path) -> Result<(), Fallback> {
     }
     Ok(())
 }
+
+#[cfg(not(unix))]
+fn owned_by_this_user(_metadata: &fs::Metadata) -> bool {
+    true
+}

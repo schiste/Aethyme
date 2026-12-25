@@ -20,7 +20,7 @@ pub(super) fn manifest_repository(archive: &Path) -> Option<PathBuf> {
 /// the source (to compare the copy with), and the source's listing (to
 /// prove it unchanged).
 #[derive(Debug)]
-struct Copied {
+pub(super) struct Copied {
     pub(super) bytes: u64,
     pub(super) files: u64,
     pub(super) entries: BTreeMap<PathBuf, Entry>,
