@@ -24,145 +24,29 @@
 
 use super::*;
 
+mod tombstone_checks;
+mod tombstone_notes;
+mod tombstone_removal;
+
+pub(crate) use tombstone_checks::is_checkout_tombstone;
+pub(crate) use tombstone_checks::is_tombstone_leftover;
+pub(crate) use tombstone_checks::may_be_retired_checkout;
+pub(crate) use tombstone_checks::read_checkout_tombstone;
+pub(crate) use tombstone_notes::note_archive;
+pub(crate) use tombstone_notes::restore_command;
+pub(crate) use tombstone_notes::write_tombstone_note;
+pub(crate) use tombstone_removal::remove_checkout_tombstone;
+pub(crate) use tombstone_removal::remove_checkout_tombstone_holding;
+pub(crate) use tombstone_removal::remove_tombstone_leftover;
+
 /// The one file a tombstone holds.
 pub(crate) const TOMBSTONE_FILE: &str = "ARCHIVED-SESSION.txt";
+
 /// The first line of [`TOMBSTONE_FILE`].
 pub(crate) const TOMBSTONE_HEADER: &str = "aethyme: retired session checkout";
+
 /// The longest a tombstone file may be.
 const TOMBSTONE_MAX_BYTES: u64 = 16 * 1024;
-
-/// Whether `path` is a tombstone (see [`read_checkout_tombstone`]). What
-/// cannot be read is not one: a caller that loses something by that asks
-/// [`read_checkout_tombstone`] instead.
-pub(crate) fn is_checkout_tombstone(path: &Path) -> bool {
-    matches!(read_checkout_tombstone(path), Ok(Some(_)))
-}
-
-/// Whether `start --reuse` should ask for `path` to be restored: nothing is
-/// there, a tombstone is, or it cannot be told.
-pub(crate) fn may_be_retired_checkout(path: &Path) -> bool {
-    !path.exists()
-        || !matches!(read_checkout_tombstone(path), Ok(None))
-        || is_tombstone_leftover(path)
-}
-
-/// Whether `path` is what is left of a tombstone whose removal or writing was
-/// cut short: a real directory holding nothing, or only an empty note.
-pub(crate) fn is_tombstone_leftover(path: &Path) -> bool {
-    let empty_note = |entry: std::fs::DirEntry| {
-        entry.file_name() == TOMBSTONE_FILE
-            && std::fs::symlink_metadata(entry.path())
-                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0)
-    };
-    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
-        && std::fs::read_dir(path).is_ok_and(|mut entries| match entries.next() {
-            None => true,
-            Some(only) => only.is_ok_and(empty_note) && entries.next().is_none(),
-        })
-}
-
-/// Remove what [`is_tombstone_leftover`] found (never anything else).
-/// Returns whether the path is free.
-pub(crate) fn remove_tombstone_leftover(path: &Path) -> bool {
-    if !is_tombstone_leftover(path) {
-        return false;
-    }
-    let file = path.join(TOMBSTONE_FILE);
-    (std::fs::symlink_metadata(&file).is_err() || std::fs::remove_file(&file).is_ok())
-        && std::fs::remove_dir(path).is_ok()
-}
-
-/// The note of the tombstone at `path`: a real directory holding exactly one
-/// entry, [`TOMBSTONE_FILE`], a small regular file starting with
-/// [`TOMBSTONE_HEADER`]. Anything else is not one (a live checkout, or a
-/// folder with content); an error when that cannot be read.
-pub(crate) fn read_checkout_tombstone(path: &Path) -> std::io::Result<Option<String>> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    if !metadata.is_dir() {
-        return Ok(None);
-    }
-    let mut entries = std::fs::read_dir(path)?;
-    let Some(only) = entries.next().transpose()? else {
-        return Ok(None);
-    };
-    if only.file_name() != TOMBSTONE_FILE || entries.next().transpose()?.is_some() {
-        return Ok(None);
-    }
-    let file = only.path();
-    let metadata = std::fs::symlink_metadata(&file)?;
-    if !metadata.is_file() || metadata.len() > TOMBSTONE_MAX_BYTES {
-        return Ok(None);
-    }
-    Ok(String::from_utf8(std::fs::read(&file)?)
-        .ok()
-        .filter(|note| note.starts_with(TOMBSTONE_HEADER)))
-}
-
-/// The recovery archive a tombstone's note names, if any (its `archive:`
-/// line).
-pub(crate) fn note_archive(note: &str) -> Option<PathBuf> {
-    note.lines()
-        .find_map(|line| line.strip_prefix("archive: "))
-        .map(|archive| PathBuf::from(archive.trim()))
-}
-
-/// The command that brings a retired checkout back at `path`.
-pub(crate) fn restore_command(path: &Path) -> String {
-    format!(
-        "aethyme broker start --reuse '{}'",
-        path.display().to_string().replace('\'', "'\\''")
-    )
-}
-
-/// Write a tombstone holding `note` at `worktree`, where nothing is.
-pub(crate) fn write_tombstone_note(worktree: &Path, note: &str) -> std::io::Result<()> {
-    std::fs::create_dir(worktree)?;
-    let file = worktree.join(TOMBSTONE_FILE);
-    let written = std::fs::write(&file, note);
-    if written.is_err() {
-        if std::fs::symlink_metadata(&file).is_ok() {
-            crate::warn_unrecorded(
-                "remove a half-written tombstone file",
-                std::fs::remove_file(&file),
-            );
-        }
-        crate::warn_unrecorded(
-            "remove a half-made tombstone",
-            std::fs::remove_dir(worktree),
-        );
-    }
-    written
-}
-
-/// Remove the tombstone at `path` (never anything that is not one).
-/// Returns whether one was removed.
-pub(crate) fn remove_checkout_tombstone(path: &Path) -> bool {
-    matches!(
-        read_checkout_tombstone(path),
-        Ok(Some(note)) if remove_checkout_tombstone_holding(path, &note)
-    )
-}
-
-/// Remove the tombstone at `path` if its note is still `note`; a directory
-/// that cannot be removed gets its note back.
-pub(crate) fn remove_checkout_tombstone_holding(path: &Path, note: &str) -> bool {
-    if !matches!(read_checkout_tombstone(path), Ok(Some(current)) if current == note) {
-        return false;
-    }
-    let file = path.join(TOMBSTONE_FILE);
-    if std::fs::remove_file(&file).is_err() {
-        return false;
-    }
-    let removed = std::fs::remove_dir(path).is_ok();
-    if !removed {
-        crate::warn_unrecorded("put a tombstone's note back", std::fs::write(&file, note));
-    }
-    removed
-}
 
 #[cfg(test)]
 mod tests {
