@@ -1,7 +1,5 @@
 //! Reading and clearing errno around directory calls.
 
-use super::*;
-
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn reset_errno() {
     // SAFETY: the platform errno pointer is thread-local and valid.
