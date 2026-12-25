@@ -362,6 +362,10 @@ mod tests {
     use std::cell::RefCell;
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod apply_refusals;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod plan_blockers;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     mod sweep_deadline_refusals;
 
     /// A capacity slice that ran out of time with the lap unfinished but
