@@ -1,10 +1,20 @@
 //! Strict cooperative generator claims, using the existing supervised host runner.
+
+use crate::collaboration_archive::ObjectDigest;
+use crate::{Broker, HostResourceKind, HostResourceRequest, HostResourceRequirement};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::collaboration_archive::ObjectDigest;
-use crate::{Broker, HostResourceKind, HostResourceRequest, HostResourceRequirement};
+mod claim_request;
+mod paths;
+
+use claim_request::invalid;
+pub(crate) use claim_request::request;
+#[cfg(test)]
+use claim_request::resource_request;
+use paths::normalized_path;
+use paths::reject_aliases;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -18,135 +28,6 @@ pub(crate) enum Error {
     Io(#[from] std::io::Error),
     #[error("invalid generated-artifact claim: {0}")]
     Invalid(String),
-}
-
-fn invalid(message: &str) -> Error {
-    Error::Invalid(message.into())
-}
-
-fn normalized_path(path: &str) -> Result<String, Error> {
-    crate::broker::normalize_lease_path(path)?;
-    if path.ends_with('/') || path.contains(['\\', ':']) || path.chars().any(char::is_control) {
-        return Err(invalid(
-            "use one repository-relative file path without control characters, colons or backslashes",
-        ));
-    }
-    // Conservatively collide case, Unicode normalization and trailing-dot/space
-    // aliases even on filesystems where those names could be distinct.
-    path.split('/')
-        .map(|component| {
-            let component: String = component
-                .trim_end_matches(['.', ' '])
-                .nfc()
-                .flat_map(char::to_lowercase)
-                .collect();
-            if component.is_empty() || component == ".git" {
-                return Err(invalid(
-                    "empty or Git-administrative path components are not artifacts",
-                ));
-            }
-            Ok(component)
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(|components| components.join("/"))
-}
-
-fn reject_aliases(root: &Path, path: &str) -> Result<(), Error> {
-    let mut current = root.to_path_buf();
-    for component in path.split('/') {
-        current.push(component);
-        match std::fs::symlink_metadata(&current) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() {
-                    return Err(invalid(
-                        "symlink aliases are unsupported; claim the actual repository path",
-                    ));
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt as _;
-                    if metadata.is_file() && metadata.nlink() != 1 {
-                        return Err(invalid("hard-linked artifacts are unsupported"));
-                    }
-                }
-                if current == root.join(path) && !metadata.is_file() {
-                    return Err(invalid(
-                        "the artifact must name a file, not a directory or device",
-                    ));
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
-}
-
-fn resource_request(
-    repository: &str,
-    session_id: i64,
-    worktree_path: &str,
-    path: &str,
-    nonce: &str,
-) -> HostResourceRequest {
-    HostResourceRequest {
-        schema_version: crate::HOST_RESOURCE_REQUEST_SCHEMA_VERSION,
-        request_id: format!("artifact:{nonce}"),
-        repository: repository.into(),
-        worktree_fingerprint: ObjectDigest::of(worktree_path.as_bytes()).hex(),
-        run_id: format!("artifact-session:{session_id}:{nonce}"),
-        ttl_seconds: 300,
-        holder_pid: Some(std::process::id()),
-        resources: vec![HostResourceRequirement {
-            key: "generated_artifact".into(),
-            resource: HostResourceKind::ExclusiveKey {
-                name: format!(
-                    "generated-artifact:{repository}:{}",
-                    ObjectDigest::of(path.as_bytes()).hex()
-                ),
-            },
-        }],
-    }
-}
-
-pub(crate) fn request(
-    broker: &Broker,
-    cwd: &Path,
-    session_id: i64,
-    path: &str,
-) -> Result<HostResourceRequest, Error> {
-    let folded = normalized_path(path)?;
-    let session = broker.store_ref().session(session_id)?;
-    if session.status.is_closed() {
-        return Err(invalid("the session is closed"));
-    }
-    let checkout = crate::GitRepo::discover(cwd)?;
-    let root = checkout.root().canonicalize()?;
-    if root != PathBuf::from(&session.worktree_path).canonicalize()? || cwd.canonicalize()? != root
-    {
-        return Err(invalid("run from the named session's own worktree root"));
-    }
-    reject_aliases(&root, path)?;
-    let repository = broker.worktree_root_plan()?.repository_key;
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let epoch = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| invalid("clock precedes the request identity epoch"))?
-        .as_nanos();
-    // This is a public one-shot request ID, not an ownership credential. Any
-    // collision is refused by the supervised runner's existing replay fence.
-    let nonce = format!(
-        "{}:{epoch}:{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    );
-    Ok(resource_request(
-        &repository,
-        session.id,
-        &session.worktree_path,
-        &folded,
-        &nonce,
-    ))
 }
 
 #[cfg(test)]

@@ -24,27 +24,77 @@
 //! killed prepare is swept once it is stale, and a rerun of the same session
 //! overwrites it.
 
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use serde::{Deserialize, Serialize};
+#[path = "preparation_cache_activity/guard.rs"]
+mod guard;
+#[path = "preparation_cache_activity/install.rs"]
+mod install;
+#[path = "preparation_cache_activity/operation_end.rs"]
+mod operation_end;
+#[path = "preparation_cache_activity/operation_text.rs"]
+mod operation_text;
+#[path = "preparation_cache_activity/phases.rs"]
+mod phases;
+#[path = "preparation_cache_activity/progress.rs"]
+mod progress;
+#[path = "preparation_cache_activity/progress_lines.rs"]
+mod progress_lines;
+#[path = "preparation_cache_activity/records.rs"]
+mod records;
+#[path = "preparation_cache_activity/reporter.rs"]
+mod reporter;
+#[path = "preparation_cache_activity/stale_record_removal.rs"]
+mod stale_record_removal;
+
+pub(crate) use install::install;
+pub(crate) use install::install_with;
+use install::with_reporter;
+pub(crate) use operation_end::leave;
+use operation_end::now_ms;
+pub(crate) use phases::announce_now;
+pub(crate) use phases::enter;
+pub(crate) use phases::lease_acquired;
+pub(crate) use phases::set_total;
+pub(crate) use progress::last_operation;
+pub(crate) use progress::observe;
+pub(crate) use progress::set_outcome;
+pub(crate) use progress::tick;
+pub(crate) use progress_lines::describe_holder;
+use progress_lines::progress_line;
+use records::read_record;
+use records::record_name;
+use records::state_directory;
+use records::write_record;
+pub(crate) use stale_record_removal::read_current;
+#[cfg(test)]
+use stale_record_removal::record_files;
+use stale_record_removal::sweep_stale;
 
 /// Directory, beside the host resource database, holding the records.
 pub(crate) const DIRECTORY: &str = "preparation-cache-activity";
+
 const SCHEMA: &str = "aethyme.preparation-cache-activity/v1";
+
 /// How often a running operation repeats its stderr line and rewrites its
 /// record.
 pub(crate) const PROGRESS_INTERVAL: Duration = Duration::from_secs(15);
+
 /// A record not rewritten for this long belongs to a holder that stopped
 /// reporting (it exited, or one filesystem call is stalled); readers skip it
 /// and sweeps remove it.
 pub(crate) const STALE_AFTER_MS: i64 = 90_000;
+
 const MAX_RECORD_BYTES: u64 = 16 * 1024;
+
 /// Directory entries one read or sweep looks at. Sweeps keep the directory
 /// near one record per running prepare, so this is only a runaway bound.
 const MAX_SCANNED_ENTRIES: usize = 4096;
+
 /// Fresh records one read parses, newest first.
 const MAX_RECORDS: usize = 64;
 
@@ -62,53 +112,6 @@ pub enum PreparationCacheOperation {
     RotationDrain,
     /// Running one repository-declared preparation step.
     PreparationStep,
-}
-
-impl PreparationCacheOperation {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::WaitingForCache => "waiting_for_cache",
-            Self::RotationRecovery => "rotation_recovery",
-            Self::BudgetInventory => "budget_inventory",
-            Self::RotationDrain => "rotation_drain",
-            Self::PreparationStep => "preparation_step",
-        }
-    }
-
-    fn describe(self) -> &'static str {
-        match self {
-            Self::WaitingForCache => "waiting for the shared cache",
-            Self::RotationRecovery => "finishing an interrupted shared-cache rotation",
-            Self::BudgetInventory => "measuring the shared cache against its budget",
-            Self::RotationDrain => "removing the rotated shared cache",
-            Self::PreparationStep => "running preparation step",
-        }
-    }
-
-    fn items(self) -> &'static str {
-        match self {
-            Self::RotationRecovery | Self::RotationDrain => "entries unlinked",
-            Self::BudgetInventory => "entries measured",
-            Self::WaitingForCache | Self::PreparationStep => "items",
-        }
-    }
-
-    fn hint(self) -> &'static str {
-        match self {
-            Self::RotationRecovery | Self::RotationDrain => {
-                "interrupting is safe: unlinked entries stay removed and the next prepare resumes"
-            }
-            Self::BudgetInventory => {
-                "interrupting only skips this budget check; nothing has been removed"
-            }
-            Self::WaitingForCache | Self::PreparationStep => "",
-        }
-    }
-
-    /// Whether this record describes a holder of the cache, not a waiter.
-    pub(crate) fn holds_cache(self) -> bool {
-        !matches!(self, Self::WaitingForCache)
-    }
 }
 
 /// The live record a preparation rewrites while it waits or works. Readers
@@ -189,518 +192,10 @@ pub(crate) struct ActivityGuard {
     restored: bool,
 }
 
-impl ActivityGuard {
-    /// Stop reporting and return one summary per operation, in order.
-    pub(crate) fn finish(mut self) -> Vec<PreparationCacheOperationSummary> {
-        self.restore()
-    }
-
-    fn restore(&mut self) -> Vec<PreparationCacheOperationSummary> {
-        if self.restored {
-            return Vec::new();
-        }
-        self.restored = true;
-        let previous = self.previous.take();
-        let reporter = ACTIVE.with(|active| std::mem::replace(&mut *active.borrow_mut(), previous));
-        let Some(mut reporter) = reporter else {
-            return Vec::new();
-        };
-        reporter.close();
-        if reporter.wrote_record
-            && let Some(path) = reporter.path.as_deref()
-        {
-            crate::warn_unrecorded(
-                "remove the preparation-cache activity record",
-                std::fs::remove_file(path),
-            );
-        }
-        if let Some(directory) = reporter.directory.as_deref() {
-            sweep_stale(directory, SystemTime::now());
-        }
-        reporter.summaries
-    }
-}
-
 impl Drop for ActivityGuard {
     fn drop(&mut self) {
         self.restore();
     }
-}
-
-/// Report this thread's cache work for one preparation until the guard drops.
-/// `resource_db_path` places the record; without it only stderr and the
-/// summaries are produced. Call [`lease_acquired`] once the lease is granted.
-pub(crate) fn install(
-    resource_db_path: Option<&Path>,
-    repository: &str,
-    session_id: i64,
-) -> ActivityGuard {
-    install_with(
-        resource_db_path,
-        repository,
-        session_id,
-        PROGRESS_INTERVAL,
-        // A closed stderr must never fail or abort a drain in progress.
-        Box::new(|line| writeln!(std::io::stderr(), "{line}").unwrap_or(())),
-    )
-}
-
-pub(crate) fn install_with(
-    resource_db_path: Option<&Path>,
-    repository: &str,
-    session_id: i64,
-    interval: Duration,
-    sink: Box<dyn FnMut(&str)>,
-) -> ActivityGuard {
-    let now = Instant::now();
-    let directory = resource_db_path.and_then(state_directory);
-    if let Some(directory) = directory.as_deref() {
-        sweep_stale(directory, SystemTime::now());
-    }
-    let path = directory
-        .as_deref()
-        .map(|directory| directory.join(record_name(repository, session_id)));
-    let reporter = Reporter {
-        directory,
-        path,
-        repository: repository.to_owned(),
-        session_id,
-        lease_acquired: None,
-        lease_acquired_at_ms: None,
-        interval,
-        next_emit: now + interval,
-        open: None,
-        summaries: Vec::new(),
-        sink,
-        wrote_record: false,
-        warned_write: false,
-    };
-    let previous = ACTIVE.with(|active| active.borrow_mut().replace(reporter));
-    ActivityGuard {
-        previous,
-        restored: false,
-    }
-}
-
-fn with_reporter<T>(apply: impl FnOnce(&mut Reporter) -> T) -> Option<T> {
-    ACTIVE.with(|active| {
-        let mut active = active.try_borrow_mut().ok()?;
-        active.as_mut().map(apply)
-    })
-}
-
-/// The cache lease was granted now.
-pub(crate) fn lease_acquired() {
-    with_reporter(|reporter| {
-        reporter.lease_acquired = Some(Instant::now());
-        reporter.lease_acquired_at_ms = Some(now_ms());
-        if let Some(open) = reporter.open.as_mut() {
-            open.record.lease_acquired_at_ms = reporter.lease_acquired_at_ms;
-        }
-    });
-}
-
-/// Start `operation`, closing the one before. An announced operation prints
-/// one line per interval while it runs; an unannounced one (a wait, or a
-/// repository step, which prints its own output) only keeps the record.
-pub(crate) fn enter(operation: PreparationCacheOperation, detail: Option<String>, announce: bool) {
-    with_reporter(|reporter| reporter.enter(operation, detail, announce));
-}
-
-/// Print the open operation's line now and announce it from here on: for
-/// work known to be long as soon as it is found, such as draining a retired
-/// store, so the first line does not wait for the interval.
-pub(crate) fn announce_now() {
-    with_reporter(|reporter| {
-        if let Some(open) = reporter.open.as_mut() {
-            open.announce = true;
-            reporter.emit(Instant::now(), true);
-        }
-    });
-}
-
-/// What the open operation expects to process.
-pub(crate) fn set_total(total: u64, lower_bound: bool) {
-    with_reporter(|reporter| {
-        if let Some(open) = reporter.open.as_mut() {
-            open.record.items_total = Some(total);
-            open.record.items_total_is_lower_bound = lower_bound;
-        }
-    });
-}
-
-/// The open operation's progress so far.
-pub(crate) fn observe(items_done: u64, bytes_observed: Option<u64>) {
-    with_reporter(|reporter| {
-        if let Some(open) = reporter.open.as_mut() {
-            open.record.items_done = items_done;
-            if bytes_observed.is_some() {
-                open.record.bytes_observed = bytes_observed;
-            }
-        }
-    });
-}
-
-/// How the open operation ended (see [`PreparationCacheOperationSummary::outcome`]).
-pub(crate) fn set_outcome(outcome: &'static str) {
-    with_reporter(|reporter| {
-        if let Some(open) = reporter.open.as_mut() {
-            open.outcome = Some(outcome);
-        }
-    });
-}
-
-/// The most recent operation of this kind, open or closed, as a summary.
-pub(crate) fn last_operation(
-    operation: PreparationCacheOperation,
-) -> Option<PreparationCacheOperationSummary> {
-    with_reporter(|reporter| {
-        if let Some(open) = reporter
-            .open
-            .as_ref()
-            .filter(|open| open.record.operation == operation)
-        {
-            return Some(open.summary());
-        }
-        reporter
-            .summaries
-            .iter()
-            .rev()
-            .find(|summary| summary.operation == operation)
-            .cloned()
-    })
-    .flatten()
-}
-
-/// Print and rewrite the record when the interval has passed. Cheap enough
-/// to call before every filesystem mutation.
-pub(crate) fn tick() {
-    with_reporter(|reporter| reporter.tick(Instant::now()));
-}
-
-/// Close the open operation.
-pub(crate) fn leave() {
-    with_reporter(Reporter::close);
-}
-
-impl Reporter {
-    fn enter(
-        &mut self,
-        operation: PreparationCacheOperation,
-        detail: Option<String>,
-        announce: bool,
-    ) {
-        self.close();
-        let now_ms = now_ms();
-        self.open = Some(Open {
-            record: PreparationCacheActivity {
-                schema: SCHEMA.into(),
-                repository: self.repository.clone(),
-                session_id: self.session_id,
-                holder_pid: std::process::id(),
-                operation,
-                detail,
-                items_done: 0,
-                items_total: None,
-                items_total_is_lower_bound: false,
-                bytes_observed: None,
-                lease_acquired_at_ms: self.lease_acquired_at_ms,
-                operation_started_at_ms: now_ms,
-                updated_at_ms: now_ms,
-            },
-            started: Instant::now(),
-            announce,
-            outcome: None,
-        });
-        // Write the record at once so other sessions see the new operation;
-        // the first stderr line waits for the interval or `announce_now`.
-        self.emit(Instant::now(), false);
-    }
-
-    fn tick(&mut self, now: Instant) {
-        if now < self.next_emit {
-            return;
-        }
-        let announce = self.open.as_ref().is_some_and(|open| open.announce);
-        self.emit(now, announce);
-    }
-
-    fn emit(&mut self, now: Instant, print: bool) {
-        self.next_emit = now + self.interval;
-        let Some(open) = self.open.as_mut() else {
-            return;
-        };
-        open.record.updated_at_ms = now_ms();
-        if print {
-            let line = progress_line(
-                &open.record,
-                now.saturating_duration_since(open.started),
-                self.lease_acquired
-                    .map(|acquired| now.saturating_duration_since(acquired)),
-            );
-            (self.sink)(&line);
-        }
-        if let Some(path) = self.path.as_deref() {
-            match write_record(path, &open.record) {
-                Ok(()) => self.wrote_record = true,
-                // Diagnostics must never fail the preparation, and one
-                // warning says it all.
-                Err(error) if !self.warned_write => {
-                    self.warned_write = true;
-                    crate::warn_unrecorded(
-                        "record preparation-cache activity (other sessions will not see it)",
-                        Err::<(), _>(error),
-                    );
-                }
-                Err(_) => {}
-            }
-        }
-    }
-
-    fn close(&mut self) {
-        let Some(open) = self.open.take() else {
-            return;
-        };
-        self.summaries.push(open.summary());
-    }
-}
-
-impl Open {
-    fn summary(&self) -> PreparationCacheOperationSummary {
-        PreparationCacheOperationSummary {
-            operation: self.record.operation,
-            detail: self.record.detail.clone(),
-            elapsed_ms: self.started.elapsed().as_millis().min(u64::MAX as u128) as u64,
-            items_done: self.record.items_done,
-            bytes_observed: self.record.bytes_observed,
-            outcome: self.outcome,
-        }
-    }
-}
-
-fn progress_line(
-    record: &PreparationCacheActivity,
-    operation_elapsed: Duration,
-    lease_elapsed: Option<Duration>,
-) -> String {
-    let lease = lease_elapsed.map_or_else(
-        || "the cache lease is not held yet".to_owned(),
-        |elapsed| {
-            format!(
-                "lease held {}s, other prepares of this repository wait",
-                elapsed.as_secs()
-            )
-        },
-    );
-    let mut line = format!(
-        "preparation cache: {}{} for {}s: {}; {lease}",
-        record.operation.describe(),
-        record
-            .detail
-            .as_deref()
-            .map_or_else(String::new, |detail| format!(" {detail:?}")),
-        operation_elapsed.as_secs(),
-        progress_text(record),
-    );
-    let hint = record.operation.hint();
-    if !hint.is_empty() {
-        line.push_str("; ");
-        line.push_str(hint);
-    }
-    line
-}
-
-fn progress_text(record: &PreparationCacheActivity) -> String {
-    let mut text = match record.items_total {
-        Some(total) if record.items_total_is_lower_bound => format!(
-            "{} of at least {total} {}",
-            record.items_done,
-            record.operation.items()
-        ),
-        Some(total) => format!(
-            "{} of {total} {}",
-            record.items_done,
-            record.operation.items()
-        ),
-        None => format!("{} {}", record.items_done, record.operation.items()),
-    };
-    if let Some(bytes) = record.bytes_observed {
-        text.push_str(&format!(", {bytes} bytes"));
-    }
-    text
-}
-
-/// One line naming what a holder is doing, for a waiting prepare.
-pub(crate) fn describe_holder(record: &PreparationCacheActivity, now_ms: i64) -> String {
-    let elapsed = |since: i64| now_ms.saturating_sub(since).max(0) / 1000;
-    let held = record.lease_acquired_at_ms.map_or_else(
-        || "is not holding the cache yet".to_owned(),
-        |acquired| format!("has held the cache {}s", elapsed(acquired)),
-    );
-    format!(
-        "the holder, session {} (pid {}), is {}{} for {}s ({}) and {held}",
-        record.session_id,
-        record.holder_pid,
-        record.operation.describe(),
-        record
-            .detail
-            .as_deref()
-            .map_or_else(String::new, |detail| format!(" {detail:?}")),
-        elapsed(record.operation_started_at_ms),
-        progress_text(record),
-    )
-}
-
-fn state_directory(resource_db_path: &Path) -> Option<PathBuf> {
-    resource_db_path
-        .parent()
-        .map(|parent| parent.join(DIRECTORY))
-}
-
-/// One record per repository and session, so a rerun after a killed prepare
-/// overwrites the record it left instead of adding another.
-fn record_name(repository: &str, session_id: i64) -> String {
-    let repository: String = repository
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .take(16)
-        .collect();
-    format!("{repository}-{session_id}.json")
-}
-
-fn write_record(path: &Path, record: &PreparationCacheActivity) -> std::io::Result<()> {
-    let directory = path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("activity record has no directory"))?;
-    std::fs::create_dir_all(directory)?;
-    let bytes = serde_json::to_vec_pretty(record).map_err(std::io::Error::other)?;
-    let temporary = directory.join(format!(
-        ".{}.{}.tmp",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("record"),
-        std::process::id()
-    ));
-    let written = (|| {
-        let mut file = std::fs::File::create(&temporary)?;
-        file.write_all(&bytes)?;
-        std::fs::rename(&temporary, path)
-    })();
-    if written.is_err() {
-        crate::warn_unrecorded(
-            "remove a partial preparation-cache activity record",
-            std::fs::remove_file(&temporary),
-        );
-    }
-    written
-}
-
-fn read_record(path: &Path) -> std::io::Result<PreparationCacheActivity> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.is_file() || metadata.len() > MAX_RECORD_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "activity record is not a bounded regular file",
-        ));
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(MAX_RECORD_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    let record: PreparationCacheActivity = serde_json::from_slice(&bytes)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    if record.schema != SCHEMA {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "activity record has an unknown schema",
-        ));
-    }
-    Ok(record)
-}
-
-/// Record files with their modification time, at most [`MAX_SCANNED_ENTRIES`].
-fn record_files(directory: &Path) -> Vec<(PathBuf, SystemTime, bool)> {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return Vec::new();
-    };
-    entries
-        .take(MAX_SCANNED_ENTRIES)
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let name = name.to_str()?;
-            let temporary = name.starts_with('.') && name.ends_with(".tmp");
-            if !temporary && (name.starts_with('.') || !name.ends_with(".json")) {
-                return None;
-            }
-            let metadata = entry.metadata().ok()?;
-            if !metadata.is_file() {
-                return None;
-            }
-            Some((entry.path(), metadata.modified().ok()?, temporary))
-        })
-        .collect()
-}
-
-fn older_than_stale(modified: SystemTime, now: SystemTime) -> bool {
-    now.duration_since(modified)
-        .is_ok_and(|age| age.as_millis() > STALE_AFTER_MS as u128)
-}
-
-/// Remove records (and partial writes) nobody has rewritten for longer than
-/// the stale threshold: what a killed or timed-out prepare left behind.
-fn sweep_stale(directory: &Path, now: SystemTime) {
-    for (path, modified, _) in record_files(directory) {
-        if older_than_stale(modified, now)
-            && let Err(error) = std::fs::remove_file(&path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            crate::warn_unrecorded(
-                "remove a stale preparation-cache activity record",
-                Err::<(), _>(error),
-            );
-        }
-    }
-}
-
-/// Fresh records, optionally for one repository and one session, newest
-/// first. Read-only and bounded: freshness is judged before any cap, so stale
-/// records can never hide a live one; it never creates state.
-pub(crate) fn read_current(
-    resource_db_path: &Path,
-    repository: Option<&str>,
-    session_id: Option<i64>,
-    now_ms: i64,
-) -> Vec<PreparationCacheActivity> {
-    let Some(directory) = state_directory(resource_db_path) else {
-        return Vec::new();
-    };
-    let now = SystemTime::now();
-    let mut files: Vec<_> = record_files(&directory)
-        .into_iter()
-        .filter(|(_, modified, temporary)| !temporary && !older_than_stale(*modified, now))
-        .collect();
-    files.sort_by_key(|(_, modified, _)| std::cmp::Reverse(*modified));
-    let mut records: Vec<_> = files
-        .into_iter()
-        .take(MAX_RECORDS)
-        .filter_map(|(path, _, _)| read_record(&path).ok())
-        .filter(|record| {
-            repository.is_none_or(|repository| record.repository == repository)
-                && session_id.is_none_or(|session| record.session_id == session)
-                && now_ms.saturating_sub(record.updated_at_ms) <= STALE_AFTER_MS
-        })
-        .collect();
-    records.sort_by_key(|record| std::cmp::Reverse(record.updated_at_ms));
-    records
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            elapsed.as_millis().min(i64::MAX as u128) as i64
-        })
 }
 
 #[cfg(test)]

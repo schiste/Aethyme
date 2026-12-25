@@ -403,6 +403,9 @@
     },
     "document_area-artifact-marker_N94M09021F": {
       "paths": [
+        "packages/aethyme/rust/crates/aethyme-broker/src/artifact_use/",
+        "packages/aethyme/rust/crates/aethyme-broker/src/artifact_use_inventory/",
+        "packages/aethyme/rust/crates/aethyme-broker/src/artifact_use_reconcile/",
         "packages/aethyme/rust/crates/aethyme-broker/src/artifact_use.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/artifact_use_inventory.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/artifact_use_reconcile.rs"
@@ -410,6 +413,7 @@
     },
     "document_area-artifact-names_DGQB48YJFB": {
       "paths": [
+        "packages/aethyme/rust/crates/aethyme-broker/src/artifact_catalog/",
         "packages/aethyme/rust/crates/aethyme-broker/src/artifact_catalog.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/strip.rs"
       ]
