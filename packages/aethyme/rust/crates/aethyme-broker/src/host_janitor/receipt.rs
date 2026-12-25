@@ -3,22 +3,35 @@
 //! every scheduled tick. It carries the cadence state (when the routine last
 //! ran, when the owner was last notified) and the last pass in full.
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-
-use serde::{Deserialize, Serialize};
-
 use super::policy::{TickDecision, Tier};
 use super::repositories::RepositoryReport;
 use super::rules::{CandidateView, RuleId, Skip};
 use super::toolgc::ToolReport;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+mod bounds;
+mod storage;
+
+pub use bounds::cap;
+pub use storage::directory;
+#[cfg(test)]
+pub use storage::path;
+pub use storage::read;
+pub use storage::write;
 
 pub const SCHEMA: &str = "aethyme.host-janitor-receipt/v1";
+
 pub const PASS_SCHEMA: &str = "aethyme.host-janitor-pass/v1";
+
 /// The janitor's directory in the host state directory.
 pub const DIRECTORY: &str = "host-janitor";
+
 pub const RECEIPT_FILE: &str = "receipt.json";
+
 pub const LOCK_FILE: &str = "janitor.lock";
+
 /// The receipt is never larger than this: lists are truncated to fit.
 pub const MAX_RECEIPT_BYTES: usize = 64 * 1024;
 
@@ -110,83 +123,6 @@ impl Default for Receipt {
             last_error: None,
         }
     }
-}
-
-pub fn directory(host_state: &Path) -> PathBuf {
-    host_state.join(DIRECTORY)
-}
-
-pub fn path(host_state: &Path) -> PathBuf {
-    directory(host_state).join(RECEIPT_FILE)
-}
-
-/// The receipt, or a fresh one when none exists or it cannot be read (an
-/// unreadable receipt only costs one early routine).
-pub fn read(host_state: &Path) -> Receipt {
-    std::fs::read(path(host_state))
-        .ok()
-        .filter(|bytes| bytes.len() <= MAX_RECEIPT_BYTES)
-        .and_then(|bytes| serde_json::from_slice::<Receipt>(&bytes).ok())
-        .filter(|receipt| receipt.schema == SCHEMA)
-        .unwrap_or_default()
-}
-
-fn bounded_text(text: &str, limit: usize) -> String {
-    text.chars()
-        .filter(|character| !character.is_control())
-        .take(limit)
-        .collect()
-}
-
-/// Truncate a pass's lists (and its error texts) until the receipt fits
-/// [`MAX_RECEIPT_BYTES`]; the totals keep counting what was dropped.
-pub fn cap(receipt: &mut Receipt) -> Vec<u8> {
-    if let Some(error) = receipt.last_error.as_mut() {
-        *error = bounded_text(error, 512);
-    }
-    if let Some(pass) = receipt.last_pass.as_mut() {
-        pass.errors.truncate(20);
-        pass.repositories.truncate(100);
-        for error in &mut pass.errors {
-            *error = bounded_text(error, 512);
-        }
-    }
-    loop {
-        let bytes = serde_json::to_vec(receipt).unwrap_or_default();
-        if bytes.len() <= MAX_RECEIPT_BYTES {
-            return bytes;
-        }
-        let Some(pass) = receipt.last_pass.as_mut() else {
-            return bytes;
-        };
-        let longest = pass.candidates.len().max(pass.skipped.len());
-        if longest == 0 {
-            // Nothing left to drop but the lists of tools and consumers.
-            pass.top_consumers = None;
-            pass.errors.clear();
-            if serde_json::to_vec(receipt).unwrap_or_default().len() > MAX_RECEIPT_BYTES {
-                receipt.last_pass = None;
-            }
-            continue;
-        }
-        let keep = longest / 2;
-        pass.candidates.truncate(keep);
-        pass.skipped.truncate(keep);
-    }
-}
-
-/// Replace the receipt atomically (synced temporary, rename, synced
-/// directory).
-pub fn write(host_state: &Path, receipt: &mut Receipt) -> std::io::Result<()> {
-    let directory = directory(host_state);
-    std::fs::create_dir_all(&directory)?;
-    crate::host_state::protect_host_state_path(&directory, true)?;
-    let bytes = cap(receipt);
-    let target = directory.join(RECEIPT_FILE);
-    crate::atomic_file::with_synced_temporary(&target, &bytes, |temporary| {
-        std::fs::rename(temporary, &target)
-    })?;
-    std::fs::File::open(&directory)?.sync_all()
 }
 
 /// Add a rule's discovery to the pass totals.

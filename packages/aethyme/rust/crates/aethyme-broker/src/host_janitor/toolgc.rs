@@ -2,13 +2,27 @@
 //! bounded child process (own process group, a timeout no longer than what
 //! is left of the pass budget, capped output), never retried.
 
+use super::policy::Tier;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+mod bounded_run;
+mod notification;
+mod step_removal;
+mod tool_path;
 
-use super::policy::Tier;
+pub use bounded_run::run_bounded;
+pub use bounded_run::run_bounded_in;
+#[cfg(test)]
+pub use notification::applescript_string;
+pub use notification::notification_text;
+pub use notification::notify;
+pub use step_removal::run_steps;
+pub use tool_path::resolve;
+pub use tool_path::search_path;
+pub use tool_path::steps_for;
 
 /// One package-manager GC command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,43 +75,6 @@ pub const STEPS: &[ToolStep] = &[
     },
 ];
 
-/// Steps a pass runs: the routine ones only when the daily routine runs,
-/// the escalation ones whenever the tier reaches theirs.
-pub fn steps_for(tier: Tier, routine: bool) -> Vec<ToolStep> {
-    STEPS
-        .iter()
-        .copied()
-        .filter(|step| {
-            if step.tier == Tier::Routine {
-                routine
-            } else {
-                tier >= step.tier
-            }
-        })
-        .collect()
-}
-
-/// Where tools are looked up: the legacy script's PATH, fixed (a LaunchAgent
-/// inherits almost no environment).
-pub fn search_path(home: &Path) -> Vec<PathBuf> {
-    vec![
-        home.join(".volta/bin"),
-        home.join(".cargo/bin"),
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-        PathBuf::from("/usr/bin"),
-        PathBuf::from("/bin"),
-    ]
-}
-
-pub fn resolve(program: &str, path: &[PathBuf]) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt as _;
-    path.iter().map(|dir| dir.join(program)).find(|candidate| {
-        std::fs::metadata(candidate)
-            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-    })
-}
-
 /// What one step did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolReport {
@@ -116,145 +93,6 @@ pub struct ToolReport {
 
 /// Runs one resolved tool; tests replace it.
 pub type Runner<'a> = dyn FnMut(&Path, &[&str], Duration) -> String + 'a;
-
-/// The production runner: own process group, bounded, 4 MiB of output (a
-/// `gc sweep` report is printed after its work, and must not end it).
-pub fn run_bounded(program: &Path, args: &[&str], timeout: Duration, home: &Path) -> String {
-    run_bounded_in(program, args, timeout, home, None)
-}
-
-/// [`run_bounded`] with `directory` as the child's working directory.
-pub fn run_bounded_in(
-    program: &Path,
-    args: &[&str],
-    timeout: Duration,
-    home: &Path,
-    directory: Option<&Path>,
-) -> String {
-    use crate::bounded_output::{LimitedOutput, output_limited_in_owned_group};
-    let path = std::env::join_paths(search_path(home)).unwrap_or_default();
-    let mut command = Command::new(program);
-    command.args(args).env("PATH", path).env("HOME", home);
-    if let Some(directory) = directory {
-        command.current_dir(directory);
-    }
-    match output_limited_in_owned_group(&mut command, timeout, 4 * 1024 * 1024) {
-        Ok(LimitedOutput::Completed(output)) if output.status.success() => "ok".into(),
-        Ok(LimitedOutput::Completed(output)) => {
-            format!("failed:{}", output.status.code().unwrap_or(-1))
-        }
-        Ok(LimitedOutput::Deadline) => "timed_out".into(),
-        Ok(LimitedOutput::OutputLimit) => "output_limit".into(),
-        Err(_) => "spawn_failed".into(),
-    }
-}
-
-/// Run (or, dry, list) `steps` within `deadline`.
-pub fn run_steps(
-    steps: &[ToolStep],
-    path: &[PathBuf],
-    dry_run: bool,
-    deadline: Instant,
-    free: &mut dyn FnMut() -> Option<u64>,
-    runner: &mut Runner<'_>,
-) -> Vec<ToolReport> {
-    let _span = crate::phase_telemetry::span("host_janitor_tool_gc");
-    let mut reports = Vec::new();
-    for step in steps {
-        let mut report = ToolReport {
-            step: step.name.to_string(),
-            outcome: String::new(),
-            exit_code: None,
-            elapsed_ms: 0,
-            free_gained_bytes: None,
-        };
-        let Some(program) = resolve(step.program, path) else {
-            report.outcome = "not_installed".into();
-            reports.push(report);
-            continue;
-        };
-        if dry_run {
-            report.outcome = "would_run".into();
-            reports.push(report);
-            continue;
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left < Duration::from_secs(5) {
-            report.outcome = "skipped_budget".into();
-            reports.push(report);
-            continue;
-        }
-        let before = free();
-        let started = Instant::now();
-        let outcome = runner(&program, step.args, step.timeout.min(left));
-        report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        if let Some(code) = outcome.strip_prefix("failed:") {
-            report.exit_code = code.parse().ok();
-            report.outcome = "failed".into();
-        } else {
-            report.outcome = outcome;
-        }
-        report.free_gained_bytes = match (before, free()) {
-            (Some(before), Some(after)) => Some(after.saturating_sub(before)),
-            _ => None,
-        };
-        reports.push(report);
-    }
-    reports
-}
-
-/// The notification text: one line, the free space and the largest
-/// consumers by name.
-pub fn notification_text(free_bytes: Option<u64>, top: &[(String, u64)]) -> String {
-    let gib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-    let free = free_bytes.map_or("unknown".to_string(), |bytes| {
-        format!("{:.1} GB", gib(bytes))
-    });
-    let largest: Vec<String> = top
-        .iter()
-        .take(3)
-        .map(|(name, bytes)| format!("{name} {:.1} GB", gib(*bytes)))
-        .collect();
-    let mut text = format!("Only {free} free after cleanup.");
-    if !largest.is_empty() {
-        text.push_str(&format!(" Largest: {}.", largest.join(", ")));
-    }
-    text.push_str(" See: aethyme storage janitor status");
-    text
-}
-
-/// AppleScript string literal: quotes and backslashes escaped, control
-/// characters dropped.
-pub fn applescript_string(text: &str) -> String {
-    let mut quoted = String::from("\"");
-    for character in text.chars().filter(|c| !c.is_control()) {
-        if matches!(character, '"' | '\\') {
-            quoted.push('\\');
-        }
-        quoted.push(character);
-    }
-    quoted.push('"');
-    quoted
-}
-
-/// Best-effort desktop notification through `osascript` (a LaunchAgent runs
-/// in the GUI session), bounded to 10 seconds. True when it was shown.
-pub fn notify(text: &str) -> bool {
-    use crate::bounded_output::{LimitedOutput, output_limited};
-    let _span = crate::phase_telemetry::span("host_janitor_notify");
-    let script = format!(
-        "display notification {} with title \"Disk almost full\"",
-        applescript_string(text)
-    );
-    matches!(
-        output_limited(
-            Command::new("/usr/bin/osascript").args(["-e", &script]),
-            Duration::from_secs(10),
-            16 * 1024,
-        ),
-        Ok(LimitedOutput::Completed(output)) if output.status.success()
-    )
-}
 
 #[cfg(test)]
 mod tests {
