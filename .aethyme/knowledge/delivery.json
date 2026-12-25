@@ -97,6 +97,7 @@
     "document_area-checkout-removal_EPPGBK31TH": {
       "paths": [
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/cleanup.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/broker/cleanup/",
         "packages/aethyme/rust/crates/aethyme-broker/src/cleanup_resolve.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/cleanup_resolve/"
       ]
