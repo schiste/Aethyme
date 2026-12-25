@@ -15,17 +15,39 @@
 pub use artefact_checks::{
     classify, is_artefact_directory, is_artefact_directory_with_extras, is_within,
 };
+use bounded_text::{bounded_open_path, bounded_process_command, bounded_reason};
 pub use candidates::{ReclaimCandidate, measured_bytes, reclaimable_bytes};
 pub use decisions::{ReclaimDecision, decisions};
 use decisions::{decision_digest, decision_digest_of};
 pub use directory_sizing::{directory_bytes, directory_bytes_within};
 use git_protection_checks::git_protection;
 pub use git_protection_checks::protect_unrecorded_worktrees;
+#[cfg(unix)]
+use lsof_output::path_from_lsof_bytes;
+use lsof_output::{incomplete_open_file_snapshot, parse_lsof_output};
+use lsof_records::parse_lsof_records;
+#[cfg(test)]
+use open_file_listing::{OPEN_FILE_SNAPSHOT_BUDGET, snapshot_from_lsof_capture};
+pub(crate) use open_file_listing::{
+    open_file_snapshot_under, open_file_snapshot_under_with_budget,
+    open_file_snapshot_under_with_limit,
+};
+pub(crate) use open_file_protection::{
+    open_file_snapshot_blocker_for_session_worktree, open_file_snapshot_blocker_for_worktree,
+    protect_worktrees_when_open_file_snapshot_is_incomplete, protect_worktrees_with_open_file_uses,
+};
+pub(crate) use open_file_reasons::open_file_use_reason;
+use open_file_reasons::{incomplete_open_file_reason, open_file_use_for_worktree};
+pub use open_file_types::RECENT_WORK_WINDOW_MS;
+pub(crate) use open_file_types::{OpenFileSnapshot, OpenFileUse};
 pub use plan_review::{
     ReviewedScope, partial_plan_digest, plan_digest, restrict_to_review, worktree_in_root,
 };
 use plan_types::{NOT_REVIEWED_REASON, UNRECORDED_WORKTREE_REASON};
 pub use plan_types::{ReclaimOutcome, ReclaimPlan, kept_reason_class};
+#[cfg(test)]
+use recent_work_checks::git_index_path;
+pub use recent_work_checks::protect_recently_worked_worktrees;
 pub use root_scan::{
     Discovery, Sizing, scan, scan_root, scan_root_within, scan_with_extra_directories,
 };
@@ -46,6 +68,7 @@ pub use worktree_scan::scan_worktree;
 mod artefact_checks;
 mod bounded_text;
 mod candidates;
+mod deadline;
 mod decisions;
 mod directory_sizing;
 mod git_protection_checks;
@@ -59,35 +82,28 @@ mod plan_review;
 mod plan_types;
 mod recent_work_checks;
 mod root_scan;
+mod size_cache;
+mod size_checkpoints;
+mod size_measure;
 mod snapshot_load;
 mod snapshot_removal;
 mod snapshot_store;
+mod walk;
 mod worktree_scan;
 
-use bounded_text::{bounded_open_path, bounded_process_command, bounded_reason};
-#[cfg(unix)]
-use lsof_output::path_from_lsof_bytes;
+use deadline::IN_FLIGHT_UNVERIFIED_MAX_AGE_MS;
+pub use deadline::{
+    Deadline, SIZE_CHECKPOINT_INTERVAL_MS, SIZE_REUSE_WINDOW_MS, WHOLE_ROOT_DISCOVERY_BUDGET,
+    WHOLE_ROOT_SIZING_BUDGET,
+};
+use size_cache::write_bookkeeping;
+pub use size_cache::{recent_sizes, record_sizes_at};
+pub use size_checkpoints::SizeCheckpoints;
+pub use size_measure::{SizingReport, measure_within_sharing};
+use walk::{Walk, read_dir};
+
 #[cfg(not(unix))]
 use lsof_output::path_from_lsof_bytes;
-use lsof_output::{incomplete_open_file_snapshot, parse_lsof_output};
-use lsof_records::parse_lsof_records;
-#[cfg(test)]
-use open_file_listing::{OPEN_FILE_SNAPSHOT_BUDGET, snapshot_from_lsof_capture};
-pub(crate) use open_file_listing::{
-    open_file_snapshot_under, open_file_snapshot_under_with_budget,
-    open_file_snapshot_under_with_limit,
-};
-pub(crate) use open_file_protection::{
-    open_file_snapshot_blocker_for_session_worktree, open_file_snapshot_blocker_for_worktree,
-    protect_worktrees_when_open_file_snapshot_is_incomplete, protect_worktrees_with_open_file_uses,
-};
-pub(crate) use open_file_reasons::open_file_use_reason;
-use open_file_reasons::{incomplete_open_file_reason, open_file_use_for_worktree};
-pub use open_file_types::RECENT_WORK_WINDOW_MS;
-pub(crate) use open_file_types::{OpenFileSnapshot, OpenFileUse};
-#[cfg(test)]
-use recent_work_checks::git_index_path;
-pub use recent_work_checks::protect_recently_worked_worktrees;
 
 const RECLAIM_PLAN_SCHEMA_VERSION: u8 = 1;
 
@@ -113,142 +129,11 @@ const RECLAIM_STALE_MARKER_PREFIX: &str = ".aethyme-reclaim-plan-in-flight-stale
 
 const RECLAIM_SIZE_CACHE_SCHEMA_VERSION: u8 = 1;
 
-/// What stays fixed while one worktree is walked.
-struct Walk<'a> {
-    worktree: &'a Path,
-    checkout: Option<&'a crate::git::GitRepo>,
-    active: &'a [PathBuf],
-    extras: &'a [String],
-    sizing: Sizing,
-}
-
-impl Walk<'_> {
-    fn collect(&self, dir: &Path, found: &mut Vec<ReclaimCandidate>, depth: usize) {
-        // Build trees are shallow relative to a repository; this bounds the
-        // walk on a directory whose whole problem is that it is enormous.
-        if depth > 6 {
-            return;
-        }
-        let Ok(entries) = read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if !kind.is_dir() || kind.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if name == ".git" {
-                continue;
-            }
-            if is_artefact_directory_with_extras(name, self.extras) {
-                let mut candidate = classify(&path, self.worktree, 0, self.active);
-                candidate.bytes = match self.sizing {
-                    Sizing::Measure => Some(directory_bytes(&path)),
-                    Sizing::Skip => None,
-                };
-                if candidate.reclaimable
-                    && let Some(reason) = git_protection(self.checkout, self.worktree, &path)
-                {
-                    candidate.reclaimable = false;
-                    candidate.reason = reason;
-                }
-                found.push(candidate);
-                continue;
-            }
-            self.collect(&path, found, depth + 1);
-        }
-    }
-}
-
-/// `read_dir`, recording each directory a test scan opens.
-fn read_dir(path: &Path) -> io::Result<std::fs::ReadDir> {
-    #[cfg(test)]
-    WALKED.with(|walked| walked.borrow_mut().push(path.to_path_buf()));
-    std::fs::read_dir(path)
-}
-
 #[cfg(test)]
 thread_local! {
     /// Directories this thread's scans opened, so a test can prove what a
     /// scan did not walk -- the filtered result alone cannot show that.
     static WALKED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// How long a whole-root plan may spend finding candidates before it stops
-/// starting new worktrees and reports itself partial. The worktree in progress
-/// when the budget runs out is finished, so discovery can overrun by one
-/// worktree's walk (depth-limited, and never into a build directory). Measured
-/// on the busiest repository (about 626 checkouts) an unbounded plan ran
-/// 8-16+ minutes.
-pub const WHOLE_ROOT_DISCOVERY_BUDGET: Duration = Duration::from_secs(60);
-
-/// How long a whole-root plan may spend measuring candidate sizes in total,
-/// including any wait for another whole-root plan to finish: one deadline
-/// covers both. Sizes are what an operator reads, never what a confirmation
-/// authorizes, so a plan that lists every candidate and sizes the largest
-/// share it can is worth more than one that never returns.
-pub const WHOLE_ROOT_SIZING_BUDGET: Duration = Duration::from_secs(20);
-
-/// How often a plan that is measuring shares what it has measured so far, so
-/// a budgeted plan that finds it running reuses those sizes instead of
-/// waiting minutes for a `--full-scan` to finish.
-pub const SIZE_CHECKPOINT_INTERVAL_MS: i64 = 5_000;
-
-/// How old a measurement another whole-root plan saved may be and still be
-/// shown instead of walking that directory again. Long enough to cover
-/// several agents reacting to the same low-disk advice within a minute or
-/// so; short enough that a build growing by gigabytes is not hidden for long.
-/// Sizes never authorize anything, so a stale one costs accuracy, not safety.
-pub const SIZE_REUSE_WINDOW_MS: i64 = 90_000;
-
-/// A marker whose process start time cannot be read (an unsupported
-/// platform) is trusted as live only for this long after it was written.
-const IN_FLIGHT_UNVERIFIED_MAX_AGE_MS: i64 = 10 * 60_000;
-
-/// A point in time a budget runs out at, or none for an unbounded run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Deadline(Option<Instant>);
-
-impl Deadline {
-    /// `budget` from now; an unrepresentable instant is no deadline.
-    pub fn after(budget: Duration) -> Self {
-        Self(Instant::now().checked_add(budget))
-    }
-
-    pub fn never() -> Self {
-        Self(None)
-    }
-
-    pub fn passed(&self) -> bool {
-        self.0.is_some_and(|deadline| Instant::now() >= deadline)
-    }
-}
-
-/// What a whole-root plan measured, reused, and left unmeasured.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
-pub struct SizingReport {
-    /// The sizing budget, or `None` when `--full-scan` lifted it.
-    pub budget_ms: Option<u64>,
-    /// Candidates this plan walked and sized.
-    pub measured: usize,
-    /// Candidates sized from another whole-root plan's measurement at most
-    /// [`SIZE_REUSE_WINDOW_MS`] old.
-    pub reused: usize,
-    /// Candidates listed with `bytes: null`.
-    pub unmeasured: usize,
-    /// The budget ran out before every candidate was sized.
-    pub budget_exhausted: bool,
-    /// Another whole-root plan was measuring this root, so this one did not
-    /// walk the same directories at the same time.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub deferred_to: Option<InFlightPlan>,
-    pub elapsed_ms: u64,
 }
 
 /// `measure_within_sharing` without sharing anything as it goes.
@@ -262,105 +147,6 @@ pub fn measure_within(
     measure_within_sharing(candidates, recent, walk, expired, &mut |_, _| {})
 }
 
-/// Size `candidates` in place, reclaimable ones first.
-///
-/// A candidate with a recent measurement in `recent` takes it. Otherwise it
-/// is walked only when `walk` is true and the budget is not spent; a walk the
-/// budget interrupts is discarded. Everything not sized is left `None` and
-/// counted, never shown as zero. Each fresh measurement goes to
-/// `on_measured` as soon as it is taken, so a long measuring run can share
-/// sizes before it ends (see [`SizeCheckpoints`]). Returns the report and
-/// the fresh measurements.
-pub fn measure_within_sharing(
-    candidates: &mut [ReclaimCandidate],
-    recent: &BTreeMap<PathBuf, u64>,
-    walk: bool,
-    expired: &mut dyn FnMut() -> bool,
-    on_measured: &mut dyn FnMut(&Path, u64),
-) -> (SizingReport, Vec<(PathBuf, u64)>) {
-    let mut report = SizingReport::default();
-    let mut fresh = Vec::new();
-    // Reclaimable first: they are what the totals an operator acts on count.
-    let mut order: Vec<usize> = (0..candidates.len()).collect();
-    order.sort_by_key(|&index| !candidates[index].reclaimable);
-    for index in order {
-        let candidate = &mut candidates[index];
-        if let Some(&bytes) = recent.get(&candidate.path) {
-            candidate.bytes = Some(bytes);
-            report.reused += 1;
-            continue;
-        }
-        if !walk || report.budget_exhausted {
-            candidate.bytes = None;
-            report.unmeasured += 1;
-            continue;
-        }
-        match directory_bytes_within(&candidate.path, expired) {
-            Some(bytes) => {
-                candidate.bytes = Some(bytes);
-                report.measured += 1;
-                on_measured(&candidate.path, bytes);
-                fresh.push((candidate.path.clone(), bytes));
-            }
-            None => {
-                candidate.bytes = None;
-                report.unmeasured += 1;
-                report.budget_exhausted = true;
-            }
-        }
-    }
-    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.bytes));
-    (report, fresh)
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct SizeCache {
-    schema_version: u8,
-    root: PathBuf,
-    entries: Vec<SizeCacheEntry>,
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct SizeCacheEntry {
-    path: PathBuf,
-    bytes: u64,
-    measured_at_ms: i64,
-}
-
-fn size_cache_entries(root: &Path, now_ms: i64, window_ms: i64) -> Vec<SizeCacheEntry> {
-    let path = root.join(RECLAIM_SIZE_CACHE_FILENAME);
-    if ensure_regular_snapshot(&path).is_err() {
-        return Vec::new();
-    }
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Vec::new();
-    };
-    let Ok(cache) = serde_json::from_slice::<SizeCache>(&bytes) else {
-        return Vec::new();
-    };
-    if cache.schema_version != RECLAIM_SIZE_CACHE_SCHEMA_VERSION || cache.root != root {
-        return Vec::new();
-    }
-    cache
-        .entries
-        .into_iter()
-        .filter(|entry| {
-            entry.measured_at_ms <= now_ms
-                && now_ms - entry.measured_at_ms <= window_ms
-                && is_within(root, &entry.path)
-        })
-        .collect()
-}
-
-/// Sizes another whole-root plan of this root measured within `window_ms`.
-/// Anything unreadable, foreign or old is simply not reused.
-pub fn recent_sizes(root: &Path, now_ms: i64, window_ms: i64) -> BTreeMap<PathBuf, u64> {
-    size_cache_entries(root, now_ms, window_ms)
-        .into_iter()
-        .map(|entry| (entry.path, entry.bytes))
-        .collect()
-}
-
 /// `record_sizes_at` for measurements taken at `now_ms`.
 #[cfg(test)]
 pub fn record_sizes(
@@ -370,134 +156,6 @@ pub fn record_sizes(
     measured: &[(PathBuf, u64)],
 ) -> io::Result<()> {
     record_sizes_at(root, now_ms, window_ms, now_ms, measured)
-}
-
-/// Share fresh measurements with the next whole-root plan of this root.
-/// They are stamped with `measured_at_ms` (never later than `now_ms`), the
-/// time of the oldest of them, and entries already inside the window keep
-/// their original time, so a reused size never looks younger than it is.
-pub fn record_sizes_at(
-    root: &Path,
-    now_ms: i64,
-    window_ms: i64,
-    measured_at_ms: i64,
-    measured: &[(PathBuf, u64)],
-) -> io::Result<()> {
-    let measured_at_ms = measured_at_ms.min(now_ms);
-    if measured.is_empty() {
-        return Ok(());
-    }
-    let path = root.join(RECLAIM_SIZE_CACHE_FILENAME);
-    match std::fs::symlink_metadata(&path) {
-        Ok(_) => ensure_regular_snapshot(&path)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let mut entries = BTreeMap::new();
-    for entry in size_cache_entries(root, now_ms, window_ms) {
-        entries.insert(entry.path.clone(), entry);
-    }
-    for (candidate, bytes) in measured {
-        entries.insert(
-            candidate.clone(),
-            SizeCacheEntry {
-                path: candidate.clone(),
-                bytes: *bytes,
-                measured_at_ms,
-            },
-        );
-    }
-    let cache = SizeCache {
-        schema_version: RECLAIM_SIZE_CACHE_SCHEMA_VERSION,
-        root: root.to_path_buf(),
-        entries: entries.into_values().collect(),
-    };
-    let bytes = serde_json::to_vec(&cache).map_err(io::Error::other)?;
-    write_bookkeeping(&path, &bytes, |temporary| std::fs::rename(temporary, &path))
-}
-
-/// Write a file of the reclaim plan's own in the worktree root through a
-/// synced temporary named like the rest of its bookkeeping
-/// (`.aethyme-reclaim-plan-tmp-XXXXXX.json`). A temporary that a killed
-/// process leaves behind then still reads as broker bookkeeping, so it never
-/// stops an otherwise empty root from reading as empty.
-fn write_bookkeeping<T>(
-    target: &Path,
-    bytes: &[u8],
-    publish: impl FnOnce(&Path) -> io::Result<T>,
-) -> io::Result<T> {
-    crate::atomic_file::with_synced_temporary_named(
-        target,
-        RECLAIM_TEMPORARY_PREFIX,
-        RECLAIM_PLAN_FILENAME_SUFFIX,
-        bytes,
-        publish,
-    )
-}
-
-/// Shares a measuring plan's sizes while it runs.
-///
-/// A `--full-scan` can measure for minutes. Recording its sizes only at the
-/// end left every budgeted plan started meanwhile with nothing to reuse, so
-/// fresh measurements are recorded at most every `interval_ms`, and the rest
-/// when the run finishes. Sizes authorize nothing; a failed write is kept
-/// for one warning and costs the next plan a walk, nothing more.
-#[derive(Debug)]
-pub struct SizeCheckpoints {
-    root: PathBuf,
-    window_ms: i64,
-    interval_ms: i64,
-    pending: Vec<(PathBuf, u64)>,
-    oldest_pending_ms: Option<i64>,
-    last_shared_ms: i64,
-    shares: usize,
-    failure: Option<io::Error>,
-}
-
-impl SizeCheckpoints {
-    pub fn new(root: &Path, window_ms: i64, interval_ms: i64, now_ms: i64) -> Self {
-        Self {
-            root: root.to_path_buf(),
-            window_ms,
-            interval_ms,
-            pending: Vec::new(),
-            oldest_pending_ms: None,
-            last_shared_ms: now_ms,
-            shares: 0,
-            failure: None,
-        }
-    }
-
-    /// Note one fresh measurement taken at `now_ms`, and share everything
-    /// pending once `interval_ms` has passed since the last share.
-    pub fn measured(&mut self, path: &Path, bytes: u64, now_ms: i64) {
-        self.oldest_pending_ms.get_or_insert(now_ms);
-        self.pending.push((path.to_path_buf(), bytes));
-        if now_ms.saturating_sub(self.last_shared_ms) >= self.interval_ms {
-            self.share(now_ms);
-        }
-    }
-
-    /// Share what is still pending. Returns how many shares were attempted
-    /// and the first write failure, if any.
-    pub fn finish(mut self, now_ms: i64) -> (usize, Option<io::Error>) {
-        self.share(now_ms);
-        (self.shares, self.failure)
-    }
-
-    fn share(&mut self, now_ms: i64) {
-        self.last_shared_ms = now_ms;
-        let Some(measured_at) = self.oldest_pending_ms.take() else {
-            return;
-        };
-        let pending = std::mem::take(&mut self.pending);
-        self.shares += 1;
-        if let Err(error) =
-            record_sizes_at(&self.root, now_ms, self.window_ms, measured_at, &pending)
-        {
-            self.failure.get_or_insert(error);
-        }
-    }
 }
 
 /// The process running a whole-root plan, as its in-flight marker names it.
