@@ -13,7 +13,7 @@ pub(crate) fn selected_repository_identity(path: &Path) -> io::Result<wire::Repo
     })
 }
 
-fn plan(
+pub(super) fn plan(
     expected: &Repository,
     operation: &JobOperation,
     deadline: Instant,

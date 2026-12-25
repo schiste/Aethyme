@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn repository_watch_from_row(row: &rusqlite::Row<'_>) -> RowResult<RepositoryWatch> {
+pub(super) fn repository_watch_from_row(row: &rusqlite::Row<'_>) -> RowResult<RepositoryWatch> {
     let status: String = row.get(5)?;
     let kinds: String = row.get(6)?;
     let excluded: String = row.get(8)?;
@@ -40,7 +40,9 @@ fn repository_watch_from_row(row: &rusqlite::Row<'_>) -> RowResult<RepositoryWat
     })())
 }
 
-fn repository_event_from_row(row: &rusqlite::Row<'_>) -> RowResult<RepositoryWatchEvent> {
+pub(super) fn repository_event_from_row(
+    row: &rusqlite::Row<'_>,
+) -> RowResult<RepositoryWatchEvent> {
     let kind: String = row.get(3)?;
     Ok((|| {
         Ok(RepositoryWatchEvent {
@@ -61,7 +63,7 @@ fn repository_event_from_row(row: &rusqlite::Row<'_>) -> RowResult<RepositoryWat
     })())
 }
 
-fn repository_subscription_from_row(
+pub(super) fn repository_subscription_from_row(
     row: &rusqlite::Row<'_>,
 ) -> RowResult<RepositoryDeliverySubscription> {
     let policy: String = row.get(4)?;
@@ -84,7 +86,9 @@ fn repository_subscription_from_row(
     })())
 }
 
-fn repository_outbox_from_row(row: &rusqlite::Row<'_>) -> RowResult<RepositoryDeliveryItem> {
+pub(super) fn repository_outbox_from_row(
+    row: &rusqlite::Row<'_>,
+) -> RowResult<RepositoryDeliveryItem> {
     let status: String = row.get(3)?;
     Ok((|| {
         Ok(RepositoryDeliveryItem {
