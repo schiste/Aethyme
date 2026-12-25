@@ -193,6 +193,8 @@ mod reclaim_ordering;
 mod reconcile_tracked_elsewhere_cli;
 #[path = "reconcile_usage_cli.rs"]
 mod reconcile_usage_cli;
+#[path = "reconciliation_apply_refusals.rs"]
+mod reconciliation_apply_refusals;
 #[path = "reconciliation_external_main.rs"]
 mod reconciliation_external_main;
 #[path = "recovery_archive_gc_cli.rs"]
