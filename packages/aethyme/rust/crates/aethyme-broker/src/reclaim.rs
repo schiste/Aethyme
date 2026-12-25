@@ -12,25 +12,6 @@
 //! real cost. So this reports candidates and only removes what an operator
 //! reviewed, following the same digest-bound plan/apply contract as `gc`.
 
-use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
-use std::io;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-
-mod artefact_checks;
-mod candidates;
-mod decisions;
-mod directory_sizing;
-mod git_protection_checks;
-mod plan_review;
-mod plan_types;
-mod root_scan;
-mod snapshot_load;
-mod snapshot_removal;
-mod snapshot_store;
-mod worktree_scan;
-
 pub use artefact_checks::{
     classify, is_artefact_directory, is_artefact_directory_with_extras, is_within,
 };
@@ -48,6 +29,7 @@ pub use plan_types::{ReclaimOutcome, ReclaimPlan, kept_reason_class};
 pub use root_scan::{
     Discovery, Sizing, scan, scan_root, scan_root_within, scan_with_extra_directories,
 };
+use sha2::{Digest, Sha256};
 pub use snapshot_load::load_snapshot;
 pub(crate) use snapshot_removal::{
     SNAPSHOT_PRUNE_BUDGET, SNAPSHOT_PRUNE_MAX, prune_review_snapshots,
@@ -55,7 +37,57 @@ pub(crate) use snapshot_removal::{
 pub(crate) use snapshot_store::is_reclaim_plan_digest;
 use snapshot_store::{ReclaimPlanSnapshot, ensure_regular_snapshot, snapshot_path};
 pub use snapshot_store::{ReviewedPlan, save_snapshot};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 pub use worktree_scan::scan_worktree;
+
+mod artefact_checks;
+mod bounded_text;
+mod candidates;
+mod decisions;
+mod directory_sizing;
+mod git_protection_checks;
+mod lsof_output;
+mod lsof_records;
+mod open_file_listing;
+mod open_file_protection;
+mod open_file_reasons;
+mod open_file_types;
+mod plan_review;
+mod plan_types;
+mod recent_work_checks;
+mod root_scan;
+mod snapshot_load;
+mod snapshot_removal;
+mod snapshot_store;
+mod worktree_scan;
+
+use bounded_text::{bounded_open_path, bounded_process_command, bounded_reason};
+#[cfg(unix)]
+use lsof_output::path_from_lsof_bytes;
+#[cfg(not(unix))]
+use lsof_output::path_from_lsof_bytes;
+use lsof_output::{incomplete_open_file_snapshot, parse_lsof_output};
+use lsof_records::parse_lsof_records;
+#[cfg(test)]
+use open_file_listing::{OPEN_FILE_SNAPSHOT_BUDGET, snapshot_from_lsof_capture};
+pub(crate) use open_file_listing::{
+    open_file_snapshot_under, open_file_snapshot_under_with_budget,
+    open_file_snapshot_under_with_limit,
+};
+pub(crate) use open_file_protection::{
+    open_file_snapshot_blocker_for_session_worktree, open_file_snapshot_blocker_for_worktree,
+    protect_worktrees_when_open_file_snapshot_is_incomplete, protect_worktrees_with_open_file_uses,
+};
+pub(crate) use open_file_reasons::open_file_use_reason;
+use open_file_reasons::{incomplete_open_file_reason, open_file_use_for_worktree};
+pub use open_file_types::RECENT_WORK_WINDOW_MS;
+pub(crate) use open_file_types::{OpenFileSnapshot, OpenFileUse};
+#[cfg(test)]
+use recent_work_checks::git_index_path;
+pub use recent_work_checks::protect_recently_worked_worktrees;
 
 const RECLAIM_PLAN_SCHEMA_VERSION: u8 = 1;
 
@@ -80,627 +112,6 @@ const RECLAIM_TEMPORARY_PREFIX: &str = ".aethyme-reclaim-plan-tmp-";
 const RECLAIM_STALE_MARKER_PREFIX: &str = ".aethyme-reclaim-plan-in-flight-stale-";
 
 const RECLAIM_SIZE_CACHE_SCHEMA_VERSION: u8 = 1;
-
-/// How long after a worktree's Git index last changed its build output is
-/// still treated as in use.
-///
-/// `Active` is ten minutes of hook activity, which an agent thinking through a
-/// long change, or a person working in the checkout without the hook, falls
-/// outside of. A Git index changes on every `add`, `commit`, `checkout` and
-/// index-refreshing `status`, so it is a cheap witness that someone worked
-/// here recently whatever the session row says.
-pub const RECENT_WORK_WINDOW_MS: i64 = 3 * 3_600_000;
-
-/// Process attribution for one named file from a complete `lsof` snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OpenFileUse {
-    pub pid: u32,
-    pub command: String,
-    pub descriptor: String,
-    pub file_type: Option<String>,
-    pub path: PathBuf,
-}
-
-/// A process-use scan is either complete or explicitly unknown. A partial
-/// `lsof` listing must never be treated as an empty listing by a caller that
-/// decides whether to delete build output.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum OpenFileSnapshot {
-    Complete(Vec<OpenFileUse>),
-    Incomplete {
-        reason: String,
-        observed: Vec<OpenFileUse>,
-    },
-}
-
-/// Keep a worktree candidate when a complete snapshot attributes an open path
-/// to a process. The reason retains enough identity to find the process and
-/// file during a cleanup review.
-pub(crate) fn protect_worktrees_with_open_file_uses(
-    candidates: &mut [ReclaimCandidate],
-    open_files: &[OpenFileUse],
-) {
-    for candidate in candidates
-        .iter_mut()
-        .filter(|candidate| candidate.reclaimable)
-    {
-        if let Some(open) = open_file_use_for_worktree(&candidate.worktree, open_files) {
-            candidate.reclaimable = false;
-            candidate.reason = open_file_use_reason(open);
-        }
-    }
-}
-
-/// Keep all otherwise-reclaimable candidates when process use could not be
-/// checked. The failure reason is deliberately bounded and is not evidence
-/// that a worktree is idle.
-pub(crate) fn protect_worktrees_when_open_file_snapshot_is_incomplete(
-    candidates: &mut [ReclaimCandidate],
-    reason: &str,
-    observed: &[OpenFileUse],
-) {
-    for candidate in candidates
-        .iter_mut()
-        .filter(|candidate| candidate.reclaimable)
-    {
-        candidate.reclaimable = false;
-        candidate.reason = incomplete_open_file_reason(
-            reason,
-            open_file_use_for_worktree(&candidate.worktree, observed),
-        );
-    }
-}
-
-pub(crate) fn open_file_snapshot_blocker_for_worktree(
-    snapshot: &OpenFileSnapshot,
-    worktree: &Path,
-) -> Option<String> {
-    match snapshot {
-        OpenFileSnapshot::Complete(open_files) => {
-            open_file_use_for_worktree(worktree, open_files).map(open_file_use_reason)
-        }
-        OpenFileSnapshot::Incomplete { reason, observed } => Some(incomplete_open_file_reason(
-            reason,
-            open_file_use_for_worktree(worktree, observed),
-        )),
-    }
-}
-
-/// Report process use of one session worktree. For a live task holder only,
-/// its exact `cwd` directory record is harmless to metadata retirement: the
-/// checkout itself remains protected from physical removal by the normal
-/// cleanup checks. Every other descriptor, and every incomplete inventory,
-/// blocks retirement.
-pub(crate) fn open_file_snapshot_blocker_for_session_worktree(
-    snapshot: &OpenFileSnapshot,
-    worktree: &Path,
-    live_holder_pid: Option<i64>,
-) -> Option<String> {
-    let canonical = std::fs::canonicalize(worktree).ok();
-    let is_under_worktree = |open: &OpenFileUse| {
-        open.path.starts_with(worktree)
-            || canonical
-                .as_ref()
-                .is_some_and(|canonical| open.path.starts_with(canonical))
-    };
-    let is_holder_cwd = |open: &OpenFileUse| {
-        live_holder_pid == Some(i64::from(open.pid))
-            && open.descriptor == "cwd"
-            && open.file_type.as_deref() == Some("DIR")
-            && canonical
-                .as_ref()
-                .is_some_and(|canonical| open.path == *canonical)
-    };
-    match snapshot {
-        OpenFileSnapshot::Complete(open_files) => open_files
-            .iter()
-            .find(|open| is_under_worktree(open) && !is_holder_cwd(open))
-            .map(open_file_use_reason),
-        OpenFileSnapshot::Incomplete { reason, observed } => Some(incomplete_open_file_reason(
-            reason,
-            observed
-                .iter()
-                .find(|open| is_under_worktree(open) && !is_holder_cwd(open)),
-        )),
-    }
-}
-
-fn open_file_use_for_worktree<'a>(
-    worktree: &Path,
-    open_files: &'a [OpenFileUse],
-) -> Option<&'a OpenFileUse> {
-    let canonical = std::fs::canonicalize(worktree).ok();
-    open_files.iter().find(|open| {
-        open.path.starts_with(worktree)
-            || canonical
-                .as_ref()
-                .is_some_and(|canonical| open.path.starts_with(canonical))
-    })
-}
-
-fn incomplete_open_file_reason(reason: &str, observed: Option<&OpenFileUse>) -> String {
-    let reason = bounded_reason(reason, 240);
-    if let Some(open) = observed {
-        bounded_reason(
-            &format!(
-                "{}; lsof snapshot incomplete ({reason}); kept for safety",
-                open_file_use_reason(open)
-            ),
-            520,
-        )
-    } else {
-        format!("process use could not be checked ({reason}); kept for safety")
-    }
-}
-
-pub(crate) fn open_file_use_reason(open: &OpenFileUse) -> String {
-    format!(
-        "process {} ({}) has {} open",
-        open.pid,
-        bounded_process_command(&open.command),
-        bounded_open_path(&open.path)
-    )
-}
-
-fn bounded_process_command(command: &str) -> String {
-    bounded_reason(&format!("{command:?}"), 120)
-}
-
-fn bounded_open_path(path: &Path) -> String {
-    bounded_reason(&format!("{path:?}"), 360)
-}
-
-fn bounded_reason(reason: &str, max_bytes: usize) -> String {
-    let mut bounded = String::new();
-    for character in reason.chars() {
-        if bounded.len() + character.len_utf8() + '…'.len_utf8() > max_bytes {
-            bounded.push('…');
-            break;
-        }
-        bounded.push(character);
-    }
-    bounded
-}
-
-/// Keep candidates in worktrees whose Git index changed within `window_ms`.
-///
-/// An index whose timestamp cannot be read counts as recent: not knowing when
-/// someone last worked here is not evidence that nobody did.
-pub fn protect_recently_worked_worktrees(
-    candidates: &mut [ReclaimCandidate],
-    now_ms: i64,
-    window_ms: i64,
-) {
-    for candidate in candidates.iter_mut().filter(|c| c.reclaimable) {
-        let Some(index) = git_index_path(&candidate.worktree) else {
-            continue;
-        };
-        if !index.exists() {
-            continue;
-        }
-        let age_ms = std::fs::metadata(&index)
-            .and_then(|metadata| metadata.modified())
-            .ok()
-            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|since| now_ms.saturating_sub(since.as_millis() as i64));
-        match age_ms {
-            Some(age_ms) if age_ms >= window_ms => {}
-            Some(age_ms) => {
-                candidate.reclaimable = false;
-                candidate.reason = format!(
-                    "Git index changed {} min ago; someone worked here within the last {} h",
-                    age_ms / 60_000,
-                    window_ms / 3_600_000
-                );
-            }
-            None => {
-                candidate.reclaimable = false;
-                candidate.reason = "cannot read when this worktree's Git index last changed".into();
-            }
-        }
-    }
-}
-
-/// The index file of the checkout rooted at `worktree`: `.git/index` for a
-/// primary checkout, `<gitdir>/index` for a linked worktree whose `.git` is a
-/// `gitdir:` pointer file.
-fn git_index_path(worktree: &Path) -> Option<PathBuf> {
-    let dot_git = worktree.join(".git");
-    let metadata = std::fs::symlink_metadata(&dot_git).ok()?;
-    if metadata.is_dir() {
-        return Some(dot_git.join("index"));
-    }
-    let pointer = std::fs::read_to_string(&dot_git).ok()?;
-    let gitdir = pointer
-        .lines()
-        .find_map(|line| line.strip_prefix("gitdir:"))?
-        .trim();
-    Some(worktree.join(gitdir).join("index"))
-}
-
-/// Runtime and output bounds for a system-wide process-use observation.
-const OPEN_FILE_SNAPSHOT_BUDGET: Duration = Duration::from_secs(10);
-
-const OPEN_FILE_SNAPSHOT_MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
-
-/// One bounded, system-wide `lsof` snapshot filtered to names beneath `root`.
-///
-/// `lsof +D` is intentionally avoided: it walks the complete cache tree. The
-/// command is supervised by `bounded_output`, and timeout, output-limit,
-/// nonzero-exit, malformed, or empty results remain `Incomplete` rather than
-/// being interpreted as no process use.
-pub(crate) fn open_file_snapshot_under(root: &Path) -> OpenFileSnapshot {
-    open_file_snapshot_under_with_budget(root, OPEN_FILE_SNAPSHOT_BUDGET)
-}
-
-/// Make one bounded system-wide `lsof` observation within the caller's
-/// remaining maintenance budget. A zero budget does not start the process.
-pub(crate) fn open_file_snapshot_under_with_budget(
-    root: &Path,
-    budget: Duration,
-) -> OpenFileSnapshot {
-    open_file_snapshot_under_with_limit(root, budget, OPEN_FILE_SNAPSHOT_BUDGET)
-}
-
-/// [`open_file_snapshot_under_with_budget`] with `limit` in place of the
-/// 10 s cap, for a caller that retries an observation `lsof` could not
-/// finish in 10 s on a loaded host (the checkout retirement run).
-pub(crate) fn open_file_snapshot_under_with_limit(
-    root: &Path,
-    budget: Duration,
-    limit: Duration,
-) -> OpenFileSnapshot {
-    let budget = budget.min(limit);
-    if budget.is_zero() {
-        return incomplete_open_file_snapshot("maintenance deadline left no time for lsof");
-    }
-    // `lsof` lives in /usr/sbin on macOS, which a trimmed PATH (a launchd
-    // job, a test harness) leaves out; the standard locations are tried too
-    // (#588). A successfully spawned but incomplete listing is not retried as
-    // another binary and never becomes a successful empty snapshot.
-    for program in ["lsof", "/usr/sbin/lsof", "/usr/bin/lsof", "/sbin/lsof"] {
-        let mut command = std::process::Command::new(program);
-        command.args(["-w", "-n", "-P", "-F0pcfnt"]);
-        match crate::bounded_output::output_limited(
-            &mut command,
-            budget,
-            OPEN_FILE_SNAPSHOT_MAX_STREAM_BYTES,
-        ) {
-            Ok(output) => return snapshot_from_lsof_capture(output, root, budget),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return incomplete_open_file_snapshot(format!(
-                    "could not run lsof ({program}): {error}"
-                ));
-            }
-        }
-    }
-    incomplete_open_file_snapshot("lsof was not found in PATH or standard locations")
-}
-
-fn snapshot_from_lsof_capture(
-    output: crate::bounded_output::LimitedOutput,
-    root: &Path,
-    budget: Duration,
-) -> OpenFileSnapshot {
-    match output {
-        crate::bounded_output::LimitedOutput::Completed(output) => parse_lsof_output(
-            output.status.success(),
-            &output.stdout,
-            &output.stderr,
-            root,
-        ),
-        crate::bounded_output::LimitedOutput::Deadline => incomplete_open_file_snapshot(format!(
-            "lsof exceeded its {} second time limit",
-            budget.as_secs()
-        )),
-        crate::bounded_output::LimitedOutput::OutputLimit => {
-            incomplete_open_file_snapshot(format!(
-                "lsof output exceeded its {} MiB limit",
-                OPEN_FILE_SNAPSHOT_MAX_STREAM_BYTES / (1024 * 1024)
-            ))
-        }
-    }
-}
-
-fn incomplete_open_file_snapshot(reason: impl Into<String>) -> OpenFileSnapshot {
-    OpenFileSnapshot::Incomplete {
-        reason: reason.into(),
-        observed: Vec::new(),
-    }
-}
-
-fn parse_lsof_output(
-    successful_exit: bool,
-    stdout: &[u8],
-    stderr: &[u8],
-    root: &Path,
-) -> OpenFileSnapshot {
-    let (observed, parse_error) = match parse_lsof_records(stdout, root) {
-        Ok(open_files) => (open_files, None),
-        Err((open_files, reason)) => (open_files, Some(reason)),
-    };
-    if !successful_exit {
-        return OpenFileSnapshot::Incomplete {
-            reason: "lsof exited unsuccessfully; its listing may be partial".into(),
-            observed,
-        };
-    }
-    if !stderr.is_empty() {
-        return OpenFileSnapshot::Incomplete {
-            reason: "lsof wrote diagnostics; completeness of its listing is unknown".into(),
-            observed,
-        };
-    }
-    match parse_error {
-        None => OpenFileSnapshot::Complete(observed),
-        Some(reason) => OpenFileSnapshot::Incomplete { reason, observed },
-    }
-}
-
-/// Parse NUL-delimited `lsof -F0pcfnt` records. PID and command context is
-/// required for every pathname. lsof may append one linefeed after the final
-/// NUL field delimiter. Other malformed or truncated suffixes are rejected;
-/// paths from preceding complete records remain useful positive evidence but
-/// never make the snapshot complete.
-fn parse_lsof_records(
-    listing: &[u8],
-    root: &Path,
-) -> Result<Vec<OpenFileUse>, (Vec<OpenFileUse>, String)> {
-    if listing.is_empty() {
-        return Err((Vec::new(), "lsof returned an empty listing".into()));
-    }
-
-    let listing = if listing.ends_with(b"\0\n") {
-        &listing[..listing.len() - 1]
-    } else {
-        listing
-    };
-    let terminated = listing.ends_with(&[0]);
-    let fields_bytes = if terminated {
-        &listing[..listing.len() - 1]
-    } else {
-        listing
-    };
-    let fields = fields_bytes.split(|byte| *byte == 0).collect::<Vec<_>>();
-    let complete_field_count = if terminated {
-        fields.len()
-    } else {
-        fields.len().saturating_sub(1)
-    };
-
-    let canonical_root = std::fs::canonicalize(root).ok();
-    let mut pid = None;
-    let mut command = None;
-    let mut saw_process = false;
-    let mut saw_name = false;
-    let mut saw_file_for_process = false;
-    let mut awaiting_name = false;
-    let mut descriptor: Option<String> = None;
-    let mut file_type: Option<String> = None;
-    let mut open_files = Vec::new();
-
-    for field in fields.into_iter().take(complete_field_count) {
-        let field = field.strip_prefix(b"\n").unwrap_or(field);
-        let Some((&kind, value)) = field.split_first() else {
-            return Err((open_files, "lsof listing contained an empty field".into()));
-        };
-        if value.is_empty() && kind != b'n' {
-            return Err((
-                open_files,
-                "lsof listing contained an empty field value".into(),
-            ));
-        }
-        match kind {
-            b'p' => {
-                if saw_process && command.is_none() {
-                    return Err((open_files, "lsof process record had no command name".into()));
-                }
-                if awaiting_name || (saw_process && !saw_file_for_process) {
-                    return Err((
-                        open_files,
-                        "lsof process record had an unnamed open-file record".into(),
-                    ));
-                }
-                let Some(parsed_pid) = std::str::from_utf8(value)
-                    .ok()
-                    .and_then(|value| value.parse::<u32>().ok())
-                    .filter(|pid| *pid != 0)
-                else {
-                    return Err((open_files, "lsof process record had an invalid PID".into()));
-                };
-                pid = Some(parsed_pid);
-                command = None;
-                saw_process = true;
-                saw_file_for_process = false;
-                descriptor = None;
-                file_type = None;
-            }
-            b'c' => {
-                if pid.is_none() {
-                    return Err((open_files, "lsof command field preceded its PID".into()));
-                }
-                let Some(parsed_command) = std::str::from_utf8(value)
-                    .ok()
-                    .filter(|command| !command.is_empty())
-                else {
-                    return Err((
-                        open_files,
-                        "lsof process record had an invalid command".into(),
-                    ));
-                };
-                if command
-                    .as_deref()
-                    .is_some_and(|command| command != parsed_command)
-                {
-                    return Err((
-                        open_files,
-                        "lsof process record had conflicting command names".into(),
-                    ));
-                }
-                command = Some(parsed_command.to_string());
-            }
-            b'f' => {
-                if pid.is_none() || command.is_none() {
-                    return Err((
-                        open_files,
-                        "lsof file descriptor preceded its process identity".into(),
-                    ));
-                }
-                if awaiting_name {
-                    return Err((
-                        open_files,
-                        "lsof file descriptor had no pathname record".into(),
-                    ));
-                }
-                let Some(parsed_descriptor) = std::str::from_utf8(value)
-                    .ok()
-                    .filter(|descriptor| !descriptor.is_empty())
-                else {
-                    return Err((
-                        open_files,
-                        "lsof file descriptor had an invalid descriptor name".into(),
-                    ));
-                };
-                awaiting_name = true;
-                saw_file_for_process = true;
-                descriptor = Some(parsed_descriptor.to_string());
-                file_type = None;
-            }
-            b't' => {
-                if pid.is_none() || command.is_none() || !awaiting_name {
-                    return Err((
-                        open_files,
-                        "lsof file type preceded its file descriptor".into(),
-                    ));
-                }
-                if file_type.is_some() {
-                    return Err((
-                        open_files,
-                        "lsof file descriptor had conflicting file types".into(),
-                    ));
-                }
-                let Some(parsed_type) = std::str::from_utf8(value)
-                    .ok()
-                    .filter(|file_type| !file_type.is_empty())
-                else {
-                    return Err((
-                        open_files,
-                        "lsof file descriptor had an invalid type".into(),
-                    ));
-                };
-                file_type = Some(parsed_type.to_string());
-            }
-            b'n' => {
-                let Some(pid) = pid else {
-                    return Err((
-                        open_files,
-                        "lsof path field preceded its process record".into(),
-                    ));
-                };
-                let Some(command) = command.as_ref() else {
-                    return Err((open_files, "lsof path field had no process command".into()));
-                };
-                if !awaiting_name {
-                    return Err((
-                        open_files,
-                        "lsof pathname had no preceding file descriptor".into(),
-                    ));
-                }
-                saw_name = true;
-                awaiting_name = false;
-                if value.is_empty() {
-                    // macOS reports these named descriptor kinds with an
-                    // empty `n` field. They do not refer to filesystem paths;
-                    // keep other empty or unknown names incomplete so a
-                    // missing path cannot authorize deletion.
-                    if matches!(file_type.as_deref(), Some("NPOLICY" | "NEXUS" | "PIPE")) {
-                        descriptor = None;
-                        file_type = None;
-                        continue;
-                    }
-                    return Err((
-                        open_files,
-                        "lsof listing contained an empty field value".into(),
-                    ));
-                }
-                let Some(path) = path_from_lsof_bytes(value) else {
-                    return Err((
-                        open_files,
-                        "lsof path field could not be represented on this platform".into(),
-                    ));
-                };
-                // Non-path names (for example socket descriptions) cannot
-                // name an entry beneath a worktree. Filesystem paths are
-                // absolute in lsof's name field.
-                if path.is_absolute()
-                    && (path.starts_with(root)
-                        || canonical_root
-                            .as_ref()
-                            .is_some_and(|root| path.starts_with(root)))
-                {
-                    open_files.push(OpenFileUse {
-                        pid,
-                        command: command.clone(),
-                        descriptor: descriptor
-                            .as_deref()
-                            .expect("an open pathname follows a descriptor")
-                            .to_string(),
-                        file_type: file_type.clone(),
-                        path,
-                    });
-                }
-                descriptor = None;
-                file_type = None;
-            }
-            _ => {
-                return Err((
-                    open_files,
-                    "lsof listing contained an unexpected field".into(),
-                ));
-            }
-        }
-    }
-    if !terminated {
-        return Err((open_files, "lsof listing was not NUL-terminated".into()));
-    }
-    if awaiting_name {
-        return Err((
-            open_files,
-            "lsof file descriptor had no pathname record".into(),
-        ));
-    }
-    if !saw_process || command.is_none() {
-        return Err((
-            open_files,
-            "lsof listing contained no complete process record".into(),
-        ));
-    }
-    if !saw_name {
-        return Err((
-            open_files,
-            "lsof listing contained no pathname records".into(),
-        ));
-    }
-    if !saw_file_for_process {
-        return Err((
-            open_files,
-            "lsof process record had no file descriptors".into(),
-        ));
-    }
-    Ok(open_files)
-}
-
-#[cfg(unix)]
-fn path_from_lsof_bytes(bytes: &[u8]) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStringExt;
-    Some(PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec())))
-}
-
-#[cfg(not(unix))]
-fn path_from_lsof_bytes(bytes: &[u8]) -> Option<PathBuf> {
-    String::from_utf8(bytes.to_vec()).ok().map(PathBuf::from)
-}
 
 /// What stays fixed while one worktree is walked.
 struct Walk<'a> {
