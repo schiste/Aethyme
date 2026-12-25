@@ -1,7 +1,5 @@
 //! Whether a budget is exceeded, and by how much.
 
-use super::*;
-
 /// Whether a budget is set and exceeded.
 ///
 /// A budget of `0` is off, not "no bytes allowed" -- the same convention the

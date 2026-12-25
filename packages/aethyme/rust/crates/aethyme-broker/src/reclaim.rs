@@ -45,17 +45,13 @@ pub(crate) use open_file_reasons::open_file_use_reason;
 use open_file_reasons::{incomplete_open_file_reason, open_file_use_for_worktree};
 pub use open_file_types::RECENT_WORK_WINDOW_MS;
 pub(crate) use open_file_types::{OpenFileSnapshot, OpenFileUse};
-pub use plan_review::{
-    ReviewedScope, partial_plan_digest, plan_digest, restrict_to_review, worktree_in_root,
-};
+pub use plan_review::{partial_plan_digest, plan_digest, restrict_to_review, worktree_in_root};
 use plan_types::{NOT_REVIEWED_REASON, UNRECORDED_WORKTREE_REASON};
 pub use plan_types::{ReclaimOutcome, ReclaimPlan, kept_reason_class};
 #[cfg(test)]
 use recent_work_checks::git_index_path;
 pub use recent_work_checks::protect_recently_worked_worktrees;
-pub use root_scan::{
-    Discovery, Sizing, scan, scan_root, scan_root_within, scan_with_extra_directories,
-};
+pub use root_scan::{Discovery, Sizing, scan, scan_root_within, scan_with_extra_directories};
 use sha2::{Digest, Sha256};
 use size_cache::write_bookkeeping;
 pub use size_cache::{recent_sizes, record_sizes_at};
@@ -108,7 +104,9 @@ mod worktree_scan;
 pub use apply_removal::apply;
 use in_flight::read_in_flight;
 pub use in_flight::{InFlightClaim, InFlightGuard, InFlightPlan, in_flight_holder_alive};
-pub use in_flight_claim::{claim_in_flight, in_flight_holder, wait_for_in_flight};
+#[cfg(test)]
+pub use in_flight_claim::in_flight_holder;
+pub use in_flight_claim::{claim_in_flight, wait_for_in_flight};
 use stale_marker_removal::remove_stale_marker;
 
 #[cfg(not(unix))]

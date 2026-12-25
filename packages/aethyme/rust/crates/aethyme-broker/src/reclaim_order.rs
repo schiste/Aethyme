@@ -18,7 +18,7 @@ mod budget;
 mod ordering;
 
 pub use budget::{clears_budget, deficit_bytes, over_budget};
-pub use ordering::{compare, order_for, sort_by_order};
+pub use ordering::{order_for, sort_by_order};
 
 /// The rule a plan ordered itself by, and why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]

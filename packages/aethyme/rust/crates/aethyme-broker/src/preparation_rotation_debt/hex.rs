@@ -1,7 +1,5 @@
 //! Hex shape and encoding.
 
-use super::*;
-
 pub(super) fn is_hex(value: &str, min_len: usize, max_len: usize) -> bool {
     (min_len..=max_len).contains(&value.len())
         && value

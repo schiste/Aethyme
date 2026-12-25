@@ -1,7 +1,5 @@
 //! The debris plan and what an apply reports.
 
-use super::*;
-
 /// Whether the run that owns a resource is over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]

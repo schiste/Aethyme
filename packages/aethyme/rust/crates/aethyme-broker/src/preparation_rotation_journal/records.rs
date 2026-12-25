@@ -1,7 +1,5 @@
 //! The records the journal returns.
 
-use super::*;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct JournalDebt {
     /// `None` means the stored repository key is malformed. Its bounded raw
