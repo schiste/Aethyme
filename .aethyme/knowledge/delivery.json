@@ -157,13 +157,15 @@
       "paths": [
         "packages/aethyme/rust/crates/aethyme-broker/src/git.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/git_probe_cache.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/git_probe_cache/",
         "packages/aethyme/rust/crates/aethyme-broker/src/git_checkout_identity.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/git_checkout_identity/"
       ]
     },
     "document_area-git-reads_SVBCTZ5AWH": {
       "paths": [
-        "packages/aethyme/rust/crates/aethyme-broker/src/git_read.rs"
+        "packages/aethyme/rust/crates/aethyme-broker/src/git_read.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/git_read/"
       ]
     },
     "document_area-jj-workspaces_VKVQSMKFA6": {
