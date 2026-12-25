@@ -1,19 +1,11 @@
 //! Broker garbage collection: planning, the confirmed apply, the artifact
 //! sweep and its background worker, and the GC lock they run under.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-use rusqlite::OptionalExtension;
-use sha2::{Digest, Sha256};
-
 use crate::artifact_catalog::ArtifactWitness;
 #[cfg(test)]
 use crate::broker::WORKTREE_ROOT_MARKER;
 use crate::broker::directory_size_without_following_links;
+use crate::gates::same_gate_file_version as same_regular_file_version;
 use crate::{
     Broker, BrokerOpError, GcApplyReport, GcArtifactCandidate, GcBlocker, GcBlockerSummary,
     GcCheckpointPinRelease, GcDeclinedArtifact, GcFileAction, GcFileCandidate,
@@ -22,17 +14,14 @@ use crate::{
     GitRepo, RecoveryArchiveInventory, RetentionPolicy, SessionRetirementDeferredReason,
     load_retention_policy, load_retention_policy_report,
 };
-
-pub(crate) mod background_priority;
-pub(crate) mod due_check;
-#[cfg(test)]
-mod journal_drift_tests;
-pub(crate) mod metrics_trim;
-pub(crate) mod pass_pacing;
-mod resume_backoff;
-mod tree_removal;
-pub(crate) mod unattended_pacing;
 pub use background_priority::BackgroundPriority;
+use rusqlite::OptionalExtension;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(crate) use tree_removal::{
     PinnedTreeRemoval, TreeObjectIdentity, TreeRemoval, TreeRemovalError, remove_condemned_tree,
     remove_condemned_tree_with_progress_and_guard,
@@ -40,53 +29,35 @@ pub(crate) use tree_removal::{
 };
 pub use unattended_pacing::UnattendedPacingSummary;
 
-pub const GC_PLAN_SCHEMA_VERSION: u32 = 4;
-const GC_LEGACY_PLAN_SCHEMA_VERSION: u32 = 3;
-const MILLIS_PER_DAY: i64 = 86_400_000;
-const GC_JOURNAL_ARCHIVE_DIRECTORY: &str = "gc-journal-archives";
-const GC_JOURNAL_ARCHIVE_PREFIX: &str = "gc-journal-abandoned-";
-const GC_JOURNAL_ARCHIVE_SUFFIX: &str = ".json";
-const GC_JOURNAL_ARCHIVE_MAX_COUNT: usize = 32;
-const GC_JOURNAL_ARCHIVE_MAX_BYTES: u64 = 64 * 1024 * 1024;
-const GC_JOURNAL_ARCHIVE_MAX_DIRECTORY_ENTRIES: usize = 64;
+pub(crate) mod background_priority;
+pub(crate) mod due_check;
+mod journal;
+#[cfg(test)]
+mod journal_drift_tests;
+pub(crate) mod metrics_trim;
+pub(crate) mod pass_pacing;
+mod resume_backoff;
+mod tree_removal;
+pub(crate) mod unattended_pacing;
 
-fn gc_journal_archive_directory_scan_has_budget(entries_seen: usize) -> bool {
-    entries_seen <= GC_JOURNAL_ARCHIVE_MAX_DIRECTORY_ENTRIES
-}
-
-fn gc_journal_schema_is_revocable(version: u32) -> bool {
-    matches!(
-        version,
-        2 | GC_LEGACY_PLAN_SCHEMA_VERSION | GC_PLAN_SCHEMA_VERSION
-    )
-}
-
-fn gc_journal_schema_is_resumable(version: u32) -> bool {
-    matches!(
-        version,
-        GC_LEGACY_PLAN_SCHEMA_VERSION | GC_PLAN_SCHEMA_VERSION
-    )
-}
-
-fn is_sha256_digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn deadline_expired(deadline: Option<Instant>) -> bool {
-    deadline.is_some_and(|deadline| Instant::now() >= deadline)
-}
-
-fn gc_journal_archive_budget_admits(count: usize, bytes: u64, incoming: u64) -> bool {
-    count < GC_JOURNAL_ARCHIVE_MAX_COUNT
-        && bytes
-            .checked_add(incoming)
-            .is_some_and(|total| total <= GC_JOURNAL_ARCHIVE_MAX_BYTES)
-}
+pub use journal::GC_PLAN_SCHEMA_VERSION;
+use journal::{
+    GC_LEGACY_PLAN_SCHEMA_VERSION, GcJournal, MILLIS_PER_DAY, check_deadline, deadline_expired,
+    gc_journal_age_reference_ms, gc_journal_schema_is_resumable, gc_recovery_action, load_journal,
+    runtime_path, write_journal,
+};
+#[cfg(test)]
+use journal::{
+    archive_gc_journal_bytes, ensure_gc_journal_archive_directory,
+    gc_journal_archive_budget_admits, gc_journal_archive_directory_scan_has_budget,
+    gc_state_directory_identity, sync_gc_state_directory,
+};
 
 /// How deep below a worktree root a build directory is looked for. Deep enough
 /// for nested workspaces and package directories, shallow enough to keep the
 /// scan bounded on large trees.
 const ARTIFACT_SCAN_DEPTH: usize = 6;
+
 /// Maximum number of directory entries the artifact scanner examines in one
 /// worktree pass. The wall-clock budget remains the primary limit; this also
 /// bounds broad trees when metadata calls are unusually cheap.
@@ -138,6 +109,7 @@ fn artifact_sweep_discovery_entry_budget_from(
 /// budget.
 pub const HEALTH_CHECK_ARTIFACT_SCAN_BUDGET: std::time::Duration =
     std::time::Duration::from_secs(10);
+
 /// Default cap for an operator's manual `gc plan` inventory. `--full-scan`
 /// retains the exhaustive reviewed plan path for repositories that need it.
 pub(crate) const MANUAL_GC_PLAN_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
@@ -150,6 +122,7 @@ pub const UNCLASSIFIED_ARTIFACT_REPORT_THRESHOLD_BYTES: u64 = 4 * 1024;
 
 /// `meta` key holding the last autonomous artifact sweep time.
 const ARTIFACT_SWEEP_STAMP_KEY: &str = "gc.artifact_sweep.last_run_ms";
+
 /// Session id the last unfinished sweep stopped after.
 ///
 /// Without it an interrupted pass restarts at the lowest session id, so a
@@ -160,6 +133,7 @@ const ARTIFACT_SWEEP_STAMP_KEY: &str = "gc.artifact_sweep.last_run_ms";
 /// while any worktree was unclassified. The cadence stamp records *when* a
 /// pass ran; this records *how far* it got (#222).
 const ARTIFACT_SWEEP_CURSOR_KEY: &str = "gc.artifact_sweep.cursor_session_id";
+
 /// When an unfinished pass last made progress on a broker open.
 ///
 /// An unfinished pass withholds the cadence stamp so the backlog is not hidden
@@ -177,53 +151,74 @@ const ARTIFACT_SWEEP_PROGRESS_KEY: &str = "gc.artifact_sweep.last_partial_ms";
 /// window. Legacy single-path values remain readable; multiple in-progress
 /// trees are stored as a bounded JSON array.
 const ARTIFACT_SWEEP_INTERRUPTED_KEY: &str = "gc.artifact_sweep.interrupted_path";
+
 const ARTIFACT_SWEEP_INTERRUPTED_PATHS_MAX: usize = 32;
+
 const ARTIFACT_SWEEP_INTERRUPTED_VALUE_MAX_BYTES: usize = 64 * 1024;
+
 /// Typed recovery queue for arbitrary ignored directory roots. The legacy
 /// interrupted-path queue remains catalog-only for older brokers.
 const ARTIFACT_SWEEP_IGNORED_DIR_INTERRUPTED_KEY: &str =
     "gc.artifact_sweep.interrupted_ignored_directory";
+
 const IGNORED_DIRECTORY_QUEUE_SCHEMA_VERSION: u32 = 1;
+
 const ARTIFACT_SWEEP_DIAGNOSTIC_PATH_MAX_CHARS: usize = 128;
+
 const ARTIFACT_SWEEP_BLOCKED_DIAGNOSTICS_MAX: usize = 32;
+
 /// Last diagnosed unavailable marker set; replaced or cleared to avoid an
 /// append-only event for every retry of the same blocked paths.
 const ARTIFACT_SWEEP_BLOCKED_PATHS_KEY: &str = "gc.artifact_sweep.blocked_paths";
+
 /// One namespaced JSON snapshot of the most recent completed sweep attempt.
 /// It replaces the previous report, so routine maintenance does not grow the
 /// event table on every pass.
 const ARTIFACT_SWEEP_LAST_REPORT_KEY: &str = "gc.artifact_sweep.last_report";
+
 const ARTIFACT_SWEEP_LAST_REPORT_MAX_BYTES: usize = 16 * 1024;
+
 /// Bounded JSON for the capped diagnostic list: each entry has one path capped
 /// to 128 characters plus a fixed reason and JSON framing.
 const ARTIFACT_SWEEP_BLOCKED_PATHS_VALUE_MAX_BYTES: usize =
     ARTIFACT_SWEEP_BLOCKED_DIAGNOSTICS_MAX * (6 * ARTIFACT_SWEEP_DIAGNOSTIC_PATH_MAX_CHARS + 256);
+
 /// Durable request for the detached, cache-only continuation worker.
 const ARTIFACT_SWEEP_RECOVERY_REQUESTED_KEY: &str = "gc.artifact_sweep.recovery_requested_ms";
+
 /// Highest recovery request generation completed by the cache-only worker.
 const ARTIFACT_SWEEP_RECOVERY_COMPLETED_KEY: &str = "gc.artifact_sweep.recovery_completed_ms";
+
 /// Retry time for an automatic continuation that made no filesystem progress.
 const ARTIFACT_SWEEP_RETRY_AFTER_KEY: &str = "gc.artifact_sweep.retry_after_ms";
+
 /// Where the worker's current lap without a single reclaimed entry began, as
 /// `<start>:<0|1>:<last>`: the cursor it started at, 1 once the cursor wrapped
 /// past the newest session, and the cursor its latest pass left.
 const ARTIFACT_SWEEP_EMPTY_LAP_KEY: &str = "gc.artifact_sweep.empty_lap";
+
 /// End of the rest the worker's cache lane takes after a whole empty lap.
 const ARTIFACT_SWEEP_REST_UNTIL_KEY: &str = "gc.artifact_sweep.rest_until_ms";
+
 /// Separate durable request for whole-checkout cleanup deferred by an ordinary
 /// automatic pass. Cache-only recovery requests never set this marker.
 pub(crate) const AUTO_CHECKOUT_CLEANUP_REQUESTED_KEY: &str =
     "gc.artifact_sweep.checkout_cleanup_requested_ms";
+
 /// Highest whole-checkout cleanup request generation completed by its lane.
 pub(crate) const AUTO_CHECKOUT_CLEANUP_COMPLETED_KEY: &str =
     "gc.artifact_sweep.checkout_cleanup_completed_ms";
+
 /// Backoff for a whole-checkout cleanup continuation that made no progress.
 pub(crate) const AUTO_CHECKOUT_CLEANUP_RETRY_AFTER_KEY: &str =
     "gc.artifact_sweep.checkout_cleanup_retry_after_ms";
+
 /// Separate bounded request for open-session retirement. Its retry is
 /// independent of closed-checkout grace and physical-removal cooldowns.
 const SESSION_RETIREMENT_STATE_KEY: &str = "gc.artifact_sweep.session_retirement_state";
+
 const SESSION_RETIREMENT_STATE_VERSION: u8 = 1;
+
 const SESSION_RETIREMENT_STATE_CAS_ATTEMPTS: usize = 4;
 
 #[derive(Debug, Clone, Copy, serde::Deserialize, serde::Serialize)]
@@ -245,63 +240,88 @@ impl Default for SessionRetirementRequestState {
         }
     }
 }
+
 /// One-time bounded backfill of retained closed Spawned rows when the opt-in
 /// compact policy is enabled. This schedules witnessed candidates; the
 /// per-session outbox and fresh removal proof remain authoritative.
 const AUTO_COMPACT_BACKFILL_REQUESTED_KEY: &str = "gc.artifact_sweep.compact_backfill_requested_ms";
+
 const AUTO_COMPACT_BACKFILL_COMPLETED_KEY: &str = "gc.artifact_sweep.compact_backfill_completed_ms";
+
 const AUTO_COMPACT_BACKFILL_RETRY_AFTER_KEY: &str =
     "gc.artifact_sweep.compact_backfill_retry_after_ms";
+
 const AUTO_COMPACT_BACKFILL_CURSOR_KEY: &str = "gc.artifact_sweep.compact_backfill_cursor";
+
 const AUTO_COMPACT_BACKFILL_HIGH_WATER_KEY: &str = "gc.artifact_sweep.compact_backfill_high_water";
+
 const AUTO_COMPACT_POLICY_ENABLED_KEY: &str = "gc.artifact_sweep.compact_policy_enabled";
+
 /// Bounded last-worker result; overwritten each run rather than appended.
 const ARTIFACT_SWEEP_WORKER_STATUS_KEY: &str = "gc.artifact_sweep.worker_status";
+
 /// JSON [`UnattendedPacingSummary`] of the last detached worker run.
 const ARTIFACT_SWEEP_PACING_SUMMARY_KEY: &str = "gc.artifact_sweep.last_unattended_pacing";
+
 /// Deferred requests that found this repository's worker alive since the last
 /// run began.
 const ARTIFACT_SWEEP_COALESCED_REQUESTS_KEY: &str = "gc.artifact_sweep.coalesced_requests";
+
 /// The detached worker holds its repository singleton for this long before it
 /// reads the backlog, so a burst of `finish` calls is served by one run.
 pub(crate) const ARTIFACT_WORKER_COALESCE_WINDOW: Duration = Duration::from_secs(2);
+
 /// Host-wide single deleter: one unattended worker deletes at a time across
 /// every repository on the machine. The unattended pacer takes this lock
 /// right before each deletion and gives it back after it (see
 /// `unattended_pacing`); judging, counting and waits never hold it. It is an
 /// OS advisory lock, so a holder that dies releases it.
 const HOST_DELETER_LOCK_FILE: &str = "gc-unattended-deleter.lock";
+
 /// The lock one detached artifact worker holds for its whole life, whichever
 /// repository it serves. The deleter lock above serialises only the unlinks:
 /// five repositories' workers, each walking its own tree or listing archives,
 /// kept a USB volume at thousands of small operations a second.
 const HOST_WORKER_LOCK_FILE: &str = "gc-artifact-worker-host.lock";
+
 const ARTIFACT_SWEEP_META_PREFIX: &str = "gc.artifact_sweep.";
+
 const ARTIFACT_SWEEP_LEGACY_SCALAR_MAX_BYTES: usize = 4 * 1024;
+
 /// Internal marker which keeps Broker::open from starting a second inline GC
 /// pass before the continuation worker takes its scoped recovery path.
 pub(crate) const ARTIFACT_SWEEP_WORKER_ENV: &str = "AETHYME_GC_ARTIFACT_SWEEP_WORKER";
+
 /// Hidden `broker gc` action of the trash catch-up lane process.
 pub(crate) const TRASH_CATCHUP_ACTION: &str = "__trash-catchup";
+
 /// Hidden `broker gc` action of the checkout retirement lane process.
 pub(crate) const RETIRE_LANE_ACTION: &str = "__retire-lane";
+
 /// When the worker that started a trash catch-up lane process started
 /// (epoch ms), for its `catchup_start_delay_ms`.
 pub(crate) const TRASH_CATCHUP_WORKER_STARTED_ENV: &str = "AETHYME_TRASH_CATCHUP_WORKER_STARTED_MS";
+
 const ARTIFACT_SWEEP_WORKER_NO_PROGRESS_PASSES: usize = 3;
+
 /// Positive partial deletion is progress, but must not let one detached worker
 /// run indefinitely while another process keeps replenishing the cache.
 const ARTIFACT_SWEEP_WORKER_MAX_PASSES: usize = 8;
+
 /// Discovery pages count as progress; the wall-time budget still bounds the worker.
 const AUTO_CHECKOUT_CLEANUP_WORKER_MAX_PASSES: usize = 4096;
+
 /// Pressure can multiply one sweep budget by twelve. Cap the worker's entire
 /// lifetime as well as each individual pass, retaining the cursor/request for
 /// a later normal open when this deadline expires.
 const ARTIFACT_SWEEP_WORKER_MAX_DURATION: Duration = Duration::from_secs(5 * 60);
+
 /// The share of one worker run the checkout retirement lane may use: the
 /// backlog sweep, then the trash drain.
 const CHECKOUT_RETIREMENT_WORKER_BUDGET: Duration = Duration::from_secs(180);
+
 const ARTIFACT_SWEEP_WORKER_RETRY_MS: i64 = 10 * 60_000;
+
 /// How long the worker's cache lane rests after it went round every closed
 /// session and reclaimed nothing. Short against the 24 h an artifact may stay;
 /// low disk space or any recovery request ends it at once.
@@ -327,15 +347,18 @@ fn empty_lap_step((start, wrapped): (i64, bool), before: i64, after: i64) -> ((i
     let whole = (wrapped && wraps_now) || (wrapped && after != before && after >= start);
     ((start, wrapped || wraps_now), whole)
 }
+
 /// One cache pass of the detached worker holds the GC lock at most this
 /// long. Paced removal made a single pass run for minutes, and every other
 /// GC-lock user (checkout removal, a post-close wake, `start` at the checkout
 /// limit) was locked out for all of it.
 const ARTIFACT_WORKER_CACHE_PASS_SLICE: Duration = Duration::from_secs(30);
+
 /// Between cache passes the worker sleeps this long with the GC lock
 /// released, longer than the poll interval of a waiter such as `start` at
 /// the checkout limit, so the waiter can take the lock.
 const ARTIFACT_WORKER_GC_LOCK_YIELD: Duration = Duration::from_millis(500);
+
 /// Under checkout capacity pressure the worker gives closed-checkout removal
 /// a slice of up to this length, pacer waits included, before its cache work
 /// and between cache passes, within the run's capacity allowance. A slice
@@ -344,6 +367,7 @@ const ARTIFACT_WORKER_GC_LOCK_YIELD: Duration = Duration::from_millis(500);
 /// (about 22 s for a 22,000-entry checkout) used up, so every slice removed
 /// exactly one checkout.
 const ARTIFACT_WORKER_CAPACITY_REMOVAL_SLICE: Duration = Duration::from_secs(120);
+
 /// The budget of one removal pass inside a slice. Selection honors it and
 /// revalidation checks it between its steps (a checkout that cannot be
 /// revalidated in time is deferred). Not bounded by it: a revalidation step
@@ -351,21 +375,26 @@ const ARTIFACT_WORKER_CAPACITY_REMOVAL_SLICE: Duration = Duration::from_secs(120
 /// removal of the one checkout the pass started. Between passes the lock is
 /// free.
 const ARTIFACT_WORKER_CAPACITY_REMOVAL_PASS_BUDGET: Duration = Duration::from_secs(20);
+
 /// Passes that remove nothing (the selected checkout was kept or deferred
 /// at the last step) one slice may run before it stops.
 const ARTIFACT_WORKER_CAPACITY_KEPT_ONLY_PASSES: usize = 4;
+
 /// After a slice the pacer stopped because memory pressure outlasted its
 /// pause budget: no capacity slice for the rest of this worker run or the
 /// next ten minutes. Load never forces this back-off.
 const ARTIFACT_WORKER_CAPACITY_REMOVAL_PRESSURE_RETRY_MS: i64 = 10 * 60_000;
+
 /// Removals one slice makes once a pre-pass check found load (or Linux I/O
 /// pressure) still elevated after its bounded wait: the slice proceeds,
 /// throttled, and the next one runs at the normal cadence, no sooner than
 /// [`ARTIFACT_WORKER_LOAD_THROTTLE_GAP_MS`].
 const ARTIFACT_WORKER_LOAD_THROTTLED_REMOVALS: usize = 1;
+
 /// After a slice that ran no pass because its bounded load wait left too
 /// little of its budget: load alone never backs off longer than this.
 const ARTIFACT_WORKER_LOAD_BLOCKED_RETRY_MS: i64 = 60_000;
+
 /// The shortest wait before the next slice after one that stopped
 /// `load_throttled`. Under capacity pressure a slice that removed one
 /// checkout otherwise clears its retry, and broker opens start the next
@@ -377,26 +406,33 @@ const ARTIFACT_WORKER_LOAD_BLOCKED_RETRY_MS: i64 = 60_000;
 /// removes about twice as fast as steady removal under the same load. A
 /// steady slice keeps its minute; without load nothing changes.
 const ARTIFACT_WORKER_LOAD_THROTTLE_GAP_MS: i64 = 30_000;
+
 /// The shortest wait before the next slice after one that stopped
 /// `memory_warning_throttled`: memory at the warning level allows one
 /// checkout removal per slice and then a long gap, four times the load gap.
 /// Critical memory pressure is the hard stop
 /// ([`ARTIFACT_WORKER_CAPACITY_REMOVAL_PRESSURE_RETRY_MS`]).
 const ARTIFACT_WORKER_MEMORY_WARNING_THROTTLE_GAP_MS: i64 = 120_000;
+
 /// When the cache lane is due, capacity slices leave it at least this much
 /// of every worker run: three 30-second cache passes.
 const ARTIFACT_WORKER_CACHE_LANE_MIN: Duration = Duration::from_secs(90);
+
 /// A removal slice shorter than this would only select; skip it.
 const ARTIFACT_WORKER_CAPACITY_REMOVAL_MIN_SLICE: Duration = Duration::from_secs(5);
+
 /// After a removal slice that removed nothing, capacity pressure alone does
 /// not wake or occupy the worker again for this long.
 const ARTIFACT_WORKER_CAPACITY_REMOVAL_RETRY_MS: i64 = 10 * 60_000;
+
 /// After a slice that found the GC lock held before removing anything.
 const ARTIFACT_WORKER_CAPACITY_REMOVAL_LOCK_BUSY_RETRY_MS: i64 = 60_000;
+
 /// After a slice that made progress (the path index or the closed-checkout
 /// cursor moved) but ran out of time before the lap ended: the rest of the
 /// lap has not been judged, so it is not "nothing removable" yet.
 const ARTIFACT_WORKER_CAPACITY_REMOVAL_LAP_RETRY_MS: i64 = 60_000;
+
 /// After a slice that removed nothing but moved the lap forward without
 /// ending it. The next cache-pass slice of the same worker run (about 30 s
 /// later) continues the lap instead of skipping it for a minute.
@@ -740,40 +776,52 @@ impl CheckoutRemovalTrigger {
 /// between slices that removed something, at most about 240 an hour, far
 /// above the rate checkouts land at, while the pacer still bounds the I/O.
 const ARTIFACT_WORKER_STEADY_REMOVALS_PER_SLICE: usize = 4;
+
 /// Passes that removed nothing one steady slice may run.
 const ARTIFACT_WORKER_STEADY_KEPT_ONLY_PASSES: usize = 2;
+
 /// Wall time of one steady slice, pacer waits included.
 const ARTIFACT_WORKER_STEADY_REMOVAL_SLICE: Duration = Duration::from_secs(60);
+
 /// After a steady slice that removed something: the next one may run a
 /// minute later, so more landed checkouts go at a gentle background rate.
 const ARTIFACT_WORKER_STEADY_REMOVED_RETRY_MS: i64 = 60_000;
+
 /// After a steady slice that removed nothing but moved the lap on without
 /// reaching its end: the rest of the lap is judged a minute later instead of
 /// waiting out the idle back-off.
 const ARTIFACT_WORKER_STEADY_LAP_UNFINISHED_RETRY_MS: i64 = 60_000;
+
 /// How long commands inside an agent sandbox leave a due worker to one
 /// outside it. A worker inherits its caller's sandbox, where it can neither
 /// list processes nor write the repository's Git directory, so it closes no
 /// session and snapshots no checkout while it holds the host's only slot.
 const SANDBOXED_WORKER_WAIT_MS: i64 = 15 * 60_000;
+
 /// When a sandboxed command first left a due worker to another command, in
 /// epoch milliseconds; empty once a worker was launched.
 const SANDBOXED_WORKER_WAIT_KEY: &str = "artifact_worker.sandboxed_wait_since";
+
 /// After the first steady slice in a row that reached the end of the lap
 /// (or could not move it) with nothing removed.
 const ARTIFACT_WORKER_STEADY_IDLE_RETRY_MS: i64 = 5 * 60_000;
+
 /// The longest wait between steady slices that keep removing nothing.
 const ARTIFACT_WORKER_STEADY_IDLE_RETRY_MAX_MS: i64 = 30 * 60_000;
+
 const ARTIFACT_WORKER_STEADY_REMOVAL_RETRY_AFTER_KEY: &str =
     "gc.artifact_sweep.steady_removal_retry_after_ms";
+
 /// Consecutive steady slices that removed nothing.
 const ARTIFACT_WORKER_STEADY_REMOVAL_IDLE_STREAK_KEY: &str =
     "gc.artifact_sweep.steady_removal_idle_streak";
+
 /// A steady retry no new landing shortens: a slice stopped by memory
 /// pressure, failed removals, a failure or a held lock, or a worker run that
 /// could not reach its slice. Load never sets it.
 const ARTIFACT_WORKER_STEADY_REMOVAL_HARD_RETRY_AFTER_KEY: &str =
     "gc.artifact_sweep.steady_removal_hard_retry_after_ms";
+
 /// When the last steady slice started; a cleanup request that became due
 /// after it makes the next steady slice due at once.
 const ARTIFACT_WORKER_STEADY_REMOVAL_LAST_RUN_KEY: &str =
@@ -851,6 +899,7 @@ fn capacity_slice_stop_before_pass(
         None
     }
 }
+
 /// Whether a capacity slice reached selection: it ran a removal pass, or it
 /// found the GC lock held (another pass was selecting).
 fn capacity_slice_selection_ran(passes: usize, lock_busy: bool) -> bool {
@@ -1008,6 +1057,7 @@ fn out_of_time_retry_ms(streak: u32) -> i64 {
 /// slice budget bounds it first (about four 22,000-entry checkouts in 120 s
 /// at the default rate); the cap bounds a slice of small checkouts.
 const ARTIFACT_WORKER_CAPACITY_REMOVALS_PER_SLICE: usize = 12;
+
 const ARTIFACT_WORKER_CAPACITY_REMOVAL_RETRY_AFTER_KEY: &str =
     "gc.artifact_sweep.capacity_removal_retry_after_ms";
 
@@ -1018,42 +1068,57 @@ fn artifact_worker_cache_pass_budget(remaining: Option<Duration>) -> Duration {
         remaining.min(ARTIFACT_WORKER_CACHE_PASS_SLICE)
     })
 }
+
 /// Cache work yields this part of the singleton worker's total budget to an
 /// independently requested whole-checkout cleanup pass.
 const AUTO_CHECKOUT_CLEANUP_WORKER_RESERVE: Duration = Duration::from_secs(60);
+
 /// The detached worker gives an opt-in compact archive its own admission
 /// window. Foreground sweeps never archive checkout content.
 const AUTO_COMPACT_CHECKOUT_WORKER_RESERVE: Duration = Duration::from_secs(90);
+
 /// An archive may start with less than its nominal lane reservation, but it
 /// still needs the full cleanup helper minimum after fresh index work.
 const AUTO_COMPACT_CHECKOUT_WORKER_ADMISSION_MINIMUM: Duration =
     crate::auto_cleanup::AUTO_COMPACTION_MIN_BUDGET;
+
 const AUTO_COMPACT_CHECKOUT_RETRY_MS: i64 = 10 * 60_000;
+
 const AUTO_COMPACT_BACKFILL_RETRY_MS: i64 = 60_000;
+
 const AUTO_COMPACT_CHECKOUT_BATCH_SIZE: usize = 8;
+
 const AUTO_COMPACT_BACKFILL_PAGE_SIZE: usize = 32;
+
 /// The compaction lane reuses a complete cleanup cohort index and rewinds a
 /// full filesystem re-verification lap at most this often, so path changes
 /// SQLite does not see (a retargeted symlink, a remount) are still picked up.
 /// Removal never depends on this: it re-audits every alias under the
 /// lifecycle claim.
 const CLEANUP_COHORT_FULL_LAP_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
 /// `<alias_refresh_generation>:<ms>`: the complete lap the compaction lane
 /// last saw and when it first saw it.
 const CLEANUP_COHORT_LAP_VERIFIED_KEY: &str = "gc.artifact_sweep.cleanup_cohort_lap_verified";
+
 /// Unresolved index rows one compaction pass marks dirty to re-resolve.
 const CLEANUP_COHORT_UNRESOLVED_RETRY_ROWS: usize = 32;
+
 /// The compaction lane's cohort-index catch-up walks for at most this long,
 /// before (not out of) the compaction pass's own budget. It holds no lock
 /// and deletes nothing, and every page is paced.
 const COMPACT_INDEX_CATCH_UP_BUDGET: Duration = Duration::from_secs(30);
+
 /// Where the next window of unresolved index rows to consider starts.
 const CLEANUP_COHORT_UNRESOLVED_CURSOR_KEY: &str =
     "gc.artifact_sweep.cleanup_cohort_unresolved_cursor";
+
 /// One unresolved index row is re-resolved at most this often.
 const CLEANUP_COHORT_UNRESOLVED_RETRY_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
 /// Unresolved index rows one pass reads to choose retries from.
 const CLEANUP_COHORT_UNRESOLVED_SCAN_ROWS: usize = 1_024;
+
 /// JSON map of session id to when the compaction lane last queued that
 /// unresolved index row for re-resolution.
 const CLEANUP_COHORT_UNRESOLVED_RETRIED_KEY: &str =
@@ -1072,6 +1137,7 @@ fn cleanup_cohort_full_lap_interval_ms() -> i64 {
 
 /// The detached worker's heavy lanes are not due this soon after boot.
 const ARTIFACT_WORKER_POST_BOOT_HOLD: Duration = Duration::from_secs(10 * 60);
+
 /// Shortens [`ARTIFACT_WORKER_POST_BOOT_HOLD`] to this many milliseconds; it
 /// can never lengthen it. `0` turns the hold off.
 const ARTIFACT_WORKER_POST_BOOT_HOLD_ENV: &str = "AETHYME_ARTIFACT_WORKER_POST_BOOT_HOLD_MS";
@@ -1222,13 +1288,17 @@ fn compact_checkout_pending_is_due(
     (backfill_pending && backfill_retry_after_ms.is_none_or(|retry| retry <= now))
         || next_outbox_due_ms.is_some_and(|due| due <= now)
 }
+
 /// Each whole-checkout pass has its own bounded tranche; the cursor resumes
 /// after candidates inspected before this deadline.
 const AUTO_CHECKOUT_CLEANUP_WORKER_PASS_BUDGET: Duration = Duration::from_secs(30);
+
 /// A due session-retirement request keeps its own tranche in the detached
 /// worker, even when the physical checkout-cleanup lane is cooling down.
 const SESSION_RETIREMENT_WORKER_RESERVE: Duration = Duration::from_secs(30);
+
 const SESSION_RETIREMENT_WORKER_PASS_BUDGET: Duration = Duration::from_secs(30);
+
 /// Wall time one background worker run may spend on session retirement, in
 /// passes of at most [`SESSION_RETIREMENT_WORKER_PASS_BUDGET`]. A database-only
 /// decline or a memo hit costs milliseconds and an abandonment-window close
@@ -1240,16 +1310,21 @@ const SESSION_RETIREMENT_WORKER_PASS_BUDGET: Duration = Duration::from_secs(30);
 /// foreground GC command and stops on critical memory pressure (the
 /// warning level only slows it).
 const SESSION_RETIREMENT_WORKER_RUN_BUDGET: Duration = Duration::from_secs(120);
+
 // One pass can inspect up to 128 open sessions. Keep serialized report size
 // bounded even when every inspected session has an unresolved reason.
 const SESSION_RETIREMENT_WORKER_MAX_PASSES: usize = 16;
+
 const SESSION_RETIREMENT_WORKER_RETRY_MS: i64 = 10 * 60_000;
+
 /// How long a retirement pass waits for the GC lock before it gives up the
 /// rest of its tranche. A foreground command's inline pass holds the lock
 /// for a fraction of a second; giving up at once used to defer retirement
 /// for ten minutes whenever a run started next to one.
 const SESSION_RETIREMENT_GC_LOCK_WAIT: Duration = Duration::from_secs(5);
+
 const SESSION_RETIREMENT_GC_LOCK_POLL: Duration = Duration::from_millis(100);
+
 /// After a retirement pass that found the GC lock held through its wait.
 const SESSION_RETIREMENT_LOCK_BUSY_RETRY_MS: i64 = 60_000;
 
@@ -1262,12 +1337,15 @@ fn worker_retirement_run_budget(remaining: Duration) -> Duration {
         .min(SESSION_RETIREMENT_WORKER_RUN_BUDGET)
         .max(SESSION_RETIREMENT_WORKER_RESERVE)
 }
+
 /// A general foreground sweep reserves up to one cleanup-worker pass for
 /// whole-checkout work, while leaving at least half of the pass for caches.
 const AUTO_CHECKOUT_CLEANUP_FOREGROUND_RESERVE: Duration = AUTO_CHECKOUT_CLEANUP_WORKER_PASS_BUDGET;
+
 /// Broker open checks only for rotation-debt control entries. A small bound
 /// keeps this crash-gap probe cheap even when the shared cache root is wide.
 const PREPARATION_ROTATION_DEBT_PROBE_MAX_ENTRIES: usize = 512;
+
 const PREPARATION_ROTATION_DEBT_PROBE_BUDGET: Duration = Duration::from_millis(20);
 
 /// Most a broker open may spend on the artifact sweep, whatever the policy
@@ -2704,61 +2782,6 @@ fn recovery_archive_minimum_age_elapsed(
         .is_some_and(|age| age >= minimum_age_ms)
 }
 
-#[cfg(test)]
-mod recovery_archive_minimum_age_tests {
-    use super::recovery_archive_minimum_age_elapsed;
-    use crate::cleanup_resolve::OwnedRecoveryArchive;
-    use crate::retention::MIN_RECOVERY_ARCHIVE_RETENTION_MS;
-
-    #[test]
-    fn immutable_and_legacy_age_use_exact_boundary_and_fail_closed_on_clock_overflow() {
-        let mut archive = OwnedRecoveryArchive {
-            path: "/fixture/archive".into(),
-            session_id: 1,
-            head: "a".repeat(40),
-            recovery_roots: vec![crate::cleanup_resolve::RecoveryRootProof {
-                ref_name: "HEAD".into(),
-                object_id: "a".repeat(40),
-                available_from_delivery: false,
-            }],
-            created_at_ms: 100,
-            minimum_archive_retention_ms: Some(MIN_RECOVERY_ARCHIVE_RETENTION_MS),
-            prerequisite_refs: Vec::new(),
-            retirement_digest: None,
-            prerequisite_targets: Vec::new(),
-            holds_uncommitted: false,
-        };
-        let minimum_age_ms = i64::try_from(MIN_RECOVERY_ARCHIVE_RETENTION_MS).unwrap();
-        assert!(!recovery_archive_minimum_age_elapsed(&archive, 99));
-        assert!(!recovery_archive_minimum_age_elapsed(
-            &archive,
-            100 + minimum_age_ms - 1
-        ));
-        assert!(recovery_archive_minimum_age_elapsed(
-            &archive,
-            100 + minimum_age_ms
-        ));
-        archive.created_at_ms = i64::MIN;
-        assert!(!recovery_archive_minimum_age_elapsed(&archive, i64::MAX));
-        archive.created_at_ms = 0;
-        archive.minimum_archive_retention_ms = Some(u64::MAX);
-        assert!(!recovery_archive_minimum_age_elapsed(&archive, i64::MAX));
-        archive.created_at_ms = 100;
-        archive.minimum_archive_retention_ms = None;
-        assert!(!recovery_archive_minimum_age_elapsed(&archive, 99));
-        assert!(!recovery_archive_minimum_age_elapsed(
-            &archive,
-            100 + minimum_age_ms - 1
-        ));
-        assert!(recovery_archive_minimum_age_elapsed(
-            &archive,
-            100 + minimum_age_ms
-        ));
-        archive.created_at_ms = i64::MIN;
-        assert!(!recovery_archive_minimum_age_elapsed(&archive, i64::MAX));
-    }
-}
-
 /// Whether `archive` is a removal candidate now, and why: `(landed, reason)`.
 /// Shared by planning and apply so the rule is re-proved, not remembered.
 /// Why an orphaned worktree root must be kept because of the recovery
@@ -2953,9 +2976,8 @@ fn open_regular_file_nonblocking(path: &Path) -> std::io::Result<std::fs::File> 
     Ok(file)
 }
 
-use crate::gates::same_gate_file_version as same_regular_file_version;
-
 const GC_FILE_READ_CHUNK_BYTES: usize = 64 * 1024;
+
 const GC_METRICS_HEALTH_READ_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 
 fn sha256_reader_until_with_clock<R, C>(
@@ -3589,164 +3611,6 @@ fn trim_reviewed_metrics_log(
     }
 }
 
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-struct GcJournal {
-    schema_version: u32,
-    digest: String,
-    evaluated_at: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    age_anchor_ms: Option<i64>,
-    policy: RetentionPolicy,
-    remaining_rows: Vec<GcRowCandidate>,
-    remaining_files: Vec<GcFileCandidate>,
-    remaining_worktrees: Vec<GcWorktreeCandidate>,
-    #[serde(default)]
-    remaining_artifacts: Vec<GcArtifactCandidate>,
-    #[serde(default)]
-    remaining_orphans: Vec<GcOrphanCandidate>,
-    #[serde(default)]
-    remaining_gate_caches: Vec<GcGateCacheCandidate>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    remaining_environment_caches: Vec<crate::GcEnvironmentCacheCandidate>,
-    #[serde(default)]
-    remaining_checkpoint_pin_releases: Vec<GcCheckpointPinRelease>,
-    #[serde(default)]
-    remaining_publication_exposure_expiries: Vec<GcPublicationExposureExpiry>,
-    #[serde(default)]
-    remaining_recovery_archives: Vec<GcRecoveryArchiveCandidate>,
-    rows_removed: usize,
-    files_completed: Vec<String>,
-    sessions_cleaned: Vec<i64>,
-    #[serde(default)]
-    artifacts_reclaimed: Vec<String>,
-    #[serde(default)]
-    orphans_removed: Vec<String>,
-    #[serde(default)]
-    gate_caches_reclaimed: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    environment_caches_reclaimed: Vec<String>,
-    #[serde(default)]
-    checkpoint_pins_released: Vec<i64>,
-    #[serde(default)]
-    publication_exposures_expired: Vec<i64>,
-    #[serde(default)]
-    recovery_archives_removed: Vec<String>,
-    /// Reviewed files retained on purpose, each with its reason.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    files_skipped: Vec<crate::GcSkippedFile>,
-    reclaimed_bytes: u64,
-}
-
-/// Resolve the age reference used to resume a reviewed journal. Schema 3 did
-/// not carry an anchor, so it must keep using its exact evaluation timestamp.
-/// Schema 4 binds the UTC-day floor into the plan digest and must carry that
-/// exact floor in the journal.
-fn gc_journal_age_reference_ms(journal: &GcJournal) -> Result<i64, BrokerOpError> {
-    match journal.schema_version {
-        GC_LEGACY_PLAN_SCHEMA_VERSION => Ok(journal.evaluated_at),
-        GC_PLAN_SCHEMA_VERSION => {
-            let Some(age_anchor_ms) = journal.age_anchor_ms else {
-                return Err(BrokerOpError::InvalidGcJournal {
-                    reason: "schema 4 journal is missing its digest-bound UTC-day age anchor"
-                        .into(),
-                });
-            };
-            if age_anchor_ms != utc_day_floor_ms(journal.evaluated_at) {
-                return Err(BrokerOpError::InvalidGcJournal {
-                    reason: "schema 4 journal age anchor is not the UTC-day floor of evaluated_at"
-                        .into(),
-                });
-            }
-            Ok(age_anchor_ms)
-        }
-        version => Err(BrokerOpError::InvalidGcJournal {
-            reason: format!("schema {version} has no resumable GC age reference"),
-        }),
-    }
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub(crate) struct GcJournalAbandonReport {
-    pub(crate) digest: String,
-    pub(crate) archive_path: String,
-    pub(crate) bytes_archived: u64,
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub(crate) struct GcJournalForgetReport {
-    pub(crate) digest: String,
-    pub(crate) bytes_forgotten: u64,
-}
-
-fn gc_recovery_action(journal: &GcJournal, complete: bool) -> Option<String> {
-    if complete {
-        return None;
-    }
-    let only_unbound_or_uncoordinated_environment_cache_candidates =
-        !journal.remaining_environment_caches.is_empty()
-            && journal
-                .remaining_environment_caches
-                .iter()
-                .all(|candidate| {
-                    !candidate.has_identity_bound_location()
-                        || candidate.coordinated_build_lock().is_none()
-                })
-            && journal.remaining_rows.is_empty()
-            && journal.remaining_files.is_empty()
-            && journal.remaining_worktrees.is_empty()
-            && journal.remaining_artifacts.is_empty()
-            && journal.remaining_orphans.is_empty()
-            && journal.remaining_gate_caches.is_empty()
-            && journal.remaining_checkpoint_pin_releases.is_empty()
-            && journal.remaining_publication_exposure_expiries.is_empty()
-            && journal.remaining_recovery_archives.is_empty();
-    if only_unbound_or_uncoordinated_environment_cache_candidates {
-        Some(format!(
-            "aethyme broker gc abandon --confirm {}",
-            journal.digest
-        ))
-    } else {
-        Some(format!(
-            "aethyme broker gc apply --confirm {}",
-            journal.digest
-        ))
-    }
-}
-
-impl From<GcPlan> for GcJournal {
-    fn from(plan: GcPlan) -> Self {
-        Self {
-            schema_version: plan.schema_version,
-            digest: plan.digest,
-            evaluated_at: plan.evaluated_at,
-            age_anchor_ms: plan.age_anchor_ms,
-            policy: plan.policy,
-            remaining_rows: plan.rows,
-            remaining_files: plan.files,
-            remaining_worktrees: plan.worktrees,
-            remaining_artifacts: plan.artifacts,
-            remaining_orphans: plan.orphans,
-            remaining_gate_caches: plan.gate_caches,
-            remaining_environment_caches: plan.environment_caches,
-            remaining_checkpoint_pin_releases: plan.checkpoint_pin_releases,
-            remaining_publication_exposure_expiries: plan.publication_exposure_expiries,
-            remaining_recovery_archives: plan.recovery_archives,
-            rows_removed: 0,
-            files_completed: Vec::new(),
-            sessions_cleaned: Vec::new(),
-            artifacts_reclaimed: Vec::new(),
-            orphans_removed: Vec::new(),
-            gate_caches_reclaimed: Vec::new(),
-            environment_caches_reclaimed: Vec::new(),
-            checkpoint_pins_released: Vec::new(),
-            publication_exposures_expired: Vec::new(),
-            recovery_archives_removed: Vec::new(),
-            files_skipped: Vec::new(),
-            reclaimed_bytes: 0,
-        }
-    }
-}
-
 pub(crate) struct GcLock {
     path: PathBuf,
 }
@@ -3895,6 +3759,7 @@ impl Drop for GcLock {
 
 /// How often a foreground command waiting for the GC lock tries again.
 const GC_LOCK_WAIT_POLL: Duration = Duration::from_millis(250);
+
 /// How long a foreground command that needs the GC lock (`broker start` at
 /// the checkout limit, `gc apply`) waits for a holder before it refuses. It
 /// covers one background removal pass; while it waits the worker does not
@@ -3905,6 +3770,7 @@ pub(crate) const GC_LOCK_FOREGROUND_WAIT: Duration = Duration::from_secs(30);
 /// the GC lock keeps one empty file named after its PID for as long as it
 /// waits.
 const GC_LOCK_WAITERS_DIR: &str = "gc-lock-waiters";
+
 /// A waiter notice older than this is stale: no foreground command waits
 /// for the GC lock longer than 30 seconds, so a file this old was left by a
 /// waiter that was killed, and its PID may since belong to another process.
@@ -4659,857 +4525,6 @@ pub(crate) fn acquire_artifact_sweep_worker_lock(
         }
         .into()
     })
-}
-
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), BrokerOpError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| BrokerOpError::InvalidGcJournal {
-            reason: format!("path has no parent: {}", path.display()),
-        })?;
-    std::fs::create_dir_all(parent).map_err(|source| crate::BrokerError::Io {
-        path: parent.to_path_buf(),
-        source,
-    })?;
-    let result = crate::atomic_file::with_synced_temporary(path, bytes, |temporary| {
-        std::fs::rename(temporary, path)
-    });
-    result.map_err(|source| crate::BrokerError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    Ok(())
-}
-
-fn write_journal(path: &Path, journal: &GcJournal) -> Result<(), BrokerOpError> {
-    let mut bytes = serde_json::to_vec_pretty(journal)?;
-    bytes.push(b'\n');
-    atomic_write(path, &bytes)
-}
-
-fn load_journal(path: &Path) -> Result<Option<GcJournal>, BrokerOpError> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(crate::BrokerError::Io {
-                path: path.to_path_buf(),
-                source,
-            }
-            .into());
-        }
-    };
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|error| BrokerOpError::InvalidGcJournal {
-            reason: error.to_string(),
-        })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct GcStateDirectoryIdentity {
-    device: u64,
-    inode: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct GcStateFileIdentity {
-    device: u64,
-    inode: u64,
-}
-
-struct GcStateFileSnapshot {
-    bytes: Vec<u8>,
-    identity: GcStateFileIdentity,
-    file: std::fs::File,
-}
-
-#[cfg(unix)]
-fn gc_state_file_link_count(metadata: &std::fs::Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    metadata.nlink()
-}
-
-#[cfg(not(unix))]
-fn gc_state_file_link_count(_metadata: &std::fs::Metadata) -> u64 {
-    1
-}
-
-fn gc_archive_refusal(reason: impl Into<String>) -> BrokerOpError {
-    BrokerOpError::GcJournalAbandonRefused {
-        reason: reason.into(),
-    }
-}
-
-fn gc_io(path: &Path, source: std::io::Error) -> BrokerOpError {
-    crate::BrokerError::Io {
-        path: path.to_path_buf(),
-        source,
-    }
-    .into()
-}
-
-#[cfg(unix)]
-fn gc_state_directory_identity(path: &Path) -> Result<GcStateDirectoryIdentity, BrokerOpError> {
-    use std::os::unix::fs::MetadataExt;
-
-    let metadata = std::fs::symlink_metadata(path).map_err(|source| gc_io(path, source))?;
-    // SAFETY: geteuid has no pointer preconditions.
-    let uid = unsafe { libc::geteuid() };
-    if metadata.file_type().is_symlink()
-        || !metadata.is_dir()
-        || metadata.uid() != uid
-        || metadata.mode() & 0o022 != 0
-    {
-        return Err(gc_archive_refusal(format!(
-            "state directory is not an owned, non-writable real directory: {}",
-            path.display()
-        )));
-    }
-    Ok(GcStateDirectoryIdentity {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-    })
-}
-
-#[cfg(not(unix))]
-fn gc_state_directory_identity(_path: &Path) -> Result<GcStateDirectoryIdentity, BrokerOpError> {
-    Err(gc_archive_refusal(
-        "safe no-follow journal archival is supported only on Unix",
-    ))
-}
-
-#[cfg(unix)]
-fn gc_state_file_identity_with_link_limit(
-    metadata: &std::fs::Metadata,
-    path: &Path,
-    max_links: u64,
-) -> Result<GcStateFileIdentity, BrokerOpError> {
-    use std::os::unix::fs::MetadataExt;
-
-    // SAFETY: geteuid has no pointer preconditions.
-    let uid = unsafe { libc::geteuid() };
-    if metadata.file_type().is_symlink()
-        || !metadata.is_file()
-        || metadata.uid() != uid
-        || metadata.nlink() == 0
-        || metadata.nlink() > max_links
-        || metadata.mode() & 0o077 != 0
-    {
-        return Err(gc_archive_refusal(format!(
-            "journal path is not a private, owned regular file: {}",
-            path.display()
-        )));
-    }
-    Ok(GcStateFileIdentity {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-    })
-}
-
-#[cfg(not(unix))]
-fn gc_state_file_identity_with_link_limit(
-    _metadata: &std::fs::Metadata,
-    _path: &Path,
-    _max_links: u64,
-) -> Result<GcStateFileIdentity, BrokerOpError> {
-    Err(gc_archive_refusal(
-        "safe no-follow journal archival is supported only on Unix",
-    ))
-}
-
-#[cfg(unix)]
-fn read_gc_state_file(
-    path: &Path,
-    parent: &Path,
-    parent_identity: GcStateDirectoryIdentity,
-) -> Result<Option<GcStateFileSnapshot>, BrokerOpError> {
-    read_gc_state_file_with_link_limit(path, parent, parent_identity, 1)
-}
-
-#[cfg(not(unix))]
-fn read_gc_state_file(
-    _path: &Path,
-    _parent: &Path,
-    _parent_identity: GcStateDirectoryIdentity,
-) -> Result<Option<GcStateFileSnapshot>, BrokerOpError> {
-    Err(gc_archive_refusal(
-        "safe no-follow journal archival is supported only on Unix",
-    ))
-}
-
-#[cfg(unix)]
-fn read_gc_state_file_with_link_limit(
-    path: &Path,
-    parent: &Path,
-    parent_identity: GcStateDirectoryIdentity,
-    max_links: u64,
-) -> Result<Option<GcStateFileSnapshot>, BrokerOpError> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    if gc_state_directory_identity(parent)? != parent_identity {
-        return Err(gc_archive_refusal(
-            "state directory identity changed during journal archival",
-        ));
-    }
-    let before = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => return Err(gc_io(path, source)),
-    };
-    let before_identity = gc_state_file_identity_with_link_limit(&before, path, max_links)?;
-    if before.len() > GC_JOURNAL_ARCHIVE_MAX_BYTES {
-        return Err(gc_archive_refusal(format!(
-            "journal file exceeds the {} byte archive limit: {}",
-            GC_JOURNAL_ARCHIVE_MAX_BYTES,
-            path.display()
-        )));
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
-    let mut file = options.open(path).map_err(|source| gc_io(path, source))?;
-    let opened = file.metadata().map_err(|source| gc_io(path, source))?;
-    let opened_identity = gc_state_file_identity_with_link_limit(&opened, path, max_links)?;
-    if opened_identity != before_identity {
-        return Err(gc_archive_refusal(format!(
-            "journal file identity changed while opening: {}",
-            path.display()
-        )));
-    }
-    let mut bytes = Vec::new();
-    {
-        let mut bounded =
-            std::io::Read::by_ref(&mut file).take(GC_JOURNAL_ARCHIVE_MAX_BYTES.saturating_add(1));
-        bounded
-            .read_to_end(&mut bytes)
-            .map_err(|source| gc_io(path, source))?;
-    }
-    if bytes.len() as u64 > GC_JOURNAL_ARCHIVE_MAX_BYTES {
-        return Err(gc_archive_refusal(format!(
-            "journal file grew beyond the {} byte archive limit while reading: {}",
-            GC_JOURNAL_ARCHIVE_MAX_BYTES,
-            path.display()
-        )));
-    }
-    let after = std::fs::symlink_metadata(path).map_err(|source| gc_io(path, source))?;
-    let after_identity = gc_state_file_identity_with_link_limit(&after, path, max_links)?;
-    let opened_after_read = file.metadata().map_err(|source| gc_io(path, source))?;
-    if after_identity != opened_identity
-        || after.len() != bytes.len() as u64
-        || opened_after_read.len() != bytes.len() as u64
-    {
-        return Err(gc_archive_refusal(format!(
-            "journal file changed while reading: {}",
-            path.display()
-        )));
-    }
-    if gc_state_directory_identity(parent)? != parent_identity {
-        return Err(gc_archive_refusal(
-            "state directory identity changed while reading the journal",
-        ));
-    }
-    Ok(Some(GcStateFileSnapshot {
-        bytes,
-        identity: opened_identity,
-        file,
-    }))
-}
-
-#[cfg(not(unix))]
-fn read_gc_state_file_with_link_limit(
-    _path: &Path,
-    _parent: &Path,
-    _parent_identity: GcStateDirectoryIdentity,
-    _max_links: u64,
-) -> Result<Option<GcStateFileSnapshot>, BrokerOpError> {
-    Err(gc_archive_refusal(
-        "safe no-follow journal archival is supported only on Unix",
-    ))
-}
-
-#[cfg(unix)]
-fn sync_gc_state_directory(
-    parent: &Path,
-    expected_identity: GcStateDirectoryIdentity,
-) -> Result<(), BrokerOpError> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
-    let mut options = std::fs::OpenOptions::new();
-    options
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    let directory = options
-        .open(parent)
-        .map_err(|source| gc_io(parent, source))?;
-    let metadata = directory
-        .metadata()
-        .map_err(|source| gc_io(parent, source))?;
-    // SAFETY: geteuid has no pointer preconditions.
-    let uid = unsafe { libc::geteuid() };
-    let identity = GcStateDirectoryIdentity {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-    };
-    if !metadata.is_dir()
-        || metadata.uid() != uid
-        || metadata.mode() & 0o022 != 0
-        || identity != expected_identity
-    {
-        return Err(gc_archive_refusal(
-            "state directory identity or ownership changed before it could be synced",
-        ));
-    }
-    directory.sync_all().map_err(|source| gc_io(parent, source))
-}
-
-#[cfg(not(unix))]
-fn sync_gc_state_directory(
-    _parent: &Path,
-    _expected_identity: GcStateDirectoryIdentity,
-) -> Result<(), BrokerOpError> {
-    Err(gc_archive_refusal(
-        "safe no-follow journal archival is supported only on Unix",
-    ))
-}
-
-#[cfg(unix)]
-fn remove_interrupted_gc_archive_link(
-    parent: &Path,
-    parent_identity: GcStateDirectoryIdentity,
-    archive_path: &Path,
-    archive_identity: GcStateFileIdentity,
-    expected_bytes: &[u8],
-) -> Result<(), BrokerOpError> {
-    let file_name = archive_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| gc_archive_refusal("archive filename is not valid UTF-8"))?;
-    let temporary_prefix = format!(".{file_name}-");
-    let mut temporary_path = None;
-    let mut entries_seen = 0_usize;
-    for entry in std::fs::read_dir(parent).map_err(|source| gc_io(parent, source))? {
-        let entry = entry.map_err(|source| gc_io(parent, source))?;
-        entries_seen = entries_seen.saturating_add(1);
-        if !gc_journal_archive_directory_scan_has_budget(entries_seen) {
-            return Err(gc_archive_refusal(
-                "journal archive directory has too many entries to inspect safely",
-            ));
-        }
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if !name.starts_with(&temporary_prefix) {
-            continue;
-        }
-        let Some(snapshot) =
-            read_gc_state_file_with_link_limit(&entry.path(), parent, parent_identity, 2)?
-        else {
-            return Err(gc_archive_refusal(
-                "interrupted archive publication link disappeared during recovery",
-            ));
-        };
-        if snapshot.identity != archive_identity || snapshot.bytes != expected_bytes {
-            return Err(gc_archive_refusal(
-                "archive temporary entry does not match the durable archive file",
-            ));
-        }
-        if temporary_path.replace(entry.path()).is_some() {
-            return Err(gc_archive_refusal(
-                "multiple temporary links match the interrupted archive publication",
-            ));
-        }
-    }
-    let Some(temporary_path) = temporary_path else {
-        return Err(gc_archive_refusal(
-            "durable archive has an unexpected hard link; refusing to clear the active journal",
-        ));
-    };
-    std::fs::remove_file(&temporary_path).map_err(|source| gc_io(&temporary_path, source))?;
-    sync_gc_state_directory(parent, parent_identity)?;
-    let Some(archive) = read_gc_state_file(archive_path, parent, parent_identity)? else {
-        return Err(gc_archive_refusal(
-            "archive disappeared while recovering its temporary link",
-        ));
-    };
-    if archive.identity != archive_identity || archive.bytes != expected_bytes {
-        return Err(gc_archive_refusal(
-            "archive changed while recovering its temporary link",
-        ));
-    }
-    archive
-        .file
-        .sync_all()
-        .map_err(|source| gc_io(archive_path, source))?;
-    sync_gc_state_directory(parent, parent_identity)
-}
-
-#[cfg(not(unix))]
-fn remove_interrupted_gc_archive_link(
-    _parent: &Path,
-    _parent_identity: GcStateDirectoryIdentity,
-    _archive_path: &Path,
-    _archive_identity: GcStateFileIdentity,
-    _expected_bytes: &[u8],
-) -> Result<(), BrokerOpError> {
-    Err(gc_archive_refusal(
-        "safe no-follow journal archival is supported only on Unix",
-    ))
-}
-
-#[cfg(unix)]
-fn archive_gc_journal_bytes(
-    parent: &Path,
-    parent_identity: GcStateDirectoryIdentity,
-    archive_path: &Path,
-    bytes: &[u8],
-) -> Result<(), BrokerOpError> {
-    use std::os::unix::fs::MetadataExt;
-
-    if let Some(existing) =
-        read_gc_state_file_with_link_limit(archive_path, parent, parent_identity, 2)?
-    {
-        if existing.bytes != bytes {
-            return Err(gc_archive_refusal(format!(
-                "archive path already contains different bytes: {}",
-                archive_path.display()
-            )));
-        }
-        let links = existing
-            .file
-            .metadata()
-            .map_err(|source| gc_io(archive_path, source))?
-            .nlink();
-        let identity = existing.identity;
-        if links == 2 {
-            drop(existing);
-            remove_interrupted_gc_archive_link(
-                parent,
-                parent_identity,
-                archive_path,
-                identity,
-                bytes,
-            )?;
-        } else if links == 1 {
-            existing
-                .file
-                .sync_all()
-                .map_err(|source| gc_io(archive_path, source))?;
-            sync_gc_state_directory(parent, parent_identity)?;
-        } else {
-            return Err(gc_archive_refusal(
-                "archive has an unexpected number of hard links",
-            ));
-        }
-        return Ok(());
-    }
-
-    let (archive_count, archive_bytes) = gc_journal_archive_inventory(parent, parent_identity)?;
-    if !gc_journal_archive_budget_admits(archive_count, archive_bytes, bytes.len() as u64) {
-        return Err(gc_archive_refusal(format!(
-            "journal archive budget is full ({} files / {} bytes); inspect an older archive and retire it with `aethyme broker gc forget-abandoned --confirm <archived-plan-digest>`",
-            GC_JOURNAL_ARCHIVE_MAX_COUNT, GC_JOURNAL_ARCHIVE_MAX_BYTES
-        )));
-    }
-
-    let publish = crate::atomic_file::with_synced_temporary(archive_path, bytes, |temporary| {
-        if gc_state_directory_identity(parent).ok() != Some(parent_identity) {
-            return Err(std::io::Error::other(
-                "GC state directory identity changed before archive publication",
-            ));
-        }
-        std::fs::hard_link(temporary, archive_path)
-    });
-    match publish {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let Some(existing) =
-                read_gc_state_file_with_link_limit(archive_path, parent, parent_identity, 2)?
-            else {
-                return Err(gc_archive_refusal(
-                    "archive path appeared and disappeared during publication",
-                ));
-            };
-            if existing.bytes != bytes {
-                return Err(gc_archive_refusal(format!(
-                    "archive path already contains different bytes: {}",
-                    archive_path.display()
-                )));
-            }
-            let links = existing
-                .file
-                .metadata()
-                .map_err(|source| gc_io(archive_path, source))?
-                .nlink();
-            let identity = existing.identity;
-            if links == 2 {
-                drop(existing);
-                remove_interrupted_gc_archive_link(
-                    parent,
-                    parent_identity,
-                    archive_path,
-                    identity,
-                    bytes,
-                )?;
-            } else if links == 1 {
-                existing
-                    .file
-                    .sync_all()
-                    .map_err(|source| gc_io(archive_path, source))?;
-            } else {
-                return Err(gc_archive_refusal(
-                    "archive has an unexpected number of hard links",
-                ));
-            }
-        }
-        Err(source) => return Err(gc_io(archive_path, source)),
-    }
-
-    sync_gc_state_directory(parent, parent_identity)?;
-    let Some(archived) = read_gc_state_file(archive_path, parent, parent_identity)? else {
-        return Err(gc_archive_refusal(
-            "archive disappeared before its durable readback",
-        ));
-    };
-    if archived.bytes != bytes {
-        return Err(gc_archive_refusal(
-            "archive readback did not match the pending journal bytes",
-        ));
-    }
-    archived
-        .file
-        .sync_all()
-        .map_err(|source| gc_io(archive_path, source))?;
-    sync_gc_state_directory(parent, parent_identity)
-}
-
-#[cfg(unix)]
-fn ensure_gc_journal_archive_directory(
-    state_directory: &Path,
-    state_identity: GcStateDirectoryIdentity,
-) -> Result<(PathBuf, GcStateDirectoryIdentity), BrokerOpError> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-
-    if gc_state_directory_identity(state_directory)? != state_identity {
-        return Err(gc_archive_refusal(
-            "state directory identity changed before archive setup",
-        ));
-    }
-    let archive_directory = state_directory.join(GC_JOURNAL_ARCHIVE_DIRECTORY);
-    match std::fs::symlink_metadata(&archive_directory) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut builder = std::fs::DirBuilder::new();
-            builder.mode(0o700);
-            match builder.create(&archive_directory) {
-                Ok(()) => {
-                    crate::host_state::protect_host_state_path(&archive_directory, true)
-                        .map_err(|source| gc_io(&archive_directory, source))?;
-                    sync_gc_state_directory(state_directory, state_identity)?;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(source) => return Err(gc_io(&archive_directory, source)),
-            }
-        }
-        Err(source) => return Err(gc_io(&archive_directory, source)),
-    }
-    let identity = gc_state_directory_identity(&archive_directory)?;
-    let metadata = std::fs::symlink_metadata(&archive_directory)
-        .map_err(|source| gc_io(&archive_directory, source))?;
-    if metadata.mode() & 0o077 != 0 {
-        return Err(gc_archive_refusal(format!(
-            "journal archive directory is not private: {}",
-            archive_directory.display()
-        )));
-    }
-    if gc_state_directory_identity(state_directory)? != state_identity
-        || gc_state_directory_identity(&archive_directory)? != identity
-    {
-        return Err(gc_archive_refusal(
-            "journal archive directory identity changed during setup",
-        ));
-    }
-    Ok((archive_directory, identity))
-}
-
-#[cfg(not(unix))]
-fn ensure_gc_journal_archive_directory(
-    _state_directory: &Path,
-    _state_identity: GcStateDirectoryIdentity,
-) -> Result<(PathBuf, GcStateDirectoryIdentity), BrokerOpError> {
-    Err(gc_archive_refusal(
-        "safe no-follow journal archival is supported only on Unix",
-    ))
-}
-
-#[cfg(unix)]
-fn existing_gc_journal_archive_directory(
-    state_directory: &Path,
-    state_identity: GcStateDirectoryIdentity,
-) -> Result<Option<(PathBuf, GcStateDirectoryIdentity)>, BrokerOpError> {
-    use std::os::unix::fs::MetadataExt;
-
-    if gc_state_directory_identity(state_directory)? != state_identity {
-        return Err(gc_archive_refusal(
-            "state directory identity changed before archive inspection",
-        ));
-    }
-    let archive_directory = state_directory.join(GC_JOURNAL_ARCHIVE_DIRECTORY);
-    let metadata = match std::fs::symlink_metadata(&archive_directory) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => return Err(gc_io(&archive_directory, source)),
-    };
-    let identity = gc_state_directory_identity(&archive_directory)?;
-    if metadata.mode() & 0o077 != 0
-        || gc_state_directory_identity(state_directory)? != state_identity
-        || gc_state_directory_identity(&archive_directory)? != identity
-    {
-        return Err(gc_archive_refusal(format!(
-            "journal archive directory is not private or changed during inspection: {}",
-            archive_directory.display()
-        )));
-    }
-    Ok(Some((archive_directory, identity)))
-}
-
-#[cfg(not(unix))]
-fn existing_gc_journal_archive_directory(
-    _state_directory: &Path,
-    _state_identity: GcStateDirectoryIdentity,
-) -> Result<Option<(PathBuf, GcStateDirectoryIdentity)>, BrokerOpError> {
-    Err(gc_archive_refusal(
-        "safe no-follow journal archival is supported only on Unix",
-    ))
-}
-
-#[cfg(not(unix))]
-fn archive_gc_journal_bytes(
-    _parent: &Path,
-    _parent_identity: GcStateDirectoryIdentity,
-    _archive_path: &Path,
-    _bytes: &[u8],
-) -> Result<(), BrokerOpError> {
-    Err(gc_archive_refusal(
-        "safe no-follow journal archival is supported only on Unix",
-    ))
-}
-
-fn gc_journal_archive_digest(name: &str) -> Option<&str> {
-    let digest = name
-        .strip_prefix(GC_JOURNAL_ARCHIVE_PREFIX)?
-        .strip_suffix(GC_JOURNAL_ARCHIVE_SUFFIX)?;
-    (digest.len() == 64
-        && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-        && digest.bytes().all(|byte| !byte.is_ascii_uppercase()))
-    .then_some(digest)
-}
-
-fn gc_journal_archive_temporary_name(name: &str, archive_name: &str) -> bool {
-    let Some(suffix) = name
-        .strip_prefix('.')
-        .and_then(|name| name.strip_prefix(archive_name))
-        .and_then(|name| name.strip_prefix('-'))
-    else {
-        return false;
-    };
-    (6..=64).contains(&suffix.len()) && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
-}
-
-/// Explicitly retire only the private random temporary names emitted by
-/// `with_synced_temporary` for this exact archive. A temporary file was never
-/// published as an archive, so deleting it cannot revoke a journal; the
-/// active journal remains available for a fresh `abandon` retry.
-fn remove_gc_journal_archive_temporaries(
-    directory: &Path,
-    directory_identity: GcStateDirectoryIdentity,
-    archive_name: &str,
-    confirmed_digest: &str,
-) -> Result<u64, BrokerOpError> {
-    struct TemporarySnapshot {
-        path: PathBuf,
-        identity: GcStateFileIdentity,
-        bytes: Vec<u8>,
-    }
-
-    if gc_state_directory_identity(directory)? != directory_identity {
-        return Err(gc_archive_refusal(
-            "journal archive directory identity changed before temporary-file inspection",
-        ));
-    }
-    let mut temporaries = Vec::new();
-    let mut bytes_total = 0_u64;
-    let mut entries_seen = 0_usize;
-    for entry in std::fs::read_dir(directory).map_err(|source| gc_io(directory, source))? {
-        let entry = entry.map_err(|source| gc_io(directory, source))?;
-        entries_seen = entries_seen.saturating_add(1);
-        if !gc_journal_archive_directory_scan_has_budget(entries_seen) {
-            return Err(gc_archive_refusal(
-                "journal archive directory has too many entries to inspect safely",
-            ));
-        }
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        let temporary_prefix = format!(".{archive_name}-");
-        if !name.starts_with(&temporary_prefix) {
-            continue;
-        }
-        if !gc_journal_archive_temporary_name(name, archive_name) {
-            return Err(gc_archive_refusal(format!(
-                "journal archive directory contains an unrecognized temporary entry: {name:?}"
-            )));
-        }
-        if temporaries.len() >= GC_JOURNAL_ARCHIVE_MAX_COUNT {
-            return Err(gc_archive_refusal(
-                "too many matching temporary archive files to retire safely",
-            ));
-        }
-        let path = entry.path();
-        let Some(snapshot) = read_gc_state_file(&path, directory, directory_identity)? else {
-            return Err(gc_archive_refusal(format!(
-                "temporary archive file disappeared during inspection: {name}"
-            )));
-        };
-        bytes_total = bytes_total
-            .checked_add(snapshot.bytes.len() as u64)
-            .ok_or_else(|| gc_archive_refusal("temporary archive byte count overflowed"))?;
-        if bytes_total > GC_JOURNAL_ARCHIVE_MAX_BYTES {
-            return Err(gc_archive_refusal(
-                "matching temporary archive files exceed the configured byte budget",
-            ));
-        }
-        // A fully written temp must carry the digest encoded by its exact
-        // archive name. A truncated temp from a crash may not parse yet.
-        if let Ok(journal) = serde_json::from_slice::<GcJournal>(&snapshot.bytes)
-            && (!gc_journal_schema_is_revocable(journal.schema_version)
-                || !journal.digest.eq_ignore_ascii_case(confirmed_digest))
-        {
-            return Err(gc_archive_refusal(format!(
-                "temporary archive file {name} contains a different journal"
-            )));
-        }
-        temporaries.push(TemporarySnapshot {
-            path,
-            identity: snapshot.identity,
-            bytes: snapshot.bytes,
-        });
-    }
-    if gc_state_directory_identity(directory)? != directory_identity {
-        return Err(gc_archive_refusal(
-            "journal archive directory identity changed after temporary-file inspection",
-        ));
-    }
-
-    for temporary in &temporaries {
-        let Some(current) = read_gc_state_file(&temporary.path, directory, directory_identity)?
-        else {
-            return Err(gc_archive_refusal(
-                "temporary archive file disappeared before it could be retired",
-            ));
-        };
-        if current.identity != temporary.identity || current.bytes != temporary.bytes {
-            return Err(gc_archive_refusal(
-                "temporary archive file changed before it could be retired",
-            ));
-        }
-    }
-    for temporary in &temporaries {
-        std::fs::remove_file(&temporary.path).map_err(|source| gc_io(&temporary.path, source))?;
-    }
-    if !temporaries.is_empty() {
-        sync_gc_state_directory(directory, directory_identity)?;
-    }
-    Ok(bytes_total)
-}
-
-fn gc_journal_archive_inventory(
-    directory: &Path,
-    directory_identity: GcStateDirectoryIdentity,
-) -> Result<(usize, u64), BrokerOpError> {
-    if gc_state_directory_identity(directory)? != directory_identity {
-        return Err(gc_archive_refusal(
-            "journal archive directory identity changed during inventory",
-        ));
-    }
-    let entries = std::fs::read_dir(directory).map_err(|source| gc_io(directory, source))?;
-    let mut count = 0_usize;
-    let mut bytes = 0_u64;
-    let mut entries_seen = 0_usize;
-    for entry in entries {
-        let entry = entry.map_err(|source| gc_io(directory, source))?;
-        entries_seen = entries_seen.saturating_add(1);
-        if !gc_journal_archive_directory_scan_has_budget(entries_seen) {
-            return Err(gc_archive_refusal(
-                "journal archive directory has too many entries to inspect safely",
-            ));
-        }
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            return Err(gc_archive_refusal(
-                "journal archive directory contains a non-UTF-8 entry",
-            ));
-        };
-        let Some(expected_digest) = gc_journal_archive_digest(name) else {
-            return Err(gc_archive_refusal(format!(
-                "journal archive directory contains an unrecognized entry: {name:?}"
-            )));
-        };
-        let Some(snapshot) = read_gc_state_file(&entry.path(), directory, directory_identity)?
-        else {
-            return Err(gc_archive_refusal(format!(
-                "journal archive disappeared during inventory: {name}"
-            )));
-        };
-        let journal: GcJournal = serde_json::from_slice(&snapshot.bytes).map_err(|error| {
-            gc_archive_refusal(format!("journal archive {name} is not valid JSON: {error}"))
-        })?;
-        if !gc_journal_schema_is_revocable(journal.schema_version)
-            || !journal.digest.eq_ignore_ascii_case(expected_digest)
-        {
-            return Err(gc_archive_refusal(format!(
-                "journal archive {name} does not match its name or a supported schema"
-            )));
-        }
-        count = count.saturating_add(1);
-        bytes = bytes
-            .checked_add(snapshot.bytes.len() as u64)
-            .ok_or_else(|| gc_archive_refusal("journal archive byte count overflowed"))?;
-        if count > GC_JOURNAL_ARCHIVE_MAX_COUNT || bytes > GC_JOURNAL_ARCHIVE_MAX_BYTES {
-            return Err(gc_archive_refusal(
-                "existing journal archives exceed the configured count or byte budget",
-            ));
-        }
-    }
-    if gc_state_directory_identity(directory)? != directory_identity {
-        return Err(gc_archive_refusal(
-            "journal archive directory identity changed after inventory",
-        ));
-    }
-    Ok((count, bytes))
-}
-
-fn runtime_path(main_root: &Path, relative: &str) -> Result<PathBuf, BrokerOpError> {
-    let path = Path::new(relative);
-    if path.is_absolute()
-        || path
-            .components()
-            .any(|component| !matches!(component, Component::Normal(_)))
-        || !relative.starts_with(".aethyme/")
-    {
-        return Err(BrokerOpError::InvalidGcJournal {
-            reason: format!("unsafe runtime path {relative:?}"),
-        });
-    }
-    Ok(main_root.join(path))
-}
-
-fn check_deadline(deadline: Option<Instant>) -> bool {
-    deadline.is_some_and(|deadline| Instant::now() >= deadline)
 }
 
 fn scoped_artifact_sweep_key(namespace: &str, legacy_key: &str) -> String {
@@ -6583,241 +5598,6 @@ impl Broker {
             include_active_gate_cache,
             Some(deadline),
         )
-    }
-
-    /// Retire an ineligible frozen journal after the operator confirms its
-    /// exact digest. This archives only the journal bytes: it never resumes,
-    /// replans, or removes any retained row, file, worktree, or artifact.
-    pub(crate) fn gc_abandon_pending(
-        &mut self,
-        confirm: &str,
-    ) -> Result<GcJournalAbandonReport, BrokerOpError> {
-        if !is_sha256_digest(confirm) {
-            return Err(BrokerOpError::GcConfirmationNotSha256);
-        }
-
-        let main_root = self.main_root().to_path_buf();
-        let _lock = GcLock::acquire_waiting(&main_root, GC_LOCK_FOREGROUND_WAIT)?;
-        let state_directory = main_root.join(".aethyme");
-        let directory_identity = gc_state_directory_identity(&state_directory)?;
-        let journal_path = state_directory.join("gc-journal.json");
-        let Some(pending) =
-            read_gc_state_file(&journal_path, &state_directory, directory_identity)?
-        else {
-            return Err(gc_archive_refusal(
-                "no pending journal exists; review a fresh `aethyme broker gc plan`",
-            ));
-        };
-        let journal: GcJournal = serde_json::from_slice(&pending.bytes).map_err(|error| {
-            BrokerOpError::InvalidGcJournal {
-                reason: error.to_string(),
-            }
-        })?;
-        if !gc_journal_schema_is_revocable(journal.schema_version) {
-            return Err(BrokerOpError::InvalidGcJournal {
-                reason: format!(
-                    "schema {} is unknown and cannot be safely abandoned (supported schemas: 2, {} and {})",
-                    journal.schema_version, GC_LEGACY_PLAN_SCHEMA_VERSION, GC_PLAN_SCHEMA_VERSION,
-                ),
-            });
-        }
-        if !is_sha256_digest(&journal.digest) {
-            return Err(BrokerOpError::InvalidGcJournal {
-                reason: "pending journal digest is not a full SHA-256 value".into(),
-            });
-        }
-        if !journal.digest.eq_ignore_ascii_case(confirm) {
-            return Err(BrokerOpError::GcAbandonConfirmationMismatch {
-                expected: journal.digest,
-                actual: confirm.to_owned(),
-            });
-        }
-
-        let archive_name = format!(
-            "{GC_JOURNAL_ARCHIVE_PREFIX}{}{GC_JOURNAL_ARCHIVE_SUFFIX}",
-            journal.digest.to_ascii_lowercase()
-        );
-        let (archive_directory, archive_directory_identity) =
-            ensure_gc_journal_archive_directory(&state_directory, directory_identity)?;
-        let archive_path = archive_directory.join(&archive_name);
-        let bytes_archived = pending.bytes.len() as u64;
-        archive_gc_journal_bytes(
-            &archive_directory,
-            archive_directory_identity,
-            &archive_path,
-            &pending.bytes,
-        )?;
-
-        if gc_state_directory_identity(&state_directory)? != directory_identity {
-            return Err(gc_archive_refusal(
-                "state directory identity changed before clearing the active journal",
-            ));
-        }
-        let Some(current) =
-            read_gc_state_file(&journal_path, &state_directory, directory_identity)?
-        else {
-            return Err(gc_archive_refusal(
-                "active journal disappeared after it was archived",
-            ));
-        };
-        if current.identity != pending.identity || current.bytes != pending.bytes {
-            return Err(gc_archive_refusal(
-                "active journal changed after the archive was written; it was left in place",
-            ));
-        }
-        drop(current);
-        drop(pending);
-        std::fs::remove_file(&journal_path).map_err(|source| gc_io(&journal_path, source))?;
-        sync_gc_state_directory(&state_directory, directory_identity)?;
-
-        Ok(GcJournalAbandonReport {
-            digest: journal.digest,
-            archive_path: format!(".aethyme/{GC_JOURNAL_ARCHIVE_DIRECTORY}/{archive_name}"),
-            bytes_archived,
-        })
-    }
-
-    /// Remove only a previously abandoned journal or its known atomic-write
-    /// temporary files after the operator confirms its plan digest. This
-    /// never touches GC candidates or changes an active journal.
-    pub(crate) fn gc_forget_abandoned(
-        &mut self,
-        confirm: &str,
-    ) -> Result<GcJournalForgetReport, BrokerOpError> {
-        if !is_sha256_digest(confirm) {
-            return Err(BrokerOpError::GcConfirmationNotSha256);
-        }
-
-        let main_root = self.main_root().to_path_buf();
-        let _lock = GcLock::acquire_waiting(&main_root, GC_LOCK_FOREGROUND_WAIT)?;
-        let state_directory = main_root.join(".aethyme");
-        let state_identity = gc_state_directory_identity(&state_directory)?;
-        let Some((archive_directory, archive_directory_identity)) =
-            existing_gc_journal_archive_directory(&state_directory, state_identity)?
-        else {
-            return Err(gc_archive_refusal(
-                "no matching abandoned journal exists; nothing was forgotten",
-            ));
-        };
-        let archive_name = format!(
-            "{GC_JOURNAL_ARCHIVE_PREFIX}{}{GC_JOURNAL_ARCHIVE_SUFFIX}",
-            confirm.to_ascii_lowercase()
-        );
-        let archive_path = archive_directory.join(&archive_name);
-        let archive = read_gc_state_file_with_link_limit(
-            &archive_path,
-            &archive_directory,
-            archive_directory_identity,
-            2,
-        )?;
-        let archive_journal = if let Some(archive) = &archive {
-            let journal: GcJournal = serde_json::from_slice(&archive.bytes).map_err(|error| {
-                gc_archive_refusal(format!("archived journal is not valid JSON: {error}"))
-            })?;
-            if !gc_journal_schema_is_revocable(journal.schema_version)
-                || !journal.digest.eq_ignore_ascii_case(confirm)
-            {
-                return Err(gc_archive_refusal(
-                    "archived journal schema or digest does not match the confirmation",
-                ));
-            }
-            Some(journal)
-        } else {
-            None
-        };
-
-        let active_path = state_directory.join("gc-journal.json");
-        if let Some(active) = read_gc_state_file(&active_path, &state_directory, state_identity)? {
-            let active_journal: GcJournal =
-                serde_json::from_slice(&active.bytes).map_err(|error| {
-                    gc_archive_refusal(format!(
-                        "active journal cannot be checked before forgetting an archive: {error}"
-                    ))
-                })?;
-            if !gc_journal_schema_is_revocable(active_journal.schema_version) {
-                return Err(gc_archive_refusal(
-                    "active journal has an unknown schema; no archive was forgotten",
-                ));
-            }
-            if archive
-                .as_ref()
-                .is_some_and(|archive| active.bytes == archive.bytes)
-            {
-                return Err(gc_archive_refusal(
-                    "the active journal still needs this exact archive for crash recovery; retry `gc abandon` first",
-                ));
-            }
-        }
-
-        let mut bytes_forgotten = 0_u64;
-        let temporary_bytes = if let Some(archive) = archive {
-            let links = gc_state_file_link_count(
-                &archive
-                    .file
-                    .metadata()
-                    .map_err(|source| gc_io(&archive_path, source))?,
-            );
-            if links == 2 {
-                remove_interrupted_gc_archive_link(
-                    &archive_directory,
-                    archive_directory_identity,
-                    &archive_path,
-                    archive.identity,
-                    &archive.bytes,
-                )?;
-            } else if links != 1 {
-                return Err(gc_archive_refusal(
-                    "archive has an unexpected number of hard links",
-                ));
-            }
-            // Validate and retire all remaining matching temporary entries
-            // before unlinking the durable archive. A suspicious temp entry
-            // must not make us lose the archive as evidence on refusal.
-            let temporary_bytes = remove_gc_journal_archive_temporaries(
-                &archive_directory,
-                archive_directory_identity,
-                &archive_name,
-                confirm,
-            )?;
-            let Some(current) = read_gc_state_file(
-                &archive_path,
-                &archive_directory,
-                archive_directory_identity,
-            )?
-            else {
-                return Err(gc_archive_refusal(
-                    "archive disappeared before it could be forgotten",
-                ));
-            };
-            if current.identity != archive.identity || current.bytes != archive.bytes {
-                return Err(gc_archive_refusal(
-                    "archive changed before it could be forgotten",
-                ));
-            }
-            bytes_forgotten = bytes_forgotten.saturating_add(current.bytes.len() as u64);
-            drop(current);
-            drop(archive);
-            std::fs::remove_file(&archive_path).map_err(|source| gc_io(&archive_path, source))?;
-            sync_gc_state_directory(&archive_directory, archive_directory_identity)?;
-            temporary_bytes
-        } else {
-            remove_gc_journal_archive_temporaries(
-                &archive_directory,
-                archive_directory_identity,
-                &archive_name,
-                confirm,
-            )?
-        };
-        if archive_journal.is_none() && temporary_bytes == 0 {
-            return Err(gc_archive_refusal(
-                "no matching abandoned journal or atomic-write temporary exists; nothing was forgotten",
-            ));
-        }
-        bytes_forgotten = bytes_forgotten.saturating_add(temporary_bytes);
-        Ok(GcJournalForgetReport {
-            digest: archive_journal.map_or_else(|| confirm.to_ascii_lowercase(), |j| j.digest),
-            bytes_forgotten,
-        })
     }
 
     /// [`Broker::gc_plan`], also proposing the most recently used entry of
@@ -15863,6 +14643,61 @@ impl Broker {
             );
         }
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod recovery_archive_minimum_age_tests {
+    use super::recovery_archive_minimum_age_elapsed;
+    use crate::cleanup_resolve::OwnedRecoveryArchive;
+    use crate::retention::MIN_RECOVERY_ARCHIVE_RETENTION_MS;
+
+    #[test]
+    fn immutable_and_legacy_age_use_exact_boundary_and_fail_closed_on_clock_overflow() {
+        let mut archive = OwnedRecoveryArchive {
+            path: "/fixture/archive".into(),
+            session_id: 1,
+            head: "a".repeat(40),
+            recovery_roots: vec![crate::cleanup_resolve::RecoveryRootProof {
+                ref_name: "HEAD".into(),
+                object_id: "a".repeat(40),
+                available_from_delivery: false,
+            }],
+            created_at_ms: 100,
+            minimum_archive_retention_ms: Some(MIN_RECOVERY_ARCHIVE_RETENTION_MS),
+            prerequisite_refs: Vec::new(),
+            retirement_digest: None,
+            prerequisite_targets: Vec::new(),
+            holds_uncommitted: false,
+        };
+        let minimum_age_ms = i64::try_from(MIN_RECOVERY_ARCHIVE_RETENTION_MS).unwrap();
+        assert!(!recovery_archive_minimum_age_elapsed(&archive, 99));
+        assert!(!recovery_archive_minimum_age_elapsed(
+            &archive,
+            100 + minimum_age_ms - 1
+        ));
+        assert!(recovery_archive_minimum_age_elapsed(
+            &archive,
+            100 + minimum_age_ms
+        ));
+        archive.created_at_ms = i64::MIN;
+        assert!(!recovery_archive_minimum_age_elapsed(&archive, i64::MAX));
+        archive.created_at_ms = 0;
+        archive.minimum_archive_retention_ms = Some(u64::MAX);
+        assert!(!recovery_archive_minimum_age_elapsed(&archive, i64::MAX));
+        archive.created_at_ms = 100;
+        archive.minimum_archive_retention_ms = None;
+        assert!(!recovery_archive_minimum_age_elapsed(&archive, 99));
+        assert!(!recovery_archive_minimum_age_elapsed(
+            &archive,
+            100 + minimum_age_ms - 1
+        ));
+        assert!(recovery_archive_minimum_age_elapsed(
+            &archive,
+            100 + minimum_age_ms
+        ));
+        archive.created_at_ms = i64::MIN;
+        assert!(!recovery_archive_minimum_age_elapsed(&archive, i64::MAX));
     }
 }
 
