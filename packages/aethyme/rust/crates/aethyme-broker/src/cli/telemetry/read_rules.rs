@@ -28,7 +28,7 @@ pub(super) fn command_records_outcome(args: &[String]) -> bool {
         (Some("gates"), Some("affected"))
             | (
                 Some("gc"),
-                Some("__continue-artifacts" | "__trash-catchup" | "__retire-lane")
+                Some("__continue-artifacts" | "__check-due" | "__trash-catchup" | "__retire-lane")
             )
     ) && command_records_metric(args)
 }

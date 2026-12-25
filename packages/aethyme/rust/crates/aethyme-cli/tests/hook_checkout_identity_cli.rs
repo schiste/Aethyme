@@ -1,5 +1,6 @@
 //! The prompt hook reads which checkout it is in from the checkout's own
-//! files. Other hooks ask Git once per checkout. Every other command, and the
+//! files, and a session start does for its own and the main checkout. Hooks
+//! ask Git once per other checkout. Every other command, and the
 //! prompt hook with in-process Git reads turned off, still asks Git: `finish`
 //! and cleanup act on the answer, and their handling of a Git that hangs or
 //! fails depends on asking.
@@ -79,11 +80,17 @@ fn hooks_ask_git_which_checkout_this_is_at_most_once() {
     assert!(!asks_git("hook", &hook, "1"), "the prompt hook does not");
     assert!(asks_git("hook-off", &hook, "0"), "the off switch applies");
 
-    // A session start still asks, once per question and folder.
+    // A session start reads its own and the main checkout's identity from
+    // files, and still asks about any other checkout it looks at.
     let start = ["hook", "SessionStart", "--repo", root];
     let asked = identity_questions("start", &start, "1");
+    assert!(asked.is_empty(), "a session start asked {asked:?}");
+    let asked = identity_questions("start-off", &start, "0");
+    assert!(
+        !asked.is_empty(),
+        "the off switch applies to a session start"
+    );
     let mut distinct = asked.clone();
     distinct.dedup();
-    assert!(!asked.is_empty(), "a session start asks");
     assert_eq!(asked, distinct, "the same question twice");
 }

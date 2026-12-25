@@ -86,6 +86,11 @@ Spans: `knowledge_coverage`, `knowledge_coverage_files`,
 `knowledge_curate`. Command rows are `knowledge.coverage` and
 `knowledge.publish`.
 
+`knowledge_publish_load` covers reading the committed catalogue in the clone
+and the one in the checkout. `knowledge_source_read` is one tracked file read
+at the commit (two Git processes); its count is the number of distinct files a
+publish quotes, not the number of records (2026-12-25).
+
 An `invalid` reply of any knowledge command or request may add `detail`, a
 sentence naming the size limit that was hit, the number found and what to do.
 Branch on `status`, never on the text of `detail`.
@@ -1851,6 +1856,29 @@ the timer lane.
   `worker_admission_due_checks` span now appears only when the checks run.
   `gc.artifact_sweep.*.coalesced_requests` now counts every open that found
   the worker running, not only those that had found work due first.
+
+## Ordinary commands leave the worker's due checks to a check process
+
+A writable open no longer runs worker admission. It reads the broker meta stamp
+`gc.worker_due_check.next_ms`. Before the stamp, it records the zero-duration
+counter `worker_admission_not_due` and does nothing else. After it, one open
+moves the stamp 30 seconds on by compare-and-set, records
+`worker_admission_check_claimed` and starts the private command
+`gc __check-due <root>` (span `worker_admission_check_spawn`). Closing a session
+or trashing a checkout sets the stamp to zero.
+
+- **Where the admission spans are now.** The command row of `gc.__check-due`
+  carries `worker_admission_cleanup_outbox`,
+  `worker_admission_compact_backfill`, `worker_admission_live_worker_probe`,
+  `worker_admission_due_checks`, `worker_admission_pacing` and
+  `worker_admission_launch`, and the counters named above. An ordinary command
+  keeps `open_gc_worker_admission`, which now measures the stamp read, the
+  claim and the spawn.
+- **Fallback.** A process that cannot start the check (no installed
+  router/engine pair, a test or build environment) runs admission itself, still
+  at most once per 30 seconds, and its row carries the spans as before.
+- `gc.artifact_sweep.*.coalesced_requests` counts checks that found the worker
+  running, no longer every open that did.
 
 ## Unattended worker passes are paced when nothing is new (2026-11-30)
 
@@ -8961,6 +8989,13 @@ the answers of `rev-parse --show-toplevel` and `--git-common-dir` for their own
 lifetime, as broker commands do. Each use checks the checkout's `.git` entry
 again. No field is new. Expected effect: `rev_parse` in
 `git_child_by_subcommand` of `hook.SessionStart` falls from over 30.
+
+Later the same day, `SessionStart` began reading the identity of its own and
+the main checkout from their files before the broker opens, so those two count
+under `git_checkout_identity`. The knowledge branch check reads `HEAD` in
+process: it moves from a `rev_parse` child to the `symbolic_ref` and
+`head_commit` keys of `git_read`. The span `knowledge_branch_identity` and the
+variable `AETHYME_KNOWLEDGE_WARM_SCOPE`, which tried that, are gone.
 
 ### The trash deleter no longer finds itself using an entry (2026-12-22)
 

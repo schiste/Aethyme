@@ -90,11 +90,22 @@ pub(super) fn invoke(root: &Path, snapshot: &store::Snapshot, args: &[String]) -
 pub(super) fn run(
     root: &Path,
     snapshot: &store::Snapshot,
-    mut choice: Selection,
+    choice: Selection,
     token: &str,
 ) -> Outcome<Value> {
+    run_reading(root, snapshot, choice, token, &mut Default::default())
+}
+
+/// [`run`] keeping what it read, for a caller that runs one commit twice.
+pub(super) fn run_reading(
+    root: &Path,
+    snapshot: &store::Snapshot,
+    mut choice: Selection,
+    token: &str,
+    sources: &mut source::Sources,
+) -> Outcome<Value> {
     let _span = crate::phase_spans::span("knowledge_curate");
-    let (changes, extracts) = plan::build(root, snapshot, &mut choice)?;
+    let (changes, extracts) = plan::build(root, snapshot, &mut choice, sources)?;
     let encoded = serde_json::to_vec(&(&snapshot.revision, &changes)).map_err(|_| "invalid")?;
     let request = store::Request {
         expected_revision: snapshot.revision.clone(),

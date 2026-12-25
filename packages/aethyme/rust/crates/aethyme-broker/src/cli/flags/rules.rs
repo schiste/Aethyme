@@ -642,6 +642,7 @@ pub(in super::super) const FLAG_RULES: &[(&str, &[&str])] = &[
     ("gc service deactivate", &["--confirm"]),
     ("gc service uninstall", &["--confirm"]),
     ("gc __continue-artifacts", &[]),
+    ("gc __check-due", &[]),
     ("gc __trash-catchup", &[]),
     ("gc __retire-lane", &[]),
     ("worktrees", &["--measure"]),

@@ -4,6 +4,13 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [Unreleased]
+
+### Changed
+
+- **Ordinary commands no longer pay for the background cleanup checks.** A command used to work out, as it started, whether cleanup was due; in a repository with a long session history that was about a second each time. It now reads one timestamp. At most every 30 seconds one command starts a small background process that makes those checks and starts the cleanup worker as before. Closing a session makes the next command start a check at once. Deletion rules and `gc` commands are unchanged.
+- **Knowledge costs less time when it is published and at session start.** (#2693) `knowledge publish` reads each quoted file once instead of once per record: a preview of 512 records from one file went from 1.7 s to 0.14 s in a Linux benchmark. A session start and a prompt also start fewer Git processes. Which records are shown has not changed.
+
 ## [0.8.290] - 2026-12-24
 
 A repository can require approval for its environment commands. Without that setting, nothing changes.

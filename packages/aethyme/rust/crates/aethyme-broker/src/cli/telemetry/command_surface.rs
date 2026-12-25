@@ -116,6 +116,8 @@ pub(in super::super) const KNOWN_COMMAND_WORDS: &[&str] = &[
     // The detached worker and the scheduled or operator sweep: until
     // 2026-12-22 both were labelled `gc`.
     "__continue-artifacts",
+    // `gc __check-due`: the worker admission an ordinary open claimed.
+    "__check-due",
     "sweep",
     "trash",
     "storage",

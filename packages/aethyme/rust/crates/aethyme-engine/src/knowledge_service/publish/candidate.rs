@@ -8,6 +8,7 @@ pub(super) fn build(
     base: &store::Snapshot,
     selection: &Value,
     report: &Value,
+    sources: &mut curate::source::Sources,
 ) -> Result<Value, Refusal> {
     let held: std::collections::BTreeSet<String> = report["needs_decision"]
         .as_array()
@@ -15,12 +16,12 @@ pub(super) fn build(
         .flatten()
         .filter_map(|record| record["id"].as_str().map(str::to_owned))
         .collect();
-    let run = |selection: &Value, token: &str| -> Result<Value, &'static str> {
+    let mut run = |selection: &Value, token: &str| -> Result<Value, &'static str> {
         let mut parsed: curate::Selection =
             serde_json::from_value(selection.clone()).map_err(|_| "invalid")?;
         parsed.held.clone_from(&held);
         parsed.publishing = true;
-        curate::run(clone, base, parsed, token)
+        curate::run_reading(clone, base, parsed, token, sources)
     };
     let refused = |status: &'static str| -> Refusal {
         let detail = match status {

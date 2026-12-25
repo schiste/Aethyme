@@ -6,6 +6,8 @@ pub(in crate::knowledge_service) fn load(
     revision: &str,
     path_arg: &str,
 ) -> Outcome<Vec<u8>> {
+    // Two Git processes: callers read each file once per command.
+    let _span = crate::phase_spans::span("knowledge_source_read");
     let record = git(root, &["ls-tree", "-zl", revision, "--", path_arg])?;
     let record = std::str::from_utf8(&record).map_err(|_| "invalid")?;
     let (header, path) = record.split_once('\t').ok_or("invalid")?;
