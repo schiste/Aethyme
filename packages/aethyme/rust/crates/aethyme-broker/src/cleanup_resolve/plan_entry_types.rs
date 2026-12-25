@@ -44,3 +44,5 @@ pub(crate) struct CleanupResolveRetirementContext {
     pub(super) ancestry_memo: PlanAncestryMemo,
     pub(super) deadline: Option<Instant>,
 }
+
+impl CleanupResolveRetirementContext {}
