@@ -12,1156 +12,74 @@
 //! real cost. So this reports candidates and only removes what an operator
 //! reviewed, following the same digest-bound plan/apply contract as `gc`.
 
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use sha2::{Digest, Sha256};
+mod artefact_checks;
+mod candidates;
+mod decisions;
+mod directory_sizing;
+mod git_protection_checks;
+mod plan_review;
+mod plan_types;
+mod root_scan;
+mod snapshot_load;
+mod snapshot_removal;
+mod snapshot_store;
+mod worktree_scan;
+
+pub use artefact_checks::{
+    classify, is_artefact_directory, is_artefact_directory_with_extras, is_within,
+};
+pub use candidates::{ReclaimCandidate, measured_bytes, reclaimable_bytes};
+pub use decisions::{ReclaimDecision, decisions};
+use decisions::{decision_digest, decision_digest_of};
+pub use directory_sizing::{directory_bytes, directory_bytes_within};
+use git_protection_checks::git_protection;
+pub use git_protection_checks::protect_unrecorded_worktrees;
+pub use plan_review::{
+    ReviewedScope, partial_plan_digest, plan_digest, restrict_to_review, worktree_in_root,
+};
+use plan_types::{NOT_REVIEWED_REASON, UNRECORDED_WORKTREE_REASON};
+pub use plan_types::{ReclaimOutcome, ReclaimPlan, kept_reason_class};
+pub use root_scan::{
+    Discovery, Sizing, scan, scan_root, scan_root_within, scan_with_extra_directories,
+};
+pub use snapshot_load::load_snapshot;
+pub(crate) use snapshot_removal::{
+    SNAPSHOT_PRUNE_BUDGET, SNAPSHOT_PRUNE_MAX, prune_review_snapshots,
+};
+pub(crate) use snapshot_store::is_reclaim_plan_digest;
+use snapshot_store::{ReclaimPlanSnapshot, ensure_regular_snapshot, snapshot_path};
+pub use snapshot_store::{ReviewedPlan, save_snapshot};
+pub use worktree_scan::scan_worktree;
 
 const RECLAIM_PLAN_SCHEMA_VERSION: u8 = 1;
+
 const RECLAIM_PLAN_FILENAME_PREFIX: &str = ".aethyme-reclaim-plan-";
+
 const RECLAIM_PLAN_FILENAME_SUFFIX: &str = ".json";
+
 /// Recent whole-root measurements, so a second plan reuses them instead of
 /// walking the same build trees again. Named like a review snapshot so root
 /// inventories treat it as broker bookkeeping; it is never a valid digest.
 const RECLAIM_SIZE_CACHE_FILENAME: &str = ".aethyme-reclaim-plan-sizes.json";
+
 /// Present while a whole-root plan is running, naming its process.
 const RECLAIM_IN_FLIGHT_FILENAME: &str = ".aethyme-reclaim-plan-in-flight.json";
+
 /// Prefix of the synced temporaries the files above are written through, and
 /// of a stale in-flight marker moved aside before it is removed. Every such
 /// name ends in `.json`, so whatever a killed process leaves behind still
 /// reads as broker bookkeeping; none is ever a valid snapshot digest.
 const RECLAIM_TEMPORARY_PREFIX: &str = ".aethyme-reclaim-plan-tmp-";
+
 const RECLAIM_STALE_MARKER_PREFIX: &str = ".aethyme-reclaim-plan-in-flight-stale-";
+
 const RECLAIM_SIZE_CACHE_SCHEMA_VERSION: u8 = 1;
-
-/// The part of a candidate that determines whether an apply would touch it.
-/// Measured bytes deliberately do not belong here: a build may grow while the
-/// operator is reviewing the same deletion decision.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ReclaimDecision {
-    pub path: PathBuf,
-    pub reclaimable: bool,
-}
-
-/// Return the stable, decision-only view of a scan.
-pub fn decisions(candidates: &[ReclaimCandidate]) -> Vec<ReclaimDecision> {
-    let mut decisions = candidates
-        .iter()
-        .map(|candidate| ReclaimDecision {
-            path: candidate.path.clone(),
-            reclaimable: candidate.reclaimable,
-        })
-        .collect::<Vec<_>>();
-    decisions.sort_by(|left, right| {
-        left.path
-            .cmp(&right.path)
-            .then_with(|| left.reclaimable.cmp(&right.reclaimable))
-    });
-    decisions
-}
-
-fn decision_digest(root: &Path, scope: Option<&Path>, decisions: &[ReclaimDecision]) -> String {
-    decision_digest_of(root, scope, false, decisions)
-}
-
-fn decision_digest_of(
-    root: &Path,
-    scope: Option<&Path>,
-    partial: bool,
-    decisions: &[ReclaimDecision],
-) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"aethyme-reclaim-plan-v1\0");
-    hasher.update(root.as_os_str().as_encoded_bytes());
-    // A plan whose discovery stopped early lists only part of the root. Its
-    // digest can never equal a complete scan's, so no confirmation of it
-    // reads as a review of the whole root.
-    if partial {
-        hasher.update(b"\0partial\0");
-    }
-    // A whole-root plan hashes as it always has, so its saved reviews stay
-    // valid; a one-worktree plan also commits to which worktree it covers.
-    if let Some(scope) = scope {
-        hasher.update(b"\0scope\0");
-        hasher.update(scope.as_os_str().as_encoded_bytes());
-    }
-    for decision in decisions {
-        hasher.update(b"\n");
-        hasher.update(decision.path.as_os_str().as_encoded_bytes());
-        hasher.update(if decision.reclaimable {
-            &b"\0reclaimable"[..]
-        } else {
-            &b"\0kept"[..]
-        });
-    }
-    format!("{:x}", hasher.finalize())
-}
-
-/// Digest over exactly the deletion decision: the sorted candidate paths and
-/// whether each is reclaimable. A candidate's measured size is displayed in a
-/// plan but is not authorization-bearing, so an active build can grow without
-/// invalidating an otherwise unchanged review.
-///
-/// `scope` is the one worktree a session-scoped plan covers. It is part of
-/// what the digest authorizes: such a plan was scanned from that worktree
-/// alone, so it says nothing about the rest of the root, and a whole-root
-/// plan was not reviewed as being about one session.
-pub fn plan_digest(root: &Path, scope: Option<&Path>, candidates: &[ReclaimCandidate]) -> String {
-    decision_digest(root, scope, &decisions(candidates))
-}
-
-/// Digest for a whole-root plan whose discovery stopped before every worktree
-/// was walked. It is displayed for reference but never saved as a review, and
-/// it cannot match any complete scan, so apply refuses it.
-pub fn partial_plan_digest(root: &Path, candidates: &[ReclaimCandidate]) -> String {
-    decision_digest_of(root, None, true, &decisions(candidates))
-}
-
-/// A fresh scan narrowed to what a review authorized.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReviewedScope {
-    /// The fresh candidates, with every one the review did not mark
-    /// reclaimable demoted to kept.
-    pub candidates: Vec<ReclaimCandidate>,
-    /// Reviewed-reclaimable paths this apply will not remove, and why.
-    pub withdrawn: Vec<String>,
-    /// Reclaimable in the fresh scan but absent from the review.
-    pub not_reviewed: Vec<PathBuf>,
-}
-
-/// Narrow a fresh scan to the decisions an operator reviewed.
-///
-/// A confirmation authorizes the reviewed reclaimable paths, and nothing else.
-/// The fresh scan still decides whether each of them may go *now*: a reviewed
-/// path is removed only if it is also reclaimable today, so a session that
-/// became active, a directory Git now tracks, or a worktree no session records
-/// any more keeps it. What changed elsewhere in the root -- another session's
-/// build creating a `target/`, a kept candidate appearing or vanishing -- no
-/// longer voids the review, which on a machine with many concurrent agents
-/// made a reviewed plan nearly impossible to apply.
-pub fn restrict_to_review(
-    current: &[ReclaimCandidate],
-    reviewed: &[ReclaimDecision],
-) -> ReviewedScope {
-    let authorized = reviewed
-        .iter()
-        .filter(|decision| decision.reclaimable)
-        .map(|decision| decision.path.clone())
-        .collect::<BTreeSet<_>>();
-    let mut not_reviewed = Vec::new();
-    let candidates = current
-        .iter()
-        .cloned()
-        .map(|mut candidate| {
-            if candidate.reclaimable && !authorized.contains(&candidate.path) {
-                candidate.reclaimable = false;
-                candidate.reason = NOT_REVIEWED_REASON.into();
-                not_reviewed.push(candidate.path.clone());
-            }
-            candidate
-        })
-        .collect::<Vec<_>>();
-    let withdrawn = authorized
-        .iter()
-        .filter_map(
-            |path| match candidates.iter().find(|candidate| &candidate.path == path) {
-                None => Some(format!("{}: no longer present", path.display())),
-                Some(candidate) if !candidate.reclaimable => Some(format!(
-                    "{}: now kept ({})",
-                    path.display(),
-                    candidate.reason
-                )),
-                Some(_) => None,
-            },
-        )
-        .collect();
-    not_reviewed.sort();
-    ReviewedScope {
-        candidates,
-        withdrawn,
-        not_reviewed,
-    }
-}
-
-/// The worktree directory directly under `root` that is `worktree`, spelled
-/// as a scan of `root` spells it, so a one-worktree plan names exactly the
-/// paths the whole-root plan would.
-///
-/// `None` when `worktree` is not a direct child of `root`: such a worktree is
-/// outside what this command may delete from, as it is for a whole-root scan.
-pub fn worktree_in_root(root: &Path, worktree: &Path) -> Option<PathBuf> {
-    let base = root.join(worktree.file_name()?);
-    if !base.is_dir() {
-        return None;
-    }
-    // Session rows and a scan can spell one directory differently, e.g.
-    // macOS `/var/...` versus `/private/var/...`.
-    let same = base == worktree
-        || std::fs::canonicalize(&base)
-            .is_ok_and(|found| std::fs::canonicalize(worktree).is_ok_and(|wanted| found == wanted));
-    same.then_some(base)
-}
-
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-struct ReclaimPlanSnapshot {
-    schema_version: u8,
-    digest: String,
-    root: PathBuf,
-    /// The one worktree a session-scoped review covered; absent for the
-    /// whole root, which is how every earlier snapshot reads.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    scope: Option<PathBuf>,
-    decisions: Vec<ReclaimDecision>,
-}
-
-/// A saved review, verified against the digest an operator confirmed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReviewedPlan {
-    pub digest: String,
-    /// The one worktree the review covered, or `None` for the whole root.
-    pub scope: Option<PathBuf>,
-    pub decisions: Vec<ReclaimDecision>,
-}
-
-fn snapshot_path(root: &Path, digest: &str) -> io::Result<PathBuf> {
-    if !is_reclaim_plan_digest(digest) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "reclaim plan digest must be a 64-character hexadecimal SHA-256",
-        ));
-    }
-    Ok(root.join(format!(
-        "{RECLAIM_PLAN_FILENAME_PREFIX}{digest}{RECLAIM_PLAN_FILENAME_SUFFIX}"
-    )))
-}
-
-/// Whether a reclaim confirmation has the exact digest syntax used by plan
-/// snapshots. Keep this pure so CLI refusals can happen before opening broker
-/// state or scanning a worktree root.
-pub(crate) fn is_reclaim_plan_digest(digest: &str) -> bool {
-    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn ensure_regular_snapshot(path: &Path) -> io::Result<()> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
-        return Err(io::Error::other(format!(
-            "reclaim plan snapshot is not a regular file: {}",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
-/// Save a reviewed decision set beside the host-scoped worktree root.
-///
-/// The digest is part of the filename so concurrent operators do not overwrite
-/// one another's review evidence. An apply whose fresh scan no longer hashes to
-/// the confirmed digest loads this snapshot to learn which paths were reviewed
-/// reclaimable (see [`restrict_to_review`]).
-pub fn save_snapshot(
-    root: &Path,
-    scope: Option<&Path>,
-    digest: &str,
-    candidates: &[ReclaimCandidate],
-) -> io::Result<()> {
-    std::fs::create_dir_all(root)?;
-    let decisions = decisions(candidates);
-    if decision_digest(root, scope, &decisions) != digest {
-        return Err(io::Error::other(
-            "reclaim plan snapshot digest does not match its decision set",
-        ));
-    }
-    let path = snapshot_path(root, digest)?;
-    match std::fs::symlink_metadata(&path) {
-        Ok(_) => ensure_regular_snapshot(&path)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let snapshot = ReclaimPlanSnapshot {
-        schema_version: RECLAIM_PLAN_SCHEMA_VERSION,
-        digest: digest.to_string(),
-        root: root.to_path_buf(),
-        scope: scope.map(Path::to_path_buf),
-        decisions,
-    };
-    let bytes = serde_json::to_vec_pretty(&snapshot).map_err(io::Error::other)?;
-    write_bookkeeping(&path, &bytes, |temporary| std::fs::rename(temporary, &path))?;
-    // Every plan leaves one review snapshot and nothing ever removed them:
-    // 1,214 had piled up at the busiest repository's pool root. The writer
-    // sweeps the old ones it can prove stale (bounded), keeping this one.
-    let pruned = prune_review_snapshots(
-        root,
-        std::time::SystemTime::now(),
-        Instant::now() + SNAPSHOT_PRUNE_BUDGET,
-        SNAPSHOT_PRUNE_MAX,
-        Some(&path),
-    );
-    if pruned > 0 {
-        crate::phase_telemetry::add("reclaim_snapshots_pruned", Duration::ZERO);
-    }
-    Ok(())
-}
-
-/// A review snapshot older than this authorizes nothing anyone still needs.
-const SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(7 * 86_400);
-/// A snapshot older than this whose one-worktree scope is gone is stale.
-const SNAPSHOT_SCOPE_GONE_AGE: Duration = Duration::from_secs(86_400);
-/// Snapshots one save removes at most, and the time it may spend.
-pub(crate) const SNAPSHOT_PRUNE_MAX: usize = 256;
-pub(crate) const SNAPSHOT_PRUNE_BUDGET: Duration = Duration::from_secs(5);
-
-/// Remove review snapshots (`.aethyme-reclaim-plan-<64 hex>.json`, regular
-/// files only; never the size cache, the in-flight marker or a temporary,
-/// whose names are not a digest) from `root` that are older than
-/// [`SNAPSHOT_MAX_AGE`], or older than [`SNAPSHOT_SCOPE_GONE_AGE`] and scoped
-/// to a worktree that no longer exists. At most `max` removals, until
-/// `deadline`, never `keep`. Returns how many were removed.
-pub(crate) fn prune_review_snapshots(
-    root: &Path,
-    now: std::time::SystemTime,
-    deadline: Instant,
-    max: usize,
-    keep: Option<&Path>,
-) -> usize {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return 0;
-    };
-    let mut removed = 0;
-    for entry in entries {
-        if removed >= max || Instant::now() >= deadline {
-            break;
-        }
-        let Ok(entry) = entry else { continue };
-        let name = entry.file_name();
-        let Some(digest) = name
-            .to_str()
-            .and_then(|name| name.strip_prefix(RECLAIM_PLAN_FILENAME_PREFIX))
-            .and_then(|rest| rest.strip_suffix(RECLAIM_PLAN_FILENAME_SUFFIX))
-        else {
-            continue;
-        };
-        let path = entry.path();
-        if !is_reclaim_plan_digest(digest) || keep == Some(path.as_path()) {
-            continue;
-        }
-        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !metadata.file_type().is_file() {
-            continue;
-        }
-        let Some(age) = metadata
-            .modified()
-            .ok()
-            .and_then(|modified| now.duration_since(modified).ok())
-        else {
-            continue;
-        };
-        let stale = age >= SNAPSHOT_MAX_AGE
-            || (age >= SNAPSHOT_SCOPE_GONE_AGE
-                && std::fs::read(&path)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<ReclaimPlanSnapshot>(&bytes).ok())
-                    .and_then(|snapshot| snapshot.scope)
-                    .is_some_and(|scope| {
-                        matches!(
-                            std::fs::symlink_metadata(&scope),
-                            Err(error) if error.kind() == io::ErrorKind::NotFound
-                        )
-                    }));
-        if stale && std::fs::remove_file(&path).is_ok() {
-            removed += 1;
-        }
-    }
-    removed
-}
-
-/// Load and verify the saved decision set for a confirmation the fresh scan no
-/// longer matches. An invalid or tampered snapshot authorizes nothing.
-///
-/// Verification binds the file to the confirmed digest: the decisions must
-/// hash to it under this root. A forged snapshot therefore needs a different
-/// digest, which the operator did not confirm. Even an authentic one only
-/// narrows: every path it names is re-proved reclaimable by a fresh scan.
-/// The scope is hashed too, so the returned scope is the one reviewed.
-pub fn load_snapshot(root: &Path, digest: &str) -> io::Result<Option<ReviewedPlan>> {
-    let path = snapshot_path(root, digest)?;
-    let metadata = match std::fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
-        return Err(io::Error::other(format!(
-            "reclaim plan snapshot is not a regular file: {}",
-            path.display()
-        )));
-    }
-    let bytes = std::fs::read(&path)?;
-    let snapshot: ReclaimPlanSnapshot = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-    if snapshot.schema_version != RECLAIM_PLAN_SCHEMA_VERSION
-        || snapshot.root != root
-        || snapshot.decisions != decisions_sorted(&snapshot.decisions)
-        || decision_digest(root, snapshot.scope.as_deref(), &snapshot.decisions) != snapshot.digest
-    {
-        return Err(io::Error::other(format!(
-            "reclaim plan snapshot is invalid: {}",
-            path.display()
-        )));
-    }
-    Ok(Some(ReviewedPlan {
-        digest: snapshot.digest,
-        scope: snapshot.scope,
-        decisions: snapshot.decisions,
-    }))
-}
-
-fn decisions_sorted(decisions: &[ReclaimDecision]) -> Vec<ReclaimDecision> {
-    let mut sorted = decisions.to_vec();
-    sorted.sort_by(|left, right| {
-        left.path
-            .cmp(&right.path)
-            .then_with(|| left.reclaimable.cmp(&right.reclaimable))
-    });
-    sorted
-}
-
-/// One reclaimable directory.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct ReclaimCandidate {
-    pub path: PathBuf,
-    /// Measured size; `None` (JSON `null`) when it was not measured -- an
-    /// apply never measures, and a whole-root plan stops measuring when its
-    /// sizing budget runs out. Never authorization-bearing.
-    pub bytes: Option<u64>,
-    /// The session worktree this belongs to.
-    pub worktree: PathBuf,
-    /// False when the session still needs it -- reported, never reclaimed.
-    pub reclaimable: bool,
-    pub reason: String,
-}
-
-/// Whether a directory name is regenerable build output in the shared
-/// catalog (see [`crate::artifact_catalog`]).
-pub fn is_artefact_directory(name: &str) -> bool {
-    crate::artifact_catalog::is_catalogued(name, &[])
-}
-
-/// Whether a directory name is regenerable build output under the built-in
-/// catalog plus additive configured names. Configuration never removes a
-/// built-in name from the catalog.
-pub fn is_artefact_directory_with_extras(name: &str, extras: &[String]) -> bool {
-    crate::artifact_catalog::is_catalogued(name, extras)
-}
-
-/// Decide whether a candidate found under `worktree` may be reclaimed.
-///
-/// `active` names worktrees whose sessions are *working*, not merely open.
-/// Their artefacts are reported so the space is accounted for, but never
-/// removed: deleting a `target/` under a running build turns a disk problem
-/// into a corrupt one.
-///
-/// The distinction is the whole point. Protecting every open session would
-/// protect exactly the worktrees this exists to reclaim -- a session that
-/// cannot be closed (#152) stays open indefinitely while doing nothing, and
-/// its build output is the largest reclaimable thing on the disk. An idle or
-/// stale session is named in the plan an operator reviews, so nothing is
-/// deleted without someone seeing whose it was.
-pub fn classify(path: &Path, worktree: &Path, bytes: u64, active: &[PathBuf]) -> ReclaimCandidate {
-    // A session row and a scan can spell one directory differently: `start
-    // --adopt` records the canonical `/private/var/...` where the scan walks
-    // `/var/...` on macOS. Exact comparison alone let an adopted, working
-    // session's build output be proposed for deletion.
-    let is_active = active.iter().any(|candidate| candidate == worktree)
-        || std::fs::canonicalize(worktree).is_ok_and(|worktree| {
-            active
-                .iter()
-                .any(|candidate| std::fs::canonicalize(candidate).is_ok_and(|c| c == worktree))
-        });
-    ReclaimCandidate {
-        path: path.to_path_buf(),
-        worktree: worktree.to_path_buf(),
-        bytes: Some(bytes),
-        reclaimable: !is_active,
-        reason: if is_active {
-            "session is still active; a build may be running against it".into()
-        } else {
-            "regenerable build output for an inactive session".into()
-        },
-    }
-}
-
-/// Total measured bytes the reclaimable candidates would free. Unmeasured
-/// candidates contribute nothing, so with any of them this is a lower bound.
-pub fn reclaimable_bytes(candidates: &[ReclaimCandidate]) -> u64 {
-    candidates
-        .iter()
-        .filter(|candidate| candidate.reclaimable)
-        .filter_map(|candidate| candidate.bytes)
-        .sum()
-}
-
-/// Total measured bytes of every candidate; a lower bound when any candidate
-/// is unmeasured.
-pub fn measured_bytes(candidates: &[ReclaimCandidate]) -> u64 {
-    candidates
-        .iter()
-        .filter_map(|candidate| candidate.bytes)
-        .sum()
-}
-
-/// Refuse to delete anything that is not inside `root`.
-///
-/// The plan is reviewed as text and applied later, so the path it names must be
-/// re-proved to be somewhere this command is allowed to delete from. A `..`
-/// component or an absolute path pointing elsewhere must not survive review.
-pub fn is_within(root: &Path, path: &Path) -> bool {
-    if path
-        .components()
-        .any(|component| matches!(component, std::path::Component::ParentDir))
-    {
-        return false;
-    }
-    path.starts_with(root) && path != root
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Old review snapshots are swept by age, and by a vanished scope after
-    /// a day; the size cache, the in-flight marker, fresh snapshots and the
-    /// one just written stay.
-    #[test]
-    fn stale_review_snapshots_are_pruned() {
-        let root = tempfile::tempdir().unwrap();
-        let now = std::time::SystemTime::now();
-        let day = Duration::from_secs(86_400);
-        let write = |name: &str, scope: Option<&Path>, age: Duration| {
-            let path = root.path().join(name);
-            let snapshot = ReclaimPlanSnapshot {
-                schema_version: RECLAIM_PLAN_SCHEMA_VERSION,
-                digest: "0".repeat(64),
-                root: root.path().to_path_buf(),
-                scope: scope.map(Path::to_path_buf),
-                decisions: Vec::new(),
-            };
-            std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
-            std::fs::File::options()
-                .write(true)
-                .open(&path)
-                .unwrap()
-                .set_modified(now - age)
-                .unwrap();
-            path
-        };
-        let digest = |fill: char| {
-            format!(
-                "{RECLAIM_PLAN_FILENAME_PREFIX}{}{RECLAIM_PLAN_FILENAME_SUFFIX}",
-                fill.to_string().repeat(64)
-            )
-        };
-        let live_scope = root.path().join("live-checkout");
-        std::fs::create_dir_all(&live_scope).unwrap();
-        let gone_scope = root.path().join("gone-checkout");
-        let old = write(&digest('a'), None, 8 * day);
-        let scope_gone = write(&digest('b'), Some(&gone_scope), 2 * day);
-        let scope_live = write(&digest('c'), Some(&live_scope), 2 * day);
-        let fresh = write(&digest('d'), Some(&gone_scope), Duration::from_secs(60));
-        let kept = write(&digest('e'), None, 9 * day);
-        let sizes = write(RECLAIM_SIZE_CACHE_FILENAME, None, 30 * day);
-
-        let removed = prune_review_snapshots(
-            root.path(),
-            now,
-            Instant::now() + Duration::from_secs(60),
-            100,
-            Some(&kept),
-        );
-
-        assert_eq!(removed, 2);
-        assert!(!old.exists());
-        assert!(!scope_gone.exists());
-        for path in [&scope_live, &fresh, &kept, &sizes] {
-            assert!(path.exists(), "{}", path.display());
-        }
-    }
-
-    fn p(value: &str) -> PathBuf {
-        PathBuf::from(value)
-    }
-
-    #[test]
-    fn reclaim_plan_digest_syntax_is_shared_with_snapshot_paths() {
-        assert!(is_reclaim_plan_digest(&"a".repeat(64)));
-        assert!(is_reclaim_plan_digest(&"F".repeat(64)));
-        assert!(!is_reclaim_plan_digest(&"a".repeat(63)));
-        assert!(!is_reclaim_plan_digest(&format!("{}x", "a".repeat(63))));
-    }
-
-    #[test]
-    fn known_build_directories_are_recognised() {
-        for name in [
-            "target",
-            "node_modules",
-            ".venv",
-            ".pnpm-store",
-            "build",
-            "dist",
-        ] {
-            assert!(is_artefact_directory(name), "{name}");
-        }
-    }
-
-    /// A heuristic like "large and gitignored" would also match a downloaded
-    /// dataset or a local database. This command deletes; it stays narrow.
-    #[test]
-    fn other_ignored_directories_are_not_artefacts() {
-        for name in ["data", "fixtures", ".aethyme", "logs", "coverage", ".git"] {
-            assert!(!is_artefact_directory(name), "{name}");
-        }
-    }
-
-    #[test]
-    fn an_inactive_sessions_artefacts_are_reclaimable() {
-        let candidate = classify(&p("/w/done/target"), &p("/w/done"), 7 << 30, &[]);
-        assert!(candidate.reclaimable);
-        assert_eq!(candidate.bytes, Some(7 << 30));
-    }
-
-    /// Deleting a `target/` under a running build turns a disk problem into a
-    /// corrupt one.
-    #[test]
-    fn an_active_sessions_artefacts_are_reported_but_never_reclaimed() {
-        let candidate = classify(
-            &p("/w/live/target"),
-            &p("/w/live"),
-            9 << 30,
-            &[p("/w/live")],
-        );
-        assert!(!candidate.reclaimable);
-        assert!(
-            candidate.reason.contains("still active"),
-            "{}",
-            candidate.reason
-        );
-    }
-
-    /// `start --adopt` records the canonical spelling of a worktree the scan
-    /// reaches through a symlink (`/var` versus `/private/var` on macOS).
-    #[test]
-    fn an_active_session_recorded_under_another_spelling_is_still_protected() {
-        let tmp = tempfile::tempdir().unwrap();
-        let real = tmp.path().join("real");
-        std::fs::create_dir_all(real.join("s/target")).unwrap();
-        let alias = tmp.path().join("alias");
-        std::os::unix::fs::symlink(&real, &alias).unwrap();
-
-        let candidate = classify(
-            &alias.join("s/target"),
-            &alias.join("s"),
-            8,
-            &[real.join("s")],
-        );
-        assert!(!candidate.reclaimable, "{candidate:?}");
-    }
-
-    #[test]
-    fn only_reclaimable_candidates_count_toward_the_total() {
-        let candidates = vec![
-            classify(&p("/w/a/target"), &p("/w/a"), 100, &[]),
-            classify(&p("/w/b/target"), &p("/w/b"), 200, &[p("/w/b")]),
-        ];
-        assert_eq!(reclaimable_bytes(&candidates), 100);
-    }
-
-    #[test]
-    fn plan_digest_ignores_measured_bytes_and_order() {
-        let first = vec![
-            classify(&p("/w/b/target"), &p("/w/b"), 200, &[p("/w/b")]),
-            classify(&p("/w/a/target"), &p("/w/a"), 100, &[]),
-        ];
-        let second = vec![
-            classify(&p("/w/a/target"), &p("/w/a"), 900, &[]),
-            classify(&p("/w/b/target"), &p("/w/b"), 7, &[p("/w/b")]),
-        ];
-        assert_eq!(
-            plan_digest(&p("/w"), None, &first),
-            plan_digest(&p("/w"), None, &second)
-        );
-    }
-
-    #[test]
-    fn plan_digest_changes_for_candidate_set_or_reclaimability_changes() {
-        let original = vec![classify(&p("/w/a/target"), &p("/w/a"), 100, &[])];
-        let added = vec![
-            classify(&p("/w/a/target"), &p("/w/a"), 100, &[]),
-            classify(&p("/w/b/target"), &p("/w/b"), 100, &[]),
-        ];
-        let kept = vec![classify(&p("/w/a/target"), &p("/w/a"), 100, &[p("/w/a")])];
-        assert_ne!(
-            plan_digest(&p("/w"), None, &original),
-            plan_digest(&p("/w"), None, &added)
-        );
-        assert_ne!(
-            plan_digest(&p("/w"), None, &original),
-            plan_digest(&p("/w"), None, &kept)
-        );
-    }
-
-    fn reviewed(path: &str, reclaimable: bool) -> ReclaimDecision {
-        ReclaimDecision {
-            path: p(path),
-            reclaimable,
-        }
-    }
-
-    /// Another session's build creating a kept `target/` after review used to
-    /// void every reviewed deletion.
-    #[test]
-    fn an_unrelated_change_does_not_withdraw_a_reviewed_deletion() {
-        let current = vec![
-            classify(&p("/w/done/target"), &p("/w/done"), 8, &[]),
-            classify(&p("/w/live/target"), &p("/w/live"), 8, &[p("/w/live")]),
-        ];
-        let scope = restrict_to_review(&current, &[reviewed("/w/done/target", true)]);
-        assert_eq!(reclaimable_bytes(&scope.candidates), 8);
-        assert!(scope.candidates[0].reclaimable);
-        assert!(scope.withdrawn.is_empty(), "{:?}", scope.withdrawn);
-        assert!(scope.not_reviewed.is_empty());
-    }
-
-    /// The review authorizes; the fresh scan still decides whether now is safe.
-    #[test]
-    fn a_reviewed_path_the_fresh_scan_keeps_is_withdrawn() {
-        let current = vec![classify(&p("/w/s/target"), &p("/w/s"), 8, &[p("/w/s")])];
-        let scope = restrict_to_review(&current, &[reviewed("/w/s/target", true)]);
-        assert_eq!(reclaimable_bytes(&scope.candidates), 0);
-        assert_eq!(scope.withdrawn.len(), 1);
-        assert!(
-            scope.withdrawn[0].contains("now kept"),
-            "{:?}",
-            scope.withdrawn
-        );
-    }
-
-    #[test]
-    fn a_reviewed_path_that_vanished_is_reported_not_retried() {
-        let scope = restrict_to_review(&[], &[reviewed("/w/s/target", true)]);
-        assert!(scope.candidates.is_empty());
-        assert_eq!(scope.withdrawn, vec!["/w/s/target: no longer present"]);
-    }
-
-    /// Nobody reviewed a path that appeared afterwards, however reclaimable.
-    #[test]
-    fn a_path_the_review_did_not_mark_reclaimable_is_never_authorized() {
-        let current = vec![
-            classify(&p("/w/new/target"), &p("/w/new"), 8, &[]),
-            classify(&p("/w/was-kept/target"), &p("/w/was-kept"), 8, &[]),
-        ];
-        let scope = restrict_to_review(&current, &[reviewed("/w/was-kept/target", false)]);
-        assert_eq!(reclaimable_bytes(&scope.candidates), 0);
-        assert_eq!(
-            scope.not_reviewed,
-            vec![p("/w/new/target"), p("/w/was-kept/target")]
-        );
-        assert!(scope.withdrawn.is_empty());
-    }
-
-    /// A one-session review is not a whole-root review of the same
-    /// decisions, and neither is it another session's.
-    #[test]
-    fn the_scope_is_part_of_what_a_digest_authorizes() {
-        let candidates = vec![classify(&p("/w/a/target"), &p("/w/a"), 8, &[])];
-        let whole = plan_digest(&p("/w"), None, &candidates);
-        let scoped = plan_digest(&p("/w"), Some(&p("/w/a")), &candidates);
-        assert_ne!(whole, scoped);
-        assert_ne!(scoped, plan_digest(&p("/w"), Some(&p("/w/b")), &candidates));
-    }
-
-    #[test]
-    fn a_scoped_snapshot_round_trips_its_scope() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("root");
-        let worktree = root.join("s");
-        let candidates = vec![classify(&worktree.join("target"), &worktree, 42, &[])];
-        let digest = plan_digest(&root, Some(&worktree), &candidates);
-
-        save_snapshot(&root, Some(&worktree), &digest, &candidates).unwrap();
-
-        let reviewed = load_snapshot(&root, &digest).unwrap().unwrap();
-        assert_eq!(reviewed.scope, Some(worktree));
-        assert!(
-            save_snapshot(&root, None, &digest, &candidates).is_err(),
-            "a scoped digest must not be saved as a whole-root review"
-        );
-    }
-
-    #[test]
-    fn a_worktree_is_resolved_only_as_a_direct_child_of_the_root() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("root");
-        std::fs::create_dir_all(root.join("s/nested")).unwrap();
-        assert_eq!(
-            worktree_in_root(&root, &root.join("s")),
-            Some(root.join("s"))
-        );
-        assert_eq!(worktree_in_root(&root, &root.join("s/nested")), None);
-        assert_eq!(worktree_in_root(&root, &root.join("gone")), None);
-        assert_eq!(worktree_in_root(&root, &tmp.path().join("s")), None);
-    }
-
-    #[test]
-    fn a_saved_snapshot_round_trips_the_reviewed_decision() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("root");
-        let candidates = vec![classify(&root.join("s/target"), &root.join("s"), 42, &[])];
-        let digest = plan_digest(&root, None, &candidates);
-
-        save_snapshot(&root, None, &digest, &candidates).unwrap();
-
-        assert_eq!(
-            load_snapshot(&root, &digest).unwrap(),
-            Some(ReviewedPlan {
-                digest,
-                scope: None,
-                decisions: vec![ReclaimDecision {
-                    path: root.join("s/target"),
-                    reclaimable: true,
-                }],
-            })
-        );
-    }
-
-    #[test]
-    fn snapshots_for_concurrent_reviews_are_keyed_by_digest() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("root");
-        let first = classify(&root.join("first/target"), &root.join("first"), 42, &[]);
-        let second = classify(&root.join("second/target"), &root.join("second"), 84, &[]);
-        let first_digest = plan_digest(&root, None, std::slice::from_ref(&first));
-        let second_digest = plan_digest(&root, None, std::slice::from_ref(&second));
-
-        save_snapshot(&root, None, &first_digest, &[first]).unwrap();
-        save_snapshot(&root, None, &second_digest, &[second]).unwrap();
-
-        assert!(load_snapshot(&root, &first_digest).unwrap().is_some());
-        assert!(load_snapshot(&root, &second_digest).unwrap().is_some());
-        assert_eq!(
-            std::fs::read_dir(&root)
-                .unwrap()
-                .filter_map(Result::ok)
-                .count(),
-            2
-        );
-    }
-
-    #[test]
-    fn a_path_inside_the_root_is_allowed() {
-        assert!(is_within(&p("/w"), &p("/w/session/target")));
-    }
-
-    /// The plan is reviewed as text and applied later, so a path that escapes
-    /// the root must not survive that gap.
-    #[test]
-    fn escaping_paths_are_refused() {
-        assert!(!is_within(&p("/w"), &p("/w/../etc")));
-        assert!(!is_within(&p("/w"), &p("/etc/passwd")));
-        assert!(
-            !is_within(&p("/w"), &p("/w")),
-            "the root itself is not a candidate"
-        );
-    }
-}
-
-/// A reviewed reclamation plan.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct ReclaimPlan {
-    pub digest: String,
-    pub root: PathBuf,
-    /// The one worktree a session-scoped plan covers; absent for the root.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub scope: Option<PathBuf>,
-    pub candidates: Vec<ReclaimCandidate>,
-    pub reclaimable_bytes: u64,
-    pub total_bytes: u64,
-}
-
-/// What an apply actually removed.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct ReclaimOutcome {
-    pub removed: Vec<PathBuf>,
-    pub reclaimed_bytes: u64,
-    pub skipped: Vec<String>,
-    /// Reclaimable now, but not in the reviewed plan, so left in place. A
-    /// later plan includes them.
-    pub not_reviewed: Vec<PathBuf>,
-}
-
-/// A fixed label for why a candidate is kept, for command metrics. Reasons
-/// are free text that can name paths and processes, which must never reach a
-/// metrics row; the label says which protection kept it.
-pub fn kept_reason_class(reason: &str) -> &'static str {
-    if reason.starts_with("session is still active") {
-        "active_session"
-    } else if reason == UNRECORDED_WORKTREE_REASON {
-        "unrecorded_worktree"
-    } else if reason == NOT_REVIEWED_REASON {
-        "not_reviewed"
-    } else if reason.starts_with("Git index changed")
-        || reason.starts_with("cannot read when this worktree's Git index")
-    {
-        "recent_work"
-    } else if reason.starts_with("process ") {
-        "open_file_use"
-    } else {
-        "other"
-    }
-}
-
-const UNRECORDED_WORKTREE_REASON: &str = "no session of this repository records this worktree";
-const NOT_REVIEWED_REASON: &str = "not in the reviewed plan";
-
-/// Directory size, following no symlinks.
-///
-/// A symlink into someone else's tree must contribute nothing to a total that
-/// is about to justify a deletion.
-pub fn directory_bytes(path: &Path) -> u64 {
-    directory_bytes_within(path, &mut || false).unwrap_or(0)
-}
-
-/// [`directory_bytes`], abandoned as soon as `expired` says the budget is
-/// spent. `None` means "not measured", never "empty": a partial count of a
-/// tree is not its size, so it is discarded rather than reported.
-///
-/// `expired` is consulted before each directory and each entry, so a single
-/// enormous `node_modules` cannot hold a plan past its budget. Tests pass a
-/// counting closure instead of a clock.
-pub fn directory_bytes_within(path: &Path, expired: &mut dyn FnMut() -> bool) -> Option<u64> {
-    if expired() {
-        return None;
-    }
-    let mut total: u64 = 0;
-    let Ok(entries) = read_dir(path) else {
-        return Some(0);
-    };
-    for entry in entries.flatten() {
-        if expired() {
-            return None;
-        }
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if kind.is_symlink() {
-            continue;
-        }
-        if kind.is_dir() {
-            total = total.saturating_add(directory_bytes_within(&entry.path(), expired)?);
-        } else if let Ok(meta) = entry.metadata() {
-            total = total.saturating_add(meta.len());
-        }
-    }
-    Some(total)
-}
-
-/// Scan `root` for reclaimable artefacts, one level inside each worktree.
-///
-/// Scoped to `<root>/<worktree>/**/<artefact-dir>` and stops descending once it
-/// finds one -- a `target/` inside a `target/` is already accounted for, and
-/// walking into a multi-gigabyte build tree to confirm that is pure cost.
-pub fn scan(root: &Path, active: &[PathBuf]) -> Vec<ReclaimCandidate> {
-    scan_with_extra_directories(root, active, &[])
-}
-
-/// Scan `root` with additive configured artifact directory names.
-pub fn scan_with_extra_directories(
-    root: &Path,
-    active: &[PathBuf],
-    extras: &[String],
-) -> Vec<ReclaimCandidate> {
-    scan_root(root, active, extras, Sizing::Measure)
-}
-
-/// Whether a scan measures each candidate's size.
-///
-/// Measuring walks every file under every candidate -- a `node_modules` or a
-/// `target/` holds hundreds of thousands -- and dominates a scan. A plan
-/// shows the sizes an operator reviews; an apply never reports them (it
-/// credits what the removal actually freed), so it skips the walk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Sizing {
-    Measure,
-    Skip,
-}
-
-/// Scan every worktree directly under `root`.
-pub fn scan_root(
-    root: &Path,
-    active: &[PathBuf],
-    extras: &[String],
-    sizing: Sizing,
-) -> Vec<ReclaimCandidate> {
-    scan_root_within(root, active, extras, sizing, &mut || false).0
-}
-
-/// How far a whole-root candidate discovery got.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
-pub struct Discovery {
-    /// Every worktree under the root was walked, so the candidate list is
-    /// the whole root's. A plan with `false` here cannot be applied.
-    pub complete: bool,
-    /// The discovery budget, or `None` when it was unbounded.
-    pub budget_ms: Option<u64>,
-    pub worktrees_scanned: usize,
-    pub worktrees_not_scanned: usize,
-    pub elapsed_ms: u64,
-}
-
-/// [`scan_root`] that stops starting new worktrees once `expired` says the
-/// discovery budget is spent, and says so.
-///
-/// The budget is checked between worktrees, so each listed worktree's
-/// candidates are complete and a worktree is either listed whole or counted
-/// as not scanned. The walk inside one worktree is bounded by its depth limit
-/// but not by the budget, so the real bound is the budget plus the walk of
-/// the worktree in progress. Worktrees are walked in name order so a cut-off
-/// plan is reproducible.
-pub fn scan_root_within(
-    root: &Path,
-    active: &[PathBuf],
-    extras: &[String],
-    sizing: Sizing,
-    expired: &mut dyn FnMut() -> bool,
-) -> (Vec<ReclaimCandidate>, Discovery) {
-    let mut found = Vec::new();
-    let mut discovery = Discovery {
-        complete: true,
-        ..Discovery::default()
-    };
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return (found, discovery);
-    };
-    let mut worktrees: Vec<PathBuf> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        // A retired checkout's tombstone is no worktree: it holds no build
-        // output, and the note in it points at saved work.
-        .filter(|path| {
-            let tombstone = crate::broker::is_checkout_tombstone(path);
-            if tombstone {
-                crate::phase_telemetry::add(
-                    "reclaim_discovery_tombstone_skipped",
-                    std::time::Duration::ZERO,
-                );
-            }
-            !tombstone
-        })
-        .collect();
-    worktrees.sort();
-    for worktree in &worktrees {
-        if expired() {
-            discovery.complete = false;
-            discovery.worktrees_not_scanned = worktrees.len() - discovery.worktrees_scanned;
-            break;
-        }
-        found.extend(scan_worktree(worktree, active, extras, sizing));
-        discovery.worktrees_scanned += 1;
-    }
-    found.sort_by_key(|candidate| std::cmp::Reverse(candidate.bytes));
-    (found, discovery)
-}
-
-/// Scan one worktree, and nothing else under its root.
-///
-/// A plan for one session used to scan and size the whole root and then
-/// filter: with dozens of worktrees full of `node_modules`, one session's
-/// plan took tens of minutes, and its apply paid the same again.
-pub fn scan_worktree(
-    worktree: &Path,
-    active: &[PathBuf],
-    extras: &[String],
-    sizing: Sizing,
-) -> Vec<ReclaimCandidate> {
-    let mut found = Vec::new();
-    let checkout = own_checkout(worktree);
-    let walk = Walk {
-        worktree,
-        checkout: checkout.as_ref(),
-        active,
-        extras,
-        sizing,
-    };
-    walk.collect(worktree, &mut found, 0);
-    found.sort_by_key(|candidate| std::cmp::Reverse(candidate.bytes));
-    found
-}
-
-/// The Git checkout rooted exactly at `worktree`, if there is one.
-///
-/// Discovery walks upward, so a directory that is not itself a checkout could
-/// resolve to some enclosing repository whose ignore rules say nothing about it.
-fn own_checkout(worktree: &Path) -> Option<crate::git::GitRepo> {
-    let checkout = crate::git::GitRepo::discover(worktree).ok()?;
-    let same = |path: &Path| std::fs::canonicalize(path).ok();
-    (same(checkout.root()) == same(worktree)).then_some(checkout)
-}
-
-/// Why Git forbids reclaiming `path`, if it does.
-///
-/// A matching name is not evidence of build output: projects commit `dist/`
-/// and `build/`, and deleting those destroyed tracked files. Only a
-/// directory Git ignores and holds no tracked file under is disposable.
-fn git_protection(
-    checkout: Option<&crate::git::GitRepo>,
-    worktree: &Path,
-    path: &Path,
-) -> Option<String> {
-    let Some(checkout) = checkout else {
-        return Some("not a Git checkout, so nothing shows this directory is disposable".into());
-    };
-    let Some(relative) = path
-        .strip_prefix(worktree)
-        .ok()
-        .and_then(|relative| relative.to_str())
-    else {
-        return Some("path cannot be expressed relative to its worktree".into());
-    };
-    // Tracked files first: `check-ignore` also reports a directory holding
-    // them as not ignored, and "tracked" is the reason that matters.
-    match checkout.is_tracked(relative) {
-        Ok(false) => {}
-        Ok(true) => return Some("Git tracks files under this directory".into()),
-        Err(error) => return Some(format!("cannot check for tracked files: {error}")),
-    }
-    (!checkout.path_is_ignored(relative))
-        .then(|| "Git does not ignore this directory, so it is not known to be build output".into())
-}
-
-/// Keep candidates in worktrees no session of this repository records.
-///
-/// "Not active" must not include "unknown": a worktree whose session row was
-/// lost, or that was made outside the broker, has no owner who reviewed it.
-pub fn protect_unrecorded_worktrees(candidates: &mut [ReclaimCandidate], recorded: &[PathBuf]) {
-    // Session rows and a scan can spell one directory differently, e.g.
-    // macOS `/var/...` versus `/private/var/...`.
-    let canonical: Vec<PathBuf> = recorded
-        .iter()
-        .filter_map(|path| std::fs::canonicalize(path).ok())
-        .collect();
-    for candidate in candidates.iter_mut().filter(|c| c.reclaimable) {
-        let known = recorded.contains(&candidate.worktree)
-            || std::fs::canonicalize(&candidate.worktree)
-                .is_ok_and(|worktree| canonical.contains(&worktree));
-        if !known {
-            candidate.reclaimable = false;
-            candidate.reason = UNRECORDED_WORKTREE_REASON.into();
-        }
-    }
-}
 
 /// How long after a worktree's Git index last changed its build output is
 /// still treated as in use.
@@ -1402,6 +320,7 @@ fn git_index_path(worktree: &Path) -> Option<PathBuf> {
 
 /// Runtime and output bounds for a system-wide process-use observation.
 const OPEN_FILE_SNAPSHOT_BUDGET: Duration = Duration::from_secs(10);
+
 const OPEN_FILE_SNAPSHOT_MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
 
 /// One bounded, system-wide `lsof` snapshot filtered to names beneath `root`.
@@ -2423,6 +1342,355 @@ pub fn apply(plan: &ReclaimPlan) -> ReclaimOutcome {
         }
     }
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Old review snapshots are swept by age, and by a vanished scope after
+    /// a day; the size cache, the in-flight marker, fresh snapshots and the
+    /// one just written stay.
+    #[test]
+    fn stale_review_snapshots_are_pruned() {
+        let root = tempfile::tempdir().unwrap();
+        let now = std::time::SystemTime::now();
+        let day = Duration::from_secs(86_400);
+        let write = |name: &str, scope: Option<&Path>, age: Duration| {
+            let path = root.path().join(name);
+            let snapshot = ReclaimPlanSnapshot {
+                schema_version: RECLAIM_PLAN_SCHEMA_VERSION,
+                digest: "0".repeat(64),
+                root: root.path().to_path_buf(),
+                scope: scope.map(Path::to_path_buf),
+                decisions: Vec::new(),
+            };
+            std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(now - age)
+                .unwrap();
+            path
+        };
+        let digest = |fill: char| {
+            format!(
+                "{RECLAIM_PLAN_FILENAME_PREFIX}{}{RECLAIM_PLAN_FILENAME_SUFFIX}",
+                fill.to_string().repeat(64)
+            )
+        };
+        let live_scope = root.path().join("live-checkout");
+        std::fs::create_dir_all(&live_scope).unwrap();
+        let gone_scope = root.path().join("gone-checkout");
+        let old = write(&digest('a'), None, 8 * day);
+        let scope_gone = write(&digest('b'), Some(&gone_scope), 2 * day);
+        let scope_live = write(&digest('c'), Some(&live_scope), 2 * day);
+        let fresh = write(&digest('d'), Some(&gone_scope), Duration::from_secs(60));
+        let kept = write(&digest('e'), None, 9 * day);
+        let sizes = write(RECLAIM_SIZE_CACHE_FILENAME, None, 30 * day);
+
+        let removed = prune_review_snapshots(
+            root.path(),
+            now,
+            Instant::now() + Duration::from_secs(60),
+            100,
+            Some(&kept),
+        );
+
+        assert_eq!(removed, 2);
+        assert!(!old.exists());
+        assert!(!scope_gone.exists());
+        for path in [&scope_live, &fresh, &kept, &sizes] {
+            assert!(path.exists(), "{}", path.display());
+        }
+    }
+
+    fn p(value: &str) -> PathBuf {
+        PathBuf::from(value)
+    }
+
+    #[test]
+    fn reclaim_plan_digest_syntax_is_shared_with_snapshot_paths() {
+        assert!(is_reclaim_plan_digest(&"a".repeat(64)));
+        assert!(is_reclaim_plan_digest(&"F".repeat(64)));
+        assert!(!is_reclaim_plan_digest(&"a".repeat(63)));
+        assert!(!is_reclaim_plan_digest(&format!("{}x", "a".repeat(63))));
+    }
+
+    #[test]
+    fn known_build_directories_are_recognised() {
+        for name in [
+            "target",
+            "node_modules",
+            ".venv",
+            ".pnpm-store",
+            "build",
+            "dist",
+        ] {
+            assert!(is_artefact_directory(name), "{name}");
+        }
+    }
+
+    /// A heuristic like "large and gitignored" would also match a downloaded
+    /// dataset or a local database. This command deletes; it stays narrow.
+    #[test]
+    fn other_ignored_directories_are_not_artefacts() {
+        for name in ["data", "fixtures", ".aethyme", "logs", "coverage", ".git"] {
+            assert!(!is_artefact_directory(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_inactive_sessions_artefacts_are_reclaimable() {
+        let candidate = classify(&p("/w/done/target"), &p("/w/done"), 7 << 30, &[]);
+        assert!(candidate.reclaimable);
+        assert_eq!(candidate.bytes, Some(7 << 30));
+    }
+
+    /// Deleting a `target/` under a running build turns a disk problem into a
+    /// corrupt one.
+    #[test]
+    fn an_active_sessions_artefacts_are_reported_but_never_reclaimed() {
+        let candidate = classify(
+            &p("/w/live/target"),
+            &p("/w/live"),
+            9 << 30,
+            &[p("/w/live")],
+        );
+        assert!(!candidate.reclaimable);
+        assert!(
+            candidate.reason.contains("still active"),
+            "{}",
+            candidate.reason
+        );
+    }
+
+    /// `start --adopt` records the canonical spelling of a worktree the scan
+    /// reaches through a symlink (`/var` versus `/private/var` on macOS).
+    #[test]
+    fn an_active_session_recorded_under_another_spelling_is_still_protected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(real.join("s/target")).unwrap();
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+        let candidate = classify(
+            &alias.join("s/target"),
+            &alias.join("s"),
+            8,
+            &[real.join("s")],
+        );
+        assert!(!candidate.reclaimable, "{candidate:?}");
+    }
+
+    #[test]
+    fn only_reclaimable_candidates_count_toward_the_total() {
+        let candidates = vec![
+            classify(&p("/w/a/target"), &p("/w/a"), 100, &[]),
+            classify(&p("/w/b/target"), &p("/w/b"), 200, &[p("/w/b")]),
+        ];
+        assert_eq!(reclaimable_bytes(&candidates), 100);
+    }
+
+    #[test]
+    fn plan_digest_ignores_measured_bytes_and_order() {
+        let first = vec![
+            classify(&p("/w/b/target"), &p("/w/b"), 200, &[p("/w/b")]),
+            classify(&p("/w/a/target"), &p("/w/a"), 100, &[]),
+        ];
+        let second = vec![
+            classify(&p("/w/a/target"), &p("/w/a"), 900, &[]),
+            classify(&p("/w/b/target"), &p("/w/b"), 7, &[p("/w/b")]),
+        ];
+        assert_eq!(
+            plan_digest(&p("/w"), None, &first),
+            plan_digest(&p("/w"), None, &second)
+        );
+    }
+
+    #[test]
+    fn plan_digest_changes_for_candidate_set_or_reclaimability_changes() {
+        let original = vec![classify(&p("/w/a/target"), &p("/w/a"), 100, &[])];
+        let added = vec![
+            classify(&p("/w/a/target"), &p("/w/a"), 100, &[]),
+            classify(&p("/w/b/target"), &p("/w/b"), 100, &[]),
+        ];
+        let kept = vec![classify(&p("/w/a/target"), &p("/w/a"), 100, &[p("/w/a")])];
+        assert_ne!(
+            plan_digest(&p("/w"), None, &original),
+            plan_digest(&p("/w"), None, &added)
+        );
+        assert_ne!(
+            plan_digest(&p("/w"), None, &original),
+            plan_digest(&p("/w"), None, &kept)
+        );
+    }
+
+    fn reviewed(path: &str, reclaimable: bool) -> ReclaimDecision {
+        ReclaimDecision {
+            path: p(path),
+            reclaimable,
+        }
+    }
+
+    /// Another session's build creating a kept `target/` after review used to
+    /// void every reviewed deletion.
+    #[test]
+    fn an_unrelated_change_does_not_withdraw_a_reviewed_deletion() {
+        let current = vec![
+            classify(&p("/w/done/target"), &p("/w/done"), 8, &[]),
+            classify(&p("/w/live/target"), &p("/w/live"), 8, &[p("/w/live")]),
+        ];
+        let scope = restrict_to_review(&current, &[reviewed("/w/done/target", true)]);
+        assert_eq!(reclaimable_bytes(&scope.candidates), 8);
+        assert!(scope.candidates[0].reclaimable);
+        assert!(scope.withdrawn.is_empty(), "{:?}", scope.withdrawn);
+        assert!(scope.not_reviewed.is_empty());
+    }
+
+    /// The review authorizes; the fresh scan still decides whether now is safe.
+    #[test]
+    fn a_reviewed_path_the_fresh_scan_keeps_is_withdrawn() {
+        let current = vec![classify(&p("/w/s/target"), &p("/w/s"), 8, &[p("/w/s")])];
+        let scope = restrict_to_review(&current, &[reviewed("/w/s/target", true)]);
+        assert_eq!(reclaimable_bytes(&scope.candidates), 0);
+        assert_eq!(scope.withdrawn.len(), 1);
+        assert!(
+            scope.withdrawn[0].contains("now kept"),
+            "{:?}",
+            scope.withdrawn
+        );
+    }
+
+    #[test]
+    fn a_reviewed_path_that_vanished_is_reported_not_retried() {
+        let scope = restrict_to_review(&[], &[reviewed("/w/s/target", true)]);
+        assert!(scope.candidates.is_empty());
+        assert_eq!(scope.withdrawn, vec!["/w/s/target: no longer present"]);
+    }
+
+    /// Nobody reviewed a path that appeared afterwards, however reclaimable.
+    #[test]
+    fn a_path_the_review_did_not_mark_reclaimable_is_never_authorized() {
+        let current = vec![
+            classify(&p("/w/new/target"), &p("/w/new"), 8, &[]),
+            classify(&p("/w/was-kept/target"), &p("/w/was-kept"), 8, &[]),
+        ];
+        let scope = restrict_to_review(&current, &[reviewed("/w/was-kept/target", false)]);
+        assert_eq!(reclaimable_bytes(&scope.candidates), 0);
+        assert_eq!(
+            scope.not_reviewed,
+            vec![p("/w/new/target"), p("/w/was-kept/target")]
+        );
+        assert!(scope.withdrawn.is_empty());
+    }
+
+    /// A one-session review is not a whole-root review of the same
+    /// decisions, and neither is it another session's.
+    #[test]
+    fn the_scope_is_part_of_what_a_digest_authorizes() {
+        let candidates = vec![classify(&p("/w/a/target"), &p("/w/a"), 8, &[])];
+        let whole = plan_digest(&p("/w"), None, &candidates);
+        let scoped = plan_digest(&p("/w"), Some(&p("/w/a")), &candidates);
+        assert_ne!(whole, scoped);
+        assert_ne!(scoped, plan_digest(&p("/w"), Some(&p("/w/b")), &candidates));
+    }
+
+    #[test]
+    fn a_scoped_snapshot_round_trips_its_scope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let worktree = root.join("s");
+        let candidates = vec![classify(&worktree.join("target"), &worktree, 42, &[])];
+        let digest = plan_digest(&root, Some(&worktree), &candidates);
+
+        save_snapshot(&root, Some(&worktree), &digest, &candidates).unwrap();
+
+        let reviewed = load_snapshot(&root, &digest).unwrap().unwrap();
+        assert_eq!(reviewed.scope, Some(worktree));
+        assert!(
+            save_snapshot(&root, None, &digest, &candidates).is_err(),
+            "a scoped digest must not be saved as a whole-root review"
+        );
+    }
+
+    #[test]
+    fn a_worktree_is_resolved_only_as_a_direct_child_of_the_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(root.join("s/nested")).unwrap();
+        assert_eq!(
+            worktree_in_root(&root, &root.join("s")),
+            Some(root.join("s"))
+        );
+        assert_eq!(worktree_in_root(&root, &root.join("s/nested")), None);
+        assert_eq!(worktree_in_root(&root, &root.join("gone")), None);
+        assert_eq!(worktree_in_root(&root, &tmp.path().join("s")), None);
+    }
+
+    #[test]
+    fn a_saved_snapshot_round_trips_the_reviewed_decision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let candidates = vec![classify(&root.join("s/target"), &root.join("s"), 42, &[])];
+        let digest = plan_digest(&root, None, &candidates);
+
+        save_snapshot(&root, None, &digest, &candidates).unwrap();
+
+        assert_eq!(
+            load_snapshot(&root, &digest).unwrap(),
+            Some(ReviewedPlan {
+                digest,
+                scope: None,
+                decisions: vec![ReclaimDecision {
+                    path: root.join("s/target"),
+                    reclaimable: true,
+                }],
+            })
+        );
+    }
+
+    #[test]
+    fn snapshots_for_concurrent_reviews_are_keyed_by_digest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let first = classify(&root.join("first/target"), &root.join("first"), 42, &[]);
+        let second = classify(&root.join("second/target"), &root.join("second"), 84, &[]);
+        let first_digest = plan_digest(&root, None, std::slice::from_ref(&first));
+        let second_digest = plan_digest(&root, None, std::slice::from_ref(&second));
+
+        save_snapshot(&root, None, &first_digest, &[first]).unwrap();
+        save_snapshot(&root, None, &second_digest, &[second]).unwrap();
+
+        assert!(load_snapshot(&root, &first_digest).unwrap().is_some());
+        assert!(load_snapshot(&root, &second_digest).unwrap().is_some());
+        assert_eq!(
+            std::fs::read_dir(&root)
+                .unwrap()
+                .filter_map(Result::ok)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_path_inside_the_root_is_allowed() {
+        assert!(is_within(&p("/w"), &p("/w/session/target")));
+    }
+
+    /// The plan is reviewed as text and applied later, so a path that escapes
+    /// the root must not survive that gap.
+    #[test]
+    fn escaping_paths_are_refused() {
+        assert!(!is_within(&p("/w"), &p("/w/../etc")));
+        assert!(!is_within(&p("/w"), &p("/etc/passwd")));
+        assert!(
+            !is_within(&p("/w"), &p("/w")),
+            "the root itself is not a candidate"
+        );
+    }
 }
 
 #[cfg(test)]
