@@ -471,6 +471,84 @@ fn session_start_shows_relevant_paths_and_defers_diffs_to_the_edit() {
 }
 
 #[test]
+fn unmeasured_hooks_write_sampled_compact_rows_unless_switched_off() {
+    let fixture = Fixture::new();
+    let (_, tree) = fixture.start("Rename the secret ledger", "work");
+    let log = fixture.repo.join(".aethyme/logs/command-metrics.jsonl");
+    let invoke = |cwd: &Path, event: &str, measure: Option<&str>| {
+        let mut command = fixture.command(cwd);
+        command
+            .args(["hook", event, "--repo"])
+            .arg(cwd)
+            .env_remove("AETHYME_MEASURE_OUTPUT")
+            .stdin(Stdio::null());
+        if let Some(value) = measure {
+            command.env("AETHYME_MEASURE_OUTPUT", value);
+        }
+        assert!(command.output().unwrap().status.success());
+    };
+    let rows = |event: &str| {
+        let label = format!("\"command\":\"hook.{event}\"");
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains(&label))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+
+    invoke(&tree, "SessionStart", Some("0"));
+    assert!(rows("SessionStart").is_empty(), "the off switch");
+
+    invoke(&tree, "SessionStart", None);
+    for _ in 0..20 {
+        invoke(&tree, "UserPromptSubmit", None);
+    }
+    for _ in 0..100 {
+        invoke(&tree, "PostToolUse", None);
+    }
+    for (event, written, rate) in [
+        ("SessionStart", 1, 1),
+        ("UserPromptSubmit", 2, 10),
+        ("PostToolUse", 2, 50),
+    ] {
+        let found = rows(event);
+        assert_eq!(found.len(), written, "{event}: {found:?}");
+        for line in found {
+            let row: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(row["sample_rate"], rate, "{line}");
+            assert_eq!(row["aethyme_version"], env!("CARGO_PKG_VERSION"));
+            assert!(row["duration_ms"].is_u64(), "{line}");
+            for key in row.as_object().unwrap().keys() {
+                assert!(
+                    [
+                        "ts",
+                        "aethyme_version",
+                        "command",
+                        "duration_ms",
+                        "exit",
+                        "output_bytes",
+                        "hook_delivery",
+                        "sample_rate",
+                        "phase_timings_ms",
+                    ]
+                    .contains(&key.as_str()),
+                    "unexpected field {key}: {line}"
+                );
+            }
+            assert!(!line.contains("secret") && !line.contains('/'), "{line}");
+        }
+    }
+
+    // A repository that never recorded a command is left as it is.
+    let plain = fixture.tmp.path().join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    git(&plain, &["init", "-q"]);
+    invoke(&plain, "SessionStart", None);
+    assert!(!plain.join(".aethyme").exists());
+}
+
+#[test]
 fn hook_output_and_silence_are_attributed_only_when_opted_in() {
     let fixture = Fixture::new();
     let (id, tree) = fixture.start("work", "work");

@@ -10,6 +10,7 @@ mod command_surface;
 mod cpu_time;
 mod engine_metrics;
 mod evidence;
+mod hook_sample;
 mod idle_delivery;
 mod knowledge;
 mod metric_context;
@@ -38,6 +39,7 @@ use engine_metrics::engine_command_label;
 #[cfg(test)]
 use engine_metrics::engine_command_repository;
 pub use engine_metrics::measure_engine_command;
+pub(crate) use hook_sample::HookSample;
 pub(super) use idle_delivery::idle_delivery_poll;
 pub(super) use idle_delivery::mark_idle_delivery_poll;
 use metric_context::metric_session;

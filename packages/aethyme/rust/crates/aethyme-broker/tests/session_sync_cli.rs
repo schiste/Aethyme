@@ -560,6 +560,28 @@ fn real_jj_fixture() -> Option<Fixture> {
 }
 
 #[test]
+fn a_jj_start_records_each_part_of_the_file_write() {
+    let Some(fixture) = real_jj_fixture() else {
+        return;
+    };
+    fixture.start("record the file write");
+    let log =
+        std::fs::read_to_string(fixture.repo.join(".aethyme/logs/command-metrics.jsonl")).unwrap();
+    let row: serde_json::Value = log
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|row| row["phase_timings_ms"]["jj_workspace_materialize"].is_u64())
+        .unwrap_or_else(|| panic!("no start row times the file write: {log}"));
+    // A span under a millisecond keeps only its count.
+    for name in ["jj_materialize_sparse_reset", "jj_materialize_parent_check"] {
+        assert!(
+            row["phase_timings_ms"][name].is_u64() || row["phase_counts"][name].is_u64(),
+            "{name}: {row}"
+        );
+    }
+}
+
+#[test]
 fn a_jj_sync_rebases_under_pending_edits_and_keeps_them() {
     let Some(fixture) = real_jj_fixture() else {
         return;
