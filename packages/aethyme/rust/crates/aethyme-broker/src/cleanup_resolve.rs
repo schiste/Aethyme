@@ -27,31 +27,6 @@ use crate::git::GitRepo;
 use crate::retention::MIN_RECOVERY_ARCHIVE_RETENTION_MS;
 use crate::types::SessionOrigin;
 use crate::{Broker, BrokerOpError, CleanupDisposition};
-pub(crate) use restore::{
-    ArchiveRestore, restore_incomplete, restore_incomplete_marker, restore_recovery_archive,
-    restore_staging_path,
-};
-#[cfg(test)]
-pub(crate) use restore::{FAIL_AFTER_ADD_FOR_TEST, FAIL_UNDO_FOR_TEST};
-use sha2::{Digest, Sha256};
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::io::{Read, Seek, Write};
-use std::path::{Component, Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-mod ancestry_memo;
-mod archive_layout;
-mod digest_inputs;
-mod manifest_types;
-mod plan_entry_types;
-mod plan_types;
-mod restore;
-mod schema_versions;
-mod stale_partial;
-
 pub(crate) use ancestry_memo::PlanAncestryMemo;
 use archive_layout::AUTO_COMPACTION_STAGING_RESERVE;
 use archive_layout::BUNDLE_FILE;
@@ -93,6 +68,12 @@ pub use plan_types::CleanupResolveOutcome;
 pub use plan_types::CleanupResolvePlan;
 pub use plan_types::RecoveryLandingAssessment;
 pub use plan_types::RecoveryLandingState;
+pub(crate) use restore::{
+    ArchiveRestore, restore_incomplete, restore_incomplete_marker, restore_recovery_archive,
+    restore_staging_path,
+};
+#[cfg(test)]
+pub(crate) use restore::{FAIL_AFTER_ADD_FOR_TEST, FAIL_UNDO_FOR_TEST};
 pub use schema_versions::CLEANUP_RESOLVE_SCHEMA_VERSION;
 use schema_versions::LEGACY_CLEANUP_RESOLVE_SCHEMA_VERSION;
 use schema_versions::LEGACY_RECOVERY_ARCHIVE_SCHEMA_VERSION;
@@ -105,487 +86,61 @@ use schema_versions::RECOVERY_ARCHIVE_SCHEMA_VERSION;
 use schema_versions::RETIREMENT_ARCHIVE_RECORD_FILE;
 use schema_versions::RETIREMENT_ARCHIVE_RECORD_SCHEMA_VERSION;
 use schema_versions::RETIREMENT_RECOVERY_ARCHIVE_SCHEMA_VERSION;
+use sha2::{Digest, Sha256};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::{Read, Seek, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod ancestry_memo;
+mod archive_layout;
+mod deadline_checks;
+mod digest_inputs;
+mod digests;
+mod file_reads;
+mod ignored_directories;
+mod ignored_inventory;
+mod legacy_digests;
+mod manifest_types;
+mod plan_entry_types;
+mod plan_types;
+mod restore;
+mod schema_versions;
+mod special_node_checks;
+mod stale_partial;
+mod untracked;
+
+use deadline_checks::check_archive_deadline;
+use deadline_checks::check_archive_deadline_io;
+use deadline_checks::effective_archive_deadline;
+use deadline_checks::ensure_auto_retirement_staging_reserve;
+use digests::authorization_ignored_paths;
+use digests::sha256_hex;
+use file_reads::hash_regular_file_no_follow_until;
+use file_reads::open_regular_file_no_follow;
+use file_reads::permission_mode;
+use file_reads::read_regular_file_no_follow;
+pub(crate) use ignored_directories::ArchiveIgnoredDirectoriesScope;
+use ignored_directories::PreservedDirectoryBudget;
+use ignored_directories::preserved_ignored_directory_files;
+use ignored_inventory::ignored_inventory;
+use legacy_digests::legacy_v2_cleanup_resolve_digest;
+use legacy_digests::legacy_v3_cleanup_resolve_digest;
+use legacy_digests::legacy_v4_cleanup_resolve_digest;
+pub(crate) use special_node_checks::host_state_anchor;
+use special_node_checks::is_contained_relative;
+use special_node_checks::reject_unarchivable_special_nodes;
+#[cfg(test)]
+#[cfg(test)]
+use untracked::describe_untracked;
+use untracked::describe_untracked_until;
+use untracked::io_error;
+use untracked::now_ms;
 
 static ARCHIVE_STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-/// Directory disposal is authorized by the bound policy and freshly checked
-/// classification. Keep every standalone ignored path in the proof, even when
-/// policy calls it disposable output; new standalone files must still refuse.
-fn authorization_ignored_paths(paths: &[IgnoredPath]) -> Vec<IgnoredPath> {
-    paths
-        .iter()
-        .filter(|path| path.classification != IgnoredPathClassification::DisposableDirectory)
-        .cloned()
-        .collect()
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-
-fn legacy_v2_cleanup_resolve_digest(
-    plan: &CleanupResolvePlan,
-    ignored_policy: &IgnoredPolicyProof<'_>,
-) -> Result<String, String> {
-    if plan.schema_version != CLEANUP_RESOLVE_SCHEMA_VERSION {
-        return Err("cannot compare a legacy archive against an unsupported resolve plan".into());
-    }
-    let digest_input = DigestInputV2 {
-        schema_version: LEGACY_CLEANUP_RESOLVE_SCHEMA_VERSION,
-        session_id: plan.session_id,
-        worktree_path: &plan.worktree_path,
-        disposition: plan.disposition.as_str(),
-        head: &plan.head,
-        delivery_targets: &plan.delivery_targets,
-        unlanded_commits: &plan.unlanded_commits,
-        staged_patch_sha256: &plan.staged_patch_sha256,
-        unstaged_patch_sha256: &plan.unstaged_patch_sha256,
-        untracked_files: &plan.untracked_files,
-        ignored_paths: &plan.ignored_paths,
-        ignored_files: &plan.ignored_files,
-        ignored_policy,
-    };
-    let serialized = serde_json::to_vec(&digest_input)
-        .map_err(|error| format!("cannot encode legacy plan digest: {error}"))?;
-    let mut hasher = Sha256::new();
-    hasher.update(b"aethyme-cleanup-resolve-v2\0");
-    hasher.update(serialized);
-    Ok(format!("{:x}", hasher.finalize()))
-}
-
-/// Frozen schema-v3 digest serialization. Retain its exact domain and field order.
-fn legacy_v3_cleanup_resolve_digest(
-    plan: &CleanupResolvePlan,
-    ignored_policy: &IgnoredPolicyProof<'_>,
-) -> Result<String, String> {
-    let input = DigestInputV3 {
-        schema_version: LEGACY_CLEANUP_RESOLVE_SCHEMA_VERSION,
-        recovery_archive_schema_version: PREVIOUS_BUNDLE_RECOVERY_ARCHIVE_SCHEMA_VERSION,
-        max_recovery_bundle_bytes: 1_073_741_824,
-        session_id: plan.session_id,
-        worktree_path: &plan.worktree_path,
-        disposition: plan.disposition.as_str(),
-        head: &plan.head,
-        delivery_targets: &plan.delivery_targets,
-        unlanded_commits: &plan.unlanded_commits,
-        staged_patch_sha256: &plan.staged_patch_sha256,
-        unstaged_patch_sha256: &plan.unstaged_patch_sha256,
-        untracked_files: &plan.untracked_files,
-        ignored_paths: &plan.ignored_paths,
-        ignored_files: &plan.ignored_files,
-        ignored_policy,
-    };
-    let serialized = serde_json::to_vec(&input)
-        .map_err(|error| format!("cannot encode legacy v3 plan digest: {error}"))?;
-    let mut hasher = Sha256::new();
-    hasher.update(b"aethyme-cleanup-resolve-v3\0");
-    hasher.update(serialized);
-    Ok(format!("{:x}", hasher.finalize()))
-}
-
-/// Frozen schema-v4 digest serialization used by some schema-v3 archives.
-/// Keep its evidence snapshot and field order exact.
-fn legacy_v4_cleanup_resolve_digest(
-    plan: &CleanupResolvePlan,
-    ignored_policy: &IgnoredPolicyProof<'_>,
-) -> Result<String, String> {
-    let bound_ignored_paths = authorization_ignored_paths(&plan.ignored_paths);
-    let input = DigestInputV4 {
-        schema_version: LEGACY_CLEANUP_RESOLVE_SCHEMA_VERSION,
-        recovery_archive_schema_version: PREVIOUS_BUNDLE_RECOVERY_ARCHIVE_SCHEMA_VERSION,
-        max_recovery_bundle_bytes: 1_073_741_824,
-        session_id: plan.session_id,
-        worktree_path: &plan.worktree_path,
-        disposition: plan.disposition.as_str(),
-        head: &plan.head,
-        delivery_targets: &plan.delivery_targets,
-        unlanded_commits: &plan.unlanded_commits,
-        staged_patch_sha256: &plan.staged_patch_sha256,
-        unstaged_patch_sha256: &plan.unstaged_patch_sha256,
-        untracked_files: &plan.untracked_files,
-        ignored_paths: &bound_ignored_paths,
-        ignored_files: &plan.ignored_files,
-        ignored_policy,
-    };
-    let serialized = serde_json::to_vec(&input)
-        .map_err(|error| format!("cannot encode legacy v4 plan digest: {error}"))?;
-    let mut hasher = Sha256::new();
-    hasher.update(b"aethyme-cleanup-resolve-v4\0");
-    hasher.update(serialized);
-    Ok(format!("{:x}", hasher.finalize()))
-}
-
-/// The portable mode field is intentionally absent where Unix mode bits are
-/// unavailable. Never guess a mode on another platform.
-fn check_archive_deadline(deadline: Option<Instant>, label: &str) -> Result<(), String> {
-    if effective_archive_deadline(deadline).is_some_and(|deadline| Instant::now() >= deadline) {
-        return Err(format!("{label} exceeded its bounded background deadline"));
-    }
-    Ok(())
-}
-
-fn check_archive_deadline_io(deadline: Option<Instant>) -> std::io::Result<()> {
-    if effective_archive_deadline(deadline).is_some_and(|deadline| Instant::now() >= deadline) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "bounded archive operation deadline expired",
-        ));
-    }
-    Ok(())
-}
-
-fn ensure_auto_retirement_staging_reserve(
-    deadline: Option<Instant>,
-    session_id: i64,
-) -> Result<(), BrokerOpError> {
-    if deadline.is_some_and(|deadline| {
-        deadline.saturating_duration_since(Instant::now()) < AUTO_COMPACTION_STAGING_RESERVE
-    }) {
-        return Err(BrokerOpError::CleanupResolveRefused {
-            id: session_id,
-            reason: "automatic retirement reached its bounded staging reserve; retry in a later background pass".into(),
-        });
-    }
-    Ok(())
-}
-
-fn effective_archive_deadline(deadline: Option<Instant>) -> Option<Instant> {
-    match (deadline, crate::git::active_git_deadline()) {
-        (Some(explicit), Some(active)) => Some(explicit.min(active)),
-        (Some(explicit), None) => Some(explicit),
-        (None, Some(active)) => Some(active),
-        (None, None) => None,
-    }
-}
-
-fn permission_mode(metadata: &std::fs::Metadata) -> Option<u32> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        Some(metadata.permissions().mode() & 0o7777)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        None
-    }
-}
-
-fn open_regular_file_no_follow(path: &Path) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // Open the reparse point itself so metadata below can reject it.
-        options.custom_flags(0x0020_0000);
-    }
-    let file = options.open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "path is not a regular file",
-        ));
-    }
-    Ok((file, metadata))
-}
-
-fn read_regular_file_no_follow(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
-    let (file, metadata) = open_regular_file_no_follow(path)?;
-    if metadata.len() > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "regular file exceeds its read bound",
-        ));
-    }
-    let mut bytes = Vec::with_capacity(metadata.len().min(max_bytes) as usize);
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "regular file grew beyond its read bound",
-        ));
-    }
-    Ok(bytes)
-}
-
-fn hash_regular_file_no_follow_until(
-    path: &Path,
-    max_bytes: u64,
-    deadline: Option<Instant>,
-) -> std::io::Result<(u64, String)> {
-    let (mut file, metadata) = open_regular_file_no_follow(path)?;
-    if metadata.len() > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "regular file exceeds its hash bound",
-        ));
-    }
-    let expected_len = metadata.len();
-    let mut hasher = Sha256::new();
-    let mut bytes = 0_u64;
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        check_archive_deadline_io(deadline)?;
-        let count = file.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        bytes = bytes.checked_add(count as u64).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "file length overflow")
-        })?;
-        if bytes > max_bytes {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "regular file grew beyond its hash bound",
-            ));
-        }
-        hasher.update(&buffer[..count]);
-    }
-    check_archive_deadline_io(deadline)?;
-    if bytes != expected_len || file.metadata()?.len() != expected_len {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "regular file changed while it was hashed",
-        ));
-    }
-    Ok((bytes, format!("{:x}", hasher.finalize())))
-}
-
-fn io_error(path: &Path, source: std::io::Error) -> BrokerOpError {
-    BrokerError::Io {
-        path: path.to_path_buf(),
-        source,
-    }
-    .into()
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-/// Hash what an untracked path is, without following a link.
-#[cfg(test)]
-fn describe_untracked(full: &Path, relative: &str) -> std::io::Result<Option<ArchivedFile>> {
-    describe_untracked_until(full, relative, None)
-}
-
-fn describe_untracked_until(
-    full: &Path,
-    relative: &str,
-    deadline: Option<Instant>,
-) -> std::io::Result<Option<ArchivedFile>> {
-    check_archive_deadline_io(deadline)?;
-    let metadata = std::fs::symlink_metadata(full)?;
-    if metadata.file_type().is_symlink() {
-        check_archive_deadline_io(deadline)?;
-        let target = std::fs::read_link(full)?;
-        check_archive_deadline_io(deadline)?;
-        let mut hashed = b"symlink\0".to_vec();
-        hashed.extend_from_slice(target.as_os_str().as_encoded_bytes());
-        return Ok(Some(ArchivedFile {
-            path: relative.to_owned(),
-            bytes: 0,
-            sha256: sha256_hex(&hashed),
-            symlink: true,
-            mode: None,
-        }));
-    }
-    if !metadata.is_file() {
-        return Ok(None);
-    }
-    let mut hasher = Sha256::new();
-    let (mut file, opened_metadata) = open_regular_file_no_follow(full)?;
-    let mode = permission_mode(&opened_metadata);
-    let mut buffer = vec![0_u8; 64 * 1024];
-    let mut bytes = 0_u64;
-    loop {
-        check_archive_deadline_io(deadline)?;
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        bytes = bytes.checked_add(read as u64).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "file size overflows u64 while it was read",
-            )
-        })?;
-        hasher.update(&buffer[..read]);
-    }
-    check_archive_deadline_io(deadline)?;
-    let final_metadata = file.metadata()?;
-    if final_metadata.len() != bytes || permission_mode(&final_metadata) != mode {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "file identity changed while it was read",
-        ));
-    }
-    Ok(Some(ArchivedFile {
-        path: relative.to_owned(),
-        bytes,
-        sha256: format!("{:x}", hasher.finalize()),
-        symlink: false,
-        mode,
-    }))
-}
-
-fn ignored_inventory(
-    checkout: &GitRepo,
-    worktree: &Path,
-    policy: &crate::AutoCleanupPolicy,
-    session_id: i64,
-    deadline: Option<Instant>,
-) -> Result<(Vec<IgnoredPath>, Vec<ArchivedFile>), BrokerOpError> {
-    let refuse = |reason: String| BrokerOpError::CleanupResolveRefused {
-        id: session_id,
-        reason,
-    };
-    let mut roots = Vec::new();
-    // Git lists a directory that holds only files ignored by a pattern as
-    // the directory and again as each file and nested directory in it.
-    // Sorted, a directory comes before everything under it, so its walk
-    // takes (and bounds) each file once; a listed file is skipped only when
-    // that exact path was taken.
-    let mut preserved = std::collections::BTreeMap::<String, ArchivedFile>::new();
-    let mut expanded = Vec::<String>::new();
-    let mut duplicates = 0_usize;
-    let mut preserved_directory_budget = PreservedDirectoryBudget::default();
-    check_archive_deadline(deadline, "ignored-path inventory").map_err(refuse)?;
-    let mut listed = checkout.ignored_paths_readonly()?;
-    listed.sort_unstable();
-    let listed_count = listed.len();
-    listed.dedup();
-    duplicates += listed_count - listed.len();
-    for relative in listed {
-        check_archive_deadline(deadline, "ignored-path inventory").map_err(refuse)?;
-        let trimmed = relative.trim_end_matches('/');
-        if !is_contained_relative(trimmed) {
-            return Err(refuse(format!(
-                "Git reported an ignored path outside the worktree: {relative:?}"
-            )));
-        }
-        if preserved.contains_key(&relative) {
-            duplicates += 1;
-            continue;
-        }
-        let full = worktree.join(trimmed);
-        let metadata = std::fs::symlink_metadata(&full).map_err(|error| io_error(&full, error))?;
-        let file_type = metadata.file_type();
-        if !metadata.is_dir() && !metadata.is_file() && !file_type.is_symlink() {
-            return Err(refuse(format!(
-                "ignored path {relative} is a special file, which an archive cannot preserve"
-            )));
-        }
-        if relative.ends_with('/') && (!metadata.is_dir() || file_type.is_symlink()) {
-            return Err(refuse(format!(
-                "Git listed ignored path {relative} as a directory, but it is not one"
-            )));
-        }
-        let classification = match crate::auto_cleanup::classify_ignored_for_recovery(
-            worktree, &relative, policy,
-        )
-        .map_err(refuse)?
-        {
-            crate::auto_cleanup::RecoveryIgnoredClassification::DisposableDirectory => {
-                if !metadata.is_dir() || file_type.is_symlink() {
-                    return Err(refuse(format!(
-                        "ignored path {relative} was classified as a directory but is not one"
-                    )));
-                }
-                IgnoredPathClassification::DisposableDirectory
-            }
-            crate::auto_cleanup::RecoveryIgnoredClassification::DisposableOutput => {
-                if metadata.is_dir() && !file_type.is_symlink() {
-                    IgnoredPathClassification::DisposableDirectory
-                } else {
-                    IgnoredPathClassification::DisposableOutput
-                }
-            }
-            crate::auto_cleanup::RecoveryIgnoredClassification::Preserve(_)
-                if metadata.is_dir()
-                    && !file_type.is_symlink()
-                    && ARCHIVE_IGNORED_DIRECTORIES.with(std::cell::Cell::get) =>
-            {
-                // An ignored directory nothing catalogues as regenerable:
-                // every file in it is archived (a link as the link), so the
-                // plan preserves the directory instead of refusing the
-                // whole checkout.
-                if expanded.iter().any(|parent| {
-                    trimmed
-                        .strip_prefix(parent.as_str())
-                        .is_some_and(|rest| rest.starts_with('/'))
-                }) {
-                    // The walk of that directory took everything in here.
-                    duplicates += 1;
-                    continue;
-                }
-                for file in preserved_ignored_directory_files(
-                    worktree,
-                    trimmed,
-                    deadline,
-                    &mut preserved_directory_budget,
-                )
-                .map_err(refuse)?
-                {
-                    preserved.insert(file.path.clone(), file);
-                }
-                expanded.push(trimmed.to_owned());
-                continue;
-            }
-            crate::auto_cleanup::RecoveryIgnoredClassification::Preserve(_) => {
-                let Some(file) = describe_untracked_until(&full, &relative, deadline)
-                    .map_err(|error| io_error(&full, error))?
-                else {
-                    return Err(refuse(format!(
-                        "ignored path {relative} is neither a regular file nor a symbolic link"
-                    )));
-                };
-                preserved.insert(file.path.clone(), file);
-                continue;
-            }
-            crate::auto_cleanup::RecoveryIgnoredClassification::StrictRefusal => {
-                return Err(refuse(format!(
-                    "strict cleanup requires no ignored leftovers; remove {relative} manually or review an explicit discard"
-                )));
-            }
-        };
-        roots.push(IgnoredPath {
-            path: relative,
-            classification,
-        });
-    }
-    // One occurrence per path dropped.
-    for _ in 0..duplicates {
-        crate::phase_telemetry::add(
-            "recovery_archive_ignored_duplicates_dropped",
-            Duration::ZERO,
-        );
-    }
-    roots.extend(preserved.keys().map(|path| IgnoredPath {
-        path: path.clone(),
-        classification: IgnoredPathClassification::PreservedFile,
-    }));
-    roots.sort_by(|left, right| left.path.cmp(&right.path));
-    let files = preserved.into_values().collect::<Vec<_>>();
-    let opaque_directories = roots
-        .iter()
-        .filter(|root| root.classification == IgnoredPathClassification::DisposableDirectory)
-        .map(|root| root.path.trim_end_matches('/').to_owned())
-        .collect::<std::collections::BTreeSet<_>>();
-    reject_unarchivable_special_nodes(worktree, &opaque_directories, deadline).map_err(refuse)?;
-    Ok((roots, files))
-}
 
 thread_local! {
     /// Set while the checkout retirement lane, or a resolve command given
@@ -594,215 +149,6 @@ thread_local! {
     /// file instead of refusing the plan.
     static ARCHIVE_IGNORED_DIRECTORIES: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
-}
-
-/// Archives unknown ignored directories file by file on this thread until
-/// dropped.
-pub(crate) struct ArchiveIgnoredDirectoriesScope(bool);
-
-impl ArchiveIgnoredDirectoriesScope {
-    pub(crate) fn enter() -> Self {
-        Self(ARCHIVE_IGNORED_DIRECTORIES.with(|cell| cell.replace(true)))
-    }
-}
-
-impl Drop for ArchiveIgnoredDirectoriesScope {
-    fn drop(&mut self) {
-        ARCHIVE_IGNORED_DIRECTORIES.with(|cell| cell.set(self.0));
-    }
-}
-
-/// Files at most archived out of ignored directories nothing catalogues as
-/// regenerable, per checkout.
-const MAX_PRESERVED_IGNORED_DIRECTORY_FILES: usize = 20_000;
-
-/// Bytes at most archived out of such directories, per checkout.
-const MAX_PRESERVED_IGNORED_DIRECTORY_BYTES: u64 = 512 * 1024 * 1024;
-
-/// Files and bytes taken from preserved ignored directories so far.
-#[derive(Default)]
-struct PreservedDirectoryBudget {
-    files: usize,
-    bytes: u64,
-}
-
-/// Every regular file and link under the ignored directory `root` (relative
-/// to `worktree`, no trailing slash), described for the archive, sorted by
-/// path. Never follows a link; a special file, a non-UTF-8 name or more than
-/// the per-checkout bounds refuses.
-fn preserved_ignored_directory_files(
-    worktree: &Path,
-    root: &str,
-    deadline: Option<Instant>,
-    budget: &mut PreservedDirectoryBudget,
-) -> Result<Vec<ArchivedFile>, String> {
-    let mut files = Vec::new();
-    let mut pending = vec![(root.to_owned(), 0_usize)];
-    while let Some((relative_dir, depth)) = pending.pop() {
-        check_archive_deadline(deadline, "ignored directory inventory")?;
-        if depth > MAX_WORKTREE_SPECIAL_SCAN_DEPTH {
-            return Err(format!(
-                "ignored directory {root}/ is nested deeper than {MAX_WORKTREE_SPECIAL_SCAN_DEPTH} levels"
-            ));
-        }
-        let entries = std::fs::read_dir(worktree.join(&relative_dir))
-            .map_err(|error| format!("cannot read ignored directory {relative_dir}/: {error}"))?;
-        for entry in entries {
-            let entry = entry.map_err(|error| {
-                format!("cannot read an entry of ignored directory {relative_dir}/: {error}")
-            })?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| format!("ignored directory {relative_dir}/ holds a non-UTF-8 name"))?;
-            let relative = format!("{relative_dir}/{name}");
-            let file_type = entry
-                .file_type()
-                .map_err(|error| format!("cannot inspect ignored path {relative}: {error}"))?;
-            if file_type.is_dir() {
-                pending.push((relative, depth + 1));
-                continue;
-            }
-            if !file_type.is_file() && !file_type.is_symlink() {
-                return Err(format!(
-                    "ignored path {relative} is a special file, which an archive cannot preserve"
-                ));
-            }
-            budget.files += 1;
-            if budget.files > MAX_PRESERVED_IGNORED_DIRECTORY_FILES {
-                return Err(format!(
-                    "ignored directories nothing catalogues as regenerable hold more than {MAX_PRESERVED_IGNORED_DIRECTORY_FILES} files; catalogue them under [cleanup] regenerable or remove them"
-                ));
-            }
-            let length = entry.metadata().map(|metadata| metadata.len()).unwrap_or(0);
-            if file_type.is_file()
-                && budget.bytes.saturating_add(length) > MAX_PRESERVED_IGNORED_DIRECTORY_BYTES
-            {
-                return Err(format!(
-                    "ignored directories nothing catalogues as regenerable hold more than {} MiB; catalogue them under [cleanup] regenerable or remove them",
-                    MAX_PRESERVED_IGNORED_DIRECTORY_BYTES / (1024 * 1024)
-                ));
-            }
-            let full = worktree.join(&relative);
-            let Some(file) = describe_untracked_until(&full, &relative, deadline)
-                .map_err(|error| format!("cannot read ignored path {relative}: {error}"))?
-            else {
-                return Err(format!(
-                    "ignored path {relative} is neither a regular file nor a symbolic link"
-                ));
-            };
-            budget.bytes = budget.bytes.saturating_add(file.bytes);
-            files.push(file);
-        }
-    }
-    files.sort_by(|left, right| left.path.cmp(&right.path));
-    Ok(files)
-}
-
-/// Git does not report every unsupported filesystem node (for example, an
-/// ignored FIFO). Walk only outside policy-approved opaque ignored directories
-/// and refuse if the bounded, no-follow scan cannot establish that the tree
-/// contains no special nodes.
-fn reject_unarchivable_special_nodes(
-    worktree: &Path,
-    opaque_directories: &std::collections::BTreeSet<String>,
-    deadline: Option<Instant>,
-) -> Result<(), String> {
-    let root_metadata = std::fs::symlink_metadata(worktree)
-        .map_err(|error| format!("cannot inspect worktree root: {error}"))?;
-    if !root_metadata.is_dir() || root_metadata.file_type().is_symlink() {
-        return Err("worktree root is not a real directory".into());
-    }
-
-    let mut pending = vec![(PathBuf::new(), String::new(), 0_usize)];
-    let mut visited = 0_usize;
-    while let Some((relative_dir, relative_dir_string, depth)) = pending.pop() {
-        check_archive_deadline(deadline, "worktree special-file scan")?;
-        if depth > MAX_WORKTREE_SPECIAL_SCAN_DEPTH {
-            return Err(format!(
-                "worktree directory depth exceeds the special-file scan bound of {MAX_WORKTREE_SPECIAL_SCAN_DEPTH}"
-            ));
-        }
-        let directory = worktree.join(&relative_dir);
-        let metadata = std::fs::symlink_metadata(&directory)
-            .map_err(|error| format!("cannot inspect {}: {error}", directory.display()))?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err(format!(
-                "worktree directory changed during the special-file scan: {}",
-                directory.display()
-            ));
-        }
-        let entries = std::fs::read_dir(&directory)
-            .map_err(|error| format!("cannot read {}: {error}", directory.display()))?;
-        for entry in entries {
-            check_archive_deadline(deadline, "worktree special-file scan")?;
-            let entry = entry.map_err(|error| {
-                format!(
-                    "cannot read worktree entry under {}: {error}",
-                    directory.display()
-                )
-            })?;
-            visited += 1;
-            if visited > MAX_WORKTREE_SPECIAL_SCAN_ENTRIES {
-                return Err(format!(
-                    "worktree exceeds the special-file scan bound of {MAX_WORKTREE_SPECIAL_SCAN_ENTRIES} entries outside opaque ignored directories"
-                ));
-            }
-            let name = entry.file_name().into_string().map_err(|_| {
-                format!(
-                    "worktree contains a non-UTF-8 path under {}; cannot prove its filesystem inventory",
-                    directory.display()
-                )
-            })?;
-            let relative = if relative_dir_string.is_empty() {
-                name.clone()
-            } else {
-                format!("{relative_dir_string}/{name}")
-            };
-            let file_type = entry
-                .file_type()
-                .map_err(|error| format!("cannot inspect {relative}: {error}"))?;
-            if file_type.is_dir() {
-                // A primary-checkout fixture may have a `.git` directory;
-                // linked worktrees have a `.git` file. Git metadata is outside
-                // the recoverable worktree payload.
-                if relative == ".git" || opaque_directories.contains(&relative) {
-                    continue;
-                }
-                pending.push((relative_dir.join(&name), relative, depth + 1));
-            } else if !file_type.is_file() && !file_type.is_symlink() {
-                return Err(format!(
-                    "worktree contains an unsupported special file: {relative}"
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// A relative path that stays inside the directory it is joined to.
-fn is_contained_relative(path: &str) -> bool {
-    !path.is_empty()
-        && !path.contains('\0')
-        && path
-            .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != "..")
-        && Path::new(path)
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)))
-}
-
-/// The directory that proves host state is reachable: `base` itself, or its
-/// parent when `base` is only not created yet. `None` when neither is there
-/// (a volume that is not mounted has neither).
-pub(crate) fn host_state_anchor(base: &Path) -> Option<&Path> {
-    match std::fs::metadata(base) {
-        Ok(metadata) => metadata.is_dir().then_some(base),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            base.parent().filter(|parent| parent.is_dir())
-        }
-        Err(_) => None,
-    }
 }
 
 /// One directory recovery archives may be in, and the directory above it that
