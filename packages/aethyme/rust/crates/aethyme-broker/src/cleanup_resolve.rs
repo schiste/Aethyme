@@ -28,6 +28,13 @@ use crate::retention::MIN_RECOVERY_ARCHIVE_RETENTION_MS;
 use crate::types::SessionOrigin;
 use crate::{Broker, BrokerOpError, CleanupDisposition};
 pub(crate) use ancestry_memo::PlanAncestryMemo;
+use archive_create::create_exclusive_archive_directory;
+use archive_create::create_new_archive_file;
+use archive_create::create_new_archive_file_handle;
+use archive_create::ensure_archive_directory;
+use archive_entry_checks::archive_entries_under;
+pub(crate) use archive_entry_checks::holds_uncommitted_content;
+use archive_entry_checks::require_real_directory;
 use archive_layout::AUTO_COMPACTION_STAGING_RESERVE;
 use archive_layout::BUNDLE_FILE;
 use archive_layout::IGNORED_DIRECTORY;
@@ -47,6 +54,7 @@ use archive_layout::STAGED_PATCH_FILE;
 use archive_layout::UNSTAGED_PATCH_FILE;
 use archive_layout::UNTRACKED_DIRECTORY;
 pub(crate) use archive_root_types::CheckedArchiveRoot;
+pub(crate) use archive_scan::cleanup_listing_allowance;
 use archive_sizes::MAX_RECOVERY_ARCHIVE_TREE_DEPTH;
 use archive_sizes::MAX_RECOVERY_ARCHIVE_TREE_ENTRIES;
 use archive_sizes::MAX_RECOVERY_MANIFEST_BYTES;
@@ -149,6 +157,8 @@ pub(crate) use root_identities::delivery_targets_prefer_exact;
 use root_identities::recovery_bundle_required;
 use root_identities::recovery_root_identities_for_plan_parts;
 use root_identities::recovery_root_is_available;
+use root_inspection::inspect_archive_root;
+use root_inspection::prepare_archive_root;
 use root_proof_checks::validate_available_root_proofs_from_delivery;
 use root_proof_checks::validate_delivery_prerequisites_remain_current;
 use root_proof_checks::validate_root_proof_delivery_availability;
@@ -202,14 +212,18 @@ mod archive_root_types;
 mod archive_scan;
 mod archive_sizes;
 mod archive_types;
+mod bundle_checks;
 mod bundle_roots;
 mod checked_root_checks;
 mod compaction_removal;
 mod deadline_checks;
 mod digest_inputs;
 mod digests;
+mod duplicate_ref_checks;
 mod file_reads;
 mod file_set_checks;
+mod git_budget;
+mod git_output;
 mod ignored_directories;
 mod ignored_inventory;
 mod legacy_digests;
@@ -223,6 +237,9 @@ mod plan_checks;
 mod plan_entry;
 mod plan_entry_types;
 mod plan_types;
+mod prerequisite_install;
+mod prerequisite_refs;
+mod prerequisite_removal;
 mod proof_digests;
 mod record_build;
 mod record_checks;
@@ -240,16 +257,21 @@ mod stale_partial;
 mod tree_checks;
 mod untracked;
 
-use archive_create::create_exclusive_archive_directory;
-use archive_create::create_new_archive_file;
-use archive_create::create_new_archive_file_handle;
-use archive_create::ensure_archive_directory;
-use archive_entry_checks::archive_entries_under;
-pub(crate) use archive_entry_checks::holds_uncommitted_content;
-use archive_entry_checks::require_real_directory;
-pub(crate) use archive_scan::cleanup_listing_allowance;
-use root_inspection::inspect_archive_root;
-use root_inspection::prepare_archive_root;
+use bundle_checks::serialize_recovery_manifest;
+use bundle_checks::verify_recovery_bundle;
+use duplicate_ref_checks::refuse_duplicate_recovery_prerequisite_refs;
+use git_budget::recovery_bundle_deadline;
+use git_budget::recovery_git_budget;
+#[cfg(test)]
+use git_budget::stream_recovery_command_stdout;
+use git_output::run_recovery_git_output_limited;
+use git_output::run_recovery_git_output_with_input_limited;
+use prerequisite_install::ensure_recovery_prerequisite_refs_installed;
+use prerequisite_install::verify_recovery_prerequisite_refs_installed;
+use prerequisite_refs::MALFORMED_PREREQUISITE_NAMESPACE;
+use prerequisite_refs::list_recovery_prerequisite_refs;
+use prerequisite_refs::recovery_prerequisite_ref_map;
+use prerequisite_refs::recovery_prerequisite_ref_transaction;
 
 static ARCHIVE_STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -275,673 +297,6 @@ thread_local! {
     /// classifies archives without reading their content.
     pub(crate) static FULL_ARCHIVE_VERIFICATIONS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
-}
-
-impl Broker {
-    /// Release v6 incremental-bundle prerequisite refs only after the caller
-    /// has removed the complete archive tree. Every ref is deleted with its
-    /// manifest-bound expected OID in one Git ref transaction.
-    pub(crate) fn release_recovery_archive_prerequisite_refs_after_removal(
-        &self,
-        archive: &OwnedRecoveryArchive,
-    ) -> Result<(), String> {
-        let root = self.recovery_archive_root_of(&archive.path).ok();
-        remove_recovery_prerequisite_refs_after_archive_removal(
-            self.repo_handle(),
-            archive,
-            root.as_deref(),
-        )
-    }
-}
-
-fn recovery_bundle_deadline() -> Result<Instant, String> {
-    let requested = Instant::now()
-        .checked_add(crate::git::git_timeout())
-        .ok_or_else(|| "recovery bundle deadline overflow".to_owned())?;
-    Ok(crate::git::active_git_deadline().map_or(requested, |active| active.min(requested)))
-}
-
-fn recovery_git_budget(deadline: Instant) -> Result<(Instant, Duration), String> {
-    let effective_deadline =
-        crate::git::active_git_deadline().map_or(deadline, |active| active.min(deadline));
-    let remaining = effective_deadline
-        .saturating_duration_since(Instant::now())
-        .min(crate::git::git_timeout());
-    if remaining.is_zero() {
-        return Err("recovery bundle Git deadline expired".into());
-    }
-    Ok((effective_deadline, remaining))
-}
-
-fn stream_recovery_command_stdout(
-    command: &mut Command,
-    writer: &mut std::fs::File,
-    max_bundle_bytes: u64,
-    deadline: Instant,
-) -> Result<u64, String> {
-    let (effective_deadline, budget) = recovery_git_budget(deadline)?;
-    let output = crate::bounded_output::stream_stdout_to_writer_limited_in_owned_group(
-        command,
-        budget,
-        max_bundle_bytes,
-        MAX_RECOVERY_BUNDLE_STDERR_BYTES,
-        writer,
-    )
-    .map_err(|error| format!("cannot stream recovery bundle output: {error}"))?;
-    match output {
-        crate::bounded_output::LimitedStreamOutput::Completed {
-            status,
-            stdout_bytes,
-            stderr,
-        } => {
-            if Instant::now() >= effective_deadline {
-                return Err("recovery bundle Git deadline expired".into());
-            }
-            if !status.success() {
-                return Err(format!(
-                    "Git bundle command failed: {}",
-                    String::from_utf8_lossy(&stderr).trim()
-                ));
-            }
-            if stdout_bytes == 0 {
-                return Err("Git bundle command produced an empty bundle".into());
-            }
-            Ok(stdout_bytes)
-        }
-        crate::bounded_output::LimitedStreamOutput::Deadline => {
-            Err("Git bundle command exceeded its deadline; source checkout retained".into())
-        }
-        crate::bounded_output::LimitedStreamOutput::StdoutLimit => Err(format!(
-            "Git bundle exceeded its hard {max_bundle_bytes}-byte cap; source checkout retained and bounded partial archive kept"
-        )),
-        crate::bounded_output::LimitedStreamOutput::StderrLimit => Err(format!(
-            "Git bundle stderr exceeded its {MAX_RECOVERY_BUNDLE_STDERR_BYTES}-byte cap; source checkout retained"
-        )),
-    }
-}
-
-fn write_recovery_bundle_to_file(
-    checkout: &GitRepo,
-    excluded: &[String],
-    additional_roots: &[String],
-    max_bundle_bytes: u64,
-    deadline: Instant,
-    file: &mut std::fs::File,
-) -> Result<u64, String> {
-    let mut command = crate::git::git_command();
-    command
-        // Recovery runs alongside live agents; avoid Git's automatic packing
-        // parallelism and bound its delta search/cache memory.
-        .args([
-            "-c",
-            "pack.threads=1",
-            "-c",
-            "pack.windowMemory=32m",
-            "-c",
-            "pack.deltaCacheSize=16m",
-        ])
-        .args(["bundle", "create", "-", "HEAD"])
-        .args(additional_roots.iter().map(String::as_str))
-        .arg("--not")
-        .args(excluded.iter().map(String::as_str))
-        .current_dir(checkout.root())
-        .env("GIT_OPTIONAL_LOCKS", "0");
-    stream_recovery_command_stdout(&mut command, file, max_bundle_bytes, deadline)
-}
-
-fn run_recovery_git_output_limited(
-    command: &mut Command,
-    deadline: Instant,
-    label: &str,
-) -> Result<std::process::Output, String> {
-    let (effective_deadline, budget) = recovery_git_budget(deadline)?;
-    let result = crate::bounded_output::output_limited_in_owned_group(
-        command,
-        budget,
-        MAX_RECOVERY_BUNDLE_METADATA_OUTPUT_BYTES,
-    )
-    .map_err(|error| format!("cannot run {label}: {error}"))?;
-    let output = match result {
-        crate::bounded_output::LimitedOutput::Completed(output) => output,
-        crate::bounded_output::LimitedOutput::Deadline => {
-            return Err(format!("{label} exceeded its Git deadline"));
-        }
-        crate::bounded_output::LimitedOutput::OutputLimit => {
-            return Err(format!(
-                "{label} output exceeded its {MAX_RECOVERY_BUNDLE_METADATA_OUTPUT_BYTES}-byte cap"
-            ));
-        }
-    };
-    if Instant::now() >= effective_deadline {
-        return Err(format!("{label} exceeded its Git deadline"));
-    }
-    if !output.status.success() {
-        return Err(format!(
-            "{label} failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(output)
-}
-
-fn run_recovery_git_output_with_input_limited(
-    command: &mut Command,
-    input: &[u8],
-    deadline: Instant,
-    label: &str,
-) -> Result<std::process::Output, String> {
-    let (effective_deadline, budget) = recovery_git_budget(deadline)?;
-    let mut input_file =
-        tempfile::tempfile().map_err(|error| format!("cannot prepare {label} input: {error}"))?;
-    input_file
-        .write_all(input)
-        .and_then(|()| input_file.seek(std::io::SeekFrom::Start(0)).map(|_| ()))
-        .map_err(|error| format!("cannot stage {label} input: {error}"))?;
-    let result = crate::bounded_output::output_with_input_limited(
-        command,
-        input_file,
-        budget,
-        MAX_RECOVERY_BUNDLE_METADATA_OUTPUT_BYTES,
-    )
-    .map_err(|error| format!("cannot run {label}: {error}"))?;
-    let output = match result {
-        crate::bounded_output::LimitedOutput::Completed(output) => output,
-        crate::bounded_output::LimitedOutput::Deadline => {
-            return Err(format!("{label} exceeded its Git deadline"));
-        }
-        crate::bounded_output::LimitedOutput::OutputLimit => {
-            return Err(format!(
-                "{label} output exceeded its {MAX_RECOVERY_BUNDLE_METADATA_OUTPUT_BYTES}-byte cap"
-            ));
-        }
-    };
-    if Instant::now() >= effective_deadline {
-        return Err(format!("{label} exceeded its Git deadline"));
-    }
-    if !output.status.success() {
-        return Err(format!(
-            "{label} failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(output)
-}
-
-/// [`list_recovery_prerequisite_refs`]'s refusal of what it read, unlike a
-/// failure to read it.
-const MALFORMED_PREREQUISITE_NAMESPACE: &str =
-    "recovery prerequisite namespace contains a malformed or symbolic ref";
-
-fn list_recovery_prerequisite_refs(
-    repository: &GitRepo,
-    expected: &[RecoveryArchivePrerequisiteRef],
-    deadline: Instant,
-) -> Result<std::collections::BTreeMap<String, String>, String> {
-    let Some(first) = expected.first() else {
-        return Err("schema v6 retirement archive has no prerequisite refs".into());
-    };
-    let (prefix, _) = first
-        .ref_name
-        .rsplit_once('/')
-        .ok_or_else(|| "schema v6 prerequisite ref has no sequence component".to_owned())?;
-    let prefix = format!("{prefix}/");
-    if expected
-        .iter()
-        .any(|reference| !reference.ref_name.starts_with(&prefix))
-    {
-        return Err("schema v6 prerequisite refs do not share one exact namespace".into());
-    }
-    let mut command = crate::git::git_command();
-    command
-        .args([
-            "for-each-ref",
-            "--format=%(refname) %(objectname) %(symref)",
-        ])
-        .arg(&prefix)
-        .current_dir(repository.root())
-        .env("GIT_OPTIONAL_LOCKS", "0");
-    let output = run_recovery_git_output_limited(
-        &mut command,
-        deadline,
-        "recovery prerequisite ref inspection",
-    )?;
-    let text = std::str::from_utf8(&output.stdout)
-        .map_err(|_| "recovery prerequisite ref inspection returned non-UTF-8 output".to_owned())?;
-    let mut refs = std::collections::BTreeMap::new();
-    for line in text.lines() {
-        let mut fields = line.splitn(3, ' ');
-        let name = fields.next().unwrap_or_default();
-        let object_id = fields.next().unwrap_or_default();
-        let symbolic_target = fields.next().unwrap_or_default();
-        if !name.starts_with(&prefix)
-            || !valid_git_object_id(object_id)
-            || !symbolic_target.is_empty()
-            || refs.insert(name.to_owned(), object_id.to_owned()).is_some()
-        {
-            return Err(MALFORMED_PREREQUISITE_NAMESPACE.into());
-        }
-    }
-    Ok(refs)
-}
-
-fn recovery_prerequisite_ref_map(
-    refs: &[RecoveryArchivePrerequisiteRef],
-) -> std::collections::BTreeMap<String, String> {
-    refs.iter()
-        .map(|reference| (reference.ref_name.clone(), reference.object_id.clone()))
-        .collect()
-}
-
-fn recovery_prerequisite_ref_transaction(
-    repository: &GitRepo,
-    operations: &[(&str, &RecoveryArchivePrerequisiteRef)],
-    deadline: Instant,
-) -> Result<(), String> {
-    if operations.is_empty() {
-        return Ok(());
-    }
-    let mut input = String::from("start\noption no-deref\n");
-    for (operation, reference) in operations {
-        if !matches!(*operation, "create" | "delete")
-            || !reference
-                .ref_name
-                .starts_with("refs/aethyme/recovery-prerequisites/v1/")
-            || !valid_git_object_id(&reference.object_id)
-        {
-            return Err("refused malformed recovery prerequisite ref transaction".into());
-        }
-        input.push_str(operation);
-        input.push(' ');
-        input.push_str(&reference.ref_name);
-        input.push(' ');
-        input.push_str(&reference.object_id);
-        input.push('\n');
-    }
-    input.push_str("prepare\ncommit\n");
-    let mut command = crate::git::git_command();
-    command
-        .args([
-            "-c",
-            "core.fsync=reference",
-            "-c",
-            "core.fsyncMethod=fsync",
-            "update-ref",
-            "--stdin",
-        ])
-        .current_dir(repository.root())
-        .env("GIT_OPTIONAL_LOCKS", "0");
-    run_recovery_git_output_with_input_limited(
-        &mut command,
-        input.as_bytes(),
-        deadline,
-        "recovery prerequisite ref transaction",
-    )?;
-    Ok(())
-}
-
-fn ensure_recovery_prerequisite_refs_installed(
-    repository: &GitRepo,
-    expected: &[RecoveryArchivePrerequisiteRef],
-    deadline: Instant,
-) -> Result<(), String> {
-    let expected_map = recovery_prerequisite_ref_map(expected);
-    let actual = list_recovery_prerequisite_refs(repository, expected, deadline)?;
-    for (name, object_id) in &actual {
-        if expected_map.get(name) != Some(object_id) {
-            return Err(format!(
-                "recovery prerequisite ref {name} has a conflicting object id"
-            ));
-        }
-    }
-    let missing = expected
-        .iter()
-        .filter(|reference| !actual.contains_key(&reference.ref_name))
-        .map(|reference| ("create", reference))
-        .collect::<Vec<_>>();
-    if !missing.is_empty()
-        && let Err(first_error) =
-            recovery_prerequisite_ref_transaction(repository, &missing, deadline)
-    {
-        // Another writer may have installed the same complete set in the
-        // meantime. Accept only that exact result; never overwrite it.
-        let after = list_recovery_prerequisite_refs(repository, expected, deadline)?;
-        if after != expected_map {
-            return Err(first_error);
-        }
-    }
-    let installed = list_recovery_prerequisite_refs(repository, expected, deadline)?;
-    if installed != expected_map {
-        return Err(
-            "recovery prerequisite refs were not durably installed at their expected object ids"
-                .into(),
-        );
-    }
-    Ok(())
-}
-
-fn verify_recovery_prerequisite_refs_installed(
-    repository: &GitRepo,
-    expected: &[RecoveryArchivePrerequisiteRef],
-    deadline: Instant,
-) -> Result<(), String> {
-    let actual = list_recovery_prerequisite_refs(repository, expected, deadline)?;
-    if actual != recovery_prerequisite_ref_map(expected) {
-        return Err(
-            "recovery prerequisite refs are missing or differ from their manifest-bound object ids"
-                .into(),
-        );
-    }
-    Ok(())
-}
-
-fn remove_recovery_prerequisite_refs_after_archive_removal(
-    repository: &GitRepo,
-    archive: &OwnedRecoveryArchive,
-    archive_root: Option<&Path>,
-) -> Result<(), String> {
-    match std::fs::symlink_metadata(&archive.path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("cannot confirm archive removal: {error}")),
-        Ok(_) => return Err("archive tree still exists; prerequisite refs were retained".into()),
-    }
-    if archive.prerequisite_refs.is_empty() {
-        return Ok(());
-    }
-    let retirement_digest = archive
-        .retirement_digest
-        .as_deref()
-        .ok_or_else(|| "archive prerequisite refs have no retirement digest".to_owned())?;
-    let expected = recovery_archive_prerequisite_refs(
-        archive.session_id,
-        retirement_digest,
-        &archive.prerequisite_targets,
-    )?;
-    if expected != archive.prerequisite_refs {
-        return Err(
-            "archive prerequisite refs no longer match their verified archive identity".into(),
-        );
-    }
-    let deadline = recovery_bundle_deadline()?;
-    match archive_root {
-        Some(root) => {
-            if !archive
-                .path
-                .parent()
-                .is_some_and(|parent| same_path(parent, root))
-            {
-                return Err(
-                    "archive path no longer belongs directly under the configured recovery root; prerequisite refs were retained".into(),
-                );
-            }
-            refuse_duplicate_recovery_prerequisite_refs(root, &archive.path, &expected, deadline)?;
-        }
-        None if archive.path.parent().is_some_and(|parent| parent.exists()) => {
-            return Err(
-                "configured recovery root is missing while its archive parent still exists; prerequisite refs were retained".into(),
-            );
-        }
-        None => {}
-    }
-    let actual = list_recovery_prerequisite_refs(repository, &expected, deadline)?;
-    let expected_map = recovery_prerequisite_ref_map(&expected);
-    for (name, object_id) in &actual {
-        if expected_map.get(name) != Some(object_id) {
-            return Err(format!(
-                "recovery prerequisite ref {name} changed; no prerequisite refs were removed"
-            ));
-        }
-    }
-    let present = expected
-        .iter()
-        .filter(|reference| actual.contains_key(&reference.ref_name))
-        .map(|reference| ("delete", reference))
-        .collect::<Vec<_>>();
-    recovery_prerequisite_ref_transaction(repository, &present, deadline)?;
-    if !list_recovery_prerequisite_refs(repository, &expected, deadline)?.is_empty() {
-        return Err(
-            "recovery prerequisite refs remain after their exact removal transaction".into(),
-        );
-    }
-    Ok(())
-}
-
-fn refuse_duplicate_recovery_prerequisite_refs(
-    root: &Path,
-    removed_archive: &Path,
-    expected_refs: &[RecoveryArchivePrerequisiteRef],
-    deadline: Instant,
-) -> Result<(), String> {
-    require_real_directory(root)?;
-    let expected_names = expected_refs
-        .iter()
-        .map(|reference| reference.ref_name.as_str())
-        .collect::<std::collections::BTreeSet<_>>();
-    let entries = std::fs::read_dir(root)
-        .map_err(|error| format!("cannot scan archive siblings before releasing refs: {error}"))?;
-    let mut scanned = 0_usize;
-    for entry in entries {
-        if Instant::now() >= deadline {
-            return Err(
-                "archive sibling scan exceeded its deadline; prerequisite refs were retained"
-                    .into(),
-            );
-        }
-        scanned = scanned.saturating_add(1);
-        if scanned > MAX_RECOVERY_ARCHIVE_TREE_ENTRIES {
-            return Err(format!(
-                "archive sibling scan exceeded its {}-entry bound; prerequisite refs were retained",
-                MAX_RECOVERY_ARCHIVE_TREE_ENTRIES
-            ));
-        }
-        let entry = entry.map_err(|error| {
-            format!("cannot read archive sibling entry; prerequisite refs were retained: {error}")
-        })?;
-        let path = entry.path();
-        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
-            format!("cannot inspect archive sibling; prerequisite refs were retained: {error}")
-        })?;
-        if metadata.file_type().is_symlink() {
-            return Err(format!(
-                "archive sibling {} is a symlink; prerequisite refs were retained because duplicate use cannot be ruled out",
-                path.display()
-            ));
-        }
-        if metadata.is_file() {
-            continue;
-        }
-        if !metadata.is_dir() {
-            return Err(format!(
-                "archive sibling {} has an unsupported file type; prerequisite refs were retained",
-                path.display()
-            ));
-        }
-        if same_path(&path, removed_archive) {
-            return Err(
-                "archive path reappeared during sibling scan; prerequisite refs were retained"
-                    .into(),
-            );
-        }
-        // Staging cut short while its manifest was written: its record, which
-        // the manifest takes its refs from and which is complete before
-        // anything else, then has to decide.
-        let mut record_decides = false;
-        for (file_name, max_bytes, schema_version) in [
-            (
-                MANIFEST_FILE,
-                MAX_RECOVERY_MANIFEST_BYTES,
-                PINNED_RETIREMENT_RECOVERY_ARCHIVE_SCHEMA_VERSION,
-            ),
-            (
-                RETIREMENT_ARCHIVE_RECORD_FILE,
-                MAX_RETIREMENT_ARCHIVE_RECORD_BYTES,
-                PINNED_RETIREMENT_ARCHIVE_RECORD_SCHEMA_VERSION,
-            ),
-        ] {
-            let file_path = path.join(file_name);
-            let bytes = match read_regular_file_no_follow(&file_path, max_bytes) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound && !record_decides => {
-                    continue;
-                }
-                Err(error) => {
-                    return Err(format!(
-                        "cannot safely read archive sibling {} while checking prerequisite refs; refs were retained: {error}",
-                        file_path.display()
-                    ));
-                }
-            };
-            let value: serde_json::Value = match serde_json::from_slice(&bytes) {
-                Ok(value) => value,
-                Err(_)
-                    if file_name == MANIFEST_FILE
-                        && path
-                            .extension()
-                            .is_some_and(|extension| extension == "partial") =>
-                {
-                    record_decides = true;
-                    continue;
-                }
-                Err(error) => {
-                    return Err(format!(
-                        "cannot parse archive sibling {} while checking prerequisite refs; refs were retained: {error}",
-                        file_path.display()
-                    ));
-                }
-            };
-            if record_decides {
-                // The whole record, not only its refs, has to be sound.
-                read_retirement_archive_record(&path).map_err(|reason| {
-                    format!(
-                        "archive sibling {} has no readable manifest or record; prerequisite refs were retained: {reason}",
-                        path.display()
-                    )
-                })?;
-            }
-            let is_v6 = value
-                .get("schema_version")
-                .and_then(serde_json::Value::as_u64)
-                == Some(u64::from(schema_version));
-            let Some(refs_value) = value.get("prerequisite_refs") else {
-                if is_v6 || record_decides {
-                    return Err(format!(
-                        "schema v6 sibling {} is missing prerequisite refs; refs were retained",
-                        file_path.display()
-                    ));
-                }
-                continue;
-            };
-            let refs: Vec<RecoveryArchivePrerequisiteRef> = serde_json::from_value(
-                refs_value.clone(),
-            )
-            .map_err(|error| {
-                format!(
-                    "cannot decode prerequisite refs in sibling {}; refs were retained: {error}",
-                    file_path.display()
-                )
-            })?;
-            if is_v6 && refs.is_empty() {
-                return Err(format!(
-                    "schema v6 sibling {} has an empty prerequisite set; refs were retained",
-                    file_path.display()
-                ));
-            }
-            if let Some(reference) = refs
-                .iter()
-                .find(|reference| expected_names.contains(reference.ref_name.as_str()))
-            {
-                return Err(format!(
-                    "archive sibling {} also references prerequisite {}; refs were retained",
-                    path.display(),
-                    reference.ref_name
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn verify_recovery_bundle(
-    repository: &GitRepo,
-    bundle: &Path,
-    expected_roots: &[(String, String)],
-    deadline: Instant,
-) -> Result<(), String> {
-    let mut verify = crate::git::git_command();
-    verify
-        .args(["bundle", "verify", "--quiet"])
-        .arg(bundle)
-        .current_dir(repository.root())
-        .env("GIT_OPTIONAL_LOCKS", "0");
-    run_recovery_git_output_limited(&mut verify, deadline, "Git bundle verify")?;
-
-    let mut list_heads = crate::git::git_command();
-    list_heads
-        .args(["bundle", "list-heads"])
-        .arg(bundle)
-        .current_dir(repository.root())
-        .env("GIT_OPTIONAL_LOCKS", "0");
-    let output =
-        run_recovery_git_output_limited(&mut list_heads, deadline, "Git bundle list-heads")?;
-    let text = std::str::from_utf8(&output.stdout)
-        .map_err(|_| "Git bundle list-heads returned non-UTF-8 output".to_owned())?;
-    let mut advertised_roots = std::collections::BTreeSet::new();
-    for line in text.lines() {
-        if line.is_empty() {
-            return Err("Git bundle list-heads returned an empty entry".into());
-        }
-        let mut fields = line.split_whitespace();
-        let object = fields.next().unwrap_or_default();
-        let name = fields.next().unwrap_or_default();
-        if !valid_git_object_id(object) || name.is_empty() || fields.next().is_some() {
-            return Err("Git bundle list-heads returned a malformed entry".into());
-        }
-        advertised_roots.insert((name.to_owned(), object.to_owned()));
-    }
-    for (name, object) in expected_roots {
-        if !advertised_roots.contains(&(name.clone(), object.clone())) {
-            return Err(format!("{BUNDLE_FILE} does not hold {name} at {object}"));
-        }
-    }
-    if expected_roots.is_empty() {
-        return Err(format!("{BUNDLE_FILE} has no reviewed roots"));
-    }
-    Ok(())
-}
-
-struct CappedArchiveBuffer {
-    bytes: Vec<u8>,
-    max_bytes: usize,
-}
-
-impl Write for CappedArchiveBuffer {
-    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        if buffer.len() > self.max_bytes.saturating_sub(self.bytes.len()) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "serialized recovery manifest exceeds its size bound",
-            ));
-        }
-        self.bytes.extend_from_slice(buffer);
-        Ok(buffer.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn serialize_recovery_manifest(
-    manifest: &impl serde::Serialize,
-    max_bytes: usize,
-) -> Result<Vec<u8>, String> {
-    let mut buffer = CappedArchiveBuffer {
-        bytes: Vec::new(),
-        max_bytes,
-    };
-    serde_json::to_writer_pretty(&mut buffer, manifest).map_err(|error| {
-        format!("cannot serialize recovery manifest within its size bound: {error}")
-    })?;
-    Ok(buffer.bytes)
 }
 
 /// Copy at most the byte length captured by the reviewed plan, then read one
