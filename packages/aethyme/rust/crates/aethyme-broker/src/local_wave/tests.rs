@@ -1634,3 +1634,391 @@ fn interrupted_dispatch_recovers_after_generic_stop_or_drift_without_clearing_in
         ));
     }
 }
+
+/// Historical verification of a completion's composition source. The wave is
+/// marked accepted by hand, so only the retained proof can refuse it.
+mod historical_source {
+    use super::*;
+    use crate::local_controller::CompletionSpec;
+    use crate::local_wave::prior_completion::verify_historical_source_for_test as verify;
+
+    fn dummy(digit: &str) -> String {
+        format!("sha256:{}", digit.repeat(64))
+    }
+
+    struct Accepted {
+        key: RecordId,
+        completion: CompletionSpec,
+        spec: WaveSpec,
+    }
+
+    fn pretend_accepted(f: &mut Fixture, wave: &RecordId) -> Accepted {
+        let wave = load(&f.store, wave).unwrap();
+        let key = id(&dummy("a")).unwrap();
+        let commit = wave.candidate_commit.clone().unwrap();
+        let completion = CompletionSpec {
+            target: wave.spec.target.clone(),
+            revision: wave.spec.revision.clone(),
+            epoch: dummy("1"),
+            wave: wave.id.as_str().into(),
+            source: wave.candidate_snapshot.as_ref().unwrap().as_str().into(),
+            candidate_commit: commit.as_str().into(),
+            candidate_tree: archive::raw_commit_tree(f._repo.path(), &commit).unwrap(),
+            qualification: dummy("2"),
+            acceptance_receipt: dummy("3"),
+            accepted_commit: commit.as_str().into(),
+            accepted_tree: dummy("4"),
+        };
+        f.store
+            .connection()
+            .execute(
+                "UPDATE local_waves SET phase='accepted', detail=?2 WHERE wave=?1",
+                params![wave.id.as_str(), key.as_str()],
+            )
+            .unwrap();
+        Accepted {
+            key,
+            completion,
+            spec: wave.spec,
+        }
+    }
+
+    fn check(f: &Fixture, accepted: &Accepted) -> Result<(), WaveError> {
+        verify(
+            &f.store,
+            &accepted.key,
+            &accepted.completion,
+            &accepted.spec,
+        )
+    }
+
+    /// Retain exactly what verification asks for, one refusal at a time.
+    fn retain_what_is_required(f: &mut Fixture, accepted: &Accepted) -> Vec<(String, String)> {
+        f.store
+            .connection()
+            .execute_batch("PRAGMA foreign_keys=OFF")
+            .unwrap();
+        let mut required = Vec::new();
+        for _ in 0..64 {
+            match check(f, accepted) {
+                Ok(()) => return required,
+                Err(WaveError::Invalid(message)) => {
+                    let missing = message
+                        .strip_prefix("historical completion does not retain ")
+                        .unwrap_or_else(|| panic!("unexpected refusal: {message}"));
+                    let (kind, reference) = missing.split_once(' ').unwrap();
+                    f.store
+                        .connection()
+                        .execute(
+                            "INSERT INTO local_controller_completion_roots
+                             (completion,kind,reference) VALUES (?1,?2,?3)",
+                            params![accepted.key.as_str(), kind, reference],
+                        )
+                        .unwrap();
+                    required.push((kind.to_owned(), reference.to_owned()));
+                }
+                Err(error) => panic!("unexpected refusal: {error}"),
+            }
+        }
+        panic!("verification kept asking: {required:?}");
+    }
+
+    fn refusal(f: &Fixture, accepted: &Accepted) -> String {
+        match check(f, accepted) {
+            Err(WaveError::Invalid(message)) => message,
+            other => panic!("expected an invalid-history refusal, got {other:?}"),
+        }
+    }
+
+    fn verified_wave() -> (Fixture, Accepted) {
+        let mut f = Fixture::new();
+        let (_, wave) = composed_candidate(&mut f);
+        let accepted = pretend_accepted(&mut f, &wave.id);
+        retain_what_is_required(&mut f, &accepted);
+        (f, accepted)
+    }
+
+    #[test]
+    fn every_artifact_the_history_relies_on_must_be_retained() {
+        let (mut f, accepted) = verified_wave();
+        f.store
+            .connection()
+            .execute("DELETE FROM local_controller_completion_roots", [])
+            .unwrap();
+        let required = retain_what_is_required(&mut f, &accepted);
+        let (source_object, recipe_object): (String, String) = f
+            .store
+            .read_connection()
+            .query_row(
+                "SELECT composition_source_object,recipe_object FROM local_waves
+                 WHERE detail=?1",
+                [accepted.key.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        for (kind, reference) in [
+            ("object", source_object.as_str()),
+            ("object", recipe_object.as_str()),
+            ("snapshot", accepted.spec.baseline.as_str()),
+            ("snapshot", accepted.completion.source.as_str()),
+        ] {
+            assert!(
+                required.iter().any(|(k, r)| k == kind && r == reference),
+                "{kind} {reference} is not required: {required:?}"
+            );
+        }
+        assert!(
+            required.iter().any(|(kind, _)| kind == "contribution"),
+            "{required:?}"
+        );
+        for (kind, reference) in &required {
+            let parameters = [accepted.key.as_str(), kind.as_str(), reference.as_str()];
+            f.store
+                .connection()
+                .execute(
+                    "DELETE FROM local_controller_completion_roots
+                     WHERE completion=?1 AND kind=?2 AND reference=?3",
+                    parameters,
+                )
+                .unwrap();
+            assert_eq!(
+                refusal(&f, &accepted),
+                format!("historical completion does not retain {kind} {reference}")
+            );
+            f.store
+                .connection()
+                .execute(
+                    "INSERT INTO local_controller_completion_roots
+                     (completion,kind,reference) VALUES (?1,?2,?3)",
+                    parameters,
+                )
+                .unwrap();
+        }
+        check(&f, &accepted).unwrap();
+    }
+
+    #[test]
+    fn a_completion_that_differs_from_its_wave_row_is_refused() {
+        let (mut f, mut accepted) = verified_wave();
+        let projection = "historical accepted wave source projection";
+        let original = accepted.completion.clone();
+        let edits: [fn(&mut CompletionSpec); 4] = [
+            |c| c.target = "elsewhere".into(),
+            |c| c.revision = dummy("9"),
+            |c| c.source = dummy("8"),
+            |c| c.candidate_commit = "f".repeat(40),
+        ];
+        for edit in edits {
+            edit(&mut accepted.completion);
+            assert_eq!(refusal(&f, &accepted), projection);
+            accepted.completion = original.clone();
+        }
+        accepted.completion.candidate_tree = "f".repeat(40);
+        assert_eq!(
+            refusal(&f, &accepted),
+            "historical direct composition candidate binding"
+        );
+        accepted.completion = original;
+        accepted.spec.sequence += 1;
+        assert_eq!(refusal(&f, &accepted), projection);
+        accepted.spec.sequence -= 1;
+        for sql in [
+            "UPDATE local_waves SET phase='verifying'",
+            "UPDATE local_waves SET phase='accepted', detail='another completion'",
+        ] {
+            f.store.connection().execute(sql, []).unwrap();
+            assert_eq!(refusal(&f, &accepted), projection, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_wave_row_with_missing_or_half_recorded_references_is_refused() {
+        for (change, expected) in [
+            (
+                "composition_source_record_id=NULL, composition_source_object=NULL",
+                "accepted wave has no composition source",
+            ),
+            (
+                "recipe_object=NULL",
+                "accepted wave has no composition recipe object",
+            ),
+            (
+                "resolution_request_record_id=composition_source_record_id, \
+                 resolution_request_object=composition_source_object",
+                "historical wave has an incomplete synthesized request/result pair",
+            ),
+        ] {
+            let (mut f, accepted) = verified_wave();
+            f.store
+                .connection()
+                .execute(&format!("UPDATE local_waves SET {change}"), [])
+                .unwrap();
+            assert_eq!(refusal(&f, &accepted), expected, "{change}");
+        }
+    }
+
+    #[test]
+    fn a_rewritten_composition_source_is_refused() {
+        let binding = "historical composition source candidate binding";
+        let request = "historical source request, requirements, or prior binding";
+        let direct = "historical direct composition candidate binding";
+        let budget = "historical composition budget binding";
+        let coverage = "historical recipe does not cover the full selected order";
+        let lineage = "historical recipe input differs from its retained lineage";
+        let cases: [(fn(&mut CompositionSourcePayload), &str); 11] = [
+            (|p| p.wave = dummy("9"), binding),
+            (|p| p.revision = dummy("9"), binding),
+            (
+                |p| p.composition.candidate.baseline = "f".repeat(40),
+                binding,
+            ),
+            (|p| p.composition.recipe.object = "e".repeat(64), binding),
+            (
+                |p| {
+                    p.requirements.push(RequirementPayload {
+                        id: "unpinned".into(),
+                        path: None,
+                    })
+                },
+                request,
+            ),
+            (|p| p.request.deliveries.push("B".into()), request),
+            (|p| p.composition.candidate.commit = "f".repeat(40), direct),
+            (|p| p.composition.candidate.mode = "hybrid".into(), direct),
+            (|p| p.composition.usage.paths = 1_000_000, budget),
+            (|p| p.composition.order.push("A".into()), coverage),
+            (
+                |p| p.composition.candidate.inputs[0].base = "f".repeat(40),
+                lineage,
+            ),
+        ];
+        for (index, (edit, expected)) in cases.into_iter().enumerate() {
+            let mut f = Fixture::new();
+            let (owner, wave) = composed_candidate(&mut f);
+            rewrite_source_record(&mut f, &owner, &wave, edit);
+            let accepted = pretend_accepted(&mut f, &wave.id);
+            f.store
+                .connection()
+                .execute_batch("PRAGMA foreign_keys=OFF")
+                .unwrap();
+            // Retain what is asked for until the rewrite itself is refused.
+            let message = loop {
+                let message = refusal(&f, &accepted);
+                let Some(missing) = message.strip_prefix("historical completion does not retain ")
+                else {
+                    break message;
+                };
+                let (kind, reference) = missing.split_once(' ').unwrap();
+                f.store
+                    .connection()
+                    .execute(
+                        "INSERT INTO local_controller_completion_roots
+                         (completion,kind,reference) VALUES (?1,?2,?3)",
+                        params![accepted.key.as_str(), kind, reference],
+                    )
+                    .unwrap();
+            };
+            assert_eq!(message, expected, "case {index}");
+        }
+    }
+
+    #[test]
+    fn a_source_record_id_that_does_not_name_its_object_is_refused() {
+        let (mut f, accepted) = verified_wave();
+        f.store
+            .connection()
+            .execute(
+                "UPDATE local_waves SET composition_source_record_id=?1",
+                [dummy("9")],
+            )
+            .unwrap();
+        assert_eq!(
+            refusal(&f, &accepted),
+            "historical composition source digest"
+        );
+    }
+
+    #[test]
+    fn a_recipe_that_names_another_baseline_commit_is_refused() {
+        let mut f = Fixture::new();
+        let (owner, wave) = composed_candidate(&mut f);
+        rewrite_recipe(&mut f, &owner, &wave, |recipe| {
+            recipe["baseline_commit"] = "f".repeat(40).into();
+        });
+        let accepted = pretend_accepted(&mut f, &wave.id);
+        assert_eq!(
+            refusal(&f, &accepted),
+            "historical composition recipe binding"
+        );
+    }
+
+    /// Replace the wave's recipe and source records with an edited pair.
+    fn rewrite_recipe(
+        f: &mut Fixture,
+        owner: &ControllerOwner,
+        wave: &Wave,
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) {
+        let source_ref = wave.composition_source.as_ref().unwrap();
+        let bytes = archive::read_object(&f.store, &source_ref.object).unwrap();
+        let mut payload: CompositionSourcePayload = serde_json::from_slice(&bytes).unwrap();
+        let old = composer::RecipeRef {
+            id: id(&payload.composition.recipe.id).unwrap(),
+            object: object(&payload.composition.recipe.object).unwrap(),
+        };
+        let mut recipe: serde_json::Value = serde_json::from_slice(
+            &composer::read_recipe(&f.store, &old)
+                .unwrap()
+                .canonical_bytes(),
+        )
+        .unwrap();
+        edit(&mut recipe);
+        let recipe = Record::decode(
+            &serde_json::to_vec(&recipe).unwrap(),
+            &[&composer::COMPOSITION_RECIPE_SCHEMA],
+        )
+        .unwrap();
+        let recipe_object = archive::put_object(&f.store, &recipe.canonical_bytes()).unwrap();
+        payload.composition.recipe.id = recipe.id().to_string();
+        payload.composition.recipe.object = recipe_object.hex();
+        let source = Record::decode(
+            &serde_json::to_vec(&payload).unwrap(),
+            &[&COMPOSITION_SOURCE_SCHEMA],
+        )
+        .unwrap();
+        let source_object = archive::put_object(&f.store, &source.canonical_bytes()).unwrap();
+        target::retain_artifacts(
+            &mut f.store,
+            owner,
+            &id(&wave.spec.revision).unwrap(),
+            &[],
+            &[recipe_object, source_object],
+        )
+        .unwrap();
+        f.store
+            .connection()
+            .execute(
+                "UPDATE local_waves SET recipe_object=?2, composition_source_record_id=?3,
+                 composition_source_object=?4 WHERE wave=?1",
+                params![
+                    wave.id.as_str(),
+                    recipe_object.hex(),
+                    source.id().as_str(),
+                    source_object.hex(),
+                ],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_recipe_that_names_an_unrecorded_prior_completion_is_refused() {
+        let mut f = Fixture::new();
+        let (owner, wave) = composed_candidate(&mut f);
+        rewrite_recipe_with_unexpected_prior_completion(&mut f, &owner, &wave);
+        let accepted = pretend_accepted(&mut f, &wave.id);
+        assert_eq!(
+            refusal(&f, &accepted),
+            "historical source request, requirements, or prior binding"
+        );
+    }
+}

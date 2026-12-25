@@ -1816,3 +1816,284 @@ fn a_followed_checkout_left_on_no_branch_is_reported_until_it_is_back() {
     assert!(behind_advice(&store, &root, now).is_none());
     assert_eq!(start_reminder(&store, &root, now), None);
 }
+
+fn hold_of(attempt: &Attempt) -> &Hold {
+    match &attempt.outcome {
+        SyncOutcome::Held(hold) => hold,
+        other => panic!("expected a hold, got {other:?}"),
+    }
+}
+
+/// Delete the loose object for `spec`, so Git can name it but not read it.
+fn drop_object(root: &Path, spec: &str) {
+    let id = git(root, &["rev-parse", spec]);
+    std::fs::remove_file(root.join(".git/objects").join(&id[..2]).join(&id[2..])).unwrap();
+}
+
+/// Run one attempt and require a hold for `reason` with the branch and the
+/// working file left as they were.
+fn refused(
+    root: &Path,
+    from: &str,
+    options: AttemptOptions,
+    reason: SyncReason,
+    message: &str,
+) -> Attempt {
+    let checkout = GitRepo::discover(root).unwrap();
+    let readme = std::fs::read(root.join("README.md")).unwrap();
+    let attempt = attempt(&checkout, root, options);
+    let hold = hold_of(&attempt);
+    assert_eq!(hold.reason, reason, "{attempt:?}");
+    assert!(hold.message.contains(message), "{hold:?}");
+    assert_eq!(git(root, &["rev-parse", "refs/heads/main"]), from);
+    assert_eq!(std::fs::read(root.join("README.md")).unwrap(), readme);
+    assert!(!root.join("up.txt").exists(), "nothing was checked out");
+    attempt
+}
+
+#[test]
+fn an_unreadable_head_or_marker_holds_without_moving() {
+    let (tmp, from, _to) = behind_repository(&[], &[("up.txt", "up\n")]);
+    let root = tmp.path();
+    let checkout = GitRepo::discover(root).unwrap();
+
+    std::fs::create_dir_all(root.join(".aethyme/run")).unwrap();
+    std::fs::write(marker_path(root), "{not json").unwrap();
+    let attempted = refused(
+        root,
+        &from,
+        dirty_options(),
+        SyncReason::Interrupted,
+        "unreadable move marker",
+    );
+    assert!(hold_of(&attempted).command.starts_with("cat "));
+    assert_eq!(std::fs::read(marker_path(root)).unwrap(), b"{not json");
+    std::fs::remove_file(marker_path(root)).unwrap();
+
+    let head_file = std::fs::read(root.join(".git/HEAD")).unwrap();
+    std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/unborn\n").unwrap();
+    let attempted = attempt(&checkout, root, dirty_options());
+    let hold = hold_of(&attempted);
+    assert_eq!(hold.reason, SyncReason::InspectionFailed, "{hold:?}");
+    assert!(hold.message.contains("current branch"), "{hold:?}");
+    assert_eq!(attempted.observed, Observed::default());
+    std::fs::write(root.join(".git/HEAD"), head_file).unwrap();
+    assert_eq!(head(root), from);
+}
+
+#[test]
+fn a_disabled_or_hidden_checkout_is_measured_and_not_moved() {
+    let (tmp, from, to) = behind_repository(&[], &[("up.txt", "up\n")]);
+    let root = tmp.path();
+
+    let off = AttemptOptions {
+        allow_move: false,
+        ..dirty_options()
+    };
+    let attempted = refused(root, &from, off, SyncReason::Disabled, "auto_sync = false");
+    assert!(hold_of(&attempted).command.contains("merge --ff-only"));
+    assert_eq!(attempted.observed.behind, Some(1));
+    assert_eq!(attempted.observed.upstream_head.as_deref(), Some(&*to));
+
+    git(root, &["update-index", "--assume-unchanged", "README.md"]);
+    std::fs::write(root.join("README.md"), "hidden edit\n").unwrap();
+    let attempted = refused(
+        root,
+        &from,
+        dirty_options(),
+        SyncReason::HiddenLocalState,
+        "assume-unchanged",
+    );
+    assert!(hold_of(&attempted).command.ends_with("ls-files -v"));
+    git(
+        root,
+        &["update-index", "--no-assume-unchanged", "README.md"],
+    );
+
+    git(root, &["config", "core.sparseCheckout", "true"]);
+    refused(
+        root,
+        &from,
+        dirty_options(),
+        SyncReason::HiddenLocalState,
+        "sparse checkout",
+    );
+}
+
+#[test]
+fn an_index_or_tree_git_cannot_read_holds_as_an_inspection_failure() {
+    // The index cannot be listed.
+    let (tmp, from, _to) = behind_repository(&[], &[("up.txt", "up\n")]);
+    let root = tmp.path();
+    std::fs::write(root.join(".git/index"), "not an index").unwrap();
+    refused(
+        root,
+        &from,
+        dirty_options(),
+        SyncReason::InspectionFailed,
+        "index entry flags",
+    );
+
+    // HEAD's tree is missing, so local changes cannot be listed.
+    let (tmp, from, _to) = behind_repository(&[], &[("up.txt", "up\n")]);
+    let root = tmp.path();
+    drop_object(root, &format!("{from}^{{tree}}"));
+    let attempted = refused(
+        root,
+        &from,
+        dirty_options(),
+        SyncReason::InspectionFailed,
+        "local changes",
+    );
+    assert_eq!(attempted.observed.local_changes, None);
+
+    // The upstream tree is missing, so the update's paths are unknown.
+    let (tmp, from, to) = behind_repository(&[], &[("up.txt", "up\n")]);
+    let root = tmp.path();
+    drop_object(root, &format!("{to}^{{tree}}"));
+    let attempted = refused(
+        root,
+        &from,
+        dirty_options(),
+        SyncReason::InspectionFailed,
+        "update's paths",
+    );
+    assert_eq!(attempted.fast_forward, None);
+}
+
+#[test]
+fn an_attempt_with_no_step_budget_holds() {
+    let (tmp, from, _to) = behind_repository(&[], &[("up.txt", "up\n")]);
+    let root = tmp.path();
+    for options in [
+        AttemptOptions {
+            max_steps: 0,
+            ..dirty_options()
+        },
+        AttemptOptions {
+            deadline: Some(Instant::now()),
+            ..dirty_options()
+        },
+    ] {
+        let attempted = refused(
+            root,
+            &from,
+            options,
+            SyncReason::InspectionFailed,
+            "no step fitted",
+        );
+        assert_eq!(attempted.observed.behind, Some(1));
+    }
+}
+
+#[test]
+fn a_stopped_or_contested_step_is_reported_as_interrupted_with_its_marker_kept() {
+    // Stopped between the tree update and the ref update.
+    let (tmp, from, to) = behind_repository(&[], &[("up.txt", "up\n")]);
+    let root = tmp.path();
+    let checkout = GitRepo::discover(root).unwrap();
+    let attempted = attempt_with(&checkout, root, dirty_options(), &mut || false);
+    let hold = hold_of(&attempted);
+    assert_eq!(hold.reason, SyncReason::Interrupted, "{hold:?}");
+    assert!(hold.message.contains("between its tree update"), "{hold:?}");
+    assert_eq!(head(root), from);
+    let marker = read_marker(root).unwrap().expect("the marker is kept");
+    assert_eq!((marker.from, marker.to), (from.clone(), to.clone()));
+
+    // HEAD moved to a third commit during the step.
+    let (tmp, from, to) = behind_repository(&[], &[("up.txt", "up\n")]);
+    let root = tmp.path();
+    let checkout = GitRepo::discover(root).unwrap();
+    let mut third = String::new();
+    let attempted = attempt_with(&checkout, root, dirty_options(), &mut || {
+        let tree = git(root, &["rev-parse", &format!("{from}^{{tree}}")]);
+        third = git(root, &["commit-tree", &tree, "-p", &from, "-m", "mine"]);
+        git(root, &["update-ref", "refs/heads/main", &third]);
+        true
+    });
+    let hold = hold_of(&attempted);
+    assert_eq!(hold.reason, SyncReason::Interrupted, "{hold:?}");
+    assert!(hold.message.contains(&third), "{hold:?}");
+    assert_eq!(head(root), third, "the other writer's commit stays");
+    assert_ne!(third, to);
+    assert!(marker_path(root).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_move_whose_marker_cannot_be_written_is_refused() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (tmp, from, _to) = behind_repository(&[], &[("up.txt", "up\n")]);
+    let root = tmp.path();
+    let run = root.join(".aethyme/run");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // A privileged test process writes anyway; the refusal cannot be staged.
+    if std::fs::write(run.join("probe"), "").is_ok() {
+        return;
+    }
+    let checkout = GitRepo::discover(root).unwrap();
+    let attempted = attempt(&checkout, root, dirty_options());
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let hold = hold_of(&attempted);
+    assert_eq!(hold.reason, SyncReason::GitRefused, "{hold:?}");
+    assert!(hold.message.contains("move marker"), "{hold:?}");
+    assert_eq!(head(root), from);
+    assert!(!root.join("up.txt").exists());
+}
+
+#[test]
+fn an_upstream_that_changes_between_steps_stops_after_the_checked_commits() {
+    let (tmp, from, to) = behind_repository(&[], &[("one.txt", "1\n"), ("two.txt", "2\n")]);
+    let root = tmp.path();
+    let first = git(root, &["rev-parse", &format!("{to}^")]);
+    let checkout = GitRepo::discover(root).unwrap();
+    let options = AttemptOptions {
+        max_steps: 8,
+        step_max_paths: 1,
+        ..dirty_options()
+    };
+    let attempted = attempt_with(&checkout, root, options, &mut || {
+        git(root, &["update-ref", "refs/remotes/origin/main", &from]);
+        true
+    });
+    let SyncOutcome::Advanced {
+        to: reached,
+        commits,
+        remaining: Some(hold),
+        ..
+    } = &attempted.outcome
+    else {
+        panic!("{attempted:?}");
+    };
+    assert_eq!((reached.as_str(), *commits), (first.as_str(), 1));
+    assert_eq!(hold.reason, SyncReason::ChangedDuringPreflight);
+    assert_eq!(head(root), first);
+    assert!(!root.join("two.txt").exists());
+}
+
+/// A Git directory whose path spans two lines makes the marker listing
+/// unparsable, so no operation can be ruled out.
+#[cfg(unix)]
+#[test]
+fn an_unparsable_operation_check_holds_the_checkout() {
+    let (tmp, from, _to) = behind_repository(&[], &[("up.txt", "up\n")]);
+    let root = tmp.path();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let git_dir = elsewhere.path().join("git\ndir");
+    std::fs::rename(root.join(".git"), &git_dir).unwrap();
+    std::fs::write(
+        root.join(".git"),
+        format!("gitdir: {}\n", git_dir.display()),
+    )
+    .unwrap();
+    let checkout = GitRepo::discover(root).unwrap();
+    let attempted = attempt(&checkout, root, dirty_options());
+    let hold = hold_of(&attempted);
+    assert_eq!(hold.reason, SyncReason::InspectionFailed, "{hold:?}");
+    assert!(hold.message.contains("Git operation"), "{hold:?}");
+    assert!(!root.join("up.txt").exists());
+    std::fs::remove_file(root.join(".git")).unwrap();
+    std::fs::rename(&git_dir, root.join(".git")).unwrap();
+    assert_eq!(head(root), from);
+}
