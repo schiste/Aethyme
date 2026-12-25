@@ -118,11 +118,16 @@ pub(crate) const STATUS_EVERY: Duration = Duration::from_secs(60);
 #[cfg_attr(not(unix), allow(dead_code))]
 const STALE_TEMPORARY: Duration = Duration::from_secs(60);
 /// A stored answer older than this is asked again, whatever the counter says.
+/// The counter, index and baseline prove that an answer still holds; this only
+/// bounds the harm of a change the system neither reported nor flagged as lost.
 #[cfg_attr(not(unix), allow(dead_code))]
-const ANSWER_MAX_AGE: Duration = Duration::from_secs(600);
-/// A worktree nobody asked about for this long is no longer watched.
+const ANSWER_MAX_AGE: Duration = Duration::from_secs(3600);
+/// A worktree nobody asked about for this long is no longer watched. At least
+/// [`ANSWER_MAX_AGE`]: an unwatched worktree has no counter, so its stored
+/// answer is lost whatever its age.
 #[cfg_attr(not(unix), allow(dead_code))]
-const WANTED_KEEP: Duration = Duration::from_secs(1800);
+const WANTED_KEEP: Duration = Duration::from_secs(2 * 3600);
+const _: () = assert!(WANTED_KEEP.as_secs() >= ANSWER_MAX_AGE.as_secs());
 /// The supervisor stays up while some worktree was asked about this recently.
 #[cfg_attr(not(unix), allow(dead_code))]
 const WANTED_ACTIVE: Duration = Duration::from_secs(600);
@@ -133,9 +138,9 @@ const WANTED_REFRESH: Duration = Duration::from_secs(60);
 /// How many worktrees get their own file-system stream; the rest share one.
 /// See the module documentation. On macOS an own stream is one idle thread
 /// (2 MiB of stack reserved, a few pages touched), a run loop and an
-/// fseventsd client reached over Mach ports, no file descriptor. 128 covers
-/// the worktrees asked about in half an hour on the busiest repository
-/// (69-72 observed) with room to spare, and bounds the cost at 128 threads.
+/// fseventsd client reached over Mach ports, no file descriptor. 128 bounds
+/// the cost at 128 threads; the busiest repository asks about 69-72 worktrees
+/// in half an hour. Past the cap the least recently asked about share one.
 #[cfg_attr(not(unix), allow(dead_code))]
 const OWN_STREAM_CAP: usize = if cfg!(target_os = "macos") { 128 } else { 0 };
 /// The first wait before a worktree whose watch did not start is tried again.
