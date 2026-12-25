@@ -286,13 +286,13 @@ fn a_lease_that_cannot_be_renewed_stops_the_running_gate() {
 }
 
 /// Runs `on_line` for each progress line containing `needle`.
-struct On<F: Fn()> {
+struct On<F: Fn() + Send + Sync> {
     needle: &'static str,
     on_line: F,
     lines: Lines,
 }
 
-impl<F: Fn()> GateProgressSink for On<F> {
+impl<F: Fn() + Send + Sync> GateProgressSink for On<F> {
     fn report(&self, line: &str) {
         if line.contains(self.needle) {
             (self.on_line)();

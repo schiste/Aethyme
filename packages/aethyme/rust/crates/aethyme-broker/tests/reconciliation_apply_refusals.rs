@@ -9,8 +9,8 @@ mod common;
 use common::open_fixture_repository_path_broker as fixture_broker;
 
 use aethyme_broker::{
-    Broker, BrokerOpError, IntegrationReconcileClassification as Class,
-    IntegrationReconcileOptions, IntegrationReconcileReport, MergeStatus,
+    BrokerOpError, IntegrationReconcileClassification as Class, IntegrationReconcileOptions,
+    IntegrationReconcileReport, MergeStatus,
 };
 
 fn git(root: &Path, args: &[&str]) -> String {
@@ -43,7 +43,7 @@ fn commit(root: &Path, path: &str, content: &str) -> String {
 struct Repo {
     _tmp: tempfile::TempDir,
     root: PathBuf,
-    broker: Broker,
+    broker: common::FixtureBroker,
 }
 
 impl Repo {
