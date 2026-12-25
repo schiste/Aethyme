@@ -19,18 +19,23 @@
 //! (worktrees are counted from their directory entries only). A small
 //! summary is all a command reads ([`check::command_start`]).
 
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
-
 pub mod archive_floor;
 pub mod artifact_age;
+mod atomic_write;
+mod budget_limits;
+mod budgets;
 pub mod check;
+mod classes;
+mod classification;
 pub mod cli;
+mod clock;
 pub mod evict;
 pub mod gate_prune;
 pub mod gone_prune;
@@ -38,887 +43,80 @@ pub mod gone_prune;
 mod gone_prune_tests;
 pub mod host_temp;
 pub mod landing;
+mod over_budget;
+mod persistence;
 pub mod placement;
+mod policies;
+mod records;
+mod report_types;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use atomic_write::write_atomically;
+pub use budgets::Budgets;
+pub use classes::Class;
+pub use classes::Policy;
+pub use classes::RootKind;
+use classification::all;
+pub use classification::classify;
+pub use classification::is_quick_test_pool;
+#[cfg(unix)]
+pub(crate) use clock::ctime_ms;
+#[cfg(not(unix))]
+pub(crate) use clock::ctime_ms;
+pub(crate) use clock::mtime_ms;
+pub(crate) use clock::now_ms;
+pub use over_budget::root_kind_name;
+pub use over_budget::update_over_budget_clock;
+pub use persistence::Ledger;
+pub use policies::NODE_COMPILE_CACHE_EXPIRY;
+pub use policies::NODE_COMPILE_CACHE_PAST_DAY_IDLE;
+pub use policies::RELEASE_VERIFICATION_DIRECTORY;
+pub use policies::RELEASE_VERIFICATION_EXPIRY;
+pub use policies::entry_policy;
+pub use policies::policy;
+pub use records::Child;
+pub use records::Item;
+pub use records::Root;
+pub use records::Walk;
+pub use report_types::ArchiveTelemetry;
+pub use report_types::ClassTelemetry;
+pub use report_types::PassReport;
+pub use report_types::Volume;
+
 /// The ledger file in the host state directory.
 pub const LEDGER_FILE: &str = "storage-ledger.json";
+
 /// The small summary every command reads.
 pub const SUMMARY_FILE: &str = "storage-ledger-summary.json";
+
 /// Optional owner overrides of the budgets.
 pub const BUDGET_FILE: &str = "storage.toml";
+
 /// Producers' notes of entries they wrote (`<host state>/storage-ledger-dirty`).
 pub const DIRTY_DIRECTORY: &str = "storage-ledger-dirty";
+
 /// The file `aethyme storage adopt` writes into a storage root.
 pub const STORAGE_ROOT_MARKER: &str = ".aethyme-storage-root";
+
 const LEDGER_SCHEMA: u32 = 2;
+
 const GIB: u64 = 1024 * 1024 * 1024;
+
 const MIB: u64 = 1024 * 1024;
+
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
 const HOUR: Duration = Duration::from_secs(60 * 60);
+
 /// The default of `[budget] artifact_max_age_hours`.
 pub const DEFAULT_ARTIFACT_MAX_AGE_HOURS: u64 = 24;
+
 /// Directory entries counted for a class that is not walked.
 const COUNT_LIMIT: u64 = 100_000;
+
 /// How often a walk refreshes the worker's heartbeat.
 pub(crate) const BEAT_EVERY: Duration = Duration::from_secs(1);
-
-/// What a top-level entry is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Class {
-    RecoveryArchives,
-    GateCache,
-    SymbolIndex,
-    GraphStores,
-    MainGraphs,
-    PreparationCache,
-    QualificationRetained,
-    ReleaseArtifacts,
-    RolloutArtifacts,
-    QuickTestPools,
-    ToolCaches,
-    Worktrees,
-    Coordination,
-    Unclassified,
-}
-
-impl Class {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::RecoveryArchives => "recovery_archives",
-            Self::GateCache => "gate_cache",
-            Self::SymbolIndex => "symbol_index",
-            Self::GraphStores => "graph_stores",
-            Self::MainGraphs => "main_graphs",
-            Self::PreparationCache => "preparation_cache",
-            Self::QualificationRetained => "qualification_retained",
-            Self::ReleaseArtifacts => "release_artifacts",
-            Self::RolloutArtifacts => "rollout_artifacts",
-            Self::QuickTestPools => "quick_test_pools",
-            Self::ToolCaches => "tool_caches",
-            Self::Worktrees => "worktrees",
-            Self::Coordination => "coordination",
-            Self::Unclassified => "unclassified",
-        }
-    }
-}
-
-/// Which kind of root an entry lives in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RootKind {
-    HostState,
-    HostCache,
-    /// A repository's configured worktree root.
-    WorktreeRoot,
-    /// A directory an owner adopted (it carries [`STORAGE_ROOT_MARKER`]).
-    Storage,
-}
-
-/// How a class is kept within its budget.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Policy {
-    /// Never deleted here, and never walked: owned by another component, or
-    /// live state, or not Aethyme's.
-    ReportOnly(&'static str),
-    /// Children are evicted least recently used first while the class is
-    /// over budget, except those used within `idle`; children older than
-    /// `expire` go whatever the budget.
-    LruChildren {
-        idle: Duration,
-        expire: Option<Duration>,
-    },
-    /// Children named for a UTC day (`d<days since the epoch>`, the Node.js
-    /// compile cache): a past day's child goes once unchanged for
-    /// `past_day_idle`, whatever the budget; today's (or a later day's) is
-    /// never removed. Other children are kept as [`Policy::LruChildren`]
-    /// with `idle` and `expire`.
-    DailyChildren {
-        idle: Duration,
-        expire: Duration,
-        past_day_idle: Duration,
-    },
-    /// The whole entry goes once nothing in it changed for `age`.
-    ExpireEntry { age: Duration },
-    /// Over budget, superseded workspace build units are pruned out of each
-    /// entry first ([`gate_prune`]); then every entry but the most recently
-    /// used one per gate kind goes, then, least recently used first, the
-    /// other kinds' entries idle for a day (any idle time under pressure),
-    /// never the repository's most recently used entry. An entry with a live
-    /// lease is never touched.
-    GateCache,
-    /// Over budget, oldest first, only archives proven landed and past their
-    /// recorded minimum retention; never by age alone.
-    RecoveryArchives,
-}
-
-fn all(text: &str, allowed: impl Fn(char) -> bool) -> bool {
-    !text.is_empty() && text.chars().all(allowed)
-}
-
-/// `<major>.<minor>.<patch>` followed by `-` tokens of `[A-Za-z0-9.]`.
-fn versioned_suffix(rest: &str) -> bool {
-    let (version, tail) = match rest.split_once('-') {
-        Some((version, tail)) => (version, Some(tail)),
-        None => (rest, None),
-    };
-    let parts: Vec<&str> = version.split('.').collect();
-    parts.len() == 3
-        && parts.iter().all(|part| all(part, |c| c.is_ascii_digit()))
-        && tail.is_none_or(|tail| {
-            tail.split('-')
-                .all(|token| all(token, |c| c.is_ascii_alphanumeric() || c == '.'))
-        })
-}
-
-/// `aethyme-broker-quick-test-<pid>-<time>-<16 hex>`: the worktree container
-/// of a broker quick-test fixture repository.
-pub fn is_quick_test_pool(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("aethyme-broker-quick-test-") else {
-        return false;
-    };
-    let parts: Vec<&str> = rest.split('-').collect();
-    parts.len() == 3
-        && all(parts[0], |c| c.is_ascii_digit())
-        && all(parts[1], |c| c.is_ascii_digit())
-        && parts[2].len() == 16
-        && all(parts[2], |c| matches!(c, '0'..='9' | 'a'..='f'))
-}
-
-/// The class of the top-level entry `name` in a root of `kind`.
-pub fn classify(kind: RootKind, name: &str) -> Class {
-    match kind {
-        RootKind::HostState => {
-            if let Some(rest) = [
-                "rollout-v",
-                "rollout-prep-v",
-                "rollout-before-files-v",
-                "preupgrade-db-backup-v",
-            ]
-            .iter()
-            .find_map(|prefix| name.strip_prefix(prefix))
-                && versioned_suffix(rest)
-            {
-                return Class::RolloutArtifacts;
-            }
-            if let Some(rest) = ["release-assets-v", "release-recovery-v"]
-                .iter()
-                .find_map(|prefix| name.strip_prefix(prefix))
-                && versioned_suffix(rest)
-            {
-                return Class::ReleaseArtifacts;
-            }
-            if let Some(hash) = name.strip_prefix("worktree-roots-")
-                && hash.len() == 64
-                && all(hash, |c| c.is_ascii_hexdigit())
-            {
-                return Class::Worktrees;
-            }
-            match name {
-                RELEASE_VERIFICATION_DIRECTORY => Class::ReleaseArtifacts,
-                "recovery-archives" => Class::RecoveryArchives,
-                "qualification-retained" => Class::QualificationRetained,
-                "preparation-cache" => Class::PreparationCache,
-                "worktrees" | "worktree-watch-v1" | "worktree-watch-v2" => Class::Worktrees,
-                "collaboration"
-                | "console-markers"
-                | "environments"
-                | "environments.db"
-                | "gate-trust"
-                | "gc-sweep-services"
-                | "host-janitor"
-                | "host-janitor-service"
-                | "janitor.toml"
-                | "host-operations.db"
-                | "host-resources.db"
-                | "operation-locks"
-                | "preparation-cache-activity"
-                | "preparation-rotation-recovery"
-                | "rollout-holds"
-                | "run"
-                | "watch-services"
-                | "mcp"
-                | LEDGER_FILE
-                | SUMMARY_FILE
-                | BUDGET_FILE
-                | DIRTY_DIRECTORY
-                | CHECKOUTS_DIRECTORY
-                | SESSION_SCRATCH_DIRECTORY
-                | RECOVERY_ARCHIVE_USAGE_DIRECTORY
-                | host_temp::HOST_TEMP_DIRECTORY
-                | landing::CACHE_FILE
-                | check::LOCK_FILE
-                | check::ROOTS_FILE
-                | check::GATE_BUDGETS_FILE
-                | placement::ARCHIVE_STORAGE_ROOTS_FILE
-                | placement::ARCHIVE_STORAGE_ROOTS_LOCK_FILE
-                | placement::MIGRATION_STATE_FILE => Class::Coordination,
-                _ => Class::Unclassified,
-            }
-        }
-        RootKind::HostCache => match name {
-            "gates" => Class::GateCache,
-            "symbol-index" => Class::SymbolIndex,
-            "graph-stores" => Class::GraphStores,
-            "main-graphs" => Class::MainGraphs,
-            "cargo"
-            | "git-probe"
-            | "update-manifests"
-            | crate::node_compile_cache::CACHE_DIRECTORY => Class::ToolCaches,
-            "worktrees" => Class::Worktrees,
-            _ => Class::Unclassified,
-        },
-        // Repository worktree containers: removed by checkout cleanup only.
-        RootKind::WorktreeRoot if is_quick_test_pool(name) => Class::QuickTestPools,
-        RootKind::WorktreeRoot => Class::Worktrees,
-        RootKind::Storage => {
-            if let Some(rest) = name.strip_prefix("release-")
-                && let Some((number, tail)) = rest.split_once('-')
-                && number.len() == 4
-                && all(number, |c| c.is_ascii_digit())
-                && all(tail, |c| {
-                    c.is_ascii_alphanumeric() || matches!(c, '.' | '-')
-                })
-            {
-                return Class::ReleaseArtifacts;
-            }
-            match name {
-                "build-cache"
-                | "private-caches"
-                | "private-pnpm-stores"
-                | "private-stores"
-                | "task-caches" => Class::ToolCaches,
-                "qualification-retained" => Class::QualificationRetained,
-                "preparation-cache" | "preparation-cache-isolated" => Class::PreparationCache,
-                // Placed here by `storage.toml` `[placement]`, in the same
-                // layout as in host state and the host cache.
-                placement::RECOVERY_ARCHIVE_DIRECTORY => Class::RecoveryArchives,
-                placement::GATE_CACHE_DIRECTORY => Class::GateCache,
-                "worktrees" | "checkout-preserved" => Class::Worktrees,
-                STORAGE_ROOT_MARKER => Class::Coordination,
-                _ => Class::Unclassified,
-            }
-        }
-    }
-}
-
-/// How `class` is enforced.
-pub fn policy(class: Class) -> Policy {
-    match class {
-        Class::RecoveryArchives => Policy::RecoveryArchives,
-        Class::GateCache => Policy::GateCache,
-        // A symbol-index file is a regenerable cache the engine rewrites
-        // whenever it parses; one untouched for a day belongs to a checkout
-        // nobody explores any more, so it goes whatever the budget.
-        Class::SymbolIndex => Policy::LruChildren {
-            idle: HOUR,
-            expire: Some(DAY),
-        },
-        Class::GraphStores => Policy::LruChildren {
-            idle: HOUR,
-            expire: None,
-        },
-        // The import/test/doc map of a repository's main branch: tens of
-        // megabytes, rebuilt in seconds. A repository nobody has read or
-        // built for a day loses it (the 24 h artifact rule); a build prunes
-        // older generations on every swap, so none pile up.
-        Class::MainGraphs => Policy::LruChildren {
-            idle: HOUR,
-            expire: Some(DAY),
-        },
-        Class::QualificationRetained => Policy::LruChildren {
-            idle: DAY,
-            expire: Some(14 * DAY),
-        },
-        Class::ToolCaches => Policy::LruChildren {
-            idle: 7 * DAY,
-            expire: None,
-        },
-        Class::ReleaseArtifacts | Class::RolloutArtifacts => Policy::ExpireEntry { age: 14 * DAY },
-        Class::QuickTestPools => Policy::ExpireEntry { age: DAY },
-        Class::PreparationCache => {
-            Policy::ReportOnly("rotated by the preparation cache, which knows what is in use")
-        }
-        Class::Worktrees => Policy::ReportOnly("checkouts are removed by checkout cleanup"),
-        Class::Coordination => Policy::ReportOnly("live coordination state"),
-        Class::Unclassified => Policy::ReportOnly("not a name Aethyme writes; never deleted"),
-    }
-}
-
-/// The host-state directory holding a release's throwaway verification
-/// checkouts, one directory each.
-pub const RELEASE_VERIFICATION_DIRECTORY: &str = "release-verification";
-
-/// How long a verification checkout must be untouched before it goes.
-pub const RELEASE_VERIFICATION_EXPIRY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-
-/// How long a daily directory of the Node.js compile cache is kept, used or
-/// not: Node.js never prunes it, and a day's directory stops being written
-/// once the day is over.
-pub const NODE_COMPILE_CACHE_EXPIRY: Duration = Duration::from_secs(14 * 24 * 60 * 60);
-
-/// How long a past day's Node.js compile cache directory must be unchanged
-/// before it goes. No new command is pointed at a past day's directory; this
-/// covers a process started before midnight that writes its entries when it
-/// exits.
-pub const NODE_COMPILE_CACHE_PAST_DAY_IDLE: Duration = HOUR;
-
-/// How the top-level entry `name` of `class` is enforced: its class's
-/// policy, except that the Node.js compile cache's daily directories go once
-/// their day is over (and unchanged for an hour), whatever the tool-cache
-/// budget, and today's directory never goes.
-pub fn entry_policy(class: Class, name: &str) -> Policy {
-    match policy(class) {
-        // Throwaway verification checkouts of a release: each directory goes
-        // once untouched for a week (the entry itself is only their parent).
-        Policy::ExpireEntry { .. }
-            if class == Class::ReleaseArtifacts && name == RELEASE_VERIFICATION_DIRECTORY =>
-        {
-            Policy::LruChildren {
-                idle: RELEASE_VERIFICATION_EXPIRY,
-                expire: Some(RELEASE_VERIFICATION_EXPIRY),
-            }
-        }
-        Policy::LruChildren { idle, .. }
-            if class == Class::ToolCaches && name == crate::node_compile_cache::CACHE_DIRECTORY =>
-        {
-            Policy::DailyChildren {
-                idle,
-                expire: NODE_COMPILE_CACHE_EXPIRY,
-                past_day_idle: NODE_COMPILE_CACHE_PAST_DAY_IDLE,
-            }
-        }
-        policy => policy,
-    }
-}
-
-/// The budgets, from defaults and `<host state>/storage.toml` `[budget]`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Budgets {
-    pub recovery_archives_bytes: u64,
-    /// Per repository: each repository's gate caches are judged on their own.
-    pub gate_cache_bytes_per_repository: u64,
-    pub symbol_index_bytes: u64,
-    pub graph_stores_bytes: u64,
-    pub main_graphs_bytes: u64,
-    pub qualification_retained_bytes: u64,
-    pub tool_caches_bytes: u64,
-    pub preparation_cache_bytes: u64,
-    pub host_state_total_bytes: u64,
-    pub host_cache_total_bytes: u64,
-    pub storage_total_bytes: u64,
-    /// Below this free space on a volume, eviction runs unpaced and advice
-    /// warns (recovery archives excepted: see
-    /// `recovery_archive_free_floor_percent`).
-    pub free_floor_bytes: u64,
-    /// The recovery archive floor of a volume is the larger of
-    /// `free_floor_bytes` and this share (percent) of the volume's size,
-    /// capped at `recovery_archive_free_floor_cap_bytes`. While the
-    /// volume's free space is below it, the oldest recovery archives on it
-    /// that may go (landed, past their promised retention, not kept) are
-    /// removed, paced and within a time budget, until free space is back at
-    /// the floor. `0` leaves `free_floor_bytes` alone.
-    pub recovery_archive_free_floor_percent: u64,
-    /// The most the share may add: with the defaults a 1 TB disk (931 GiB)
-    /// gets a 20 GiB floor, not 93 GiB. `0` leaves `free_floor_bytes` alone.
-    pub recovery_archive_free_floor_cap_bytes: u64,
-    /// Below this, commands that write to that volume refuse once a bounded
-    /// reclaim did not free enough.
-    pub hard_minimum_bytes: u64,
-    /// Recovery archives, landed or not, expire this many days after their
-    /// manifest's creation (never sooner than their own minimum retention,
-    /// nor than a week after the ledger first saw them); 0 turns it off.
-    pub unlanded_archive_days: u64,
-    /// Whether an archive holding unlanded commits or uncommitted changes
-    /// may expire by age at all. Off by default: at its age such an archive
-    /// is kept and named in advice (with its session and restore command)
-    /// until its owner dismisses it (`storage keep-archive <id> --dismiss`)
-    /// or this is turned on. Fully landed archives expire either way.
-    pub expire_unlanded_archives: bool,
-    /// `broker status` advises (`storage.host-temp-large`) when a host temp
-    /// folder (the per-user temp folder, `/tmp`) holds at least this much.
-    /// Those entries are reported, never deleted: they are not Aethyme's.
-    pub host_temp_advice_bytes: u64,
-    /// ... or at least this many top-level entries.
-    pub host_temp_advice_entries: u64,
-    /// ... or a sizeable one sits on a volume with less free space than this.
-    pub host_temp_free_floor_bytes: u64,
-    /// The host-wide artifact max age, in hours (`0` turns it off): build
-    /// output and caches Aethyme can prove rebuildable and unused are
-    /// removed once unused this long, whatever the budgets
-    /// ([`artifact_age`]): gate cache entries and superseded local build
-    /// units, Cargo targets in session scratch directories and in the main
-    /// checkouts of registered repositories, empty leftover worktree roots,
-    /// and (by the idle strip) the Cargo targets of sessions idle this long.
-    pub artifact_max_age_hours: u64,
-    /// Each repository's own `gate_cache_bytes_budget`, as its broker last
-    /// registered it; it wins over the host default.
-    #[serde(skip)]
-    pub gate_cache_by_repository: BTreeMap<String, u64>,
-}
-
-impl Default for Budgets {
-    fn default() -> Self {
-        Self {
-            recovery_archives_bytes: 4 * GIB,
-            gate_cache_bytes_per_repository: 4 * GIB,
-            symbol_index_bytes: 2 * GIB,
-            graph_stores_bytes: 2 * GIB,
-            main_graphs_bytes: 256 * MIB,
-            qualification_retained_bytes: GIB,
-            tool_caches_bytes: 8 * GIB,
-            preparation_cache_bytes: 4 * GIB,
-            host_state_total_bytes: 16 * GIB,
-            host_cache_total_bytes: 12 * GIB,
-            storage_total_bytes: 48 * GIB,
-            free_floor_bytes: 10 * GIB,
-            recovery_archive_free_floor_percent: 10,
-            recovery_archive_free_floor_cap_bytes: 20 * GIB,
-            hard_minimum_bytes: 2 * GIB,
-            // Archive-then-delete keeps idle work only in its archive, so
-            // archives are kept a quarter (was 30 days).
-            unlanded_archive_days: 90,
-            expire_unlanded_archives: false,
-            host_temp_advice_bytes: 8 * GIB,
-            host_temp_advice_entries: 5_000,
-            host_temp_free_floor_bytes: 10 * GIB,
-            artifact_max_age_hours: DEFAULT_ARTIFACT_MAX_AGE_HOURS,
-            gate_cache_by_repository: BTreeMap::new(),
-        }
-    }
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BudgetFile {
-    #[serde(default)]
-    budget: Budgets,
-    /// Read by [`placement::Placement::load`].
-    #[serde(default)]
-    #[allow(dead_code)]
-    placement: Option<toml::Value>,
-}
-
-impl Budgets {
-    /// Defaults overridden by `<host state>/storage.toml`; an unreadable or
-    /// invalid file keeps the defaults and says why.
-    pub fn load(host_state: &Path) -> (Self, Option<String>) {
-        let (mut budgets, error) = match fs::read_to_string(host_state.join(BUDGET_FILE)) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (Self::default(), None),
-            Err(error) => (Self::default(), Some(format!("{BUDGET_FILE}: {error}"))),
-            Ok(text) => match toml::from_str::<BudgetFile>(&text) {
-                Ok(file) => (file.budget, None),
-                Err(error) => (Self::default(), Some(format!("{BUDGET_FILE}: {error}"))),
-            },
-        };
-        budgets.gate_cache_by_repository = fs::read(host_state.join(check::GATE_BUDGETS_FILE))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        (budgets, error)
-    }
-
-    /// The artifact max age, `None` when `artifact_max_age_hours` is 0.
-    pub fn artifact_max_age(&self) -> Option<Duration> {
-        (self.artifact_max_age_hours > 0)
-            .then(|| Duration::from_secs(self.artifact_max_age_hours.saturating_mul(60 * 60)))
-    }
-
-    /// A repository's gate cache budget: its configured one, else the
-    /// host default.
-    pub fn gate_budget(&self, repository: &str) -> u64 {
-        self.gate_cache_by_repository
-            .get(repository)
-            .copied()
-            .unwrap_or(self.gate_cache_bytes_per_repository)
-    }
-
-    /// The class budget, if the class has one.
-    pub fn class_bytes(&self, class: Class) -> Option<u64> {
-        match class {
-            Class::RecoveryArchives => Some(self.recovery_archives_bytes),
-            Class::SymbolIndex => Some(self.symbol_index_bytes),
-            Class::GraphStores => Some(self.graph_stores_bytes),
-            Class::MainGraphs => Some(self.main_graphs_bytes),
-            Class::QualificationRetained => Some(self.qualification_retained_bytes),
-            Class::ToolCaches => Some(self.tool_caches_bytes),
-            Class::PreparationCache => Some(self.preparation_cache_bytes),
-            _ => None,
-        }
-    }
-
-    /// The recovery archive floor of a volume of `total_bytes` (`0` when
-    /// its size is unknown): the larger of `free_floor_bytes` and
-    /// `recovery_archive_free_floor_percent` of it, the share capped at
-    /// `recovery_archive_free_floor_cap_bytes`.
-    pub fn recovery_archive_floor(&self, total_bytes: u64) -> u64 {
-        let share = u128::from(total_bytes)
-            * u128::from(self.recovery_archive_free_floor_percent.min(100))
-            / 100;
-        let share = u64::try_from(share)
-            .unwrap_or(u64::MAX)
-            .min(self.recovery_archive_free_floor_cap_bytes);
-        self.free_floor_bytes.max(share)
-    }
-
-    /// The total for one kind of root (worktrees excluded).
-    pub fn root_total(&self, kind: RootKind) -> u64 {
-        match kind {
-            RootKind::HostState => self.host_state_total_bytes,
-            RootKind::HostCache => self.host_cache_total_bytes,
-            RootKind::WorktreeRoot | RootKind::Storage => self.storage_total_bytes,
-        }
-    }
-}
-
-/// One root Aethyme writes in.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Root {
-    pub path: PathBuf,
-    pub kind: RootKind,
-    /// Worktree roots: the main checkouts of the repositories whose
-    /// configured worktree root it is.
-    #[serde(default)]
-    pub repositories: Vec<PathBuf>,
-}
-
-impl Root {
-    pub fn new(path: &Path, kind: RootKind) -> Self {
-        Self {
-            path: path.to_path_buf(),
-            kind,
-            repositories: Vec::new(),
-        }
-    }
-
-    /// Whether a command running in `cwd` writes to this root: always for
-    /// the host state and cache; for a worktree root only from inside it or
-    /// from one of its repositories.
-    pub fn written_from(&self, cwd: Option<&Path>) -> bool {
-        match self.kind {
-            RootKind::WorktreeRoot => cwd.is_some_and(|cwd| {
-                cwd.starts_with(&self.path)
-                    || self
-                        .repositories
-                        .iter()
-                        .any(|repository| cwd.starts_with(repository))
-            }),
-            _ => true,
-        }
-    }
-}
-
-/// One measured child of an entry (an archive, a gate cache key, an index).
-/// Two-level classes name it `<group>/<name>`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Child {
-    pub name: String,
-    pub bytes: u64,
-    /// The most recent change inside it; 0 when unknown.
-    pub newest_ms: u64,
-    /// Its own status-change time; 0 when unknown.
-    #[serde(default)]
-    pub ctime_ms: u64,
-    /// Recovery archives: the manifest's creation time and minimum
-    /// retention.
-    #[serde(default)]
-    pub created_ms: Option<u64>,
-    #[serde(default)]
-    pub min_retention_ms: Option<u64>,
-    /// Recovery archives: the session the manifest names.
-    #[serde(default)]
-    pub session_id: Option<i64>,
-    /// Recovery archives: an owner's keep marker exempts it from expiry.
-    #[serde(default)]
-    pub kept: bool,
-}
-
-/// A walk in progress, persisted so the next pass resumes it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Walk {
-    /// Children not started yet.
-    pub children_left: Vec<String>,
-    /// The child being walked, its pending paths and what was found so far.
-    pub current: Option<String>,
-    pub pending: Vec<PathBuf>,
-    pub usage: Usage,
-    pub done: Vec<Child>,
-    /// Bytes of the foreign entries walked so far ([`FOREIGN_CHILD`]).
-    #[serde(default)]
-    pub foreign_bytes: u64,
-}
-
-/// One top-level entry of a root, as last measured.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Item {
-    pub root: PathBuf,
-    pub root_kind: RootKind,
-    pub name: String,
-    pub class: Class,
-    /// The volume (device) the root is on.
-    pub device: u64,
-    /// Meaningful only when `measured`.
-    pub bytes: u64,
-    pub measured: bool,
-    pub entries: u64,
-    pub oldest_ms: u64,
-    pub newest_ms: u64,
-    /// 0 until first measured.
-    pub measured_at_ms: u64,
-    /// Kept for classes that are evicted child by child.
-    #[serde(default)]
-    pub children: Vec<Child>,
-    /// A walk the deadline interrupted.
-    #[serde(default)]
-    pub walk: Option<Walk>,
-    /// Recovery archives: bytes of the entries under the directory that are
-    /// not archives ([`foreign_archive_entries`]), counted into `bytes` so
-    /// the class total matches the disk, never evicted.
-    #[serde(default)]
-    pub foreign_bytes: u64,
-}
-
-impl Item {
-    pub fn path(&self) -> PathBuf {
-        self.root.join(&self.name)
-    }
-}
-
-/// Counters per class, kept across passes.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClassTelemetry {
-    pub evictions: u64,
-    pub bytes_reclaimed: u64,
-    /// When the class went over budget, while it still is.
-    pub over_budget_since_ms: Option<u64>,
-    /// Time spent over budget, excluding the current stretch.
-    pub over_budget_ms_total: u64,
-}
-
-/// Recovery archive expiry counters: removed by age (cumulative), and, as
-/// of the last pass, kept by a marker and expiring within the notice week.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArchiveTelemetry {
-    pub expired: u64,
-    pub expired_bytes: u64,
-    pub kept: u64,
-    pub kept_bytes: u64,
-    pub noticed: u64,
-    pub noticed_bytes: u64,
-    /// Passes that removed nothing by age because the clock went back or no
-    /// pass ran for over a week, and the notices those passes restarted
-    /// (cumulative).
-    #[serde(default)]
-    pub paused: u64,
-    #[serde(default)]
-    pub notices_reset: u64,
-}
-
-/// Free space of one volume.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Volume {
-    pub device: u64,
-    pub free_bytes: u64,
-    pub total_bytes: u64,
-    pub measured_at_ms: u64,
-    /// Times a pass found it below the floor.
-    #[serde(default)]
-    pub floor_breaches: u64,
-}
-
-/// What the last worker pass did.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PassReport {
-    pub started_at_ms: u64,
-    pub phases_ms: BTreeMap<String, u64>,
-    pub measured: Vec<String>,
-    /// Entries whose walk the deadline interrupted (resumed next pass).
-    pub resumable: Vec<String>,
-    pub evicted: Vec<String>,
-    pub bytes_reclaimed: u64,
-    pub skipped: Vec<String>,
-    /// Recovery archives kept over budget because their work is not landed.
-    pub unlanded_archives: Vec<String>,
-    /// Of those, archives kept at their retention age because they hold
-    /// unlanded work (never expired by age alone).
-    #[serde(default)]
-    pub unlanded_archives_at_age: Vec<String>,
-    /// Why age expiry was paused this pass (`clock_went_back` or
-    /// `gap_over_7_days`), and how many notices it restarted.
-    #[serde(default)]
-    pub age_expiry_paused: Option<String>,
-    #[serde(default)]
-    pub notices_reset: u64,
-    pub pressure: bool,
-    /// How this pass proved recovery archives landed: each decision's
-    /// count, from [`landing::LandingStats`] (tip reads, cached answers,
-    /// probes, timeouts, forward moves and resets).
-    #[serde(default)]
-    pub landing: BTreeMap<String, u64>,
-    /// Recovery archives kept because their landing could not be proven
-    /// either way this pass (a budget, a deadline, a Git failure): not
-    /// counted as unlanded.
-    #[serde(default)]
-    pub unproven_archives: Vec<String>,
-    /// Why `storage.toml` could not be read: this pass ran on default
-    /// budgets.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub budget_error: Option<String>,
-    /// The recovery archive floor, per volume holding archives.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub archive_floor: Vec<archive_floor::FloorReport>,
-    /// Where archives and gate caches went and what moved, when
-    /// `storage.toml` `[placement]` places either off the host.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub placement: Option<placement::PlacementReport>,
-    /// What pruning superseded workspace build units out of over-budget gate
-    /// caches did this pass; `None` when no gate cache was over budget.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gate_cache_prune: Option<gate_prune::GatePruneReport>,
-    /// What the artifact max age removed outside the ledger's classes this
-    /// pass (session scratch and main-checkout Cargo targets, leftover
-    /// worktree roots); `None` when it is off.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub artifact_age: Option<artifact_age::ArtifactAgeReport>,
-}
-
-/// The persisted ledger.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Ledger {
-    pub schema: u32,
-    pub updated_at_ms: u64,
-    pub roots: Vec<Root>,
-    pub items: Vec<Item>,
-    pub volumes: Vec<Volume>,
-    pub telemetry: BTreeMap<Class, ClassTelemetry>,
-    /// Recovery archives announced as expiring (`<pool>/<id>`): when first
-    /// published, in how many passes, and when last.
-    #[serde(default)]
-    pub archive_notices: BTreeMap<String, Notice>,
-    /// Set for one pass when the clock went back or passes stopped for over
-    /// a week: nothing is removed by age in that pass.
-    #[serde(skip)]
-    pub age_frozen: bool,
-    #[serde(default)]
-    pub archive_telemetry: ArchiveTelemetry,
-    /// Round-robin position of the next entry to measure.
-    pub cursor: usize,
-    pub last_pass: Option<PassReport>,
-}
-
-impl Ledger {
-    pub fn load(host_state: &Path) -> Self {
-        fs::read(host_state.join(LEDGER_FILE))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
-            .filter(|ledger| ledger.schema == LEDGER_SCHEMA)
-            .unwrap_or_else(|| Self {
-                schema: LEDGER_SCHEMA,
-                ..Self::default()
-            })
-    }
-
-    pub fn save(&self, host_state: &Path) -> io::Result<()> {
-        write_atomically(
-            &host_state.join(LEDGER_FILE),
-            &serde_json::to_vec(self).map_err(io::Error::other)?,
-        )
-    }
-
-    /// Measured bytes per class.
-    pub fn class_bytes(&self) -> BTreeMap<Class, u64> {
-        let mut totals = BTreeMap::new();
-        for item in self.items.iter().filter(|item| item.measured) {
-            *totals.entry(item.class).or_insert(0) += item.bytes;
-        }
-        totals
-    }
-
-    /// Measured bytes per root (worktrees are never measured here).
-    pub fn root_bytes(&self) -> BTreeMap<RootKind, u64> {
-        let mut totals = BTreeMap::new();
-        for item in self.items.iter().filter(|item| item.measured) {
-            *totals.entry(item.root_kind).or_insert(0) += item.bytes;
-        }
-        totals
-    }
-
-    /// What is over budget now: `(class or root name, bytes, budget)`.
-    pub fn over_budget(&self, budgets: &Budgets) -> Vec<(String, u64, u64)> {
-        let mut over = Vec::new();
-        for (class, bytes) in self.class_bytes() {
-            if let Some(budget) = budgets.class_bytes(class)
-                && bytes > budget
-            {
-                over.push((class.as_str().to_string(), bytes, budget));
-            }
-        }
-        for (repository, bytes) in evict::gate_cache_by_repository(self) {
-            let budget = budgets.gate_budget(&repository);
-            if bytes > budget {
-                over.push((format!("gate_cache:{repository}"), bytes, budget));
-            }
-        }
-        for (kind, bytes) in self.root_bytes() {
-            let budget = budgets.root_total(kind);
-            if bytes > budget {
-                over.push((format!("total:{}", root_kind_name(kind)), bytes, budget));
-            }
-        }
-        over
-    }
-}
-
-pub fn root_kind_name(kind: RootKind) -> &'static str {
-    match kind {
-        RootKind::HostState => "host_state",
-        RootKind::HostCache => "host_cache",
-        RootKind::WorktreeRoot => "worktree_root",
-        RootKind::Storage => "storage",
-    }
-}
-
-pub(crate) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-        })
-}
-
-pub(crate) fn mtime_ms(metadata: &fs::Metadata) -> u64 {
-    metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-        })
-}
-
-#[cfg(unix)]
-pub(crate) fn ctime_ms(metadata: &fs::Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    u64::try_from(metadata.ctime())
-        .unwrap_or(0)
-        .saturating_mul(1000)
-}
-
-#[cfg(not(unix))]
-pub(crate) fn ctime_ms(_metadata: &fs::Metadata) -> u64 {
-    0
-}
-
-pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let directory = path.parent().ok_or_else(|| io::Error::other("no parent"))?;
-    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-    io::Write::write_all(&mut temporary, bytes)?;
-    temporary.persist(path).map_err(|error| error.error)?;
-    Ok(())
-}
 
 /// Per-repository checkout counts the retirement lane writes after each run,
 /// one file per repository (`<host state>/storage-ledger-checkouts/<sha256 of
@@ -1057,11 +255,14 @@ pub const SESSION_SCRATCH_DIRECTORY: &str = "storage-ledger-session-scratch";
 
 /// Above this much scratch in one repository, `broker status` advises.
 pub const SESSION_SCRATCH_ADVICE_BYTES: u64 = 16 * GIB;
+
 /// Above this much in one scratch directory, `broker status` advises.
 pub const SESSION_SCRATCH_ADVICE_ONE_BYTES: u64 = 8 * GIB;
+
 /// Finished command runs awaiting removal, in one repository, at or above
 /// which `broker status` advises.
 pub const COMMAND_TEMP_BACKLOG_ADVICE_RUNS: usize = 64;
+
 /// Bytes of finished command runs awaiting removal, in one repository, at
 /// or above which `broker status` advises.
 pub const COMMAND_TEMP_BACKLOG_ADVICE_BYTES: u64 = 4 * GIB;
@@ -1652,10 +853,13 @@ pub fn keep_marker(path: &Path) -> PathBuf {
 
 /// How long an archive's expiry is announced before it can be removed.
 pub const ARCHIVE_NOTICE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
 /// The notice must be published in two passes at least this far apart.
 pub const NOTICE_REPEAT: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// At most this many archives, or bytes, expire by age in one pass.
 pub const AGE_EXPIRY_PER_PASS: usize = 50;
+
 pub const AGE_EXPIRY_BYTES_PER_PASS: u64 = GIB;
 
 /// An expiry announcement, as published to the summary `broker status`
@@ -1727,6 +931,7 @@ pub fn archive_deletable(
 /// The earliest plausible manifest time (2017-07-14), and how far ahead of
 /// this clock a manifest time may be.
 const EARLIEST_MANIFEST_MS: u64 = 1_500_000_000_000;
+
 const MANIFEST_SKEW_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Add top-level entries that appeared under the roots, drop those that
@@ -2013,33 +1218,6 @@ pub fn measure_some(
         ledger.cursor = (index + 1) % count;
     }
     (measured, resumable)
-}
-
-/// Record over-budget time for each class. The gate cache is over budget
-/// while any repository's gate caches are over that repository's budget.
-pub fn update_over_budget_clock(ledger: &mut Ledger, budgets: &Budgets, now: u64) {
-    let totals = ledger.class_bytes();
-    let gate_over = evict::gate_cache_by_repository(ledger)
-        .iter()
-        .any(|(repository, bytes)| *bytes > budgets.gate_budget(repository));
-    for class in totals.keys().copied().collect::<Vec<_>>() {
-        let over = if class == Class::GateCache {
-            gate_over
-        } else {
-            budgets
-                .class_bytes(class)
-                .is_some_and(|budget| totals.get(&class).copied().unwrap_or(0) > budget)
-        };
-        let telemetry = ledger.telemetry.entry(class).or_default();
-        match (over, telemetry.over_budget_since_ms) {
-            (true, None) => telemetry.over_budget_since_ms = Some(now),
-            (false, Some(since)) => {
-                telemetry.over_budget_ms_total += now.saturating_sub(since);
-                telemetry.over_budget_since_ms = None;
-            }
-            _ => {}
-        }
-    }
 }
 
 /// A producer's note that it wrote `relative` under the root of `kind`
