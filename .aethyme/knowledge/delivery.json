@@ -37,12 +37,14 @@
     },
     "requirement_merge-evidence-scope_PTM4TW3VFY": {
       "paths": [
-        "packages/aethyme/rust/crates/aethyme-broker/src/merge_acceptance.rs"
+        "packages/aethyme/rust/crates/aethyme-broker/src/merge_acceptance.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/merge_acceptance/"
       ]
     },
     "requirement_merge-provider-boundary_7PDFK1DEBY": {
       "paths": [
-        "packages/aethyme/rust/crates/aethyme-broker/src/merge_acceptance.rs"
+        "packages/aethyme/rust/crates/aethyme-broker/src/merge_acceptance.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/merge_acceptance/"
       ]
     },
     "decision_review-routing-policy_BFBE83BPW8": {
