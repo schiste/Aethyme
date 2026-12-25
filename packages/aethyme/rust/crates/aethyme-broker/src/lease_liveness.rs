@@ -14,8 +14,32 @@
 
 use std::path::Path;
 
+mod abandonment;
+mod assessment;
+mod for_removal;
+mod gone_since;
+mod observe;
+mod policy_loading;
+mod record_gone;
+
+pub(crate) use abandonment::assess_for_abandonment;
+pub(crate) use abandonment::assess_for_abandonment_moved_on;
+pub(crate) use abandonment::assess_for_abandonment_with_task_lease_expiry;
+pub use assessment::assess;
+pub use assessment::released_by_grace;
+use for_removal::assess_for_cleanup;
+use for_removal::assess_for_cleanup_with_task_lease_expiry;
+pub(crate) use gone_since::gone_holder_recorded;
+use gone_since::gone_since_anchored_to_boot;
+use gone_since::recorded_gone_since;
+pub use observe::observe_holder;
+use observe::observe_holder_for_cleanup;
+pub(crate) use record_gone::record_gone_holder_for_abandoned_session;
+pub use record_gone::record_gone_holders;
+
 /// Default for `[leases] idle_minutes`.
 pub const DEFAULT_IDLE_MINUTES: i64 = 30;
+
 /// Default for `[leases] stale_grace_minutes`.
 pub const DEFAULT_STALE_GRACE_MINUTES: i64 = 15;
 
@@ -32,55 +56,6 @@ impl Default for LeaseLivenessPolicy {
             idle_ms: DEFAULT_IDLE_MINUTES * 60_000,
             stale_grace_ms: DEFAULT_STALE_GRACE_MINUTES * 60_000,
         }
-    }
-}
-
-impl LeaseLivenessPolicy {
-    /// Read like the other `[leases]` keys: committed config on the default
-    /// branch, else the main checkout's file. A missing config or a negative
-    /// threshold keeps the default; an unresolved or syntactically invalid
-    /// config conservatively keeps gone leases blocking.
-    pub fn load(main_root: &Path) -> Self {
-        match crate::merge::repository_config_checked(main_root) {
-            Ok(Some((text, _))) => match text.parse::<toml::Value>() {
-                Ok(value) => Self::from_value(value),
-                Err(_) => Self::with_unresolved_configuration(),
-            },
-            Ok(None) => Self::default(),
-            Err(_) => Self::with_unresolved_configuration(),
-        }
-    }
-
-    fn with_unresolved_configuration() -> Self {
-        Self {
-            stale_grace_ms: i64::MAX,
-            ..Self::default()
-        }
-    }
-
-    pub fn from_config_text(text: &str) -> Self {
-        let Ok(value) = text.parse::<toml::Value>() else {
-            return Self::default();
-        };
-        Self::from_value(value)
-    }
-
-    fn from_value(value: toml::Value) -> Self {
-        let mut policy = Self::default();
-        let minutes = |key: &str| {
-            value
-                .get("leases")
-                .and_then(|leases| leases.get(key))
-                .and_then(toml::Value::as_integer)
-                .filter(|minutes| *minutes >= 0)
-        };
-        if let Some(idle) = minutes("idle_minutes") {
-            policy.idle_ms = idle.saturating_mul(60_000);
-        }
-        if let Some(grace) = minutes("stale_grace_minutes") {
-            policy.stale_grace_ms = grace.saturating_mul(60_000);
-        }
-        policy
     }
 }
 
@@ -250,358 +225,15 @@ pub fn classify(
     }
 }
 
-/// What the broker can see of a session's holder right now, without writing.
-/// A holder seen gone for the first time reads as gone since `now_ms`; the
-/// grace clock only advances once [`record_gone_holders`] has persisted it.
-pub fn observe_holder(
-    store: &crate::BrokerStore,
-    session_id: i64,
-    table: Option<&crate::session_holder::ProcessTable>,
-    now_ms: i64,
-) -> Result<(HolderObservation, Option<i64>), crate::BrokerOpError> {
-    observe_holder_for_cleanup(store, session_id, table, now_ms, false)
-}
-
-fn observe_holder_for_cleanup(
-    store: &crate::BrokerStore,
-    session_id: i64,
-    table: Option<&crate::session_holder::ProcessTable>,
-    now_ms: i64,
-    abandoned_session: bool,
-) -> Result<(HolderObservation, Option<i64>), crate::BrokerOpError> {
-    let Some(holder) = crate::session_holder::recorded_holder(store, session_id)? else {
-        return Ok((HolderObservation::NoRecordedHolder, None));
-    };
-    if crate::session_holder::is_shared_agent_service(&holder.command) {
-        // A legacy shared-service binding remains an ownership record, but
-        // service uptime proves neither this task's activity nor its death.
-        if !abandoned_session {
-            return Ok((HolderObservation::NoRecordedHolder, Some(holder.pid)));
-        }
-        let Some(table) = table else {
-            return Ok((HolderObservation::ProcessTableUnavailable, Some(holder.pid)));
-        };
-        // An absent daemon alone is not evidence that this task is abandoned.
-        // Require a persisted gone event for this exact binding, then apply
-        // the ordinary lease grace below through `classify`.
-        if table.is_alive(&holder) {
-            return Ok((HolderObservation::NoRecordedHolder, Some(holder.pid)));
-        }
-        return Ok((
-            match recorded_gone_since(store, session_id, &holder)? {
-                Some(since) => HolderObservation::Gone { since },
-                None => HolderObservation::NoRecordedHolder,
-            },
-            Some(holder.pid),
-        ));
-    }
-    let Some(table) = table else {
-        return Ok((HolderObservation::ProcessTableUnavailable, Some(holder.pid)));
-    };
-    if table.is_alive(&holder) {
-        return Ok((HolderObservation::Running, Some(holder.pid)));
-    }
-    let since = recorded_gone_since(store, session_id, &holder)?.unwrap_or(now_ms);
-    let since = gone_since_anchored_to_boot(&holder, since, crate::host_boot::boot_time_ms());
-    Ok((HolderObservation::Gone { since }, Some(holder.pid)))
-}
-
 /// `lstart` has one-second resolution, and a local time in the repeated hour
 /// of a daylight-saving change reads up to an hour off.
 const LSTART_AMBIGUITY_MS: i64 = 60 * 60 * 1_000 + 1_000;
-
-/// When a gone holder can be said gone since. A holder whose recorded start
-/// provably predates the host boot died with the previous boot, however late
-/// the broker first noticed: its stale grace runs from the boot instead of
-/// restarting from the first command after a restart. A start the broker
-/// cannot read exactly (a localized text) or an unknown boot keeps `since`.
-fn gone_since_anchored_to_boot(
-    holder: &crate::session_holder::AgentProcess,
-    since: i64,
-    boot_ms: Option<i64>,
-) -> i64 {
-    let Some(boot_ms) = boot_ms.filter(|boot| *boot < since) else {
-        return since;
-    };
-    let Some(started_ms) = crate::session_holder::lstart_epoch_ms(&holder.started) else {
-        return since;
-    };
-    if started_ms.saturating_add(LSTART_AMBIGUITY_MS)
-        < boot_ms.saturating_sub(crate::host_boot::PRE_BOOT_MARGIN_MS)
-    {
-        crate::phase_telemetry::add("holder_grace_anchored_to_boot", std::time::Duration::ZERO);
-        boot_ms
-    } else {
-        since
-    }
-}
-
-/// When the broker first recorded this exact holder gone, if it has. A gone
-/// event for an earlier holder, or one recorded before the current binding,
-/// does not count.
-fn recorded_gone_since(
-    store: &crate::BrokerStore,
-    session_id: i64,
-    holder: &crate::session_holder::AgentProcess,
-) -> Result<Option<i64>, crate::BrokerOpError> {
-    let Some(gone) = store.latest_session_holder_gone_event(session_id)? else {
-        return Ok(None);
-    };
-    let bound_id = store
-        .latest_session_holder_event(session_id)?
-        .map(|event| event.id)
-        .unwrap_or(0);
-    let same_holder = gone
-        .payload_json
-        .as_deref()
-        .and_then(|payload| {
-            serde_json::from_str::<crate::session_holder::AgentProcess>(payload).ok()
-        })
-        .is_some_and(|recorded| &recorded == holder);
-    Ok((gone.id > bound_id && same_holder).then_some(gone.ts))
-}
-
-/// Whether the broker already persisted that the session's current holder is
-/// gone, so a lease check reads the recorded grace instead of starting one.
-pub(crate) fn gone_holder_recorded(
-    store: &crate::BrokerStore,
-    session_id: i64,
-) -> Result<bool, crate::BrokerOpError> {
-    let Some(holder) = crate::session_holder::recorded_holder(store, session_id)? else {
-        return Ok(false);
-    };
-    Ok(recorded_gone_since(store, session_id, &holder)?.is_some())
-}
-
-/// Persist the first sighting of each live session's holder being gone, so
-/// the stale grace runs from that moment rather than restarting on every
-/// read. Returns the sessions recorded now.
-pub fn record_gone_holders(
-    store: &mut crate::BrokerStore,
-    session_ids: &[i64],
-    table: &crate::session_holder::ProcessTable,
-) -> Result<Vec<i64>, crate::BrokerOpError> {
-    let mut recorded = Vec::new();
-    for &session_id in session_ids {
-        let Some(holder) = crate::session_holder::recorded_holder(store, session_id)? else {
-            continue;
-        };
-        if table.is_alive(&holder) || recorded_gone_since(store, session_id, &holder)?.is_some() {
-            continue;
-        }
-        store.append_event(
-            crate::events::SESSION_HOLDER_GONE,
-            Some(session_id),
-            Some(&crate::events::session_holder_gone_payload(&holder)),
-        )?;
-        recorded.push(session_id);
-    }
-    Ok(recorded)
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GoneHolderWrite {
     Skipped,
     Recorded,
     DatabaseBusy,
-}
-
-/// Persist exact absence observed by the final lease check. The caller
-/// supplies the process table captured for this binding.
-pub(crate) fn record_gone_holder_for_abandoned_session(
-    store: &mut crate::BrokerStore,
-    session_id: i64,
-    binding_event_id: i64,
-    holder: &crate::session_holder::AgentProcess,
-    table: Option<&crate::session_holder::ProcessTable>,
-    deadline: Option<std::time::Instant>,
-) -> Result<GoneHolderWrite, crate::BrokerOpError> {
-    let Some(table) = table else {
-        return Ok(GoneHolderWrite::Skipped);
-    };
-    if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
-        || table.is_alive(holder)
-    {
-        return Ok(GoneHolderWrite::Skipped);
-    }
-    match store.record_session_holder_gone_for_binding(session_id, binding_event_id, holder) {
-        Ok(true) => Ok(GoneHolderWrite::Recorded),
-        Ok(false) => Ok(GoneHolderWrite::Skipped),
-        Err(crate::BrokerError::SessionRetirementDatabaseBusy) => Ok(GoneHolderWrite::DatabaseBusy),
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// Liveness of every given lease, one holder lookup per session.
-pub fn assess(
-    store: &crate::BrokerStore,
-    leases: &[crate::Lease],
-    table: Option<&crate::session_holder::ProcessTable>,
-    now_ms: i64,
-    policy: LeaseLivenessPolicy,
-) -> Result<Vec<LeaseLivenessView>, crate::BrokerOpError> {
-    assess_for_cleanup(store, leases, table, now_ms, policy, false)
-}
-
-/// Only the automatic abandonment path may use exact dead shared-service
-/// evidence. Ordinary claim/status consumers retain conservative semantics.
-pub(crate) fn assess_for_abandonment(
-    store: &crate::BrokerStore,
-    leases: &[crate::Lease],
-    table: Option<&crate::session_holder::ProcessTable>,
-    now_ms: i64,
-    policy: LeaseLivenessPolicy,
-) -> Result<Vec<LeaseLivenessView>, crate::BrokerOpError> {
-    assess_for_cleanup(store, leases, table, now_ms, policy, true)
-}
-
-/// As for ordinary abandonment, but classify an exact still-running holder
-/// as a typed task-lease expiry. The caller supplies only expiry evidence it
-/// revalidated from the current holder event and session activity.
-pub(crate) fn assess_for_abandonment_with_task_lease_expiry(
-    store: &crate::BrokerStore,
-    leases: &[crate::Lease],
-    table: Option<&crate::session_holder::ProcessTable>,
-    now_ms: i64,
-    policy: LeaseLivenessPolicy,
-    session_id: i64,
-    expired_at: i64,
-) -> Result<Vec<LeaseLivenessView>, crate::BrokerOpError> {
-    assess_for_cleanup_with_task_lease_expiry(
-        store,
-        leases,
-        table,
-        now_ms,
-        policy,
-        true,
-        Some((
-            session_id,
-            HolderObservation::TaskLeaseExpired { since: expired_at },
-        )),
-    )
-}
-
-/// As for ordinary abandonment, but classify an exact still-running holder
-/// that moved on to another session at `moved_on_since` as a typed
-/// `holder_moved_on`: its claims hold only until the stale grace has run from
-/// that binding. The caller supplies only evidence it derived from the
-/// current holder event and the session's activity; an unrecorded holder or an
-/// unavailable process table is never converted.
-pub(crate) fn assess_for_abandonment_moved_on(
-    store: &crate::BrokerStore,
-    leases: &[crate::Lease],
-    table: Option<&crate::session_holder::ProcessTable>,
-    now_ms: i64,
-    policy: LeaseLivenessPolicy,
-    session_id: i64,
-    moved_on_since: i64,
-) -> Result<Vec<LeaseLivenessView>, crate::BrokerOpError> {
-    assess_for_cleanup_with_task_lease_expiry(
-        store,
-        leases,
-        table,
-        now_ms,
-        policy,
-        true,
-        Some((
-            session_id,
-            HolderObservation::MovedOn {
-                since: moved_on_since,
-            },
-        )),
-    )
-}
-
-fn assess_for_cleanup(
-    store: &crate::BrokerStore,
-    leases: &[crate::Lease],
-    table: Option<&crate::session_holder::ProcessTable>,
-    now_ms: i64,
-    policy: LeaseLivenessPolicy,
-    abandoned_session: bool,
-) -> Result<Vec<LeaseLivenessView>, crate::BrokerOpError> {
-    assess_for_cleanup_with_task_lease_expiry(
-        store,
-        leases,
-        table,
-        now_ms,
-        policy,
-        abandoned_session,
-        None,
-    )
-}
-
-fn assess_for_cleanup_with_task_lease_expiry(
-    store: &crate::BrokerStore,
-    leases: &[crate::Lease],
-    table: Option<&crate::session_holder::ProcessTable>,
-    now_ms: i64,
-    policy: LeaseLivenessPolicy,
-    abandoned_session: bool,
-    running_as: Option<(i64, HolderObservation)>,
-) -> Result<Vec<LeaseLivenessView>, crate::BrokerOpError> {
-    let mut holders = std::collections::HashMap::new();
-    let mut views = Vec::with_capacity(leases.len());
-    for lease in leases {
-        let ((observation, pid), activity) = match holders.entry(lease.session_id) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let (mut observation, pid) = observe_holder_for_cleanup(
-                    store,
-                    lease.session_id,
-                    table,
-                    now_ms,
-                    abandoned_session,
-                )?;
-                // The caller's typed evidence (a task lease expiry, a holder
-                // that moved on) replaces only an exact running holder: an
-                // unrecorded holder or an unreadable table is never converted.
-                if matches!(observation, HolderObservation::Running)
-                    && let Some((typed_session_id, typed)) = &running_as
-                    && *typed_session_id == lease.session_id
-                {
-                    observation = typed.clone();
-                }
-                entry.insert((
-                    (observation, pid),
-                    store.session(lease.session_id)?.last_activity_at,
-                ))
-            }
-        };
-        let (liveness, liveness_evidence) = classify(
-            lease.released_at.is_some(),
-            observation,
-            *pid,
-            *activity,
-            now_ms,
-            policy,
-        );
-        if liveness_evidence.basis == "holder_moved_on" && !liveness_evidence.holds {
-            crate::phase_telemetry::add(
-                "lease_claim_ignored_holder_moved_on",
-                std::time::Duration::ZERO,
-            );
-        }
-        views.push(LeaseLivenessView {
-            lease_id: lease.id,
-            session_id: lease.session_id,
-            path: lease.path.clone(),
-            kind: lease.kind,
-            liveness,
-            liveness_evidence,
-        });
-    }
-    Ok(views)
-}
-
-/// Sessions whose holder is gone past the grace: their leases no longer
-/// count as conflicts.
-pub fn released_by_grace(views: &[LeaseLivenessView]) -> std::collections::HashSet<i64> {
-    views
-        .iter()
-        .filter(|view| view.liveness == LeaseLiveness::Stale && !view.liveness_evidence.holds)
-        .map(|view| view.session_id)
-        .collect()
 }
 
 #[cfg(test)]

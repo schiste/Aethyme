@@ -20,7 +20,8 @@
     },
     "decision_vendor-neutral-session_VXZ2XDQH43": {
       "paths": [
-        "packages/aethyme/rust/crates/aethyme-broker/src/session_holder.rs"
+        "packages/aethyme/rust/crates/aethyme-broker/src/session_holder.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/session_holder/"
       ]
     },
     "requirement_json-compatibility_DH3V5VNX2Y": {
@@ -63,7 +64,8 @@
     },
     "document_lease-policy_D6G0F8WVBF": {
       "paths": [
-        "packages/aethyme/rust/crates/aethyme-broker/src/leases.rs"
+        "packages/aethyme/rust/crates/aethyme-broker/src/leases.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/leases/"
       ]
     },
     "document_area-session-start_AYFMEDFZJT": {
@@ -71,6 +73,7 @@
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/lifecycle.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/lifecycle/",
         "packages/aethyme/rust/crates/aethyme-broker/src/start_reservation.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/start_reservation/",
         "packages/aethyme/rust/crates/aethyme-broker/src/cli/session.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/cli/session/"
       ]
@@ -79,7 +82,8 @@
       "paths": [
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/lifecycle.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/lifecycle/",
-        "packages/aethyme/rust/crates/aethyme-broker/src/start_reservation.rs"
+        "packages/aethyme/rust/crates/aethyme-broker/src/start_reservation.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/start_reservation/"
       ]
     },
     "document_area-session-close_MZVS08SM3Q": {
@@ -449,6 +453,7 @@
     "document_area-session-publish-policy_CN4QZMB9JX": {
       "paths": [
         "packages/aethyme/rust/crates/aethyme-broker/src/session_freshen.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/session_freshen/",
         "packages/aethyme/rust/crates/aethyme-broker/src/session_push.rs"
       ]
     },

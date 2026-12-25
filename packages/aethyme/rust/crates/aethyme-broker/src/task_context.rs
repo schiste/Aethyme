@@ -13,13 +13,19 @@
 //! What was delivered is remembered per session beside the other hook state,
 //! so losing that file only repeats a line.
 
+use crate::{BrokerStore, Session};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+mod delivery;
+mod render;
 
-use crate::{BrokerStore, Session};
+use delivery::due;
+use delivery::load;
+use render::render;
 
 const STATE_STEM: &str = "hook-task";
+
 /// Longest task text repeated to an agent, in characters.
 const MAX_TASK_CHARS: usize = 600;
 
@@ -106,72 +112,4 @@ pub(crate) fn record_update(
         delivered.task = Some(previous.unwrap_or_default().to_owned());
     }
     crate::agent_hook::save_hook_state(path.as_deref(), &delivered);
-}
-
-fn load(path: &Path) -> Delivered {
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
-}
-
-fn due(
-    delivered: &Delivered,
-    session: &Session,
-    head: Option<&str>,
-    moment: Moment,
-) -> Option<Why> {
-    if moment == Moment::ContextStart {
-        return Some(Why::ContextStart);
-    }
-    if delivered
-        .task
-        .as_deref()
-        .is_some_and(|told| told != session.task.as_deref().unwrap_or_default())
-    {
-        return Some(Why::Changed);
-    }
-    // Before any delivery, the session's own base says whether work landed.
-    let last = delivered.head.as_deref().or(session.diff_base.as_deref());
-    (moment == Moment::Prompt && head.is_some() && last.is_some() && head != last)
-        .then_some(Why::BranchMoved)
-}
-
-fn render(session: &Session, original: Option<&str>, why: Why) -> String {
-    let id = session.id;
-    let update = format!("aethyme broker task --session {id} --set \"<task>\"");
-    let Some(task) = session
-        .task
-        .as_deref()
-        .map(one_line)
-        .filter(|task| !task.is_empty())
-    else {
-        return format!("Session {id} has no task. Record what it is for: {update}");
-    };
-    let verb = if why == Why::Changed {
-        "task is now"
-    } else {
-        "task"
-    };
-    let hint = match why {
-        Why::ContextStart => format!(" (if the user changes the goal: {update})"),
-        Why::BranchMoved => format!(" (if this prompt changes the goal: {update})"),
-        Why::Changed => String::new(),
-    };
-    let original = original
-        .map(one_line)
-        .filter(|original| *original != task)
-        .map(|original| format!("\nOriginal task: {original}"))
-        .unwrap_or_default();
-    format!("Session {id} {verb}: {task}{hint}{original}")
-}
-
-/// Task text as one bounded line, so it cannot pass for other hook output.
-fn one_line(task: &str) -> String {
-    let line = task.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.chars().count() <= MAX_TASK_CHARS {
-        return line;
-    }
-    let cut: String = line.chars().take(MAX_TASK_CHARS - 1).collect();
-    format!("{}…", cut.trim_end())
 }

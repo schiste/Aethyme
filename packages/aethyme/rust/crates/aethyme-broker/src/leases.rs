@@ -6,46 +6,17 @@
 //! leases are user claims, optionally with TTL. A lease path ending in
 //! `/` is a directory claim and overlaps everything under it.
 
+use crate::types::{Lease, LeaseKind, SessionStatus};
 use std::collections::HashSet;
 use std::path::Path;
 
-use crate::types::{Lease, LeaseKind, SessionStatus};
+mod coverage;
+mod ignore_rules;
+mod next_actions;
 
-/// Concrete, preservation-first commands for resolving a planned lease
-/// conflict in the worktree that already owns the path.
-pub(crate) fn planned_lease_next_actions(
-    worktree_path: &str,
-    session_id: i64,
-    status: SessionStatus,
-    requested_path: &str,
-) -> Vec<String> {
-    let worktree = shell_quote(worktree_path);
-    let path = shell_quote(requested_path);
-    let mut actions = vec![format!(
-        "aethyme broker start --adopt {worktree} --reuse --path {path}"
-    )];
-    if status == SessionStatus::Stale {
-        actions.push(format!(
-            "aethyme broker start --adopt {worktree} --replace-stale --short-name \"<short name>\" --path {path}"
-        ));
-    }
-    actions.push(format!(
-        "aethyme broker advanced leases plan {path} --session {session_id} --json"
-    ));
-    actions
-}
-
-fn shell_quote(value: &str) -> String {
-    if !value.is_empty()
-        && value.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-' | b':' | b'@')
-        })
-    {
-        value.to_string()
-    } else {
-        format!("'{}'", value.replace('\'', "'\\''"))
-    }
-}
+pub(crate) use coverage::exact_directory_claim_warning;
+pub use coverage::plan_lease_coverage;
+pub(crate) use next_actions::planned_lease_next_actions;
 
 /// Files whose concurrent modification is expected and harmless —
 /// lockfiles regenerate deterministically, so two sessions touching only
@@ -80,63 +51,6 @@ pub struct LeaseIgnoreRules {
     extra_filenames: Vec<String>,
     extra_prefixes: Vec<String>,
     extra_paths: Vec<String>,
-}
-
-impl LeaseIgnoreRules {
-    /// Load extra rules from the repository's `.aethyme/config.toml`, read
-    /// like `[promote]` and `[delivery]`: as committed on the fetched default
-    /// branch, else the main checkout's file. So a merged rule takes effect
-    /// without anyone pulling the main checkout. Missing or unparseable
-    /// config degrades to the defaults — ignore rules must never make the
-    /// broker unusable.
-    pub fn load(main_root: &Path) -> Self {
-        crate::merge::repository_config_text(main_root)
-            .map(|text| Self::from_config_text(&text))
-            .unwrap_or_default()
-    }
-
-    /// Parse `[leases] ignore` from a config file's text.
-    pub fn from_config_text(text: &str) -> Self {
-        let mut rules = Self::default();
-        let Ok(value) = text.parse::<toml::Value>() else {
-            return rules;
-        };
-        if let Some(entries) = value
-            .get("leases")
-            .and_then(|leases| leases.get("ignore"))
-            .and_then(|ignore| ignore.as_array())
-        {
-            for entry in entries.iter().filter_map(|entry| entry.as_str()) {
-                if let Some(prefix) = entry.strip_suffix('/') {
-                    rules.extra_prefixes.push(format!("{prefix}/"));
-                } else if entry.contains('/') {
-                    rules
-                        .extra_paths
-                        .push(entry.trim_start_matches("./").to_string());
-                } else {
-                    rules.extra_filenames.push(entry.to_string());
-                }
-            }
-        }
-        rules
-    }
-
-    pub fn is_ignored(&self, repo_relative: &str) -> bool {
-        let filename = repo_relative.rsplit('/').next().unwrap_or(repo_relative);
-        if DEFAULT_IGNORED_FILENAMES.contains(&filename)
-            || self.extra_filenames.iter().any(|f| f == filename)
-            || self.extra_paths.iter().any(|path| path == repo_relative)
-        {
-            return true;
-        }
-        DEFAULT_IGNORED_PREFIXES
-            .iter()
-            .any(|prefix| repo_relative.starts_with(prefix))
-            || self
-                .extra_prefixes
-                .iter()
-                .any(|prefix| repo_relative.starts_with(prefix.as_str()))
-    }
 }
 
 /// One detected overlap: two live sessions holding leases on the same
@@ -184,75 +98,6 @@ pub struct LeaseCoverageReport {
     pub session_id: i64,
     pub paths: Vec<LeaseCoverageEntry>,
     pub missing_count: usize,
-}
-
-/// Determine whether each proposed edit path is covered by one of the
-/// session's explicit leases. Implicit leases describe edits already made and
-/// therefore cannot authorize future guarded writes.
-pub fn plan_lease_coverage(
-    session_id: i64,
-    paths: &[String],
-    leases: &[Lease],
-    rules: &LeaseIgnoreRules,
-) -> LeaseCoverageReport {
-    let mut paths = paths.to_vec();
-    paths.sort();
-    paths.dedup();
-
-    let entries = paths
-        .into_iter()
-        .map(|path| {
-            let covered_by = leases
-                .iter()
-                .filter(|lease| {
-                    lease.session_id == session_id
-                        && lease.kind == LeaseKind::Explicit
-                        && (path == lease.path
-                            || (lease.path.ends_with('/') && path.starts_with(&lease.path)))
-                })
-                .max_by_key(|lease| lease.path.len())
-                .map(|lease| lease.path.clone());
-            if covered_by.is_some() || rules.is_ignored(&path) {
-                LeaseCoverageEntry {
-                    ignored: covered_by.is_none(),
-                    path,
-                    covered_by,
-                    exact_claim: None,
-                    recursive_claim: None,
-                }
-            } else {
-                let recursive_claim = path
-                    .trim_end_matches('/')
-                    .rsplit_once('/')
-                    .map(|(parent, _)| format!("{parent}/"));
-                LeaseCoverageEntry {
-                    exact_claim: Some(path.clone()),
-                    path,
-                    covered_by: None,
-                    ignored: false,
-                    recursive_claim,
-                }
-            }
-        })
-        .collect::<Vec<_>>();
-    let missing_count = entries
-        .iter()
-        .filter(|entry| entry.covered_by.is_none() && !entry.ignored)
-        .count();
-
-    LeaseCoverageReport {
-        session_id,
-        paths: entries,
-        missing_count,
-    }
-}
-
-pub(crate) fn exact_directory_claim_warning(path: &str, is_directory: bool) -> Option<String> {
-    (is_directory && !path.ends_with('/')).then(|| {
-        format!(
-            "{path} is an existing directory, but this lease is exact; append / to claim its subtree"
-        )
-    })
 }
 
 /// Pairwise overlap detection over active leases. O(n²) over leases held
