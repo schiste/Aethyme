@@ -131,6 +131,7 @@
     "document_area-checkout-trash_4TDY41J2JA": {
       "paths": [
         "packages/aethyme/rust/crates/aethyme-broker/src/checkout_trash.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/checkout_trash/",
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/retire.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/retire/",
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/park.rs",
