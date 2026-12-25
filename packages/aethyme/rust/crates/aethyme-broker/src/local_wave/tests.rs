@@ -1839,10 +1839,6 @@ mod historical_source {
                 "accepted wave has no composition source",
             ),
             (
-                "composition_source_object=NULL",
-                "stored wave record reference pair",
-            ),
-            (
                 "recipe_object=NULL",
                 "accepted wave has no composition recipe object",
             ),
@@ -1924,6 +1920,94 @@ mod historical_source {
             };
             assert_eq!(message, expected, "case {index}");
         }
+    }
+
+    #[test]
+    fn a_source_record_id_that_does_not_name_its_object_is_refused() {
+        let (mut f, accepted) = verified_wave();
+        f.store
+            .connection()
+            .execute(
+                "UPDATE local_waves SET composition_source_record_id=?1",
+                [dummy("9")],
+            )
+            .unwrap();
+        assert_eq!(
+            refusal(&f, &accepted),
+            "historical composition source digest"
+        );
+    }
+
+    #[test]
+    fn a_recipe_that_names_another_baseline_commit_is_refused() {
+        let mut f = Fixture::new();
+        let (owner, wave) = composed_candidate(&mut f);
+        rewrite_recipe(&mut f, &owner, &wave, |recipe| {
+            recipe["baseline_commit"] = "f".repeat(40).into();
+        });
+        let accepted = pretend_accepted(&mut f, &wave.id);
+        assert_eq!(
+            refusal(&f, &accepted),
+            "historical composition recipe binding"
+        );
+    }
+
+    /// Replace the wave's recipe and source records with an edited pair.
+    fn rewrite_recipe(
+        f: &mut Fixture,
+        owner: &ControllerOwner,
+        wave: &Wave,
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) {
+        let source_ref = wave.composition_source.as_ref().unwrap();
+        let bytes = archive::read_object(&f.store, &source_ref.object).unwrap();
+        let mut payload: CompositionSourcePayload = serde_json::from_slice(&bytes).unwrap();
+        let old = composer::RecipeRef {
+            id: id(&payload.composition.recipe.id).unwrap(),
+            object: object(&payload.composition.recipe.object).unwrap(),
+        };
+        let mut recipe: serde_json::Value = serde_json::from_slice(
+            &composer::read_recipe(&f.store, &old)
+                .unwrap()
+                .canonical_bytes(),
+        )
+        .unwrap();
+        edit(&mut recipe);
+        let recipe = Record::decode(
+            &serde_json::to_vec(&recipe).unwrap(),
+            &[&composer::COMPOSITION_RECIPE_SCHEMA],
+        )
+        .unwrap();
+        let recipe_object = archive::put_object(&f.store, &recipe.canonical_bytes()).unwrap();
+        payload.composition.recipe.id = recipe.id().to_string();
+        payload.composition.recipe.object = recipe_object.hex();
+        let source = Record::decode(
+            &serde_json::to_vec(&payload).unwrap(),
+            &[&COMPOSITION_SOURCE_SCHEMA],
+        )
+        .unwrap();
+        let source_object = archive::put_object(&f.store, &source.canonical_bytes()).unwrap();
+        target::retain_artifacts(
+            &mut f.store,
+            owner,
+            &id(&wave.spec.revision).unwrap(),
+            &[],
+            &[recipe_object, source_object],
+        )
+        .unwrap();
+        f.store
+            .connection()
+            .execute(
+                "UPDATE local_waves SET recipe_object=?2, composition_source_record_id=?3,
+                 composition_source_object=?4 WHERE wave=?1",
+                params![
+                    wave.id.as_str(),
+                    recipe_object.hex(),
+                    source.id().as_str(),
+                    source_object.hex(),
+                ],
+            )
+            .unwrap();
     }
 
     #[test]

@@ -2044,7 +2044,10 @@ fn a_step_that_leaves_no_usable_output_is_never_recorded_as_ready() {
         assert!(!output.status.success(), "{first}");
         let message = json_error::message(&output);
         assert!(message.contains("node_modules"), "{first}: {message}");
-        assert_eq!(counted.state(), "failed", "{first}");
+        // Status itself refuses a symlinked output, so read what was recorded.
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(counted.record_path()).unwrap()).unwrap();
+        assert_eq!(record["state"], "failed", "{first}");
         assert_eq!(counted.runs(), (1, 0), "{first}: the next step ran");
     }
 }
@@ -2052,13 +2055,18 @@ fn a_step_that_leaves_no_usable_output_is_never_recorded_as_ready() {
 #[test]
 fn a_cache_root_replaced_while_a_step_runs_fails_the_preparation() {
     let counted = Counted::new(
-        "mkdir -p node_modules && root=\"$(dirname \"$(dirname \"$AETHYME_PREPARE_CACHE_DIR\")\")\" \
-         && mv \"$root\" \"$root.moved\" && mkdir \"$root\"",
+        "mkdir -p node_modules && if [ -e .aethyme/run/replace ]; then \
+         root=\"$(dirname \"$(dirname \"$AETHYME_PREPARE_CACHE_DIR\")\")\" \
+         && mv \"$root\" \"$root.moved\" && mkdir \"$root\"; fi",
     );
+    // The first preparation creates the root whose identity the next captures.
+    success_json(counted.prepare());
+    std::fs::write(counted.temp.path().join(".aethyme/run/replace"), "").unwrap();
+    std::fs::write(counted.temp.path().join("Cargo.lock"), "changed\n").unwrap();
     let output = counted.prepare();
     assert!(!output.status.success());
     let message = json_error::message(&output);
     assert!(message.contains("preparation-cache root"), "{message}");
     assert_eq!(counted.state(), "failed");
-    assert_eq!(counted.runs(), (1, 0));
+    assert_eq!(counted.runs(), (2, 1));
 }

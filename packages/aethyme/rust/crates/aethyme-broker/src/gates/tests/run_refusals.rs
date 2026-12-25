@@ -572,8 +572,8 @@ fn early_verification_yields_no_outcome_instead_of_waiting() {
     let gate = synthetic_gate("early", true, "touch ran");
     let mut passed = Selected::new(&Early, &calm);
     passed.deadline = Some(Instant::now());
-    let outcomes = passed.run(&fixture, &mut store, &gate).unwrap();
-    assert!(outcomes.is_empty(), "{outcomes:?}");
+    let error = passed.run(&fixture, &mut store, &gate).unwrap_err();
+    assert!(error.to_string().contains("deadline exhausted"), "{error}");
 
     // Its owner lock is held.
     let held = hold_gate_owner_lock_for_tests(&fixture.root, "early", "other", None);
@@ -666,8 +666,11 @@ fn a_slot_that_cannot_be_retaken_releases_the_gates_resources() {
 fn a_retaken_checkout_that_cannot_be_hashed_is_refused() {
     let fixture = fixture();
     let handoff = Handoff(|| {
-        let checkout = GitRepo::discover(&fixture.root)?;
-        std::fs::write(fixture.root.join(".git/index"), "not an index").unwrap();
+        // A checkout that is gone by the time it is read.
+        let gone = fixture.temp.path().join("gone");
+        init_repo(&gone);
+        let checkout = GitRepo::discover(&gone)?;
+        std::fs::remove_dir_all(&gone).unwrap();
         Ok(Some(checkout))
     });
     let error = yielded(&fixture, &handoff).unwrap_err();
