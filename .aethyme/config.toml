@@ -120,6 +120,7 @@ paths = [
 #   The publication lane: full-SHA confirmation and operator authorization.
 #   Everything this repository refuses to do by accident, it refuses here.
     "packages/aethyme/rust/crates/aethyme-broker/src/ship.rs",
+    "packages/aethyme/rust/crates/aethyme-broker/src/ship/**",
 #   The verification authority, including the tree-hash result cache. Every
 #   other control is downstream of it, and a wrong cache key turns each gate
 #   into a silent no-op that still prints `pass`.

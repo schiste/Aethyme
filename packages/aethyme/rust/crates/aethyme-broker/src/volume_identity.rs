@@ -26,6 +26,10 @@
 
 use std::path::Path;
 
+mod same_volume;
+
+pub(crate) use same_volume::same_volume;
+
 /// A volume's stable identifier, or the explicit reason it is not known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 // Only macOS constructs `Known`; elsewhere every answer is `Unknown`.
@@ -41,21 +45,6 @@ impl VolumeIdentity {
             Self::Known(uuid) => Some(uuid),
             Self::Unknown(_) => None,
         }
-    }
-}
-
-/// The same-volume rule for durable records: stable identifiers decide when
-/// both sides carry one; otherwise the device numbers must match exactly, so
-/// an unknown identifier is never weaker than the device comparison.
-pub(crate) fn same_volume(
-    saved_uuid: Option<[u8; 16]>,
-    saved_device: u64,
-    live_uuid: Option<[u8; 16]>,
-    live_device: u64,
-) -> bool {
-    match (saved_uuid, live_uuid) {
-        (Some(saved), Some(live)) => saved == live,
-        _ => saved_device == live_device,
     }
 }
 

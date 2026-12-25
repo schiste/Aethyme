@@ -27,27 +27,48 @@
 //! it switches the `current` selector atomically and running processes keep the
 //! build they loaded.
 
+use crate::update::{InstallationMethod, SignatureMode};
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::update::{InstallationMethod, SignatureMode};
+mod apply_check;
+mod reasons;
+mod schedule;
+mod start;
+
+pub use apply_check::check_auto_apply;
+pub use apply_check::is_unverified_refusal;
+pub use apply_check::release_source_overridden;
+pub use schedule::claim_check;
+pub use schedule::interval_seconds;
+pub use schedule::opted_out;
+#[cfg(test)]
+pub use start::decide;
+pub use start::maybe_start_background;
 
 /// Set to `off`, `0`, `false` or `no` to disable automatic updates.
 pub const OPT_OUT_ENVIRONMENT_VARIABLE: &str = "AETHYME_AUTO_UPDATE";
+
 /// Seconds between host-wide checks. Values below [`MINIMUM_INTERVAL_SECONDS`]
 /// are raised to it; unparseable values use the default.
 pub const INTERVAL_ENVIRONMENT_VARIABLE: &str = "AETHYME_AUTO_UPDATE_INTERVAL_SECONDS";
+
 pub const DEFAULT_INTERVAL_SECONDS: i64 = 10 * 60;
+
 pub const MINIMUM_INTERVAL_SECONDS: i64 = 60;
+
 /// Any value here points the updater at a non-official release source, which
 /// an unattended update must never follow.
 pub const RELEASE_SOURCE_OVERRIDE_VARIABLE: &str = "AETHYME_RELEASE_BASE_URL";
+
 /// The automatic path requires a verified manifest signature. `Auto` would
 /// install on checksums alone when cosign is missing.
 pub const AUTO_SIGNATURE_MODE: SignatureMode = SignatureMode::Require;
+
 const CLAIM_FILENAME: &str = "auto-update.claim";
+
 const CLAIM_SUBDIRECTORY: &str = "update-manifests";
 
 /// Why no check was started.
@@ -72,17 +93,6 @@ pub enum Started {
     SpawnFailed,
 }
 
-impl Skip {
-    fn counter(self) -> &'static str {
-        match self {
-            Skip::OptedOut => "self_update_skipped_opt_out",
-            Skip::ReleaseSourceOverride => "self_update_skipped_release_override",
-            Skip::NotInstallerManaged => "self_update_skipped_not_managed",
-            Skip::RateLimited => "self_update_skipped_rate_limited",
-        }
-    }
-}
-
 /// Why the detached apply refused to install.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
@@ -90,172 +100,6 @@ pub enum Refusal {
     /// The manifest signature could not be verified (cosign missing, no
     /// bundle, or an invalid signature).
     Unverified,
-}
-
-impl Refusal {
-    pub fn counter(self) -> &'static str {
-        match self {
-            Refusal::ReleaseSourceOverride => "self_update_refused_release_override",
-            Refusal::Unverified => "self_update_refused_unverified",
-        }
-    }
-
-    pub fn message(self) -> &'static str {
-        match self {
-            Refusal::ReleaseSourceOverride => {
-                "automatic update ignores a release-source override; run `aethyme update apply` to use it"
-            }
-            Refusal::Unverified => {
-                "automatic update requires a verified release signature (cosign on PATH); nothing was installed"
-            }
-        }
-    }
-}
-
-pub fn release_source_overridden(value: Option<&str>) -> bool {
-    value.is_some_and(|value| !value.trim().is_empty())
-}
-
-/// What the detached apply checks before it touches the network.
-pub fn check_auto_apply(
-    release_override: Option<&str>,
-    cosign_present: bool,
-) -> Result<(), Refusal> {
-    if release_source_overridden(release_override) {
-        return Err(Refusal::ReleaseSourceOverride);
-    }
-    if !cosign_present {
-        return Err(Refusal::Unverified);
-    }
-    Ok(())
-}
-
-/// Whether an apply error is the signature check refusing, as opposed to a
-/// download or install failure, so it is counted as a refusal.
-pub fn is_unverified_refusal(error: &str) -> bool {
-    error.contains("--require-signature needs cosign")
-        || error.contains("signature bundle")
-        || error.contains("signature verification failed")
-        || error.contains("run cosign")
-}
-
-pub fn opted_out(value: Option<&str>) -> bool {
-    value.is_some_and(|value| matches!(value.trim(), "0" | "off" | "false" | "no"))
-}
-
-pub fn interval_seconds(value: Option<&str>) -> i64 {
-    value
-        .and_then(|raw| raw.trim().parse::<i64>().ok())
-        .map_or(DEFAULT_INTERVAL_SECONDS, |seconds| {
-            seconds.max(MINIMUM_INTERVAL_SECONDS)
-        })
-}
-
-/// Take the host-wide claim in `directory` when `interval_seconds` have passed
-/// since the last one.
-///
-/// The decision is made while holding an exclusive lock on the claim file, so
-/// two processes cannot both pass. An unreadable or unwritable claim file
-/// refuses: a check that cannot be throttled must not run at every command.
-/// A claim stamped in the future (the clock moved backwards) counts as expired.
-pub fn claim_check(directory: &Path, now_unix_ms: i64, interval_seconds: i64) -> bool {
-    if std::fs::create_dir_all(directory).is_err() {
-        return false;
-    }
-    let Ok(mut file) = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(directory.join(CLAIM_FILENAME))
-    else {
-        return false;
-    };
-    if file.try_lock().is_err() {
-        return false;
-    }
-    let mut raw = String::new();
-    if (&file).take(64).read_to_string(&mut raw).is_err() {
-        return false;
-    }
-    if let Ok(last) = raw.trim().parse::<i64>() {
-        let elapsed_ms = now_unix_ms - last;
-        if (0..interval_seconds * 1000).contains(&elapsed_ms) {
-            return false;
-        }
-    }
-    file.set_len(0).is_ok()
-        && file.seek(SeekFrom::Start(0)).is_ok()
-        && file.write_all(now_unix_ms.to_string().as_bytes()).is_ok()
-}
-
-/// The policy, with the environment, the installation and the claim injected.
-pub fn decide(
-    opt_out: Option<&str>,
-    release_override: Option<&str>,
-    method: InstallationMethod,
-    claim: impl FnOnce() -> bool,
-) -> Result<(), Skip> {
-    if opted_out(opt_out) {
-        return Err(Skip::OptedOut);
-    }
-    if release_source_overridden(release_override) {
-        return Err(Skip::ReleaseSourceOverride);
-    }
-    if method != InstallationMethod::Installer {
-        return Err(Skip::NotInstallerManaged);
-    }
-    if !claim() {
-        return Err(Skip::RateLimited);
-    }
-    Ok(())
-}
-
-/// Start a background check-and-apply when policy allows, without waiting.
-///
-/// Called from the session-start hook and from the managed GC service tick, so
-/// a machine with agents running or idle both converge. Opening the check as a
-/// span records what the decision cost and which way it went.
-pub fn maybe_start_background() -> Started {
-    let _span = crate::phase_telemetry::span("self_update_decide");
-    let Ok(executable) = std::env::current_exe() else {
-        return Started::Skipped(Skip::NotInstallerManaged);
-    };
-    let method = crate::update::detect_installation(&executable).method;
-    let now_unix_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-        });
-    let interval = interval_seconds(std::env::var(INTERVAL_ENVIRONMENT_VARIABLE).ok().as_deref());
-    let decision = decide(
-        std::env::var(OPT_OUT_ENVIRONMENT_VARIABLE).ok().as_deref(),
-        std::env::var(RELEASE_SOURCE_OVERRIDE_VARIABLE)
-            .ok()
-            .as_deref(),
-        method,
-        || {
-            crate::host_state::default_host_cache_dir().is_some_and(|root| {
-                claim_check(&root.join(CLAIM_SUBDIRECTORY), now_unix_ms, interval)
-            })
-        },
-    );
-    if let Err(skip) = decision {
-        crate::phase_telemetry::add(skip.counter(), std::time::Duration::ZERO);
-        return Started::Skipped(skip);
-    }
-    use std::os::unix::process::CommandExt;
-    match Command::new(executable)
-        .args(["update", "__auto"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-    {
-        Ok(_) => Started::Spawned,
-        Err(_) => Started::SpawnFailed,
-    }
 }
 
 #[cfg(test)]

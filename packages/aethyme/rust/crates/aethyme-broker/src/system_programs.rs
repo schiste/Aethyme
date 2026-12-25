@@ -12,6 +12,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+mod resolve;
+
+#[cfg(unix)]
+#[cfg(test)]
+use resolve::is_executable_file;
+#[cfg(not(unix))]
+#[cfg(test)]
+use resolve::is_executable_file;
+use resolve::resolve;
+
 /// Test seam: a `ps` stub for integration tests that observe how the broker
 /// calls it. Compiled only into debug builds (the test profile), and honoured
 /// only in a process started by the test harness, so a release binary has no
@@ -55,29 +65,6 @@ fn test_override(name: &str) -> Option<PathBuf> {
 pub(crate) fn sysctl() -> &'static Path {
     static SYSCTL: OnceLock<PathBuf> = OnceLock::new();
     SYSCTL.get_or_init(|| resolve("sysctl", &["/usr/sbin/sysctl"]))
-}
-
-/// The first of `fixed` that is an executable file, else the bare `name` so
-/// the spawn falls back to PATH exactly as before.
-fn resolve(name: &str, fixed: &[&str]) -> PathBuf {
-    fixed
-        .iter()
-        .map(PathBuf::from)
-        .find(|path| is_executable_file(path))
-        .unwrap_or_else(|| PathBuf::from(name))
-}
-
-#[cfg(unix)]
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    std::fs::metadata(path)
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-}
-
-#[cfg(not(unix))]
-fn is_executable_file(_path: &Path) -> bool {
-    false
 }
 
 #[cfg(test)]

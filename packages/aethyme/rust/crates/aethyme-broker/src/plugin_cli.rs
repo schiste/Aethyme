@@ -21,11 +21,36 @@
 //! own, and showing them costs less than explaining afterwards what
 //! happened to someone's global configuration.
 
+use crate::install_health::{self, PairState, first_line_of, resolve_on_path};
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::install_health::{self, PairState, first_line_of, resolve_on_path};
+mod command;
+mod discovery;
+mod flags;
+mod plan;
+mod probe;
+mod report;
+mod surface;
+mod versions;
+
+pub use command::run;
+#[cfg(test)]
+use discovery::find_plugin;
+use discovery::resolved_cli;
+use discovery::surface_status;
+use flags::flag_value;
+use flags::has_flag;
+use flags::selected_surfaces;
+pub use plan::plan_install;
+pub use plan::plan_remove;
+use probe::probe_hook;
+use report::floor_verdict;
+use report::print_status;
+use report::status_json;
+pub use versions::compare_versions;
+pub use versions::parse_version;
 
 /// Oldest CLI that answers `aethyme hook`.
 ///
@@ -55,30 +80,6 @@ pub enum Surface {
 
 impl Surface {
     pub const ALL: [Surface; 2] = [Surface::Codex, Surface::Claude];
-
-    /// The executable to drive. Both ship a non-interactive `plugin`
-    /// namespace; neither is required to be present.
-    pub fn binary(self) -> &'static str {
-        match self {
-            Self::Codex => "codex",
-            Self::Claude => "claude",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Codex => "Codex",
-            Self::Claude => "Claude Code",
-        }
-    }
-
-    fn parse(value: &str) -> Option<Self> {
-        match value {
-            "codex" => Some(Self::Codex),
-            "claude" | "claude-code" => Some(Self::Claude),
-            _ => None,
-        }
-    }
 }
 
 /// One command in a plan, and whether the plan survives its failure.
@@ -95,96 +96,6 @@ pub struct Step {
     pub purpose: &'static str,
 }
 
-impl Step {
-    fn new(surface: Surface, args: &[&str], tolerate_failure: bool, purpose: &'static str) -> Self {
-        let mut argv = vec![surface.binary().to_string()];
-        argv.extend(args.iter().map(|arg| (*arg).to_string()));
-        Self {
-            surface,
-            argv,
-            tolerate_failure,
-            purpose,
-        }
-    }
-
-    pub fn rendered(&self) -> String {
-        self.argv.join(" ")
-    }
-}
-
-/// Register the marketplace, refresh it, then install the plugin.
-///
-/// The refresh between the two is what makes a re-run pick up a new
-/// plugin version: `add` fails when the marketplace is already
-/// configured, so without it a second `install` would install whatever
-/// snapshot was cloned the first time.
-pub fn plan_install(surface: Surface, source: &str) -> Vec<Step> {
-    let mut steps = vec![
-        Step::new(
-            surface,
-            &["plugin", "marketplace", "add", source],
-            true,
-            "register the marketplace (already registered is not an error)",
-        ),
-        Step::new(
-            surface,
-            &[
-                "plugin",
-                "marketplace",
-                match surface {
-                    Surface::Codex => "upgrade",
-                    Surface::Claude => "update",
-                },
-                MARKETPLACE_NAME,
-            ],
-            true,
-            "refresh the snapshot so a re-run installs the current version",
-        ),
-    ];
-    steps.push(match surface {
-        Surface::Codex => Step::new(
-            surface,
-            &["plugin", "add", PLUGIN_ID],
-            false,
-            "install the plugin",
-        ),
-        Surface::Claude => Step::new(
-            surface,
-            &["plugin", "install", PLUGIN_ID, "--scope", "user"],
-            false,
-            "install the plugin for every project on this machine",
-        ),
-    });
-    steps
-}
-
-/// Uninstall, then drop the marketplace. Both tolerate absence: removing
-/// what is not there is the state the caller asked for.
-pub fn plan_remove(surface: Surface) -> Vec<Step> {
-    vec![
-        match surface {
-            Surface::Codex => Step::new(
-                surface,
-                &["plugin", "remove", MARKETPLACE_NAME],
-                true,
-                "uninstall the plugin",
-            ),
-            Surface::Claude => Step::new(
-                surface,
-                &["plugin", "uninstall", PLUGIN_ID],
-                true,
-                "uninstall the plugin",
-            ),
-        },
-        Step::new(
-            surface,
-            &["plugin", "marketplace", "remove", MARKETPLACE_NAME],
-            true,
-            "forget the marketplace",
-        ),
-    ]
-}
-
 /// What one surface currently has.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SurfaceStatus {
@@ -192,12 +103,6 @@ pub struct SurfaceStatus {
     pub cli_present: bool,
     pub plugin_version: Option<String>,
     pub enabled: Option<bool>,
-}
-
-impl SurfaceStatus {
-    fn installed(&self) -> bool {
-        self.plugin_version.is_some()
-    }
 }
 
 /// The CLI the shim will actually reach, which is a different question
@@ -216,409 +121,6 @@ pub struct ResolvedCli {
     pub version: Option<String>,
     /// `None` when there is no CLI to ask.
     pub answers_hook: Option<bool>,
-}
-
-impl ResolvedCli {
-    /// What the version string alone would conclude. Reported, not obeyed.
-    fn meets_floor(&self) -> Option<bool> {
-        let found = parse_version(self.version.as_deref()?)?;
-        let floor = parse_version(MIN_HOOK_CLI_VERSION)?;
-        Some(compare_versions(&found, &floor) != Ordering::Less)
-    }
-}
-
-/// Ask a CLI whether it serves `hook`, the way the shim finds out: run it.
-///
-/// A capable CLI exits 0 on an unrecognized event without reaching the
-/// broker, so the probe writes nothing anywhere; one that predates the
-/// subcommand exits 2 from the unknown-subcommand path. Stdin is closed
-/// rather than inherited -- the real shim pipes an event in, and this
-/// must not consume the caller's.
-fn probe_hook(path: &Path) -> Option<bool> {
-    let status = Command::new(path)
-        .arg("hook")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok()?;
-    Some(status.success())
-}
-
-/// Split a version out of anything that contains one.
-///
-/// Accepts the CLI's own `aethyme 0.7.17 (v0.7.17-3-gabc1234)` as
-/// readily as a bare `0.7.17`: the first whitespace-separated token that
-/// starts with a digit wins, and each dot-separated component
-/// contributes its leading digits. `0.7.17-rc1` and `0.7.17` compare
-/// equal, which is the conservative direction for a floor — a release
-/// candidate of the version that introduced a subcommand has it.
-pub fn parse_version(text: &str) -> Option<Vec<u32>> {
-    let token = text
-        .split_whitespace()
-        .find(|token| token.starts_with(|c: char| c.is_ascii_digit()))?;
-    Some(
-        token
-            .split('.')
-            .map(|part| {
-                part.chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect::<String>()
-                    .parse()
-                    .unwrap_or(0)
-            })
-            .collect(),
-    )
-}
-
-/// Compare component-wise, treating a missing component as zero so
-/// `0.8` and `0.8.0` are the same version.
-pub fn compare_versions(left: &[u32], right: &[u32]) -> Ordering {
-    for index in 0..left.len().max(right.len()) {
-        let mine = left.get(index).copied().unwrap_or(0);
-        let theirs = right.get(index).copied().unwrap_or(0);
-        match mine.cmp(&theirs) {
-            Ordering::Equal => continue,
-            other => return other,
-        }
-    }
-    Ordering::Equal
-}
-
-/// Find the plugin in either surface's `plugin list --json`.
-///
-/// The two shapes differ — Codex nests under `installed` and keys the id
-/// `pluginId`, Claude Code returns a bare array keyed `id` — and both
-/// are free to change. Walking the tree for the id costs nothing and
-/// survives a reshuffle that a typed deserialiser would not.
-fn find_plugin(value: &serde_json::Value) -> Option<(Option<String>, Option<bool>)> {
-    match value {
-        serde_json::Value::Object(map) => {
-            let id = map
-                .get("pluginId")
-                .or_else(|| map.get("id"))
-                .and_then(serde_json::Value::as_str);
-            if id == Some(PLUGIN_ID) {
-                return Some((
-                    map.get("version")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string),
-                    map.get("enabled").and_then(serde_json::Value::as_bool),
-                ));
-            }
-            map.values().find_map(find_plugin)
-        }
-        serde_json::Value::Array(items) => items.iter().find_map(find_plugin),
-        _ => None,
-    }
-}
-
-/// First executable named `name` on `PATH`, resolved the way a shell
-/// would — which is the way the shim will resolve it.
-fn resolved_cli() -> ResolvedCli {
-    let path = resolve_on_path("aethyme");
-    let version = path
-        .as_ref()
-        .and_then(|path| first_line_of(&path.to_string_lossy(), &["--version"]));
-    let answers_hook = path.as_deref().and_then(probe_hook);
-    ResolvedCli {
-        path,
-        version,
-        answers_hook,
-    }
-}
-
-fn surface_status(surface: Surface) -> SurfaceStatus {
-    let Some(binary) = resolve_on_path(surface.binary()) else {
-        return SurfaceStatus {
-            surface,
-            cli_present: false,
-            plugin_version: None,
-            enabled: None,
-        };
-    };
-    let listing = Command::new(&binary)
-        .args(["plugin", "list", "--json"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok());
-    let found = listing.as_ref().and_then(find_plugin);
-    SurfaceStatus {
-        surface,
-        cli_present: true,
-        plugin_version: found.as_ref().and_then(|(version, _)| version.clone()),
-        enabled: found.and_then(|(_, enabled)| enabled),
-    }
-}
-
-fn selected_surfaces(args: &[String]) -> Result<Vec<Surface>, String> {
-    let Some(value) = flag_value(args, "--surface") else {
-        return Ok(Surface::ALL.to_vec());
-    };
-    if value == "all" {
-        return Ok(Surface::ALL.to_vec());
-    }
-    Surface::parse(&value)
-        .map(|surface| vec![surface])
-        .ok_or_else(|| format!("unknown surface '{value}'; expected codex, claude, or all"))
-}
-
-fn flag_value(args: &[String], flag: &str) -> Option<String> {
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if arg == flag {
-            return iter.next().cloned();
-        }
-        if let Some(value) = arg.strip_prefix(&format!("{flag}=")) {
-            return Some(value.to_string());
-        }
-    }
-    None
-}
-
-fn has_flag(args: &[String], flag: &str) -> bool {
-    args.iter().any(|arg| arg == flag)
-}
-
-/// Render the skew warning, or `None` when there is nothing to warn
-/// about. Separated from printing so the wording is testable.
-///
-/// The verdict follows the probe; the floor supplies the remedy, since
-/// "upgrade" is only actionable with a version attached to it.
-fn floor_verdict(cli: &ResolvedCli, installed_anywhere: bool) -> Option<String> {
-    let state = if installed_anywhere {
-        "the installed plugin is inert"
-    } else {
-        "the plugin would be inert once installed"
-    };
-    match cli.answers_hook {
-        Some(true) => None,
-        Some(false) => {
-            let found = cli.version.as_deref().unwrap_or("the `aethyme` on PATH");
-            Some(format!(
-                "{found} does not serve `aethyme hook`, so {state}: its hooks reach \
-                 that CLI, get nothing back, and stay silent. Upgrade the `aethyme` \
-                 on PATH to {MIN_HOOK_CLI_VERSION} or later."
-            ))
-        }
-        None => Some(format!(
-            "no `aethyme` on PATH, so {state}: the shim exits early when it cannot \
-             find one. Install {MIN_HOOK_CLI_VERSION} or later."
-        )),
-    }
-}
-
-fn print_status(cli: &ResolvedCli, statuses: &[SurfaceStatus]) -> u8 {
-    let pair = install_health::resolve_pair();
-    println!("Hook floor:  aethyme >= {MIN_HOOK_CLI_VERSION}");
-    match (&cli.path, &cli.version) {
-        (Some(path), Some(version)) => println!("On PATH:     {version}  ({})", path.display()),
-        (Some(path), None) => println!("On PATH:     unreadable version  ({})", path.display()),
-        _ => println!("On PATH:     no `aethyme` found"),
-    }
-    println!(
-        "             serves `hook`: {}",
-        match cli.answers_hook {
-            Some(true) => "yes",
-            Some(false) => "no",
-            None => "n/a",
-        }
-    );
-    println!("This binary: aethyme {}", env!("CARGO_PKG_VERSION"));
-    println!(
-        "Engine pair: {}",
-        match &pair {
-            PairState::Aligned(build) => format!("matched ({build})"),
-            PairState::Split { router, engine } =>
-                format!("SPLIT — aethyme {router}, aethyme-engine-cli {engine}"),
-            PairState::EngineMissing => "aethyme-engine-cli not on PATH".to_string(),
-            PairState::Unknown => "unreadable".to_string(),
-        }
-    );
-    println!();
-    for status in statuses {
-        let detail = match (&status.cli_present, &status.plugin_version) {
-            (false, _) => format!("{} not installed on this machine", status.surface.binary()),
-            (true, None) => "plugin not installed".to_string(),
-            (true, Some(version)) => match status.enabled {
-                Some(false) => format!("plugin {version} installed, DISABLED"),
-                _ => format!("plugin {version} installed"),
-            },
-        };
-        println!("{:<12} {detail}", format!("{}:", status.surface.label()));
-    }
-
-    let installed_anywhere = statuses.iter().any(SurfaceStatus::installed);
-    let floor = floor_verdict(cli, installed_anywhere);
-    let pair_problem = install_health::pair_warning(&pair);
-    if floor.is_some() || pair_problem.is_some() {
-        println!();
-    }
-    for warning in floor.iter().chain(pair_problem.iter()) {
-        eprintln!("warning: {warning}");
-    }
-    // Nonzero only when something is actually installed and therefore actually
-    // broken. A machine that has not installed the plugin is not in a failed
-    // state -- but a split pair is broken whether or not the plugin is there,
-    // because every command run against it is already running mismatched
-    // binaries.
-    u8::from((floor.is_some() && installed_anywhere) || pair_problem.is_some())
-}
-
-fn status_json(cli: &ResolvedCli, statuses: &[SurfaceStatus]) -> serde_json::Value {
-    let pair = install_health::resolve_pair();
-    serde_json::json!({
-        "hook_floor": MIN_HOOK_CLI_VERSION,
-        "this_binary": env!("CARGO_PKG_VERSION"),
-        "engine_pair": match &pair {
-            PairState::Aligned(build) => serde_json::json!({"state": "aligned", "build": build}),
-            PairState::Split { router, engine } => serde_json::json!({
-                "state": "split", "router": router, "engine": engine,
-            }),
-            PairState::EngineMissing => serde_json::json!({"state": "engine_missing"}),
-            PairState::Unknown => serde_json::json!({"state": "unknown"}),
-        },
-        "engine_pair_warning": install_health::pair_warning(&pair),
-        "path_cli": {
-            "path": cli.path.as_ref().map(|path| path.display().to_string()),
-            "version": cli.version,
-            "answers_hook": cli.answers_hook,
-            "version_meets_floor": cli.meets_floor(),
-        },
-        "surfaces": statuses
-            .iter()
-            .map(|status| serde_json::json!({
-                "surface": status.surface.binary(),
-                "cli_present": status.cli_present,
-                "plugin_version": status.plugin_version,
-                "enabled": status.enabled,
-            }))
-            .collect::<Vec<_>>(),
-    })
-}
-
-fn run_steps(steps: &[Step], dry_run: bool) -> Result<(), String> {
-    for step in steps {
-        if dry_run {
-            println!("would run: {}   # {}", step.rendered(), step.purpose);
-            continue;
-        }
-        println!("+ {}", step.rendered());
-        let status = Command::new(&step.argv[0]).args(&step.argv[1..]).status();
-        let ok = matches!(&status, Ok(status) if status.success());
-        if !ok && !step.tolerate_failure {
-            return Err(format!("`{}` failed", step.rendered()));
-        }
-    }
-    Ok(())
-}
-
-pub fn run(args: &[String]) -> u8 {
-    let action = args.first().map(String::as_str).unwrap_or("");
-    let rest = if args.is_empty() { &[][..] } else { &args[1..] };
-    match action {
-        "status" => {
-            let cli = resolved_cli();
-            let statuses: Vec<SurfaceStatus> =
-                Surface::ALL.iter().copied().map(surface_status).collect();
-            if has_flag(rest, "--json") {
-                println!("{}", status_json(&cli, &statuses));
-                return 0;
-            }
-            print_status(&cli, &statuses)
-        }
-        "install" | "remove" => {
-            let surfaces = match selected_surfaces(rest) {
-                Ok(surfaces) => surfaces,
-                Err(message) => {
-                    eprintln!("aethyme plugin: {message}");
-                    return 2;
-                }
-            };
-            let dry_run = has_flag(rest, "--dry-run");
-            let source =
-                flag_value(rest, "--source").unwrap_or_else(|| DEFAULT_MARKETPLACE_SOURCE.into());
-
-            // A surface whose CLI is absent is skipped, not failed: the
-            // default is "both", and most machines have one.
-            let present: Vec<Surface> = surfaces
-                .iter()
-                .copied()
-                .filter(|surface| dry_run || resolve_on_path(surface.binary()).is_some())
-                .collect();
-            if present.is_empty() {
-                eprintln!(
-                    "aethyme plugin: none of the selected surfaces are installed on this machine"
-                );
-                return 1;
-            }
-
-            for surface in present {
-                let steps = if action == "install" {
-                    plan_install(surface, &source)
-                } else {
-                    plan_remove(surface)
-                };
-                println!("{}:", surface.label());
-                if let Err(message) = run_steps(&steps, dry_run) {
-                    eprintln!("aethyme plugin: {message}");
-                    return 1;
-                }
-                println!();
-            }
-
-            if dry_run || action == "remove" {
-                return 0;
-            }
-            // The install itself can succeed into a state that does
-            // nothing, so say so here rather than leaving it to be
-            // discovered as silence.
-            let cli = resolved_cli();
-            if let Some(warning) = floor_verdict(&cli, true) {
-                eprintln!("warning: {warning}");
-            }
-            0
-        }
-        "-h" | "--help" | "help" | "" => {
-            print_help(true);
-            0
-        }
-        other => {
-            eprintln!("aethyme plugin: unknown action '{other}'");
-            print_help(false);
-            2
-        }
-    }
-}
-
-/// Help goes to stdout when asked for and to stderr beside a usage error.
-fn print_help(to_stdout: bool) {
-    let text = format!(
-        "aethyme plugin — install the agent-surface plugin and check the CLI behind it
-
-Usage: aethyme plugin <action> [options]
-
-Actions:
-  install     register the marketplace and install the plugin
-  remove      uninstall the plugin and forget the marketplace
-  status      report the plugin, the CLI on PATH, and the hook floor
-
-Options:
-  --surface codex|claude|all   default: all surfaces present on this machine
-  --source <path|owner/repo>   default: {DEFAULT_MARKETPLACE_SOURCE}
-  --dry-run                    print the commands without running them
-  --json                       machine-readable status
-
-`status` exits nonzero when the plugin is installed but the `aethyme`
-on PATH is older than {MIN_HOOK_CLI_VERSION}, which makes its hooks inert.
-"
-    );
-    if to_stdout {
-        print!("{text}");
-    } else {
-        eprint!("{text}");
-    }
 }
 
 #[cfg(test)]
