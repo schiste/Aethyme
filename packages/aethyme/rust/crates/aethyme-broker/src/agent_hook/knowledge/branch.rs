@@ -1,15 +1,13 @@
-//! Trial only. No cross-call cache and no shortcut around broker or policy checks.
+//! Is the checkout still on its session's branch. Read from `HEAD` in process;
+//! no cross-call cache and no shortcut around broker or policy checks.
 use std::path::Path;
 
 pub(super) fn matches(root: &Path, expected: &str) -> bool {
     let Ok(repo) = crate::GitRepo::discover(root) else {
         return false;
     };
-    if std::env::var("AETHYME_KNOWLEDGE_WARM_SCOPE").as_deref() == Ok("1") {
-        let _span = crate::phase_telemetry::span("knowledge_branch_identity");
-        if let Some(valid) = verified(&repo, expected) {
-            return valid;
-        }
+    if let Some(valid) = verified(&repo, expected) {
+        return valid;
     }
     repo.current_branch().as_deref().ok() == Some(expected)
 }

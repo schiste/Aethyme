@@ -167,6 +167,9 @@ fn run_with_optional_build_banner(args: &[String], running_build_banner: Option<
     let event_json: serde_json::Value =
         serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null);
 
+    if event == HookEvent::SessionStart {
+        identity::remember(repo.as_deref());
+    }
     let mut resolved = None;
     let outcome = {
         let _span = crate::phase_telemetry::span("hook_dispatch");
@@ -2775,4 +2778,5 @@ mod tests {
         assert!(reloaded.first_time("a.rs|209|40–90"));
     }
 }
+mod identity;
 pub(crate) mod knowledge;

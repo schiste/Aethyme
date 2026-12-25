@@ -26,11 +26,14 @@ pub(super) fn head(root: &Path) -> Outcome<String> {
     Ok(hash.trim().to_owned())
 }
 
+/// The tracked files already read at the one commit a command works on.
+pub(in crate::knowledge_service) type Sources = BTreeMap<String, Vec<u8>>;
+
 pub(super) fn excerpt(
     root: &Path,
     revision: &str,
     d: &Document,
-    cache: &mut BTreeMap<String, Vec<u8>>,
+    cache: &mut Sources,
 ) -> Outcome<String> {
     range(root, revision, &d.path, d.first, d.last, cache)
 }

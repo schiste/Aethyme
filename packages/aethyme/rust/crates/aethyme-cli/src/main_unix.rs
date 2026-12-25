@@ -282,9 +282,7 @@ fn main_with_args(args: &[String]) -> ExitCode {
                 aethyme_broker::CHECKOUT_IDENTITY_FROM_FILES
                     .store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            if event != Some("UserPromptSubmit")
-                || env::var("AETHYME_KNOWLEDGE_WARM_SCOPE").as_deref() == Ok("1")
-            {
+            if event != Some("UserPromptSubmit") {
                 aethyme_broker::enable_repository_identity_memory();
             }
             let running_build_banner = build_banner();

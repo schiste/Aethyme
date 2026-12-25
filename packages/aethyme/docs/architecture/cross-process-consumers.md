@@ -86,6 +86,11 @@ Spans: `knowledge_coverage`, `knowledge_coverage_files`,
 `knowledge_curate`. Command rows are `knowledge.coverage` and
 `knowledge.publish`.
 
+`knowledge_publish_load` covers reading the committed catalogue in the clone
+and the one in the checkout. `knowledge_source_read` is one tracked file read
+at the commit (two Git processes); its count is the number of distinct files a
+publish quotes, not the number of records (2026-12-25).
+
 An `invalid` reply of any knowledge command or request may add `detail`, a
 sentence naming the size limit that was hit, the number found and what to do.
 Branch on `status`, never on the text of `detail`.
@@ -8984,6 +8989,13 @@ the answers of `rev-parse --show-toplevel` and `--git-common-dir` for their own
 lifetime, as broker commands do. Each use checks the checkout's `.git` entry
 again. No field is new. Expected effect: `rev_parse` in
 `git_child_by_subcommand` of `hook.SessionStart` falls from over 30.
+
+Later the same day, `SessionStart` began reading the identity of its own and
+the main checkout from their files before the broker opens, so those two count
+under `git_checkout_identity`. The knowledge branch check reads `HEAD` in
+process: it moves from a `rev_parse` child to the `symbolic_ref` and
+`head_commit` keys of `git_read`. The span `knowledge_branch_identity` and the
+variable `AETHYME_KNOWLEDGE_WARM_SCOPE`, which tried that, are gone.
 
 ### The trash deleter no longer finds itself using an entry (2026-12-22)
 
