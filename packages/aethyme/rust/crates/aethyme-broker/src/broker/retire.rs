@@ -35,25 +35,6 @@ use super::*;
 pub(crate) use adopted::AdoptedRetirementReport;
 pub(super) use adopted_scope::{AdoptedIdentity, AdoptedMoveScope, adopted_move_admitted};
 use archive_lookup::ArchiveLookup;
-pub(crate) use lane::{
-    RETIRE_LANE_IDLE_ADVICE_AT, RetirementLaneRecord, retirement_lane_lock_path,
-};
-use std::time::Instant;
-
-mod adopted;
-mod adopted_scope;
-mod archive_lookup;
-mod catchup_limits;
-mod catchup_types;
-mod drain_budget;
-mod drain_options;
-mod lane;
-mod lane_days;
-mod meta_keys;
-mod pass_limits;
-mod pass_shares;
-mod schedule_limits;
-
 use catchup_limits::DELETER_LOCK_POLL;
 use catchup_limits::DELETER_LOCK_WAIT;
 use catchup_limits::TRASH_CATCHUP_BUSY_MAX;
@@ -78,6 +59,9 @@ use drain_budget::retirement_sweep_deadline;
 use drain_budget::trash_drain_deadline;
 use drain_options::DrainOptions;
 use drain_options::trash_row_devices;
+pub(crate) use lane::{
+    RETIRE_LANE_IDLE_ADVICE_AT, RetirementLaneRecord, retirement_lane_lock_path,
+};
 pub(crate) use meta_keys::ARCHIVED_SESSIONS_KEY;
 use meta_keys::CHECKOUT_LANE_LOCK_REAPED_AT_KEY;
 use meta_keys::CHECKOUT_RETIREMENT_CLEANED_CURSOR_KEY;
@@ -137,60 +121,56 @@ pub(crate) use schedule_limits::TRASH_GROWING_RUNS_ADVICE_AT;
 use schedule_limits::archive_bound_due;
 use schedule_limits::closed_lap_first;
 use schedule_limits::open_paths_allowance;
+use std::time::Instant;
 
-/// A remembered keep is judged again after this long, by attempt: 1 h, then
-/// 6 h, then every 24 h. A changed HEAD or index is judged at once.
-const RETIRE_KEEP_BACKOFF_MS: [i64; 3] = [3_600_000, 6 * 3_600_000, 24 * 3_600_000];
+mod adopted;
+mod adopted_scope;
+mod archive_lookup;
+mod catchup_limits;
+mod catchup_types;
+mod commit_scopes;
+mod drain_budget;
+mod drain_options;
+mod finish_keeps;
+mod finish_scope;
+mod identity_scopes;
+mod keep_limits;
+mod lane;
+mod lane_days;
+mod lane_scope;
+mod live_paths;
+mod meta_keys;
+mod orphan_scope;
+mod pass_limits;
+mod pass_shares;
+mod schedule_limits;
+mod snapshot_git;
 
-/// A checkout refused only because another process held the JJ workspace lock
-/// is judged again after this long, however often it happened: the lock is
-/// held for seconds, and the escalating back-off above left such a checkout
-/// waiting up to a day.
-const WORKSPACE_LOCK_BUSY_BACKOFF_MS: i64 = 5 * 60 * 1_000;
-
-/// Remembered keeps at most; the oldest go first.
-const RETIRE_KEEPS_MAX: usize = 4_096;
-
-/// The longest one process-use observation may take: the run's single one,
-/// or the fresh one a caller outside the lane takes before a rename.
-const RETIRE_PROCESS_USE_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// How long the one retry of a run's open-file observation may let `lsof`
-/// run, after the first ran out of its 10 s.
-const RETIRE_PROCESS_USE_RETRY_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Why an open-file observation came back incomplete, judged from how long
-/// it took, not from its words.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProcessUseFailure {
-    /// It used (nearly) its whole budget: `lsof` ran out of time.
-    TimedOut,
-    /// It ended well within its budget: the listing was refused or failed
-    /// outright (a sandboxed process, a missing `lsof`).
-    Refused,
-}
-
-/// [`ProcessUseFailure`] of an incomplete observation that took `elapsed`
-/// of `budget`: timed out from 90 % of the budget on.
-pub(crate) fn process_use_failure(
-    elapsed: std::time::Duration,
-    budget: std::time::Duration,
-) -> ProcessUseFailure {
-    if elapsed >= budget.mul_f64(0.9) {
-        ProcessUseFailure::TimedOut
-    } else {
-        ProcessUseFailure::Refused
-    }
-}
-
-/// Keep details are cut to this many bytes.
-const RETIRE_KEEP_DETAIL_MAX: usize = 400;
-
-/// Inline retirement after an automatic close runs only with at least this
-/// much of the caller's deadline left, and uses at most this much.
-const RETIRE_INLINE_MIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
-
-const RETIRE_INLINE_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+pub(super) use commit_scopes::ArchivedCommitsScope;
+use commit_scopes::RunProcessUseScope;
+pub(crate) use finish_keeps::FINISH_KEEPS_KEY;
+pub(crate) use finish_keeps::FinishKeep;
+use finish_keeps::bounded_detail;
+pub(super) use finish_scope::FinishRetirementScope;
+pub(super) use finish_scope::in_finish_retirement;
+pub(super) use identity_scopes::CheckoutIdentityProvenScope;
+pub(super) use identity_scopes::SnapshotCoversScope;
+pub(crate) use keep_limits::ProcessUseFailure;
+use keep_limits::RETIRE_INLINE_BUDGET;
+use keep_limits::RETIRE_INLINE_MIN_BUDGET;
+use keep_limits::RETIRE_KEEP_BACKOFF_MS;
+use keep_limits::RETIRE_KEEP_DETAIL_MAX;
+use keep_limits::RETIRE_KEEPS_MAX;
+use keep_limits::RETIRE_PROCESS_USE_BUDGET;
+use keep_limits::RETIRE_PROCESS_USE_RETRY_LIMIT;
+use keep_limits::WORKSPACE_LOCK_BUSY_BACKOFF_MS;
+pub(crate) use keep_limits::process_use_failure;
+pub(super) use lane_scope::RetirementLaneScope;
+pub(super) use lane_scope::in_retirement_lane;
+pub(super) use live_paths::resolve_live_paths_for_lane;
+pub(super) use orphan_scope::OrphanRemovalScope;
+use snapshot_git::git_bytes_with_input;
+use snapshot_git::restore_snapshot_into;
 
 #[cfg(test)]
 thread_local! {
@@ -229,94 +209,6 @@ thread_local! {
     > = const { std::cell::RefCell::new(None) };
 }
 
-/// Whether the retirement lane runs on this thread.
-pub(super) fn in_retirement_lane() -> bool {
-    RETIREMENT_LANE.with(std::cell::Cell::get)
-}
-
-/// Marks this thread as the retirement lane until dropped.
-pub(super) struct RetirementLaneScope {
-    previous: bool,
-    installed_live_paths: bool,
-    /// In the lane an unknown ignored directory does not refuse the plan.
-    _ignored_directories: crate::cleanup_resolve::ArchiveIgnoredDirectoriesScope,
-}
-
-impl RetirementLaneScope {
-    pub(super) fn enter() -> Self {
-        let previous = RETIREMENT_LANE.with(|cell| cell.replace(true));
-        let installed_live_paths = LANE_LIVE_PATHS.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            if cache.is_none() {
-                *cache = Some(std::collections::HashMap::new());
-                true
-            } else {
-                false
-            }
-        });
-        Self {
-            previous,
-            installed_live_paths,
-            _ignored_directories: crate::cleanup_resolve::ArchiveIgnoredDirectoriesScope::enter(),
-        }
-    }
-}
-
-impl Drop for RetirementLaneScope {
-    fn drop(&mut self) {
-        RETIREMENT_LANE.with(|cell| cell.set(self.previous));
-        if self.installed_live_paths {
-            LANE_LIVE_PATHS.with(|cache| *cache.borrow_mut() = None);
-        }
-    }
-}
-
-/// Resolve the checkout paths of `sessions`, in order, by `deadline`
-/// (`None` past it). Inside the retirement lane a path this run already
-/// resolved for the same session and recorded path is reused, so the
-/// repeated live-checkout checks of one archive cost a database read
-/// instead of canonicalizing every live checkout again; outside the lane
-/// every path is resolved.
-pub(super) fn resolve_live_paths_for_lane(
-    sessions: &[Session],
-    deadline: Option<Instant>,
-) -> Option<Vec<crate::auto_cleanup::ResolvedWorktreePath>> {
-    let cached = LANE_LIVE_PATHS.with(|cache| cache.borrow().is_some());
-    if !cached {
-        return crate::auto_cleanup::resolve_live_worktree_paths(sessions, deadline);
-    }
-    LANE_LIVE_PATHS.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let cache = cache.as_mut()?;
-        let missing = sessions
-            .iter()
-            .filter(|session| !cache.contains_key(&(session.id, session.worktree_path.clone())))
-            .cloned()
-            .collect::<Vec<_>>();
-        let reused = sessions.len() - missing.len();
-        // The ones not resolved yet, in parallel (see
-        // `resolve_live_worktree_paths`).
-        let resolved = crate::auto_cleanup::resolve_live_worktree_paths(&missing, deadline)?;
-        for (session, path) in missing.iter().zip(resolved) {
-            cache.insert((session.id, session.worktree_path.clone()), path);
-        }
-        if reused > 0 {
-            crate::phase_telemetry::add(
-                "checkout_retirement_live_paths_reused",
-                std::time::Duration::ZERO,
-            );
-        }
-        sessions
-            .iter()
-            .map(|session| {
-                cache
-                    .get(&(session.id, session.worktree_path.clone()))
-                    .cloned()
-            })
-            .collect()
-    })
-}
-
 thread_local! {
     /// Commits a verified recovery archive's bundle carries for the checkout
     /// being moved on this thread: they, and their ancestors, need no pin.
@@ -324,132 +216,11 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Marks commits as carried by a verified archive until dropped.
-pub(super) struct ArchivedCommitsScope(Vec<String>);
-
-impl ArchivedCommitsScope {
-    pub(super) fn enter(commits: Vec<String>) -> Self {
-        Self(ARCHIVED_COMMITS.with(|cell| cell.replace(commits)))
-    }
-}
-
-impl Drop for ArchivedCommitsScope {
-    fn drop(&mut self) {
-        let previous = std::mem::take(&mut self.0);
-        ARCHIVED_COMMITS.with(|cell| *cell.borrow_mut() = previous);
-    }
-}
-
-/// Shares the run's open-file observation with the rename until dropped.
-struct RunProcessUseScope(Option<std::rc::Rc<crate::reclaim::OpenFileSnapshot>>);
-
-impl RunProcessUseScope {
-    fn enter(snapshot: std::rc::Rc<crate::reclaim::OpenFileSnapshot>) -> Self {
-        Self(RUN_PROCESS_USE.with(|cell| cell.replace(Some(snapshot))))
-    }
-}
-
-impl Drop for RunProcessUseScope {
-    fn drop(&mut self) {
-        let previous = self.0.take();
-        RUN_PROCESS_USE.with(|cell| *cell.borrow_mut() = previous);
-    }
-}
-
-/// Tells the move into the trash that the caller proved `session_id`'s
-/// checkout identity itself (parking, under its lifecycle claim), until
-/// dropped. It answers only the reuse guard's "creation time unknown"; every
-/// other reuse refusal still applies.
-pub(super) struct CheckoutIdentityProvenScope(Option<i64>);
-
-impl CheckoutIdentityProvenScope {
-    pub(super) fn enter(session_id: i64) -> Self {
-        Self(IDENTITY_PROVEN_BY_CALLER.with(|cell| cell.replace(Some(session_id))))
-    }
-}
-
-impl Drop for CheckoutIdentityProvenScope {
-    fn drop(&mut self) {
-        IDENTITY_PROVEN_BY_CALLER.with(|cell| cell.set(self.0));
-    }
-}
-
-/// Tells the move into the trash that a snapshot holds `session_id`'s
-/// checkout until dropped (see [`SNAPSHOT_COVERS`]). `holder_overridden` is
-/// set when the recorded holder's liveness was overridden by the deadline.
-pub(super) struct SnapshotCoversScope(Option<(i64, bool)>);
-
-impl SnapshotCoversScope {
-    pub(super) fn enter(session_id: i64, holder_overridden: bool) -> Self {
-        Self(SNAPSHOT_COVERS.with(|cell| cell.replace(Some((session_id, holder_overridden)))))
-    }
-}
-
-impl Drop for SnapshotCoversScope {
-    fn drop(&mut self) {
-        SNAPSHOT_COVERS.with(|cell| cell.set(self.0));
-    }
-}
-
-/// Run `git args` in `dir` with the file `input` as its standard input,
-/// bounded in time and in output; its standard output.
-fn git_bytes_with_input(dir: &Path, args: &[&str], input: &Path) -> Result<Vec<u8>, String> {
-    let file = std::fs::File::open(input)
-        .map_err(|error| format!("cannot open {}: {error}", input.display()))?;
-    let mut command = crate::git::git_command();
-    command.args(args).current_dir(dir);
-    match crate::bounded_output::output_with_input_limited(
-        &mut command,
-        file,
-        crate::git::git_timeout(),
-        64 * 1024 * 1024,
-    ) {
-        Ok(crate::bounded_output::LimitedOutput::Completed(output)) if output.status.success() => {
-            Ok(output.stdout)
-        }
-        Ok(crate::bounded_output::LimitedOutput::Completed(output)) => Err(format!(
-            "git {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )),
-        Ok(_) => Err(format!("git {}: stopped at its limit", args.join(" "))),
-        Err(error) => Err(format!("git {}: {error}", args.join(" "))),
-    }
-}
-
 #[cfg(test)]
 thread_local! {
     /// Make the next snapshot restores on this thread fail outright.
     pub(super) static FAIL_SNAPSHOT_RESTORE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
-}
-
-/// [`super::snapshot::restore_from_snapshot`], which a test can make fail.
-fn restore_snapshot_into(
-    folder: &Path,
-    session_id: i64,
-    deadline: Instant,
-) -> Result<super::snapshot::RestoreReport, super::snapshot::RestoreError> {
-    #[cfg(test)]
-    if FAIL_SNAPSHOT_RESTORE.with(std::cell::Cell::get) {
-        return Err(super::snapshot::RestoreError::NoSnapshot);
-    }
-    super::snapshot::restore_from_snapshot(folder, session_id, deadline)
-}
-
-/// Holds [`ORPHAN_REMOVAL`] for the removal of one orphaned checkout.
-pub(super) struct OrphanRemovalScope(bool);
-
-impl OrphanRemovalScope {
-    pub(super) fn enter() -> Self {
-        Self(ORPHAN_REMOVAL.with(|cell| cell.replace(true)))
-    }
-}
-
-impl Drop for OrphanRemovalScope {
-    fn drop(&mut self) {
-        ORPHAN_REMOVAL.with(|cell| cell.set(self.0));
-    }
 }
 
 /// A hard stop of the retirement decision: counted, never overridden.
@@ -466,98 +237,6 @@ thread_local! {
     /// proving it clean and delivered under the lifecycle claim.
     static FINISH_RETIREMENT: std::cell::Cell<Option<i64>> =
         const { std::cell::Cell::new(None) };
-}
-
-/// Whether `finish` is removing `session_id`'s proven checkout on this
-/// thread: the removal moves it into the trash in one rename instead of
-/// `git worktree remove` deleting it under the lifecycle claim.
-pub(super) fn in_finish_retirement(session_id: i64) -> bool {
-    FINISH_RETIREMENT.with(std::cell::Cell::get) == Some(session_id)
-}
-
-/// Marks `finish`'s removal of `session_id`'s checkout until dropped.
-pub(super) struct FinishRetirementScope(Option<i64>);
-
-impl FinishRetirementScope {
-    pub(super) fn enter(session_id: i64) -> Self {
-        Self(FINISH_RETIREMENT.with(|cell| cell.replace(Some(session_id))))
-    }
-}
-
-impl Drop for FinishRetirementScope {
-    fn drop(&mut self) {
-        FINISH_RETIREMENT.with(|cell| cell.set(self.0));
-    }
-}
-
-/// Meta key: why `finish` left a session's checkout in the pool (JSON:
-/// session id to [`FinishKeep`]), read by the retirement lane.
-pub(crate) const FINISH_KEEPS_KEY: &str = "checkout_retirement.finish_keeps";
-
-/// Recorded finish keeps at most; the lowest ids go first.
-const FINISH_KEEPS_MAX: usize = 16_384;
-
-/// Why `finish` did not retire a checkout, recorded on the session.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct FinishKeep {
-    /// `keep_worktree`, `dirty`, `not_proven_safe`, `not_broker_owned`,
-    /// `policy_disabled`, `cleanup_plan_unsafe` or `removal_failed`.
-    pub reason: String,
-    pub at_ms: i64,
-}
-
-impl Broker {
-    /// Record why `finish` left `session_id`'s checkout in the pool, and
-    /// count it (`finish_retire_kept_<reason>`).
-    pub(super) fn record_finish_keep(&self, session_id: i64, reason: &'static str) {
-        crate::phase_telemetry::add(
-            match reason {
-                "keep_worktree" => "finish_retire_kept_keep_worktree",
-                "dirty" => "finish_retire_kept_dirty",
-                "not_proven_safe" => "finish_retire_kept_not_proven_safe",
-                "not_broker_owned" => "finish_retire_kept_not_broker_owned",
-                "policy_disabled" => "finish_retire_kept_policy_disabled",
-                "cleanup_plan_unsafe" => "finish_retire_kept_cleanup_plan_unsafe",
-                "removal_failed" => "finish_retire_kept_removal_failed",
-                _ => "finish_retire_kept_other",
-            },
-            std::time::Duration::ZERO,
-        );
-        let at_ms = crate::clock::epoch_ms();
-        crate::warn_unrecorded(
-            "record why finish kept a checkout",
-            self.update_meta_json(
-                FINISH_KEEPS_KEY,
-                |stored: &mut std::collections::BTreeMap<i64, FinishKeep>| {
-                    stored.insert(
-                        session_id,
-                        FinishKeep {
-                            reason: reason.to_string(),
-                            at_ms,
-                        },
-                    );
-                    while stored.len() > FINISH_KEEPS_MAX {
-                        stored.pop_first();
-                    }
-                },
-            ),
-        );
-    }
-
-    /// Why `finish` left `session_id`'s checkout in the pool, if recorded.
-    pub(crate) fn finish_keep(&self, session_id: i64) -> Option<FinishKeep> {
-        self.meta_json::<std::collections::BTreeMap<i64, FinishKeep>>(FINISH_KEEPS_KEY)
-            .remove(&session_id)
-    }
-}
-
-/// `text` cut to [`RETIRE_KEEP_DETAIL_MAX`] bytes on a character boundary.
-fn bounded_detail(text: &str) -> String {
-    let mut end = text.len().min(RETIRE_KEEP_DETAIL_MAX);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_string()
 }
 
 #[cfg(test)]
