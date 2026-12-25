@@ -31,103 +31,6 @@ use crate::{Broker, BrokerOpError, GitRepo};
 use built_in_rules::BUILD_MANIFESTS;
 pub use built_in_rules::BUILT_IN_REGENERABLE;
 use built_in_rules::GLOB_PROBES;
-use fast_judging::{CheckKind, timed};
-pub(crate) use idle_strip_config::IDLE_STRIP_CONFIG_KEY;
-pub(crate) use idle_strip_config::idle_strip_after_ms;
-pub(crate) use idle_strip_config::parse_idle_strip_after_hours;
-pub(crate) use operation_config::ABANDONED_OPERATION_CONFIG_KEY;
-use operation_config::MAX_ABANDONED_OPERATION_AFTER_HOURS;
-pub(crate) use operation_config::RECOVERY_ARCHIVE_BOUND_CONFIG_KEY;
-pub(crate) use operation_config::parse_abandoned_operation_after_hours;
-pub(crate) use operation_config::parse_recovery_archive_bound_gib;
-pub(crate) use operation_config::recovery_archive_bound_bytes;
-use pass_limits::AUTO_CLEANUP_CURSOR_KEY;
-use pass_limits::AUTO_CLEANUP_CURSOR_VERSION;
-pub(crate) use pass_limits::AUTO_CLEANUP_LAST_REPORT_KEY;
-use pass_limits::AUTO_CLEANUP_MAX_SELECTED_PER_PASS;
-pub(crate) use pass_limits::AUTO_COMPACTION_MIN_BUDGET;
-use pass_limits::CLEANUP_COHORT_SCAN_PAGE_SIZE;
-use pass_limits::CLEANUP_COHORT_SCAN_ROWS_PER_SECOND;
-use pass_limits::CLEANUP_COHORT_UNBOUNDED_PAGE_CAP;
-pub(crate) use pass_limits::CleanupCohortScanProgress;
-pub use policy::AutoCleanupPolicy;
-pub(crate) use policy::CLEANUP_CONFIG_KEYS;
-pub(crate) use policy::PRUNE_STALE_GIT_LITTER_KEY;
-use policy_globs::file_glob_set;
-use policy_globs::validate_regenerable_glob;
-use retirement_limits::LANDED_BUDGET_BACKOFF_BASE_MS;
-use retirement_limits::LANDED_BUDGET_BACKOFF_KEY;
-use retirement_limits::LANDED_BUDGET_BACKOFF_MAX_ENTRIES;
-use retirement_limits::LANDED_BUDGET_BACKOFF_MAX_MS;
-use retirement_limits::LANDED_SEARCH_HOLD_LIMIT;
-use retirement_limits::SESSION_RETIREMENT_BUDGET_HOLD_KEY;
-use retirement_limits::SESSION_RETIREMENT_CURSOR_KEY;
-use retirement_limits::SESSION_RETIREMENT_CURSOR_VERSION;
-use retirement_limits::SESSION_RETIREMENT_NOT_DUE_KEY;
-use retirement_limits::SESSION_RETIREMENT_NOT_DUE_MAX;
-use retirement_limits::SESSION_RETIREMENT_PAGE_SIZE;
-use selection_limits::IGNORED_BLOCKER_LIMIT;
-pub(crate) use selection_limits::KEEP_MEMO_KEY;
-use selection_limits::KEEP_MEMO_MAX_AGE_MS;
-use selection_limits::KEEP_MEMO_MAX_ENTRIES;
-use selection_limits::KEEP_MEMO_VERSION;
-use selection_limits::PRIORITY_CANDIDATE_LIMIT;
-use selection_limits::PRIORITY_DEFER_MS;
-use selection_limits::PRIORITY_GROUPS_PER_PASS;
-pub(crate) use selection_limits::PRIORITY_MEMO_KEY;
-use selection_limits::PRIORITY_MEMO_MAX_ENTRIES;
-use selection_limits::PRIORITY_QUEUE_LIMIT;
-use selection_limits::PRIORITY_REJUDGE_MS;
-pub(crate) use selection_limits::RemovalSelection;
-pub(crate) use selection_limits::STEADY_LAP_GROUPS_PER_PASS;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-#[cfg(test)]
-pub(crate) use venv_marker_config::MAX_VENV_MARKERS;
-pub(crate) use venv_marker_config::VENV_MARKERS_CONFIG_KEY;
-pub(crate) use venv_marker_config::parse_venv_markers;
-use venv_marker_config::tip_venv_markers;
-pub(crate) use venv_marker_config::venv_markers;
-pub(crate) use venv_marker_effective::effective_venv_markers;
-pub(crate) use venv_marker_effective::effective_venv_markers_checked;
-pub(crate) use venv_marker_effective::venv_markers_gained;
-pub(crate) use venv_marker_effective::venv_markers_record;
-
-mod built_in_rules;
-mod containment_checks;
-mod counting_scan;
-mod disposable_prefixes;
-mod empty_directory_checks;
-mod fast_judging;
-mod generated_file_checks;
-mod generated_layout_checks;
-mod idle_strip_config;
-mod ignored_blocker_checks;
-mod ignored_classification_verdict;
-mod ignored_status_checks;
-mod interrupted_removal_checks;
-mod live_overlap_checks;
-mod live_path_resolution;
-mod live_paths;
-mod operation_config;
-mod pass_limits;
-mod policy;
-mod policy_globs;
-mod policy_parse;
-mod proof_git_command;
-mod proof_git_run;
-mod proof_git_seam;
-mod protected_name_checks;
-mod retirement_limits;
-mod selection_limits;
-mod stash_list_memo;
-mod status_records;
-mod tagged_cache_checks;
-mod unclean_checks;
-mod uncommitted_verdict;
-mod venv_marker_config;
-mod venv_marker_effective;
-
 pub(crate) use containment_checks::containment;
 use counting_scan::CountingRecordScan;
 pub(crate) use disposable_prefixes::disposable_ignored_directory_prefixes;
@@ -136,11 +39,15 @@ use empty_directory_checks::EMPTY_IGNORED_DIRECTORY_DEPTH_LIMIT;
 use empty_directory_checks::EMPTY_IGNORED_DIRECTORY_ENTRY_LIMIT;
 pub(crate) use empty_directory_checks::EmptyDirectoryWalkBudget;
 pub(crate) use empty_directory_checks::ignored_directory_holds_no_files;
+use fast_judging::{CheckKind, timed};
 use generated_file_checks::enclosing_regenerable;
 use generated_file_checks::unmodified_generated_artifact;
 use generated_layout_checks::hypothesis_database;
 use generated_layout_checks::playwright_html_report;
 use generated_layout_checks::playwright_output_directory;
+pub(crate) use idle_strip_config::IDLE_STRIP_CONFIG_KEY;
+pub(crate) use idle_strip_config::idle_strip_after_ms;
+pub(crate) use idle_strip_config::parse_idle_strip_after_hours;
 use ignored_blocker_checks::ensure_ignored_content_before;
 pub(crate) use ignored_blocker_checks::ignored_content_blockers;
 pub(crate) use ignored_blocker_checks::ignored_content_reason;
@@ -171,6 +78,26 @@ pub(crate) use live_paths::NotRemoved;
 pub(crate) use live_paths::ResolvedWorktreePath;
 use live_paths::checkout_git_dir_checked;
 use live_paths::deadline_expired;
+pub(crate) use operation_config::ABANDONED_OPERATION_CONFIG_KEY;
+use operation_config::MAX_ABANDONED_OPERATION_AFTER_HOURS;
+pub(crate) use operation_config::RECOVERY_ARCHIVE_BOUND_CONFIG_KEY;
+pub(crate) use operation_config::parse_abandoned_operation_after_hours;
+pub(crate) use operation_config::parse_recovery_archive_bound_gib;
+pub(crate) use operation_config::recovery_archive_bound_bytes;
+use pass_limits::AUTO_CLEANUP_CURSOR_KEY;
+use pass_limits::AUTO_CLEANUP_CURSOR_VERSION;
+pub(crate) use pass_limits::AUTO_CLEANUP_LAST_REPORT_KEY;
+use pass_limits::AUTO_CLEANUP_MAX_SELECTED_PER_PASS;
+pub(crate) use pass_limits::AUTO_COMPACTION_MIN_BUDGET;
+use pass_limits::CLEANUP_COHORT_SCAN_PAGE_SIZE;
+use pass_limits::CLEANUP_COHORT_SCAN_ROWS_PER_SECOND;
+use pass_limits::CLEANUP_COHORT_UNBOUNDED_PAGE_CAP;
+pub(crate) use pass_limits::CleanupCohortScanProgress;
+pub use policy::AutoCleanupPolicy;
+pub(crate) use policy::CLEANUP_CONFIG_KEYS;
+pub(crate) use policy::PRUNE_STALE_GIT_LITTER_KEY;
+use policy_globs::file_glob_set;
+use policy_globs::validate_regenerable_glob;
 use proof_git_command::ProofListing;
 use proof_git_command::proof_git_budget;
 use proof_git_command::proof_git_command;
@@ -178,6 +105,12 @@ use proof_git_command::proof_git_output_limit;
 use proof_git_run::git;
 use proof_git_run::run_proof_git;
 use proof_git_seam::PROOF_GIT_OUTPUT_LIMIT;
+#[cfg(test)]
+use proof_git_seam::PROOF_GIT_OUTPUT_LIMIT_FOR_TEST;
+/// Closed checkouts whose leaked artifact-use markers one apply pass may
+/// reconcile; the rest wait for the next pass.
+#[cfg(test)]
+use proof_git_seam::PROOF_GIT_PROGRAM_FOR_TEST;
 use proof_git_seam::PROOF_IGNORED_ENTRY_LIMIT;
 use proof_git_seam::PROOF_IGNORED_PATH_BYTES;
 #[cfg(test)]
@@ -188,9 +121,36 @@ use protected_name_checks::PROTECTED_NAME_REASON;
 use protected_name_checks::protected_ignored_path;
 use protected_name_checks::regenerable_dir;
 pub(crate) use protected_name_checks::regenerable_file_config_line;
+use retirement_limits::LANDED_BUDGET_BACKOFF_BASE_MS;
+use retirement_limits::LANDED_BUDGET_BACKOFF_KEY;
+use retirement_limits::LANDED_BUDGET_BACKOFF_MAX_ENTRIES;
+use retirement_limits::LANDED_BUDGET_BACKOFF_MAX_MS;
+use retirement_limits::LANDED_SEARCH_HOLD_LIMIT;
+use retirement_limits::SESSION_RETIREMENT_BUDGET_HOLD_KEY;
+use retirement_limits::SESSION_RETIREMENT_CURSOR_KEY;
+use retirement_limits::SESSION_RETIREMENT_CURSOR_VERSION;
+use retirement_limits::SESSION_RETIREMENT_NOT_DUE_KEY;
+use retirement_limits::SESSION_RETIREMENT_NOT_DUE_MAX;
+use retirement_limits::SESSION_RETIREMENT_PAGE_SIZE;
+use selection_limits::IGNORED_BLOCKER_LIMIT;
+pub(crate) use selection_limits::KEEP_MEMO_KEY;
+use selection_limits::KEEP_MEMO_MAX_AGE_MS;
+use selection_limits::KEEP_MEMO_MAX_ENTRIES;
+use selection_limits::KEEP_MEMO_VERSION;
+use selection_limits::PRIORITY_CANDIDATE_LIMIT;
+use selection_limits::PRIORITY_DEFER_MS;
+use selection_limits::PRIORITY_GROUPS_PER_PASS;
+pub(crate) use selection_limits::PRIORITY_MEMO_KEY;
+use selection_limits::PRIORITY_MEMO_MAX_ENTRIES;
+use selection_limits::PRIORITY_QUEUE_LIMIT;
+use selection_limits::PRIORITY_REJUDGE_MS;
+pub(crate) use selection_limits::RemovalSelection;
+pub(crate) use selection_limits::STEADY_LAP_GROUPS_PER_PASS;
 use status_records::first_counting_record;
 use status_records::status_record_counts;
 use status_records::status_records;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 pub(crate) use tagged_cache_checks::has_cache_directory_tag;
 use tagged_cache_checks::protected_cache_entry;
 use tagged_cache_checks::subtree_free_of_protected_entries;
@@ -203,13 +163,132 @@ pub(crate) use uncommitted_verdict::interrupted_removal_against_index;
 #[cfg(test)]
 pub(crate) use uncommitted_verdict::stash_made_on_branch;
 use uncommitted_verdict::uncommitted_verdict;
+#[cfg(test)]
+pub(crate) use venv_marker_config::MAX_VENV_MARKERS;
+pub(crate) use venv_marker_config::VENV_MARKERS_CONFIG_KEY;
+pub(crate) use venv_marker_config::parse_venv_markers;
+use venv_marker_config::tip_venv_markers;
+pub(crate) use venv_marker_config::venv_markers;
+pub(crate) use venv_marker_effective::effective_venv_markers;
+pub(crate) use venv_marker_effective::effective_venv_markers_checked;
+pub(crate) use venv_marker_effective::venv_markers_gained;
+pub(crate) use venv_marker_effective::venv_markers_record;
 
+mod built_in_rules;
+mod cohort_accessors;
+mod cohort_aliases;
+mod cohort_for_removal;
+mod cohort_identity_checks;
+mod cohort_lookup;
+mod cohort_lookup_modes;
+mod cohort_resolution_verdict;
+mod cohort_scan;
+mod cohort_scan_limits;
+mod cohort_types;
+mod cohort_witness;
+mod containment_checks;
+mod counting_scan;
+mod cursor_store;
+mod cursors;
+mod disposable_prefixes;
+mod empty_directory_checks;
+mod fast_judging;
+mod generated_file_checks;
+mod generated_layout_checks;
+mod historical_instance_checks;
+mod idle_strip_config;
+mod ignored_blocker_checks;
+mod ignored_classification_verdict;
+mod ignored_status_checks;
+mod interrupted_removal_checks;
+mod lap_order;
+mod live_overlap_checks;
+mod live_path_resolution;
+mod live_paths;
+mod operation_config;
+mod ownership_reproof_checks;
+mod pass_limits;
+mod policy;
+mod policy_globs;
+mod policy_parse;
+mod proof_git_command;
+mod proof_git_run;
+mod proof_git_seam;
+mod protected_name_checks;
+mod registration_checks;
+mod reproof_counters;
+mod reproof_lanes;
+mod reproof_verdict;
+mod retirement_limits;
+mod selection_limits;
+mod stash_list_memo;
+mod status_records;
+mod tagged_cache_checks;
+mod unclean_checks;
+mod uncommitted_verdict;
+mod venv_marker_config;
+mod venv_marker_effective;
+
+pub(crate) use cohort_accessors::ClosedArtifactCheckoutCohortResolution;
 #[cfg(test)]
-use proof_git_seam::PROOF_GIT_OUTPUT_LIMIT_FOR_TEST;
-/// Closed checkouts whose leaked artifact-use markers one apply pass may
-/// reconcile; the rest wait for the next pass.
+use cohort_identity_checks::cohort_identity_still_holds;
 #[cfg(test)]
-use proof_git_seam::PROOF_GIT_PROGRAM_FOR_TEST;
+use cohort_scan_limits::AFTER_REMOVAL_COHORT_HOOK;
+#[cfg(test)]
+use cohort_scan_limits::COHORT_SCAN_LIMITS;
+#[cfg(test)]
+use cohort_scan_limits::GIT_REMOVAL_FAILS_PART_WAY;
+#[cfg(test)]
+pub(crate) use cohort_scan_limits::LAP_LANDED_PROOF_EXHAUSTS_BUDGET;
+#[cfg(test)]
+use cohort_scan_limits::PUT_OFF_CURSOR_RACE;
+#[cfg(test)]
+use cohort_scan_limits::RETIREMENT_EXHAUSTS_ITS_SHARE;
+#[cfg(test)]
+use cohort_scan_limits::SELECTION_EXHAUSTS_ITS_SHARE;
+use cohort_scan_limits::cleanup_cohort_page_cap;
+use cohort_scan_limits::cleanup_cohort_scan_page_size;
+pub(crate) use cohort_types::AutoCleanupCandidate;
+use cohort_types::AutoCleanupCheckoutGroup;
+pub(crate) use cohort_types::ClosedArtifactCheckoutCohort;
+pub(crate) use cohort_types::ClosedArtifactCheckoutCohortUnavailableReason;
+use cohort_types::ClosedArtifactSessionSnapshot;
+use cursors::AutoCleanupCursor;
+pub(crate) use cursors::AutoCleanupProgressMarker;
+use cursors::SessionRetirementCursor;
+use cursors::decode_auto_cleanup_cursor;
+use cursors::decode_session_retirement_cursor;
+use historical_instance_checks::AutoCleanupGroupInspection;
+use historical_instance_checks::AutoCleanupGroupScan;
+use historical_instance_checks::proves_removed_historical_instance;
+#[cfg(test)]
+use lap_order::auto_cleanup_lap_range;
+use lap_order::checkout_group_cursor_session_id;
+use registration_checks::registration_head;
+use registration_checks::registration_names_checkout;
+use registration_checks::resolve_branch_ref_in_common;
+use reproof_lanes::ClosedCohortPurpose;
+pub(crate) use reproof_lanes::OWNERSHIP_REPROOF_DEVICE_RENUMBER;
+pub(crate) use reproof_lanes::OWNERSHIP_REPROOF_VOLUME_UUID;
+pub(crate) use reproof_lanes::OwnershipReproofLane;
+use reproof_verdict::CHECKOUT_DIRECTORY_MISSING;
+use reproof_verdict::OWNERSHIP_ADOPTED_ONLY;
+#[cfg(test)]
+use reproof_verdict::OWNERSHIP_REPROOF_REFUSAL_COUNTERS;
+use reproof_verdict::OWNERSHIP_WITNESS_LEGACY;
+use reproof_verdict::OWNERSHIP_WITNESS_NEVER_RECORDED;
+#[cfg(test)]
+use reproof_verdict::REGISTRATION_REFUSAL;
+#[cfg(test)]
+use reproof_verdict::REPROOF_HEAD_MOVED;
+use reproof_verdict::REPROOF_NOTHING_TO_REPROVE;
+pub(crate) use reproof_verdict::REPROOF_ORPHAN_LEGACY_PROOF;
+pub(crate) use reproof_verdict::RenumberReproofEvidence;
+pub(crate) use reproof_verdict::ReproofFailure;
+pub(crate) use reproof_verdict::ownership_reproof_decision;
+pub(crate) use reproof_verdict::ownership_reproof_refusal_counter;
+#[cfg(test)]
+pub(crate) use reproof_verdict::renumber_reproof_refusal;
 
 const AUTO_RECONCILE_MAX_CHECKOUTS_PER_PASS: usize = 16;
 
@@ -292,86 +371,6 @@ impl NotDueMemo {
 /// Bound discovery of ignored roots before whole-checkout cleanup considers
 /// their existing policy classifications.
 const IGNORED_PATH_LISTING_BUDGET: Duration = Duration::from_secs(15);
-
-/// Durable scheduling state for closed-checkout cleanup. It grants no
-/// authority to remove a checkout; every candidate still passes the regular
-/// ownership, lifecycle, cleanliness and process-use proofs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct AutoCleanupCursor {
-    version: u32,
-    cohort_generation: i64,
-    after_session_id: i64,
-    high_water_session_id: i64,
-}
-
-/// Durable progress observed by the whole-checkout recovery worker. The path
-/// inventory, checkout-group planner and abandoned-session pass each advance
-/// a separate cursor, so removal count alone is not a complete progress test.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct AutoCleanupProgressMarker {
-    cohort_generation: i64,
-    alias_refresh_generation: i64,
-    alias_progress_sequence: i64,
-    group_cursor_generation: i64,
-    group_cursor_after_session_id: i64,
-    group_cursor_high_water_session_id: i64,
-    retirement_cursor_after_session_id: i64,
-    retirement_cursor_high_water_session_id: i64,
-}
-
-impl Default for AutoCleanupCursor {
-    fn default() -> Self {
-        Self {
-            version: AUTO_CLEANUP_CURSOR_VERSION,
-            cohort_generation: 0,
-            after_session_id: 0,
-            high_water_session_id: 0,
-        }
-    }
-}
-
-fn decode_auto_cleanup_cursor(value: Option<&str>) -> AutoCleanupCursor {
-    value
-        .and_then(|value| serde_json::from_str::<AutoCleanupCursor>(value).ok())
-        .filter(|cursor| {
-            cursor.version == AUTO_CLEANUP_CURSOR_VERSION
-                && cursor.cohort_generation >= 0
-                && cursor.after_session_id >= 0
-                && cursor.high_water_session_id >= cursor.after_session_id
-        })
-        .unwrap_or_default()
-}
-
-/// Durable progress for the bounded open-session retirement lane. It never
-/// authorizes closure: each row is reloaded and judged against the current
-/// activity and holder evidence before the state transition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct SessionRetirementCursor {
-    version: u32,
-    after_session_id: i64,
-    high_water_session_id: i64,
-}
-
-impl Default for SessionRetirementCursor {
-    fn default() -> Self {
-        Self {
-            version: SESSION_RETIREMENT_CURSOR_VERSION,
-            after_session_id: 0,
-            high_water_session_id: 0,
-        }
-    }
-}
-
-fn decode_session_retirement_cursor(value: Option<&str>) -> SessionRetirementCursor {
-    value
-        .and_then(|value| serde_json::from_str::<SessionRetirementCursor>(value).ok())
-        .filter(|cursor| {
-            cursor.version == SESSION_RETIREMENT_CURSOR_VERSION
-                && cursor.after_session_id >= 0
-                && cursor.high_water_session_id >= cursor.after_session_id
-        })
-        .unwrap_or_default()
-}
 
 /// Reuse one process-table observation during planning, but take it lazily:
 /// most closed checkouts have no retained lease rows to classify. Apply gives
@@ -599,44 +598,6 @@ impl GateWitnessSnapshot {
         }
         unknown.map(|evidence| format!("{GATE_RUNNING_UNKNOWN_OWNER}: {evidence}"))
     }
-}
-
-fn checkout_group_cursor_session_id(group: &AutoCleanupCheckoutGroup) -> i64 {
-    group.cursor_session_id
-}
-
-/// Sort candidates by their minimum session ID and return the unvisited
-/// suffix of the current lap. The fixed high-water mark keeps new sessions
-/// from extending a lap forever; a completed lap starts again from the
-/// beginning and includes arrivals since the prior snapshot.
-#[cfg(test)]
-fn auto_cleanup_lap_range<T>(
-    candidates: &mut [T],
-    cursor: &mut AutoCleanupCursor,
-    session_id: impl Fn(&T) -> i64,
-) -> std::ops::Range<usize> {
-    candidates.sort_by_key(|candidate| session_id(candidate));
-    let current_high_water = candidates.last().map(&session_id).unwrap_or(0);
-    let current_lap_has_work = cursor.high_water_session_id > cursor.after_session_id
-        && candidates.iter().any(|candidate| {
-            let id = session_id(candidate);
-            id > cursor.after_session_id && id <= cursor.high_water_session_id
-        });
-    if !current_lap_has_work {
-        cursor.after_session_id = 0;
-        cursor.high_water_session_id = current_high_water;
-    }
-
-    let start = candidates
-        .iter()
-        .position(|candidate| {
-            let id = session_id(candidate);
-            id > cursor.after_session_id && id <= cursor.high_water_session_id
-        })
-        .unwrap_or(candidates.len());
-    let end = candidates
-        .partition_point(|candidate| session_id(candidate) <= cursor.high_water_session_id);
-    start..end
 }
 
 /// One checkout auto-cleanup removed, with its proof.
@@ -2004,771 +1965,6 @@ fn is_zero_ms(ms: &u64) -> bool {
     *ms == 0
 }
 
-/// A closed checkout and every session that names it.
-#[derive(Debug, Clone)]
-pub(crate) struct AutoCleanupCandidate {
-    pub worktree: PathBuf,
-    /// The retained spawned session whose creation record proves this path
-    /// belongs to the broker. Adopted sessions can refer to the same checkout
-    /// without being ownership evidence.
-    pub spawned_owner: Session,
-    /// The instance identity captured from the GitRepo returned by spawn and
-    /// committed with `spawned_owner`. `None` is diagnostic-only and is
-    /// refused before containment or removal.
-    pub spawned_instance_witness: Option<crate::events::SpawnedWorktreeInstanceWitness>,
-    pub sessions: Vec<Session>,
-}
-
-/// A complete canonical checkout cohort, before any deletion proof is made.
-/// Grouping all retained rows is required so aliases and colocated sessions
-/// cannot be split into independent cleanup candidates.
-#[derive(Debug, Clone)]
-struct AutoCleanupCheckoutGroup {
-    worktree: PathBuf,
-    sessions: Vec<Session>,
-    complete: bool,
-    cursor_session_id: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-struct ClosedArtifactSessionSnapshot {
-    id: i64,
-    worktree_path: String,
-    branch: String,
-    origin: SessionOrigin,
-    spawned_instance_witness: Option<crate::events::SpawnedWorktreeInstanceWitness>,
-}
-
-/// Complete retained-session identity for one artifact-reclamation checkout.
-/// Equality pins the closed canonical cohort and spawn-time owner across the
-/// discovery-to-removal window.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub(crate) struct ClosedArtifactCheckoutCohort {
-    worktree: PathBuf,
-    sessions: Vec<ClosedArtifactSessionSnapshot>,
-    owner_session_id: i64,
-    alias_refresh_generation: i64,
-    /// Cleaned spawns that earlier occupied this path, each proven removed
-    /// before the owner's checkout was created. Marker review only; reclaim
-    /// leaves this empty.
-    retired_predecessors: Vec<ClosedArtifactSessionSnapshot>,
-    /// Cleaned sessions that `--replace-stale` retired while their successor
-    /// kept working in this same checkout, each with a replacement chain that
-    /// ends at a cohort member. They never owned a separate checkout, so
-    /// their aliases do not block the cohort and their markers name this
-    /// live checkout. They grant no cleanup authority of their own.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    handed_over_predecessors: Vec<i64>,
-    /// Set when a spawned row's saved witness matched only through
-    /// [`OWNERSHIP_REPROOF_DEVICE_RENUMBER`] or
-    /// [`OWNERSHIP_REPROOF_VOLUME_UUID`]. Reclaiming purposes only.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ownership_reproof: Option<&'static str>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ClosedArtifactCheckoutCohortUnavailableReason {
-    IndexMissing,
-    IndexIncomplete,
-    DeadlineExceeded,
-    SessionChanged,
-    PathResolutionFailed,
-    PathNotUtf8,
-    CohortTruncated,
-    CohortMembershipChanged,
-    NonClosedAlias,
-    AliasResolutionFailed,
-    AliasOverlapOutsideCohort,
-    LiveAliasUnknown,
-    CheckoutMissing,
-    GitCheckoutUnavailable,
-    SpawnedWitnessMismatch,
-    /// The saved spawn witness names the same objects under other device
-    /// numbers, but the Git half of the ownership re-proof refused.
-    OwnershipReproofRefused,
-    SpawnedOwnerMissing,
-    IndexChanged,
-    WitnessChanged,
-}
-
-impl ClosedArtifactCheckoutCohortUnavailableReason {
-    pub(crate) const fn code(self) -> &'static str {
-        match self {
-            Self::IndexMissing => "index_missing",
-            Self::IndexIncomplete => "index_incomplete",
-            Self::DeadlineExceeded => "deadline_exceeded",
-            Self::SessionChanged => "session_changed",
-            Self::PathResolutionFailed => "path_resolution_failed",
-            Self::PathNotUtf8 => "path_not_utf8",
-            Self::CohortTruncated => "cohort_truncated",
-            Self::CohortMembershipChanged => "cohort_membership_changed",
-            Self::NonClosedAlias => "non_closed_alias",
-            Self::AliasResolutionFailed => "alias_resolution_failed",
-            Self::AliasOverlapOutsideCohort => "alias_overlap_outside_cohort",
-            Self::LiveAliasUnknown => "live_alias_unknown",
-            Self::CheckoutMissing => "checkout_missing",
-            Self::GitCheckoutUnavailable => "git_checkout_unavailable",
-            Self::SpawnedWitnessMismatch => "spawned_witness_mismatch",
-            Self::OwnershipReproofRefused => "ownership_reproof_refused",
-            Self::SpawnedOwnerMissing => "spawned_owner_missing",
-            Self::IndexChanged => "index_changed",
-            Self::WitnessChanged => "witness_changed",
-        }
-    }
-}
-
-/// What a closed checkout cohort will authorize. Marker review removes only
-/// artifact-use markers, so it tolerates a renumbered mount on a witness saved
-/// without volume UUIDs and never advances the index.
-///
-/// `Reclaim` (GC: ignored-directory reclamation and the checkout compaction
-/// decision), `Retirement` (the retirement plan and archive cleanup a
-/// compaction runs, which recheck that cohort) and `CheckoutRemoval`
-/// (automatic whole-checkout removal) can delete checkout contents. All
-/// three compare the witness exactly and, when that fails, accept only the
-/// shared ownership re-proof ([`Broker::checkout_ownership_reproof`]); they
-/// build the same cohort and differ only in the lane their telemetry names.
-/// Artifact reclamation's final unlink guard re-makes
-/// the filesystem half of the same re-proof
-/// ([`ClosedArtifactCheckoutCohort::matches_checkout_instance`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ClosedCohortPurpose {
-    Reclaim,
-    Retirement,
-    CheckoutRemoval,
-    MarkerReview,
-}
-
-impl ClosedCohortPurpose {
-    fn reclaims(self) -> bool {
-        matches!(
-            self,
-            Self::Reclaim | Self::Retirement | Self::CheckoutRemoval
-        )
-    }
-
-    fn reproof_lane(self) -> OwnershipReproofLane {
-        match self {
-            Self::CheckoutRemoval | Self::MarkerReview => OwnershipReproofLane::Automatic,
-            Self::Reclaim => OwnershipReproofLane::Gc,
-            Self::Retirement => OwnershipReproofLane::Retirement,
-        }
-    }
-}
-
-/// The re-proof that authorized a reclaim whose saved spawn witness no longer
-/// matched exactly: macOS renumbered the mounts of a schema-2 witness.
-pub(crate) const OWNERSHIP_REPROOF_DEVICE_RENUMBER: &str = "device_renumber";
-
-/// The re-proof that authorized a reclaim whose saved identity recorded
-/// volume UUIDs that still match today while the device numbers changed (a
-/// finish-cleanup recovery proof saved before a remount).
-pub(crate) const OWNERSHIP_REPROOF_VOLUME_UUID: &str = "volume_uuid";
-
-/// Which deletion lane asked for an ownership re-proof; it names the
-/// telemetry counters. Every lane uses the same proof.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OwnershipReproofLane {
-    /// Automatic whole-checkout removal (`auto_cleanup_ownership_reproof_*`).
-    Automatic,
-    /// GC reclamation and checkout compaction (`gc_ownership_reproof_*`).
-    Gc,
-    /// The retirement plan and archive cleanup a checkout compaction runs,
-    /// which recheck the cohort GC chose (`retirement_ownership_reproof_*`).
-    Retirement,
-    /// `finish` / `finish cleanup` and its interrupted-cleanup recovery
-    /// proof (`finish_ownership_reproof_*`).
-    Finish,
-    /// The same proof made again for a read-only plan, a report or a recheck
-    /// of a decision another call already counted: it records nothing, so
-    /// each decision and removal is counted once.
-    Quiet,
-}
-
-impl OwnershipReproofLane {
-    /// `(reproved, refused, unavailable, registration phase)` counter names.
-    fn counters(self) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
-        match self {
-            Self::Automatic => Some((
-                "auto_cleanup_ownership_reproved",
-                "auto_cleanup_ownership_reproof_refused",
-                "auto_cleanup_ownership_reproof_unavailable",
-                "auto_cleanup_ownership_reproof_registration",
-            )),
-            Self::Gc => Some((
-                "gc_ownership_reproved",
-                "gc_ownership_reproof_refused",
-                "gc_ownership_reproof_unavailable",
-                "gc_ownership_reproof_registration",
-            )),
-            Self::Retirement => Some((
-                "retirement_ownership_reproved",
-                "retirement_ownership_reproof_refused",
-                "retirement_ownership_reproof_unavailable",
-                "retirement_ownership_reproof_registration",
-            )),
-            Self::Finish => Some((
-                "finish_ownership_reproved",
-                "finish_ownership_reproof_refused",
-                "finish_ownership_reproof_unavailable",
-                "finish_ownership_reproof_registration",
-            )),
-            Self::Quiet => None,
-        }
-    }
-
-    /// Count one accepted re-proof in this lane.
-    pub(crate) fn record_reproved(self) {
-        if let Some((reproved, ..)) = self.counters() {
-            crate::phase_telemetry::add(reproved, Duration::ZERO);
-        }
-    }
-
-    /// Count one refusal in this lane and under its reason's own counter.
-    pub(crate) fn record_refused(self, reason: &str) {
-        if let Some((_, refused, ..)) = self.counters() {
-            crate::phase_telemetry::add(refused, Duration::ZERO);
-            crate::phase_telemetry::add(ownership_reproof_refusal_counter(reason), Duration::ZERO);
-        }
-    }
-
-    fn record_unavailable(self) {
-        if let Some((_, _, unavailable, _)) = self.counters() {
-            crate::phase_telemetry::add(unavailable, Duration::ZERO);
-        }
-    }
-
-    fn record_registration(self, elapsed: Duration) {
-        if let Some((.., registration)) = self.counters() {
-            crate::phase_telemetry::add(registration, elapsed);
-        }
-    }
-}
-
-/// Refusal of a finish orphan recovery proof saved without volume UUIDs:
-/// Git has already deregistered the checkout, so the registration half of
-/// the re-proof cannot be made.
-pub(crate) const REPROOF_ORPHAN_LEGACY_PROOF: &str =
-    "a finish proof without volume UUIDs cannot be re-proven after Git deregistered the checkout";
-
-/// Every ownership re-proof refusal reason and the counter it adds, so each
-/// refusal is countable on its own.
-const OWNERSHIP_REPROOF_REFUSAL_COUNTERS: &[(&str, &str)] = &[
-    (
-        crate::events::IDENTITY_SAVED_UNSUPPORTED,
-        "ownership_reproof_refused_saved_unsupported",
-    ),
-    (
-        crate::events::IDENTITY_CURRENT_UNSUPPORTED,
-        "ownership_reproof_refused_current_unsupported",
-    ),
-    (
-        crate::events::IDENTITY_PATH_CHANGED,
-        "ownership_reproof_refused_path_changed",
-    ),
-    (
-        crate::events::IDENTITY_GENERATION_CHANGED,
-        "ownership_reproof_refused_generation_changed",
-    ),
-    (
-        crate::events::IDENTITY_INODE_CHANGED,
-        "ownership_reproof_refused_inode_changed",
-    ),
-    (
-        crate::events::IDENTITY_VOLUME_UUID_DIFFERS,
-        "ownership_reproof_refused_volume_uuid_differs",
-    ),
-    (
-        crate::events::IDENTITY_VOLUME_UUID_UNAVAILABLE,
-        "ownership_reproof_refused_volume_uuid_unavailable",
-    ),
-    (
-        crate::events::IDENTITY_DEVICE_SHARING_CHANGED,
-        "ownership_reproof_refused_device_sharing_changed",
-    ),
-    (
-        REPROOF_NOTHING_TO_REPROVE,
-        "ownership_reproof_refused_nothing_to_reprove",
-    ),
-    (REPROOF_NOT_SPAWNED, "ownership_reproof_refused_not_spawned"),
-    (REPROOF_NOT_CLOSED, "ownership_reproof_refused_not_closed"),
-    (
-        REPROOF_SESSION_PATH,
-        "ownership_reproof_refused_session_path",
-    ),
-    (
-        REPROOF_OUTSIDE_BROKER_ROOT,
-        "ownership_reproof_refused_outside_broker_root",
-    ),
-    (
-        REPROOF_OTHER_REPOSITORY,
-        "ownership_reproof_refused_other_repository",
-    ),
-    (
-        REGISTRATION_REFUSAL,
-        "ownership_reproof_refused_not_registered",
-    ),
-    (
-        REPROOF_NOT_ON_SESSION_BRANCH,
-        "ownership_reproof_refused_not_on_session_branch",
-    ),
-    (
-        REPROOF_HEAD_NOT_BRANCH_TIP,
-        "ownership_reproof_refused_head_not_branch_tip",
-    ),
-    (REPROOF_HEAD_MOVED, "ownership_reproof_refused_head_moved"),
-    (
-        REPROOF_ORPHAN_LEGACY_PROOF,
-        "ownership_reproof_refused_orphan_legacy_proof",
-    ),
-];
-
-/// The counter of one re-proof refusal reason.
-pub(crate) fn ownership_reproof_refusal_counter(reason: &str) -> &'static str {
-    OWNERSHIP_REPROOF_REFUSAL_COUNTERS
-        .iter()
-        .find(|(known, _)| *known == reason)
-        .map_or("ownership_reproof_refused_other", |(_, counter)| counter)
-}
-
-/// Keep-reason phrase for a spawned row that never persisted a witness.
-const OWNERSHIP_WITNESS_NEVER_RECORDED: &str =
-    "spawn-time worktree instance witness was never recorded";
-
-/// Keep-reason phrase for a schema-1 witness, which has no spawn generation.
-const OWNERSHIP_WITNESS_LEGACY: &str =
-    "spawn-time worktree instance witness is a legacy record without a spawn generation";
-
-/// Keep-reason phrase for a checkout only adopted sessions use.
-const OWNERSHIP_ADOPTED_ONLY: &str = "only adopted sessions use this checkout";
-
-/// Keep-reason phrase for a closed checkout whose directory is gone.
-const CHECKOUT_DIRECTORY_MISSING: &str = "the checkout directory no longer exists";
-
-/// What the device-renumber re-proof observes beyond the two witnesses. Each
-/// field is one condition, gathered by
-/// [`Broker::renumbered_witness_reproof`]; [`renumber_reproof_refusal`]
-/// decides.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct RenumberReproofEvidence {
-    /// The session row was created by `start` (origin `spawned`).
-    pub origin_spawned: bool,
-    /// The session row is closed and its checkout not yet cleaned.
-    pub closed: bool,
-    /// The session row names this exact checkout path.
-    pub session_path_matches: bool,
-    /// The checkout sits directly under the broker-owned worktree root and
-    /// its Git common directory is this repository's
-    /// ([`Broker::is_broker_owned_worktree_checked`]).
-    pub under_broker_root: bool,
-    /// The live `.git` pointer resolves into this repository's common
-    /// directory.
-    pub common_dir_is_this_repository: bool,
-    /// This repository registers the checkout: its Git admin directory is
-    /// `<common>/worktrees/<name>` and that registration's `gitdir` names the
-    /// checkout's own `.git` file, the record `git worktree list` reads. A
-    /// registration whose `gitdir` target is gone (prunable) is not one.
-    pub registered: bool,
-    /// The branch the registration's `HEAD` has checked out.
-    pub checkout_branch: Option<String>,
-    /// The commit that `HEAD` resolves to through this repository's refs.
-    pub checkout_head: Option<String>,
-    /// The tip of `refs/heads/<session branch>` in this repository. When
-    /// `HEAD` is a symbolic ref to that branch, both resolve the same ref, so
-    /// this alone only proves the branch resolves to a commit.
-    pub branch_tip: Option<String>,
-    /// A commit the broker recorded for this checkout before the identity
-    /// changed (the finish recovery proof's head), when one exists. `HEAD`
-    /// must still be that commit. Witness lanes have no such record.
-    pub recorded_head: Option<String>,
-}
-
-const REGISTRATION_REFUSAL: &str = "this repository does not register the checkout";
-
-const REPROOF_NOTHING_TO_REPROVE: &str = "the identity matches exactly, so nothing was re-proven";
-
-const REPROOF_NOT_SPAWNED: &str = "the session was not spawned by the broker";
-
-const REPROOF_NOT_CLOSED: &str = "the session is not closed";
-
-const REPROOF_SESSION_PATH: &str = "the session row names another path";
-
-const REPROOF_OUTSIDE_BROKER_ROOT: &str = "the checkout is not under the broker worktree root";
-
-const REPROOF_OTHER_REPOSITORY: &str = "the checkout's .git does not point into this repository";
-
-const REPROOF_NOT_ON_SESSION_BRANCH: &str = "the checkout is not on the session branch";
-
-const REPROOF_HEAD_NOT_BRANCH_TIP: &str = "the checkout HEAD is not the session branch tip";
-
-const REPROOF_HEAD_MOVED: &str = "the checkout HEAD moved from the commit the broker recorded";
-
-/// Decide the device-renumber re-proof. `None` means every condition holds;
-/// otherwise the first failed condition, which keeps the checkout.
-#[cfg(test)]
-pub(crate) fn renumber_reproof_refusal(
-    saved: &crate::events::SpawnedWorktreeInstanceWitness,
-    current: &crate::events::SpawnedWorktreeInstanceWitness,
-    session_branch: &str,
-    evidence: &RenumberReproofEvidence,
-) -> Option<&'static str> {
-    ownership_reproof_decision(saved, current, session_branch, evidence).err()
-}
-
-/// Decide the ownership re-proof every deletion lane shares. On success,
-/// the re-proof that held ([`OWNERSHIP_REPROOF_DEVICE_RENUMBER`] for a
-/// record saved without volume UUIDs, [`OWNERSHIP_REPROOF_VOLUME_UUID`] when
-/// every recorded UUID still matches); otherwise the first failed condition,
-/// which keeps the checkout. An exact identity is refused here because it
-/// needs no re-proof: callers compare exactly first.
-pub(crate) fn ownership_reproof_decision(
-    saved: &crate::events::SpawnedWorktreeInstanceWitness,
-    current: &crate::events::SpawnedWorktreeInstanceWitness,
-    session_branch: &str,
-    evidence: &RenumberReproofEvidence,
-) -> Result<&'static str, &'static str> {
-    use crate::events::CheckoutIdentityMatch;
-    let reproof = match saved.compare_checkout_identity(current) {
-        CheckoutIdentityMatch::DeviceRenumber => OWNERSHIP_REPROOF_DEVICE_RENUMBER,
-        CheckoutIdentityMatch::VolumeUuid => OWNERSHIP_REPROOF_VOLUME_UUID,
-        CheckoutIdentityMatch::Exact => return Err(REPROOF_NOTHING_TO_REPROVE),
-        CheckoutIdentityMatch::Differs(condition) => return Err(condition),
-    };
-    if !evidence.origin_spawned {
-        return Err(REPROOF_NOT_SPAWNED);
-    }
-    if !evidence.closed {
-        return Err(REPROOF_NOT_CLOSED);
-    }
-    if !evidence.session_path_matches {
-        return Err(REPROOF_SESSION_PATH);
-    }
-    if !evidence.under_broker_root {
-        return Err(REPROOF_OUTSIDE_BROKER_ROOT);
-    }
-    if !evidence.common_dir_is_this_repository {
-        return Err(REPROOF_OTHER_REPOSITORY);
-    }
-    if !evidence.registered {
-        return Err(REGISTRATION_REFUSAL);
-    }
-    if session_branch.is_empty() || evidence.checkout_branch.as_deref() != Some(session_branch) {
-        return Err(REPROOF_NOT_ON_SESSION_BRANCH);
-    }
-    match (&evidence.checkout_head, &evidence.branch_tip) {
-        (Some(head), Some(tip)) if !head.is_empty() && head == tip => {}
-        _ => return Err(REPROOF_HEAD_NOT_BRANCH_TIP),
-    }
-    match &evidence.recorded_head {
-        Some(recorded) if evidence.checkout_head.as_ref() != Some(recorded) => {
-            Err(REPROOF_HEAD_MOVED)
-        }
-        _ => Ok(reproof),
-    }
-}
-
-/// Why a device-renumber re-proof did not authorize a reclaim.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ReproofFailure {
-    /// A condition failed: keep the checkout, with this reason.
-    Refused(String),
-    /// Evidence could not be gathered in time (a bounded Git call ran out
-    /// or failed): judge it again later, never as a refusal.
-    Unavailable(String),
-}
-
-/// Whether the admin directory `admin` is this repository's registration of
-/// `worktree`: it lives in `<common>/worktrees/` and its `gitdir` file names
-/// the checkout's existing `.git` file. Reads two paths; runs no Git process.
-fn registration_names_checkout(common: &Path, admin: &Path, worktree: &Path) -> bool {
-    let canonical = |path: &Path| std::fs::canonicalize(path).ok();
-    let Some(admin) = canonical(admin) else {
-        return false;
-    };
-    let Some(registrations) = canonical(&common.join("worktrees")) else {
-        return false;
-    };
-    if admin.parent() != Some(registrations.as_path()) {
-        return false;
-    }
-    let Ok(gitdir) = std::fs::read_to_string(admin.join("gitdir")) else {
-        return false;
-    };
-    let pointer = worktree.join(".git");
-    if !std::fs::symlink_metadata(&pointer).is_ok_and(|metadata| metadata.is_file()) {
-        return false;
-    }
-    // Relative (JJ, and Git with `worktree.useRelativePaths`) from the admin
-    // directory; an absolute path replaces it in the join.
-    match (canonical(&admin.join(gitdir.trim())), canonical(&pointer)) {
-        (Some(named), Some(pointer)) => named == pointer,
-        _ => false,
-    }
-}
-
-/// Resolve `refname` (`refs/heads/...`) to a commit from the loose ref or
-/// `packed-refs` in `common`. Anything else (a symbolic or malformed ref,
-/// another ref backend) is `None`, which refuses the re-proof.
-fn resolve_branch_ref_in_common(common: &Path, refname: &str) -> Option<String> {
-    let valid_id = |value: &str| {
-        matches!(value.len(), 40 | 64)
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    };
-    let branch = refname.strip_prefix("refs/heads/")?;
-    if branch.is_empty()
-        || Path::new(branch)
-            .components()
-            .any(|component| !matches!(component, std::path::Component::Normal(_)))
-    {
-        return None;
-    }
-    if let Ok(loose) = std::fs::read_to_string(common.join(refname)) {
-        let loose = loose.trim();
-        return valid_id(loose).then(|| loose.to_string());
-    }
-    let packed = std::fs::read_to_string(common.join("packed-refs")).ok()?;
-    packed.lines().find_map(|line| {
-        if line.starts_with('#') || line.starts_with('^') {
-            return None;
-        }
-        let (id, name) = line.split_once(' ')?;
-        (name == refname && valid_id(id)).then(|| id.to_string())
-    })
-}
-
-/// What one registration's `HEAD` file says: the branch it has checked out
-/// (`None` when detached) and the commit it resolves to.
-fn registration_head(common: &Path, admin: &Path) -> (Option<String>, Option<String>) {
-    let Ok(head) = std::fs::read_to_string(admin.join("HEAD")) else {
-        return (None, None);
-    };
-    let head = head.trim();
-    match head.strip_prefix("ref: ") {
-        Some(refname) => (
-            refname.strip_prefix("refs/heads/").map(str::to_string),
-            resolve_branch_ref_in_common(common, refname),
-        ),
-        None => (
-            None,
-            (matches!(head.len(), 40 | 64)
-                && head
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
-            .then(|| head.to_string()),
-        ),
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ClosedArtifactCheckoutCohortResolution {
-    Available(ClosedArtifactCheckoutCohort),
-    Unavailable(ClosedArtifactCheckoutCohortUnavailableReason),
-}
-
-impl ClosedArtifactCheckoutCohort {
-    pub(crate) fn owner_session_id(&self) -> i64 {
-        self.owner_session_id
-    }
-
-    pub(crate) fn alias_refresh_generation(&self) -> i64 {
-        self.alias_refresh_generation
-    }
-
-    pub(crate) fn worktree(&self) -> &Path {
-        &self.worktree
-    }
-
-    pub(crate) fn session_ids(&self) -> Vec<i64> {
-        self.sessions.iter().map(|session| session.id).collect()
-    }
-
-    /// Whether `session_id` worked in this live checkout: a cohort member, or
-    /// a predecessor `--replace-stale` handed it over from.
-    pub(crate) fn worked_in_live_checkout(&self, session_id: i64) -> bool {
-        self.sessions.iter().any(|session| session.id == session_id)
-            || self.handed_over_predecessors.contains(&session_id)
-    }
-
-    /// The saved spawn witness of a cleaned predecessor proven removed before
-    /// this checkout instance. Its markers named that old checkout object.
-    pub(crate) fn retired_predecessor_witness(
-        &self,
-        session_id: i64,
-    ) -> Option<&crate::events::SpawnedWorktreeInstanceWitness> {
-        self.retired_predecessors
-            .iter()
-            .find(|session| session.id == session_id)
-            .and_then(|session| session.spawned_instance_witness.as_ref())
-    }
-
-    /// The re-proof this cohort's ownership needed, if the saved witness did
-    /// not match exactly.
-    pub(crate) fn ownership_reproof(&self) -> Option<&'static str> {
-        self.ownership_reproof
-    }
-
-    pub(crate) fn owner_witness(&self) -> Option<&crate::events::SpawnedWorktreeInstanceWitness> {
-        self.sessions
-            .iter()
-            .find(|session| session.id == self.owner_session_id)
-            .and_then(|session| session.spawned_instance_witness.as_ref())
-    }
-
-    /// Whether a spawn witness in this verified cohort saw `device` on this
-    /// repository's own `.git`. It is durable evidence that a legacy marker's
-    /// saved primary device number named this repository's volume.
-    pub(crate) fn witnesses_primary_git_device(&self, primary_root: &Path, device: u64) -> bool {
-        let git_common = primary_root.join(".git");
-        self.sessions.iter().any(|session| {
-            session
-                .spawned_instance_witness
-                .as_ref()
-                .is_some_and(|witness| {
-                    witness.git_common_device == device
-                        && Path::new(&witness.git_common_path) == git_common
-                })
-        })
-    }
-
-    /// Whether a spawn witness in this verified cohort saw `device` on this
-    /// exact checkout root object. A legacy marker saved the checkout's
-    /// mount-scoped device number; macOS renumbers it on remount, so the
-    /// witness, not the live mount, is the evidence that it named this checkout.
-    pub(crate) fn witnesses_checkout_root_device(
-        &self,
-        checkout_root: &Path,
-        device: u64,
-        inode: u64,
-    ) -> bool {
-        self.sessions.iter().any(|session| {
-            session
-                .spawned_instance_witness
-                .as_ref()
-                .is_some_and(|witness| {
-                    witness.worktree_device == device
-                        && witness.worktree_inode == inode
-                        && Path::new(&witness.worktree_path) == checkout_root
-                })
-        })
-    }
-
-    /// The final mutation guard: the checkout is still the instance this
-    /// cohort proved. A cohort that needed an ownership re-proof accepts only
-    /// the same re-proof's filesystem half again (unchanged paths, inodes and
-    /// root generation under the same kind of device change); its Git half
-    /// was made when the cohort was built, moments before.
-    pub(crate) fn matches_checkout_instance(&self, checkout: &GitRepo) -> bool {
-        self.worktree.as_path() == checkout.root()
-            && self
-                .sessions
-                .iter()
-                .find(|session| session.id == self.owner_session_id)
-                .and_then(|session| session.spawned_instance_witness.as_ref())
-                .is_some_and(|expected| {
-                    checkout
-                        .spawned_worktree_instance_witness()
-                        .as_ref()
-                        .is_some_and(|current| {
-                            cohort_identity_still_holds(self.ownership_reproof, expected, current)
-                        })
-                })
-    }
-}
-
-/// The final-guard rule of [`ClosedArtifactCheckoutCohort::matches_checkout_instance`]:
-/// an exact witness match, or the same kind of re-proof the cohort recorded.
-/// A cohort proven exactly never accepts a later renumber, and a re-proven
-/// cohort never accepts another kind of device change or changed objects.
-fn cohort_identity_still_holds(
-    cohort_reproof: Option<&'static str>,
-    expected: &crate::events::SpawnedWorktreeInstanceWitness,
-    current: &crate::events::SpawnedWorktreeInstanceWitness,
-) -> bool {
-    use crate::events::CheckoutIdentityMatch;
-    expected.matches_current_instance(current)
-        || matches!(
-            (cohort_reproof, expected.compare_checkout_identity(current)),
-            (
-                Some(OWNERSHIP_REPROOF_DEVICE_RENUMBER),
-                CheckoutIdentityMatch::DeviceRenumber
-            ) | (
-                Some(OWNERSHIP_REPROOF_VOLUME_UUID),
-                CheckoutIdentityMatch::VolumeUuid
-            )
-        )
-}
-
-fn proves_removed_historical_instance(
-    alias: &Session,
-    owner: &Session,
-    old: &crate::events::SpawnedWorktreeInstanceWitness,
-    current: &crate::events::SpawnedWorktreeInstanceWitness,
-    handoff: &crate::SessionHandoffReport,
-) -> bool {
-    let valid_generation = |value: &Option<String>| {
-        value.as_ref().is_some_and(|value| {
-            value.len() == 64
-                && value
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        })
-    };
-    alias.id != owner.id
-        && alias.origin == SessionOrigin::Spawned
-        && owner.origin == SessionOrigin::Spawned
-        && alias.status == crate::types::SessionStatus::Cleaned
-        && alias.cleanup_state == SessionCleanupState::Cleaned
-        && handoff.handoff.session_id == alias.id
-        && matches!(
-            handoff.handoff.status,
-            crate::FinishStatus::Cleaned | crate::FinishStatus::AlreadyCleaned
-        )
-        && handoff.handoff.cleanup.completed
-        && handoff.handoff.cleanup.worktree_removed
-        && !handoff.handoff.cleanup.kept
-        && handoff.handoff.cleanup.recovery_action.is_none()
-        && alias
-            .cleanup_completed_at
-            .is_some_and(|at| at >= alias.created_at && at <= handoff.recorded_at)
-        && handoff.recorded_at < owner.created_at
-        && old.is_supported()
-        && current.is_supported()
-        && old.worktree_path == current.worktree_path
-        && old.worktree_path == alias.worktree_path
-        && current.worktree_path == owner.worktree_path
-        && old.same_git_common(current)
-        && valid_generation(&old.root_generation_sha256)
-        && valid_generation(&current.root_generation_sha256)
-        && old.root_generation_sha256 != current.root_generation_sha256
-        && !old.same_checkout_objects(current)
-}
-
-struct AutoCleanupGroupScan {
-    groups: Vec<AutoCleanupCheckoutGroup>,
-    live: Vec<Session>,
-    live_worktrees: Vec<ResolvedWorktreePath>,
-    unresolved_rows: i64,
-    alias_refresh_generation: i64,
-}
-
-enum AutoCleanupGroupInspection {
-    Candidate(Box<AutoCleanupCandidate>),
-    Kept(AutoKeptCheckout),
-    Deferred,
-}
-
-impl AutoCleanupCandidate {
-    fn session_ids(&self) -> Vec<i64> {
-        self.sessions.iter().map(|session| session.id).collect()
-    }
-
-    fn branch(&self) -> &str {
-        self.spawned_owner.branch.as_str()
-    }
-}
-
 /// Group all extant retained rows by canonical checkout path. This pass is
 /// intentionally complete: a partial cohort is never deletion authority.
 #[cfg(test)]
@@ -2866,59 +2062,6 @@ impl AutoCleanupPlan {
         self.deadline = deadline;
         self
     }
-}
-
-/// Test seam callback for [`AFTER_REMOVAL_COHORT_HOOK`].
-#[cfg(test)]
-type RemovalCohortHook = Box<dyn FnMut(&Path)>;
-
-#[cfg(test)]
-thread_local! {
-    /// Test seam: the retirement lane consumes its whole deadline.
-    static RETIREMENT_EXHAUSTS_ITS_SHARE: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-    /// Test seam: every landed proof of the oldest-first lap runs out of
-    /// budget, as one does when the likely-landed queue spent the pass.
-    pub(crate) static LAP_LANDED_PROOF_EXHAUSTS_BUDGET: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-    /// Test seam: selection consumes its whole deadline after selecting.
-    static SELECTION_EXHAUSTS_ITS_SHARE: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-    /// Test seam: cohort-index discovery pages of this many sessions, at
-    /// most this many pages per refresh call, so a small fixture can stand
-    /// in for a lap longer than one call covers.
-    static COHORT_SCAN_LIMITS: std::cell::Cell<Option<(usize, usize)>> =
-        const { std::cell::Cell::new(None) };
-    /// Test seam: runs in the removal verdict right after the cohort (and
-    /// its ownership re-proof) was built, so a test can change the checkout
-    /// before the verdict's own fresh re-check.
-    static AFTER_REMOVAL_COHORT_HOOK: std::cell::RefCell<Option<RemovalCohortHook>> =
-        const { std::cell::RefCell::new(None) };
-    /// Test seam: another pass moves the lap cursor while a put-off group
-    /// moves it back.
-    static PUT_OFF_CURSOR_RACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Test seam: Git spends time deleting each checkout and then fails to
-    /// remove it, as a removal stopped part-way (`ENOTEMPTY`) does.
-    pub(crate) static GIT_REMOVAL_FAILS_PART_WAY: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-}
-
-/// Sessions per cohort-index discovery page.
-fn cleanup_cohort_scan_page_size() -> usize {
-    #[cfg(test)]
-    if let Some((page_size, _)) = COHORT_SCAN_LIMITS.with(std::cell::Cell::get) {
-        return page_size;
-    }
-    CLEANUP_COHORT_SCAN_PAGE_SIZE
-}
-
-/// Discovery pages one cohort-index refresh call may advance.
-fn cleanup_cohort_page_cap() -> usize {
-    #[cfg(test)]
-    if let Some((_, page_cap)) = COHORT_SCAN_LIMITS.with(std::cell::Cell::get) {
-        return page_cap;
-    }
-    CLEANUP_COHORT_UNBOUNDED_PAGE_CAP
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -3854,1178 +2997,6 @@ fn record_lane_telemetry(report: &AutoCleanupReport) {
 }
 
 impl Broker {
-    fn auto_cleanup_cursor(
-        &mut self,
-    ) -> Result<(AutoCleanupCursor, Option<String>), BrokerOpError> {
-        let raw = self.store().meta_get(AUTO_CLEANUP_CURSOR_KEY)?;
-        Ok((decode_auto_cleanup_cursor(raw.as_deref()), raw))
-    }
-
-    fn persist_auto_cleanup_cursor(
-        &mut self,
-        cursor: &AutoCleanupCursor,
-        expected_raw: &mut Option<String>,
-    ) -> Result<(), BrokerOpError> {
-        // This structure contains only integer fields, so JSON serialization
-        // cannot fail. A storage write failure or stale checkpoint must stop
-        // planning before any selected checkout can be applied.
-        let value =
-            serde_json::to_string(cursor).expect("serializing the cleanup cursor is infallible");
-        if !self.store().meta_compare_and_set(
-            AUTO_CLEANUP_CURSOR_KEY,
-            expected_raw.as_deref(),
-            &value,
-        )? {
-            return Err(BrokerOpError::AutoCleanupCursorChanged);
-        }
-        *expected_raw = Some(value);
-        Ok(())
-    }
-
-    /// Capture every durable cursor that can advance during an automatic
-    /// whole-checkout pass. A pass may discover inventory or move through
-    /// checkout groups without deleting anything.
-    pub(crate) fn auto_cleanup_progress_marker(
-        &mut self,
-    ) -> Result<AutoCleanupProgressMarker, BrokerOpError> {
-        let cohort = self
-            .store()
-            .cleanup_cohort_scan_state(crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE)?;
-        let (group_cursor, _) = self.auto_cleanup_cursor()?;
-        let (retirement_cursor, _) = self.session_retirement_cursor()?;
-        Ok(AutoCleanupProgressMarker {
-            cohort_generation: cohort.map_or(0, |state| state.generation),
-            alias_refresh_generation: cohort.map_or(0, |state| state.alias_refresh_generation),
-            alias_progress_sequence: cohort.map_or(0, |state| state.progress_sequence),
-            group_cursor_generation: group_cursor.cohort_generation,
-            group_cursor_after_session_id: group_cursor.after_session_id,
-            group_cursor_high_water_session_id: group_cursor.high_water_session_id,
-            retirement_cursor_after_session_id: retirement_cursor.after_session_id,
-            retirement_cursor_high_water_session_id: retirement_cursor.high_water_session_id,
-        })
-    }
-
-    /// Advance one durable, bounded page of checkout-path discovery. The
-    /// indexed rows are candidate evidence only; selected worktrees still go
-    /// through the full lifecycle, alias, witness, and filesystem checks.
-    pub(crate) fn advance_cleanup_cohort_scan(
-        &mut self,
-        deadline: Option<Instant>,
-    ) -> Result<Option<crate::store::cleanup_cohort::CleanupCohortScanState>, BrokerOpError> {
-        let page = {
-            let _span = crate::phase_telemetry::span("cleanup_cohort_page");
-            self.store().cleanup_cohort_scan_page(
-                crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE,
-                cleanup_cohort_scan_page_size(),
-                now_ms(),
-            )?
-        };
-        if !page.dirty_sessions.is_empty() {
-            let resolve = crate::phase_telemetry::span("cleanup_cohort_dirty_resolve");
-            let mut dirty_rows = Vec::with_capacity(page.dirty_sessions.len());
-            for dirty in &page.dirty_sessions {
-                if deadline_expired(deadline) {
-                    break;
-                }
-                let row = dirty.session.as_ref().map(|session| {
-                    let resolved = ResolvedWorktreePath::resolve(Path::new(&session.worktree_path));
-                    let mut errors = resolved.resolution_errors;
-                    let canonical_path = match resolved.canonical_or_raw.to_str() {
-                        Some(path) => path.to_owned(),
-                        None => {
-                            errors.push("canonical checkout path is not Unicode".into());
-                            session.worktree_path.clone()
-                        }
-                    };
-                    let git_dir = resolved.git_dir.and_then(|path| match path.to_str() {
-                        Some(path) => Some(path.to_owned()),
-                        None => {
-                            errors.push("Git directory path is not Unicode".into());
-                            None
-                        }
-                    });
-                    crate::store::cleanup_cohort::CleanupCohortResolvedRow {
-                        session_id: session.id,
-                        raw_path: session.worktree_path.clone(),
-                        canonical_path,
-                        git_dir,
-                        resolution_error: (!errors.is_empty()).then(|| errors.join("; ")),
-                        cleanup_state: session.cleanup_state.as_str().to_owned(),
-                    }
-                });
-                dirty_rows.push(
-                    crate::store::cleanup_cohort::CleanupCohortDirtyResolvedRow {
-                        session_id: dirty.session_id,
-                        revision: dirty.revision,
-                        row,
-                    },
-                );
-            }
-            drop(resolve);
-            if dirty_rows.is_empty() {
-                return Ok(self.store().cleanup_cohort_scan_state(
-                    crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE,
-                )?);
-            }
-            let outcome = {
-                let _span = crate::phase_telemetry::span("cleanup_cohort_dirty_persist");
-                self.store().persist_cleanup_cohort_dirty_page(
-                    crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE,
-                    page.state.generation,
-                    page.state.alias_refresh_generation,
-                    &dirty_rows,
-                    now_ms(),
-                )?
-            };
-            if outcome == crate::store::cleanup_cohort::CleanupCohortPersistOutcome::Changed {
-                return Ok(self.store().cleanup_cohort_scan_state(
-                    crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE,
-                )?);
-            }
-            return Ok(self.store().cleanup_cohort_scan_state(
-                crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE,
-            )?);
-        }
-        if page.sessions.is_empty() {
-            return Ok(Some(page.state));
-        }
-        let expected_after = page.state.after_session_id;
-        let mut resolved_rows = Vec::with_capacity(page.sessions.len());
-        let resolve_started = Instant::now();
-        for session in &page.sessions {
-            if deadline_expired(deadline) {
-                break;
-            }
-            crate::phase_telemetry::add("cleanup_cohort_scan_rows_resolved", Duration::ZERO);
-            let resolved = ResolvedWorktreePath::resolve(Path::new(&session.worktree_path));
-            let mut errors = resolved.resolution_errors;
-            let canonical_path = match resolved.canonical_or_raw.to_str() {
-                Some(path) => path.to_owned(),
-                None => {
-                    errors.push("canonical checkout path is not Unicode".into());
-                    session.worktree_path.clone()
-                }
-            };
-            let git_dir = resolved.git_dir.and_then(|path| match path.to_str() {
-                Some(path) => Some(path.to_owned()),
-                None => {
-                    errors.push("Git directory path is not Unicode".into());
-                    None
-                }
-            });
-            resolved_rows.push(crate::store::cleanup_cohort::CleanupCohortResolvedRow {
-                session_id: session.id,
-                raw_path: session.worktree_path.clone(),
-                canonical_path,
-                git_dir,
-                resolution_error: (!errors.is_empty()).then(|| errors.join("; ")),
-                cleanup_state: session.cleanup_state.as_str().to_owned(),
-            });
-        }
-        crate::phase_telemetry::add("cleanup_cohort_scan_resolve", resolve_started.elapsed());
-        if resolved_rows.is_empty() {
-            return Ok(self.store().cleanup_cohort_scan_state(
-                crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE,
-            )?);
-        }
-        let reached_high_water = resolved_rows
-            .last()
-            .is_some_and(|row| row.session_id >= page.state.high_water_session_id);
-        let _persist = crate::phase_telemetry::span("cleanup_cohort_scan_persist");
-        let outcome = self.store().persist_cleanup_cohort_scan_page(
-            crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE,
-            page.state.revision,
-            page.state.generation,
-            page.state.alias_refresh_generation,
-            expected_after,
-            &resolved_rows,
-            reached_high_water,
-            now_ms(),
-        )?;
-        if outcome == crate::store::cleanup_cohort::CleanupCohortPersistOutcome::Changed {
-            return Ok(self.store().cleanup_cohort_scan_state(
-                crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE,
-            )?);
-        }
-        Ok(self
-            .store()
-            .cleanup_cohort_scan_state(crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE)?)
-    }
-
-    /// Advance discovery pages until the lap completes, the deadline passes,
-    /// or the page cap is reached. When `paced`, every page first goes
-    /// through the unattended pacer: in the detached worker it is held to
-    /// [`CLEANUP_COHORT_SCAN_ROWS_PER_SECOND`], waits a bounded time under
-    /// load or a memory warning, and stops resumably at critical memory
-    /// pressure. Foreground callers install no pacer and never wait.
-    fn complete_cleanup_cohort_scan(
-        &mut self,
-        deadline: Option<Instant>,
-        paced: bool,
-    ) -> Result<CleanupCohortScanProgress, BrokerOpError> {
-        let mut pages = 0usize;
-        let mut previous_page_rows = 0u64;
-        loop {
-            if !paced {
-                let Some(state) = self.advance_cleanup_cohort_scan(deadline)? else {
-                    return Ok(CleanupCohortScanProgress {
-                        state: None,
-                        pressure_stopped: false,
-                    });
-                };
-                pages += 1;
-                if state.complete
-                    || deadline_expired(deadline)
-                    || pages >= cleanup_cohort_page_cap()
-                {
-                    return Ok(CleanupCohortScanProgress {
-                        state: Some(state),
-                        pressure_stopped: false,
-                    });
-                }
-                continue;
-            }
-            let pacer_started = Instant::now();
-            let verdict = crate::gc::unattended_pacing::before_unattended_scan_batch(
-                deadline,
-                previous_page_rows,
-                CLEANUP_COHORT_SCAN_ROWS_PER_SECOND,
-            );
-            crate::phase_telemetry::add("cleanup_cohort_scan_pacer_wait", pacer_started.elapsed());
-            match verdict {
-                crate::gc::unattended_pacing::PressureVerdict::Clear => {}
-                crate::gc::unattended_pacing::PressureVerdict::LoadThrottled => {
-                    crate::phase_telemetry::add(
-                        "cleanup_cohort_scan_load_throttled",
-                        Duration::ZERO,
-                    );
-                }
-                crate::gc::unattended_pacing::PressureVerdict::MemoryWarningThrottled => {
-                    crate::phase_telemetry::add(
-                        "cleanup_cohort_scan_memory_warning_throttled",
-                        Duration::ZERO,
-                    );
-                }
-                crate::gc::unattended_pacing::PressureVerdict::MemoryBackoff => {
-                    crate::phase_telemetry::add(
-                        "cleanup_cohort_scan_memory_backoff",
-                        Duration::ZERO,
-                    );
-                    return Ok(CleanupCohortScanProgress {
-                        state: self.store().cleanup_cohort_scan_state(
-                            crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE,
-                        )?,
-                        pressure_stopped: true,
-                    });
-                }
-            }
-            let Some(state) = self.advance_cleanup_cohort_scan(deadline)? else {
-                return Ok(CleanupCohortScanProgress {
-                    state: None,
-                    pressure_stopped: false,
-                });
-            };
-            pages += 1;
-            // The next page pays for this one as a full page: a short last
-            // page only makes the wait before a page that is not taken.
-            previous_page_rows = cleanup_cohort_scan_page_size() as u64;
-            if state.complete || deadline_expired(deadline) || pages >= cleanup_cohort_page_cap() {
-                return Ok(CleanupCohortScanProgress {
-                    state: Some(state),
-                    pressure_stopped: false,
-                });
-            }
-        }
-    }
-
-    /// Start or resume one complete, bounded-by-deadline filesystem alias
-    /// refresh. This is called once per maintenance pass; proof lookups only
-    /// consume the resulting lap and never rewind it. Production lanes use
-    /// the resume-only or paced variants; tests drive a full lap with it.
-    #[cfg(test)]
-    pub(crate) fn refresh_cleanup_cohort_aliases(
-        &mut self,
-        deadline: Option<Instant>,
-    ) -> Result<Option<crate::store::cleanup_cohort::CleanupCohortScanState>, BrokerOpError> {
-        self.store().begin_cleanup_cohort_alias_refresh(
-            crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE,
-            now_ms(),
-        )?;
-        Ok(self.complete_cleanup_cohort_scan(deadline, false)?.state)
-    }
-
-    /// [`Self::refresh_cleanup_cohort_aliases`] with every page paced by the
-    /// installed unattended pacer (the compaction lane of the detached
-    /// worker), also saying whether the pacer stopped the lap for memory
-    /// pressure. Without an installed pacer it never waits.
-    ///
-    /// Only `may_rewind` lets it start a new lap over a complete one; a
-    /// walker that chose to drain dirty rows or finish a lap from state it
-    /// read earlier passes `false`, so a lap another walker completed
-    /// meanwhile is kept.
-    pub(crate) fn refresh_cleanup_cohort_aliases_paced(
-        &mut self,
-        deadline: Option<Instant>,
-        may_rewind: bool,
-    ) -> Result<CleanupCohortScanProgress, BrokerOpError> {
-        let namespace = crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE;
-        if may_rewind {
-            self.store()
-                .begin_cleanup_cohort_alias_refresh(namespace, now_ms())?;
-        } else {
-            self.store()
-                .resume_cleanup_cohort_alias_refresh(namespace, now_ms())?;
-        }
-        self.complete_cleanup_cohort_scan(deadline, true)
-    }
-
-    /// Resume an unfinished lap or drain dirty rows without ever starting a
-    /// new lap over a complete one (unpaced).
-    fn resume_cleanup_cohort_aliases(
-        &mut self,
-        deadline: Option<Instant>,
-    ) -> Result<Option<crate::store::cleanup_cohort::CleanupCohortScanState>, BrokerOpError> {
-        self.store().resume_cleanup_cohort_alias_refresh(
-            crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE,
-            now_ms(),
-        )?;
-        Ok(self.complete_cleanup_cohort_scan(deadline, false)?.state)
-    }
-
-    /// Recheck every registered raw session path with filesystem-only
-    /// canonical and Git-directory resolution while the lifecycle lock is
-    /// held. A symlink retarget does not change SQLite revisions, so a cached
-    /// alias index alone cannot authorize a destructive pass.
-    pub(crate) fn cleanup_cohort_filesystem_aliases_match(
-        &mut self,
-        expected_alias_refresh_generation: i64,
-        deadline: Option<Instant>,
-    ) -> Result<bool, BrokerOpError> {
-        let namespace = crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE;
-        let Some(before) = self.store().cleanup_cohort_scan_state(namespace)? else {
-            return Ok(false);
-        };
-        if !before.complete
-            || before.unresolved_rows != 0
-            || before.pending_dirty_rows != 0
-            || before.alias_refresh_generation != expected_alias_refresh_generation
-            || deadline_expired(deadline)
-        {
-            return Ok(false);
-        }
-        let authority_before = self.store().cleanup_authority_revisions()?;
-        let mut after_session_id = 0;
-        let mut resolved_paths = std::collections::HashMap::<String, ResolvedWorktreePath>::new();
-        loop {
-            if deadline_expired(deadline) {
-                return Ok(false);
-            }
-            let rows =
-                self.store()
-                    .cleanup_cohort_indexed_rows_page(namespace, after_session_id, 32)?;
-            if rows.is_empty() {
-                break;
-            }
-            for row in &rows {
-                if deadline_expired(deadline) {
-                    return Ok(false);
-                }
-                if row.resolution_error.is_some() {
-                    self.store()
-                        .mark_cleanup_cohort_rows_dirty(namespace, &[row.session_id])?;
-                    return Ok(false);
-                }
-                let current = resolved_paths
-                    .entry(row.raw_path.clone())
-                    .or_insert_with(|| ResolvedWorktreePath::resolve(Path::new(&row.raw_path)));
-                if !current.resolution_errors.is_empty()
-                    || current.canonical_or_raw.to_str() != Some(row.canonical_path.as_str())
-                    || current.git_dir.as_deref().and_then(Path::to_str) != row.git_dir.as_deref()
-                {
-                    self.store()
-                        .mark_cleanup_cohort_rows_dirty(namespace, &[row.session_id])?;
-                    return Ok(false);
-                }
-                after_session_id = row.session_id;
-            }
-        }
-        if deadline_expired(deadline)
-            || self.store().cleanup_authority_revisions()? != authority_before
-        {
-            return Ok(false);
-        }
-        Ok(self
-            .store()
-            .cleanup_cohort_scan_state(namespace)?
-            .is_some_and(|current| {
-                current.complete
-                    && current.unresolved_rows == 0
-                    && current.pending_dirty_rows == 0
-                    && current.alias_refresh_generation == expected_alias_refresh_generation
-            }))
-    }
-
-    /// Construct one complete cohort from the persisted path index. The full
-    /// apply-time snapshot below remains the authority and detects any change
-    /// since this revision-bound lookup.
-    pub(crate) fn closed_artifact_checkout_cohort_for_session(
-        &mut self,
-        session_id: i64,
-        worktree: &Path,
-        deadline: Option<Instant>,
-    ) -> Result<Option<ClosedArtifactCheckoutCohort>, BrokerOpError> {
-        self.closed_artifact_checkout_cohort_for_session_mode(
-            session_id,
-            worktree,
-            deadline,
-            ClosedCohortPurpose::Reclaim,
-        )
-    }
-
-    /// [`Self::closed_artifact_checkout_cohort_for_session`] for the
-    /// retirement plan and archive cleanup a checkout compaction runs. It
-    /// builds the same cohort; its ownership re-proof decisions are counted
-    /// in their own lane ([`ClosedCohortPurpose::Retirement`]).
-    pub(crate) fn closed_artifact_checkout_cohort_for_retirement(
-        &mut self,
-        session_id: i64,
-        worktree: &Path,
-        deadline: Option<Instant>,
-    ) -> Result<Option<ClosedArtifactCheckoutCohort>, BrokerOpError> {
-        self.closed_artifact_checkout_cohort_for_session_mode(
-            session_id,
-            worktree,
-            deadline,
-            ClosedCohortPurpose::Retirement,
-        )
-    }
-
-    /// Whether every pending index change provably leaves this checkout's
-    /// indexed rows correct: the last discovery lap completed, no row is
-    /// unresolved, and no pending session's new or previously indexed path
-    /// overlaps the checkout or shares its Git directory. Any doubt, including
-    /// a path that cannot be resolved or more rows than the bound, is `false`.
-    /// It never writes the index.
-    fn pending_cleanup_delta_spares_checkout(
-        &mut self,
-        canonical_path: &str,
-        git_dir: Option<&Path>,
-        deadline: Option<Instant>,
-    ) -> Result<bool, BrokerOpError> {
-        let Some(delta) = self.store().cleanup_cohort_pending_delta(
-            crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE,
-            CLEANUP_COHORT_SCAN_PAGE_SIZE,
-        )?
-        else {
-            return Ok(false);
-        };
-        let Some(rows) = delta.rows else {
-            return Ok(false);
-        };
-        // With nothing pending, an incomplete index means a lap restart that
-        // the delta cannot describe.
-        if !delta.lap_complete || delta.unresolved_rows != 0 || rows.is_empty() {
-            return Ok(false);
-        }
-        let checkout = Path::new(canonical_path);
-        let overlaps = |path: &Path| path.starts_with(checkout) || checkout.starts_with(path);
-        let same_git_dir = |other: &Path| git_dir.is_some_and(|git_dir| git_dir == other);
-        for row in &rows {
-            if deadline_expired(deadline) {
-                return Ok(false);
-            }
-            if let Some((raw, indexed_canonical, indexed_git_dir)) = &row.indexed
-                && (overlaps(Path::new(raw))
-                    || overlaps(Path::new(indexed_canonical))
-                    || indexed_git_dir
-                        .as_deref()
-                        .is_some_and(|dir| same_git_dir(Path::new(dir))))
-            {
-                return Ok(false);
-            }
-            if let Some(raw) = &row.current_raw_path {
-                let resolved = ResolvedWorktreePath::resolve(Path::new(raw));
-                if !resolved.resolution_errors.is_empty()
-                    || overlaps(Path::new(raw))
-                    || overlaps(&resolved.canonical_or_raw)
-                    || resolved.git_dir.as_deref().is_some_and(same_git_dir)
-                {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
-    }
-
-    /// Read-only variant for explicit artifact-use marker review. An
-    /// incomplete path index is a refusal here: planning must not advance or
-    /// otherwise mutate the cleanup cohort index. See [`ClosedCohortPurpose`]
-    /// for how its witness comparison differs from reclaim.
-    pub(crate) fn closed_artifact_checkout_cohort_for_session_readonly(
-        &mut self,
-        session_id: i64,
-        worktree: &Path,
-        deadline: Option<Instant>,
-    ) -> Result<ClosedArtifactCheckoutCohortResolution, BrokerOpError> {
-        self.closed_artifact_checkout_cohort_for_session_detailed_mode(
-            session_id,
-            worktree,
-            deadline,
-            ClosedCohortPurpose::MarkerReview,
-        )
-    }
-
-    fn closed_artifact_checkout_cohort_for_session_mode(
-        &mut self,
-        session_id: i64,
-        worktree: &Path,
-        deadline: Option<Instant>,
-        purpose: ClosedCohortPurpose,
-    ) -> Result<Option<ClosedArtifactCheckoutCohort>, BrokerOpError> {
-        Ok(
-            match self.closed_artifact_checkout_cohort_for_session_detailed_mode(
-                session_id, worktree, deadline, purpose,
-            )? {
-                ClosedArtifactCheckoutCohortResolution::Available(cohort) => Some(cohort),
-                ClosedArtifactCheckoutCohortResolution::Unavailable(_) => None,
-            },
-        )
-    }
-
-    /// Construct one complete cohort and retain the first failed proof as a
-    /// typed reason for bounded worker diagnostics. The apply-time snapshot
-    /// remains authoritative and detects any change since this lookup.
-    pub(crate) fn closed_artifact_checkout_cohort_for_session_detailed(
-        &mut self,
-        session_id: i64,
-        worktree: &Path,
-        deadline: Option<Instant>,
-    ) -> Result<ClosedArtifactCheckoutCohortResolution, BrokerOpError> {
-        self.closed_artifact_checkout_cohort_for_session_detailed_mode(
-            session_id,
-            worktree,
-            deadline,
-            ClosedCohortPurpose::Reclaim,
-        )
-    }
-
-    fn closed_artifact_checkout_cohort_for_session_detailed_mode(
-        &mut self,
-        session_id: i64,
-        worktree: &Path,
-        deadline: Option<Instant>,
-        purpose: ClosedCohortPurpose,
-    ) -> Result<ClosedArtifactCheckoutCohortResolution, BrokerOpError> {
-        use self::ClosedArtifactCheckoutCohortResolution::{Available, Unavailable};
-        use self::ClosedArtifactCheckoutCohortUnavailableReason as Reason;
-
-        let unavailable = Unavailable;
-        let Some(mut index_state) = self
-            .store()
-            .cleanup_cohort_scan_state(crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE)?
-        else {
-            return Ok(unavailable(Reason::IndexMissing));
-        };
-        // Successful removals and concurrent authority changes enqueue only
-        // their affected rows. Drain those deltas in place; do not restart the
-        // full filesystem lap between candidates in one pass.
-        while purpose.reclaims()
-            && !index_state.complete
-            && index_state.after_session_id >= index_state.high_water_session_id
-            && index_state.pending_dirty_rows > 0
-        {
-            if deadline_expired(deadline) {
-                return Ok(unavailable(Reason::DeadlineExceeded));
-            }
-            let Some(next) = self.advance_cleanup_cohort_scan(deadline)? else {
-                return Ok(unavailable(if deadline_expired(deadline) {
-                    Reason::DeadlineExceeded
-                } else {
-                    Reason::IndexIncomplete
-                }));
-            };
-            index_state = next;
-        }
-        if deadline_expired(deadline) {
-            return Ok(unavailable(Reason::DeadlineExceeded));
-        }
-        // Reclaim needs the whole index. Marker review only needs the rows for
-        // this checkout, so a busy repository's unrelated session churn is
-        // checked below against the pending delta instead of refusing here.
-        let scoped_index_check = !index_state.complete || index_state.unresolved_rows != 0;
-        if scoped_index_check && purpose.reclaims() {
-            return Ok(unavailable(Reason::IndexIncomplete));
-        }
-        let witness_revision = self.store().cleanup_witness_revision()?;
-        let selected = self.store().session(session_id)?;
-        if !selected.status.is_closed() || selected.cleanup_state != SessionCleanupState::Closed {
-            return Ok(unavailable(Reason::SessionChanged));
-        }
-        let resolved = ResolvedWorktreePath::resolve(worktree);
-        if !resolved.resolution_errors.is_empty() {
-            return Ok(unavailable(Reason::PathResolutionFailed));
-        }
-        if deadline_expired(deadline) {
-            return Ok(unavailable(Reason::DeadlineExceeded));
-        }
-        let Some(canonical_path) = resolved.canonical_or_raw.to_str().map(str::to_owned) else {
-            return Ok(unavailable(Reason::PathNotUtf8));
-        };
-        let checkout_git_dir = resolved.git_dir.clone();
-        if scoped_index_check
-            && !self.pending_cleanup_delta_spares_checkout(
-                &canonical_path,
-                checkout_git_dir.as_deref(),
-                deadline,
-            )?
-        {
-            return Ok(unavailable(Reason::IndexIncomplete));
-        }
-        let (sessions, group_truncated) = self.store().cleanup_cohort_sessions_for_path(
-            crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE,
-            &canonical_path,
-        )?;
-        if group_truncated {
-            return Ok(unavailable(Reason::CohortTruncated));
-        }
-        if sessions.is_empty() || !sessions.iter().any(|session| session.id == session_id) {
-            return Ok(unavailable(Reason::CohortMembershipChanged));
-        }
-        if sessions.iter().any(|session| {
-            !session.status.is_closed() || session.cleanup_state != SessionCleanupState::Closed
-        }) {
-            return Ok(unavailable(Reason::NonClosedAlias));
-        }
-        let group_ids = sessions
-            .iter()
-            .map(|session| session.id)
-            .collect::<std::collections::BTreeSet<_>>();
-
-        let mut candidate_paths = std::collections::BTreeSet::new();
-        let mut candidate_ancestors = std::collections::BTreeSet::new();
-        for path in [&resolved.raw, &resolved.canonical_or_raw] {
-            let Some(text) = path.to_str() else {
-                return Ok(unavailable(Reason::PathNotUtf8));
-            };
-            candidate_paths.insert(text.to_owned());
-            for ancestor in path.ancestors() {
-                let Some(text) = ancestor.to_str() else {
-                    return Ok(unavailable(Reason::PathNotUtf8));
-                };
-                candidate_ancestors.insert(text.to_owned());
-            }
-        }
-        let candidate_paths = candidate_paths.into_iter().collect::<Vec<_>>();
-        let candidate_ancestors = candidate_ancestors.into_iter().collect::<Vec<_>>();
-        let git_dir = resolved.git_dir.as_deref().and_then(Path::to_str);
-        let alias_rows = self.store().cleanup_cohort_alias_rows(
-            crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE,
-            &candidate_ancestors,
-            &candidate_paths,
-            git_dir,
-        )?;
-        let resolved_candidate = resolved;
-
-        let current_witness = if sessions
-            .iter()
-            .any(|session| session.origin == SessionOrigin::Spawned)
-        {
-            if deadline_expired(deadline) {
-                return Ok(unavailable(Reason::DeadlineExceeded));
-            }
-            let checkout_result = {
-                let _git_deadline = deadline.map(crate::git::limit_git_until);
-                GitRepo::discover(&resolved_candidate.canonical_or_raw)
-            };
-            let checkout = match checkout_result {
-                Ok(checkout) => checkout,
-                Err(_) => {
-                    let reason = if deadline_expired(deadline) {
-                        Reason::DeadlineExceeded
-                    } else if matches!(
-                        std::fs::symlink_metadata(&resolved_candidate.canonical_or_raw),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound
-                    ) {
-                        Reason::CheckoutMissing
-                    } else {
-                        Reason::GitCheckoutUnavailable
-                    };
-                    return Ok(unavailable(reason));
-                }
-            };
-            if deadline_expired(deadline) {
-                return Ok(unavailable(Reason::DeadlineExceeded));
-            }
-            let witness = {
-                let _git_deadline = deadline.map(crate::git::limit_git_until);
-                checkout.spawned_worktree_instance_witness()
-            };
-            if deadline_expired(deadline) {
-                return Ok(unavailable(Reason::DeadlineExceeded));
-            }
-            witness
-        } else {
-            None
-        };
-
-        let mut snapshots = Vec::with_capacity(sessions.len());
-        let mut owner_session_id = None;
-        let mut ownership_reproof = None;
-        for session in &sessions {
-            if deadline_expired(deadline) {
-                return Ok(unavailable(Reason::DeadlineExceeded));
-            }
-            let spawned_instance_witness = if session.origin == SessionOrigin::Spawned {
-                self.store().spawned_worktree_instance_witness(session.id)?
-            } else {
-                None
-            };
-            if session.origin == SessionOrigin::Spawned {
-                let saved = spawned_instance_witness
-                    .as_ref()
-                    .filter(|witness| witness.worktree_path == canonical_path);
-                let exact = saved.is_some_and(|witness| {
-                    current_witness
-                        .as_ref()
-                        .is_some_and(|current| match purpose {
-                            ClosedCohortPurpose::Reclaim
-                            | ClosedCohortPurpose::Retirement
-                            | ClosedCohortPurpose::CheckoutRemoval => {
-                                witness.matches_current_instance(current)
-                            }
-                            ClosedCohortPurpose::MarkerReview => {
-                                witness.matches_instance_for_marker_review(current)
-                            }
-                        })
-                });
-                if !exact {
-                    let reproof = match (purpose.reclaims(), saved, current_witness.as_ref()) {
-                        (true, Some(saved), Some(current)) => {
-                            match self.checkout_ownership_reproof(
-                                purpose.reproof_lane(),
-                                session,
-                                Path::new(&canonical_path),
-                                saved,
-                                current,
-                                None,
-                                deadline,
-                            ) {
-                                Ok(reproof) => Some(reproof),
-                                // The objects are the same but the Git half
-                                // refused: a reason of its own, so the
-                                // refusal is countable apart from a replaced
-                                // checkout.
-                                Err(ReproofFailure::Refused(_))
-                                    if !matches!(
-                                        saved.compare_checkout_identity(current),
-                                        crate::events::CheckoutIdentityMatch::Differs(_)
-                                    ) =>
-                                {
-                                    return Ok(unavailable(Reason::OwnershipReproofRefused));
-                                }
-                                Err(ReproofFailure::Refused(_)) => None,
-                                // Unproven for now, not refused: retry.
-                                Err(ReproofFailure::Unavailable(_)) => {
-                                    return Ok(unavailable(Reason::DeadlineExceeded));
-                                }
-                            }
-                        }
-                        _ => None,
-                    };
-                    let Some(reproof) = reproof else {
-                        return Ok(unavailable(Reason::SpawnedWitnessMismatch));
-                    };
-                    ownership_reproof = Some(reproof);
-                }
-            }
-            if owner_session_id.is_none()
-                && session.origin == SessionOrigin::Spawned
-                && spawned_instance_witness
-                    .as_ref()
-                    .is_some_and(|witness| witness.worktree_path == canonical_path)
-            {
-                owner_session_id = Some(session.id);
-            }
-            snapshots.push(ClosedArtifactSessionSnapshot {
-                id: session.id,
-                worktree_path: session.worktree_path.clone(),
-                branch: session.branch.clone(),
-                origin: session.origin,
-                spawned_instance_witness,
-            });
-        }
-        let Some(owner_session_id) = owner_session_id else {
-            return Ok(unavailable(Reason::SpawnedOwnerMissing));
-        };
-        // Marker review may also prove a removed alias against the owner's
-        // saved witness: it was verified against the live checkout above, and
-        // unlike a fresh observation it shares the predecessor's mount epoch,
-        // so a later remount's renumbering does not break the comparison.
-        let saved_owner_witness = match purpose {
-            ClosedCohortPurpose::Reclaim
-            | ClosedCohortPurpose::Retirement
-            | ClosedCohortPurpose::CheckoutRemoval => None,
-            ClosedCohortPurpose::MarkerReview => snapshots
-                .iter()
-                .find(|snapshot| snapshot.id == owner_session_id)
-                .and_then(|snapshot| snapshot.spawned_instance_witness.clone()),
-        };
-        let mut retired_predecessors = Vec::new();
-        let mut handed_over_predecessors = Vec::new();
-        for row in alias_rows {
-            if deadline_expired(deadline) {
-                return Ok(unavailable(Reason::DeadlineExceeded));
-            }
-            if row.resolution_error.is_some() {
-                return Ok(unavailable(Reason::AliasResolutionFailed));
-            }
-            let row_path = ResolvedWorktreePath {
-                raw: PathBuf::from(&row.raw_path),
-                canonical_or_raw: PathBuf::from(&row.canonical_path),
-                git_dir: row.git_dir.map(PathBuf::from),
-                resolution_errors: Vec::new(),
-            };
-            match live_worktree_overlap(&resolved_candidate, &row_path) {
-                LiveOverlapEvidence::Disjoint => {}
-                LiveOverlapEvidence::Overlap
-                    if row.cleanup_state == "closed" && group_ids.contains(&row.session_id) => {}
-                LiveOverlapEvidence::Overlap
-                    if row.cleanup_state == "cleaned"
-                        && row.canonical_path == canonical_path
-                        && self.replacement_chain_reaches_cohort(
-                            row.session_id,
-                            &canonical_path,
-                            &group_ids,
-                        )? =>
-                {
-                    if !handed_over_predecessors.contains(&row.session_id) {
-                        handed_over_predecessors.push(row.session_id);
-                    }
-                }
-                LiveOverlapEvidence::Overlap => {
-                    if let Some(current_witness) = current_witness.as_ref() {
-                        let owner = sessions
-                            .iter()
-                            .find(|session| session.id == owner_session_id)
-                            .expect("validated cohort owner");
-                        let proof_witnesses = std::iter::once(current_witness)
-                            .chain(saved_owner_witness.as_ref())
-                            .collect::<Vec<_>>();
-                        if let Some(predecessor) = self.removed_historical_checkout_alias(
-                            row.session_id,
-                            owner,
-                            &proof_witnesses,
-                        )? {
-                            if purpose == ClosedCohortPurpose::MarkerReview
-                                && !retired_predecessors.iter().any(
-                                    |known: &ClosedArtifactSessionSnapshot| {
-                                        known.id == predecessor.id
-                                    },
-                                )
-                            {
-                                retired_predecessors.push(predecessor);
-                            }
-                            continue;
-                        }
-                    }
-                    return Ok(unavailable(Reason::AliasOverlapOutsideCohort));
-                }
-                LiveOverlapEvidence::Unknown => {
-                    return Ok(unavailable(Reason::LiveAliasUnknown));
-                }
-            }
-        }
-
-        let index_now = self
-            .store()
-            .cleanup_cohort_scan_state(crate::store::cleanup_cohort::CLEANUP_COHORT_NAMESPACE)?;
-        let index_moved = index_now.as_ref().is_none_or(|current| {
-            current.revision != index_state.revision
-                || current.alias_refresh_generation != index_state.alias_refresh_generation
-        });
-        // A scoped review re-proves the pending delta, which may have grown
-        // while the cohort was read; otherwise the index must still be complete.
-        let index_still_valid = !index_moved
-            && if scoped_index_check {
-                self.pending_cleanup_delta_spares_checkout(
-                    &canonical_path,
-                    checkout_git_dir.as_deref(),
-                    deadline,
-                )?
-            } else {
-                index_now.is_some_and(|current| current.complete)
-            };
-        if !index_still_valid {
-            return Ok(unavailable(Reason::IndexChanged));
-        }
-        if self.store().cleanup_witness_revision()? != witness_revision {
-            return Ok(unavailable(Reason::WitnessChanged));
-        }
-        Ok(Available(ClosedArtifactCheckoutCohort {
-            worktree: resolved_candidate.canonical_or_raw,
-            sessions: snapshots,
-            owner_session_id,
-            alias_refresh_generation: index_state.alias_refresh_generation,
-            retired_predecessors,
-            handed_over_predecessors,
-            ownership_reproof,
-        }))
-    }
-
-    /// Whether `alias_id` was retired by `--replace-stale` into this checkout:
-    /// following replacement links from it reaches a member of `group_ids`,
-    /// and every session on the way is cleaned and recorded at this exact
-    /// canonical path. A replaced session never had a checkout of its own, so
-    /// such an alias is the cohort's own history, not an outside occupant.
-    fn replacement_chain_reaches_cohort(
-        &self,
-        alias_id: i64,
-        canonical_path: &str,
-        group_ids: &std::collections::BTreeSet<i64>,
-    ) -> Result<bool, BrokerOpError> {
-        const MAX_REPLACEMENT_LINKS: usize = 64;
-        let same_checkout = |session: &Session| {
-            ResolvedWorktreePath::resolve(Path::new(&session.worktree_path))
-                .canonical_or_raw
-                .to_str()
-                == Some(canonical_path)
-        };
-        let mut current = alias_id;
-        for _ in 0..MAX_REPLACEMENT_LINKS {
-            let session = self.store_ref().session(current)?;
-            if session.status != crate::types::SessionStatus::Cleaned
-                || session.cleanup_state != SessionCleanupState::Cleaned
-                || !same_checkout(&session)
-            {
-                return Ok(false);
-            }
-            let Some(successor) = self.store_ref().session_replacement_successor(current)? else {
-                return Ok(false);
-            };
-            if successor <= current {
-                return Ok(false);
-            }
-            if group_ids.contains(&successor) {
-                return Ok(same_checkout(&self.store_ref().session(successor)?));
-            }
-            current = successor;
-        }
-        Ok(false)
-    }
-
-    /// Re-prove broker ownership of a closed checkout whose schema-2 spawn
-    /// witness differs from today's observation only by renumbered devices,
-    /// for the automatic lane ([`Self::checkout_ownership_reproof`]).
-    /// Gathers every condition of [`RenumberReproofEvidence`] and refuses on
-    /// the first that fails. Callers must already have required that the
-    /// exact comparison failed; this never widens a schema-1 check, and a
-    /// schema-3 witness reaches it only when a recorded UUID differs or
-    /// cannot be observed, which it refuses.
-    ///
-    /// Registration and branch evidence are read from this checkout's own
-    /// registration files under the common directory, fresh on every call
-    /// and without listing every worktree; the one Git call (the broker-root
-    /// ownership check) is bounded by `deadline`. Evidence that cannot be
-    /// gathered in time is [`ReproofFailure::Unavailable`], never a refusal.
-    pub(crate) fn renumbered_witness_reproof(
-        &self,
-        session: &Session,
-        worktree: &Path,
-        saved: &crate::events::SpawnedWorktreeInstanceWitness,
-        current: &crate::events::SpawnedWorktreeInstanceWitness,
-        deadline: Option<Instant>,
-    ) -> Result<(), ReproofFailure> {
-        self.checkout_ownership_reproof(
-            OwnershipReproofLane::Automatic,
-            session,
-            worktree,
-            saved,
-            current,
-            None,
-            deadline,
-        )
-        .map(|_| ())
-    }
-
-    /// The one ownership re-proof every deletion lane (automatic removal, GC
-    /// reclamation and compaction, `finish` and its interrupted-cleanup
-    /// recovery) uses when a saved identity no longer matches today's
-    /// checkout exactly. The filesystem half
-    /// ([`crate::events::SpawnedWorktreeInstanceWitness::compare_checkout_identity`])
-    /// requires unchanged paths, inodes and root generation, and either equal
-    /// recorded volume UUIDs or, for a record saved without them, an unchanged
-    /// device-sharing pattern; the Git half requires a closed spawned session
-    /// naming the checkout under the broker root, this repository's
-    /// registration of it, its `HEAD` on the session branch with that branch
-    /// resolving to the same commit, and, where the broker recorded a commit
-    /// for this checkout (`recorded_head`: the finish recovery proof's head),
-    /// `HEAD` still at that commit. Witness lanes record no commit, so for
-    /// them the branch condition binds `HEAD` to the branch, not to a commit.
-    /// Returns the re-proof that held. Each decision is counted in `lane`
-    /// (refusals also under the reason's own counter,
-    /// [`ownership_reproof_refusal_counter`]); [`OwnershipReproofLane::Quiet`]
-    /// counts nothing.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn checkout_ownership_reproof(
-        &self,
-        lane: OwnershipReproofLane,
-        session: &Session,
-        worktree: &Path,
-        saved: &crate::events::SpawnedWorktreeInstanceWitness,
-        current: &crate::events::SpawnedWorktreeInstanceWitness,
-        recorded_head: Option<&str>,
-        deadline: Option<Instant>,
-    ) -> Result<&'static str, ReproofFailure> {
-        let refuse = |condition: &str| -> Result<&'static str, ReproofFailure> {
-            lane.record_refused(condition);
-            Err(ReproofFailure::Refused(format!(
-                "spawn-time worktree identity device renumber re-proof refused: {condition}"
-            )))
-        };
-        let unavailable = |detail: String| -> Result<&'static str, ReproofFailure> {
-            lane.record_unavailable();
-            Err(ReproofFailure::Unavailable(detail))
-        };
-        // The filesystem half first: it needs no Git process.
-        use crate::events::CheckoutIdentityMatch;
-        match saved.compare_checkout_identity(current) {
-            CheckoutIdentityMatch::DeviceRenumber | CheckoutIdentityMatch::VolumeUuid => {}
-            CheckoutIdentityMatch::Exact => return refuse(REPROOF_NOTHING_TO_REPROVE),
-            CheckoutIdentityMatch::Differs(condition) => return refuse(condition),
-        }
-        if deadline_expired(deadline) {
-            return unavailable("the pass deadline passed before the re-proof".into());
-        }
-        let canonical =
-            |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let worktree = canonical(worktree);
-        let under_broker_root = {
-            let _git_deadline = deadline.map(crate::git::limit_git_until);
-            match self.is_broker_owned_worktree_checked(session, &worktree) {
-                Ok(owned) => owned,
-                Err(error) => {
-                    return unavailable(format!("the broker root could not be checked: {error}"));
-                }
-            }
-        };
-        if deadline_expired(deadline) {
-            return unavailable("the pass deadline passed during the re-proof".into());
-        }
-        let this_common = match self.repo_handle().git_common_dir() {
-            Ok(common) => canonical(&common),
-            Err(error) => {
-                return unavailable(format!(
-                    "this repository's common directory is unreadable: {error}"
-                ));
-            }
-        };
-        let registration_started = Instant::now();
-        let common = Path::new(&current.git_common_path);
-        let admin = Path::new(&current.git_admin_path);
-        let registered = registration_names_checkout(common, admin, &worktree);
-        let (checkout_branch, checkout_head) = registration_head(common, admin);
-        let branch_tip =
-            resolve_branch_ref_in_common(common, &format!("refs/heads/{}", session.branch));
-        lane.record_registration(registration_started.elapsed());
-        let evidence = RenumberReproofEvidence {
-            origin_spawned: session.origin == SessionOrigin::Spawned,
-            closed: session.status.is_closed()
-                && session.cleanup_state == SessionCleanupState::Closed,
-            session_path_matches: canonical(Path::new(&session.worktree_path)) == worktree,
-            under_broker_root,
-            common_dir_is_this_repository: common == this_common.as_path(),
-            registered,
-            checkout_branch,
-            checkout_head,
-            branch_tip,
-            recorded_head: recorded_head.map(str::to_string),
-        };
-        match ownership_reproof_decision(saved, current, &session.branch, &evidence) {
-            Ok(reproof) => {
-                lane.record_reproved();
-                Ok(reproof)
-            }
-            Err(condition) => refuse(condition),
-        }
-    }
-
-    /// [`Self::closed_artifact_checkout_cohort_for_session_detailed`] for
-    /// automatic whole-checkout removal. It accepts the same ownership
-    /// re-proof as GC reclaim; only its telemetry lane differs
-    /// ([`ClosedCohortPurpose::CheckoutRemoval`]).
-    fn closed_checkout_cohort_for_removal(
-        &mut self,
-        session_id: i64,
-        worktree: &Path,
-        deadline: Option<Instant>,
-    ) -> Result<ClosedArtifactCheckoutCohortResolution, BrokerOpError> {
-        self.closed_artifact_checkout_cohort_for_session_detailed_mode(
-            session_id,
-            worktree,
-            deadline,
-            ClosedCohortPurpose::CheckoutRemoval,
-        )
-    }
-
-    /// Exclude a removed spawn's historical alias only after proving that its
-    /// cleanup preceded the current checkout instance, described by any one of
-    /// `current_witnesses`. Returns the proven predecessor's snapshot.
-    fn removed_historical_checkout_alias(
-        &self,
-        alias_id: i64,
-        owner: &Session,
-        current_witnesses: &[&crate::events::SpawnedWorktreeInstanceWitness],
-    ) -> Result<Option<ClosedArtifactSessionSnapshot>, BrokerOpError> {
-        let alias = self.store_ref().session(alias_id)?;
-        if alias.origin != SessionOrigin::Spawned
-            || alias.status != crate::types::SessionStatus::Cleaned
-            || alias.cleanup_state != SessionCleanupState::Cleaned
-        {
-            return Ok(None);
-        }
-        let Some(old_witness) = self
-            .store_ref()
-            .spawned_worktree_instance_witness(alias_id)?
-        else {
-            return Ok(None);
-        };
-        let handoff = match self.latest_handoff_for_session(alias_id) {
-            Ok(handoff) => handoff,
-            Err(BrokerOpError::HandoffNotFoundForSession { .. }) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let proven = current_witnesses.iter().any(|current| {
-            proves_removed_historical_instance(&alias, owner, &old_witness, current, &handoff)
-        });
-        Ok(proven.then(|| ClosedArtifactSessionSnapshot {
-            id: alias.id,
-            worktree_path: alias.worktree_path.clone(),
-            branch: alias.branch.clone(),
-            origin: alias.origin,
-            spawned_instance_witness: Some(old_witness),
-        }))
-    }
-
-    /// Snapshot one retained checkout's full canonical cohort and its
-    /// spawn-time owner. Adopted rows participate in the cohort identity but
-    /// cannot supply automatic cleanup authority.
-    pub(crate) fn closed_artifact_checkout_cohort_snapshot(
-        &mut self,
-        session_id: i64,
-        worktree: &Path,
-        deadline: Option<Instant>,
-    ) -> Result<Option<ClosedArtifactCheckoutCohort>, BrokerOpError> {
-        let Some(cohort) =
-            self.closed_artifact_checkout_cohort_for_session(session_id, worktree, deadline)?
-        else {
-            return Ok(None);
-        };
-        if cohort.owner_session_id() != session_id {
-            return Ok(None);
-        }
-        Ok(Some(cohort))
-    }
-
     /// Collect one bounded page of complete canonical cohorts from the
     /// revision-bound path index. A partial inventory is never used to choose
     /// a candidate; a complete inventory is paged before per-group Git or
