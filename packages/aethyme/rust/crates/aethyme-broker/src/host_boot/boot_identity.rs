@@ -1,5 +1,6 @@
 //! The identifier of the current boot.
 
+#[cfg(test)]
 use super::*;
 
 /// An identifier unique to the current boot (`kern.bootsessionuuid` on

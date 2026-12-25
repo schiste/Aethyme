@@ -36,6 +36,7 @@ mod freshness;
 
 pub use attempts::claim_refresh_attempt;
 pub use entries::age_seconds;
+#[cfg(test)]
 pub use entries::cache_path;
 use entries::read_entry;
 use entries::write_entry;

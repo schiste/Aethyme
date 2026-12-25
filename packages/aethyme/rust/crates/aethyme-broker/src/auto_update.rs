@@ -44,6 +44,7 @@ pub use apply_check::release_source_overridden;
 pub use schedule::claim_check;
 pub use schedule::interval_seconds;
 pub use schedule::opted_out;
+#[cfg(test)]
 pub use start::decide;
 pub use start::maybe_start_background;
 
