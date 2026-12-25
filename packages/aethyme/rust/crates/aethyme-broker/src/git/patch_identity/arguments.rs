@@ -1,7 +1,5 @@
 //! The pinned diff formats of patch ids.
 
-use super::*;
-
 /// Errors from git operations. `Git` carries the failing subcommand and
 /// stderr so callers can surface actionable messages verbatim.
 /// How every patch identity is computed. `--verbatim` keeps whitespace:

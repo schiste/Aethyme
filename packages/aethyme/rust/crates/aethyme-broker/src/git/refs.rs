@@ -14,5 +14,3 @@ mod remotes;
 mod resolve;
 mod targets;
 mod upstream;
-
-pub use configuration::ConfigEntry;

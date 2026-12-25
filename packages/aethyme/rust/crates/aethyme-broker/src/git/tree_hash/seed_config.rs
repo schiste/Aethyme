@@ -1,7 +1,5 @@
 //! Why a seed is refused, and the settings it needs.
 
-use super::*;
-
 /// Set `AETHYME_TREE_HASH_SEED=off` to always take the full tree hash.
 pub(super) const TREE_HASH_SEED_ENV: &str = "AETHYME_TREE_HASH_SEED";
 

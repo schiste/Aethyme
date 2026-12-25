@@ -1,7 +1,5 @@
 //! Which configuration keys a query must treat apart.
 
-use super::*;
-
 pub(super) fn is_remote_config_key(key: &str) -> bool {
     key.get(..7)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("remote."))

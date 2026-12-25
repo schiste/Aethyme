@@ -19,6 +19,7 @@ pub(crate) use environment_refusals::{
 };
 pub(super) use graph_verification::graph_verification_git_enabled;
 pub(crate) use graph_verification::graph_verification_git_guard;
+pub(super) use hardening::NO_HOOKS_PATH;
 #[cfg(test)]
 pub(crate) use hardening::with_hardened_git_for_test;
 pub(crate) use hardening::{git_is_hardened, harden_git_for_this_process};

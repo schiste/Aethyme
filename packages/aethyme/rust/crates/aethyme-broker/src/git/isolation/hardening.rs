@@ -5,10 +5,10 @@ use super::*;
 /// A `core.hooksPath` under which no hook can exist: a path below a device
 /// file is never a directory, so Git finds no executable hook there.
 #[cfg(unix)]
-const NO_HOOKS_PATH: &str = "/dev/null";
+pub(in super::super) const NO_HOOKS_PATH: &str = "/dev/null";
 
 #[cfg(not(unix))]
-const NO_HOOKS_PATH: &str = "NUL";
+pub(in super::super) const NO_HOOKS_PATH: &str = "NUL";
 
 #[cfg(test)]
 fn thread_hardened() -> bool {

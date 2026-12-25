@@ -65,7 +65,7 @@ mod worktree_teardown;
 pub(crate) use checkout_state::checked_worktree_git_dir;
 #[cfg(test)]
 use checkout_state::checkout_worker_default_from_config;
-pub use checkout_state::{InProgressOperation, worktree_operation_in_progress};
+pub use checkout_state::worktree_operation_in_progress;
 use checkout_state::{git_config_bool_or_unset, worktree_git_dir};
 pub use dirtiness::UncommittedSummary;
 pub(crate) use errors::CheckoutDiscoveryFailure;
@@ -80,6 +80,7 @@ use graph_snapshot::{
     run_isolated_graph_git,
 };
 pub use history::{CommitShape, LoggedCommit};
+use isolation::NO_HOOKS_PATH;
 #[cfg(test)]
 pub(crate) use isolation::with_hardened_git_for_test;
 pub(crate) use isolation::{
@@ -118,8 +119,10 @@ use patch_identity::PINNED_DIFF_FORMAT_ARGS;
 pub(crate) use patch_identity::PatchIdCache;
 #[cfg(test)]
 use patch_identity::{PATCH_ID_ARGS, first_parent_patch_id_log_args, patch_id_diff_args};
+#[cfg(test)]
+use program::BypassedGit;
 pub use program::{
-    BypassedGit, GitOutputTrust, SUBPROCESS_PATH_NOTE_PREFIX, git_output_trust, join_reasons,
+    GitOutputTrust, SUBPROCESS_PATH_NOTE_PREFIX, git_output_trust, join_reasons,
     require_fresh_git_probe, sanitized_subprocess_path, subprocess_path_note,
 };
 use program::{GitProgram, git_program, require_trustworthy_porcelain};
@@ -137,10 +140,10 @@ use push_config::{
     MAX_PUSH_QUERY_CONFIG_BYTES, capture_bounded_git_config, clear_git_repository_context,
     push_query_config,
 };
-pub use refs::ConfigEntry;
+use remote_refs::PUSH_EVIDENCE_REMOTE;
 pub use remote_refs::RemoteDefaultBranch;
 #[cfg(test)]
-use remote_refs::{AdvisoryLine, PUSH_EVIDENCE_REMOTE, advisory_line};
+use remote_refs::{AdvisoryLine, advisory_line};
 #[cfg(test)]
 use run::GitBatchInputError;
 #[cfg(unix)]
@@ -154,10 +157,10 @@ use run::{
 };
 use snapshot_run::commits_touching_paths_from_log;
 pub(crate) use snapshot_run::{SnapshotGitCall, run_snapshot_git, untracked_hash_pathspecs};
+#[cfg(test)]
+pub(crate) use spawn::git_subcommand_is_read_only;
 use spawn::git_subcommand_transfers;
-pub(crate) use spawn::{
-    git_command, git_subcommand_is_read_only, git_subcommand_key, prepare_git_child_io,
-};
+pub(crate) use spawn::{git_command, git_subcommand_key, prepare_git_child_io};
 #[cfg(test)]
 use timeouts::git_timeout_from;
 #[cfg(test)]

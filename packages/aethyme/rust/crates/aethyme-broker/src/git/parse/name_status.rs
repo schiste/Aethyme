@@ -1,7 +1,5 @@
 //! `--name-status` output.
 
-use super::*;
-
 pub(in super::super) fn changed_path_log_args() -> Vec<&'static str> {
     vec![
         "log",

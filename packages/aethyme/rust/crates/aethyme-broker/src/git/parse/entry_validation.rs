@@ -1,7 +1,5 @@
 //! Whether a mode or object id is one Git writes.
 
-use super::*;
-
 fn valid_git_mode(field: &[u8]) -> bool {
     field.len() == 6 && field.iter().all(|byte| (b'0'..=b'7').contains(byte))
 }

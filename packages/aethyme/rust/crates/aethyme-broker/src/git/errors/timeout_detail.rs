@@ -1,7 +1,5 @@
 //! Which bound stopped a Git child, and how that reads.
 
-use super::*;
-
 /// Which limit ended a Git command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitTimeoutSource {

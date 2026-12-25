@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn resolve_git_program() -> GitProgram {
+pub(super) fn resolve_git_program() -> GitProgram {
     let _span = crate::phase_telemetry::span("git_program_resolve");
     let fresh = FRESH_GIT_PROBE_REQUIRED.load(Ordering::SeqCst);
     if fresh {

@@ -1,7 +1,5 @@
 //! Which environment variables Git reads.
 
-use super::*;
-
 pub(in super::super) fn is_git_environment_key(key: &std::ffi::OsStr) -> bool {
     key.to_string_lossy()
         .to_ascii_uppercase()

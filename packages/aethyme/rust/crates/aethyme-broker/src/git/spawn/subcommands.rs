@@ -1,7 +1,5 @@
 //! Naming a command line's subcommand and whether it only reads.
 
-use super::*;
-
 /// The subcommand of a Git argument list (past global options) and the
 /// words after it.
 fn git_subcommand_and_rest<'a>(args: &[&'a str]) -> Option<(&'a str, Vec<&'a str>)> {

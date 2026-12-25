@@ -12,7 +12,7 @@ mod validity;
 pub(super) use lookups::{common_dir_for, remember_common_dir, remember_root, root_for};
 pub(super) use validity::environment_allows_memory;
 
-use validity::{enabled, git_entry, with_memory};
+use validity::{git_entry, with_memory};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
