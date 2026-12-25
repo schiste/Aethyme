@@ -89,6 +89,7 @@
     "document_area-session-close_MZVS08SM3Q": {
       "paths": [
         "packages/aethyme/rust/crates/aethyme-broker/src/session_auto_close.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/session_auto_close/",
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/leases.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/leases/"
       ]
@@ -458,13 +459,15 @@
       "paths": [
         "packages/aethyme/rust/crates/aethyme-broker/src/session_freshen.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/session_freshen/",
-        "packages/aethyme/rust/crates/aethyme-broker/src/session_push.rs"
+        "packages/aethyme/rust/crates/aethyme-broker/src/session_push.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/session_push/"
       ]
     },
     "document_area-session-scratch_FBPX43FAK5": {
       "paths": [
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/scratch.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/session_scratch.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/session_scratch/",
         "packages/aethyme/rust/crates/aethyme-broker/src/storage_ledger/artifact_age.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/storage_ledger/artifact_age/"
       ]
