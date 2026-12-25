@@ -6,7 +6,7 @@ use super::*;
 /// owned storage anchor, archive parent, or repository-specific root. The
 /// canonical paths must retain the exact expected parent chain.
 #[derive(Debug)]
-struct ArchiveRootError {
+pub(super) struct ArchiveRootError {
     pub(super) path: PathBuf,
     pub(super) reason: String,
 }

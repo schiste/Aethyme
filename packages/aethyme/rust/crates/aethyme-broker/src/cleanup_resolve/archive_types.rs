@@ -64,7 +64,7 @@ pub(super) struct StoredManifest {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StoredPatch {
+pub(super) struct StoredPatch {
     pub(super) file: String,
     pub(super) bytes: u64,
     pub(super) sha256: String,
