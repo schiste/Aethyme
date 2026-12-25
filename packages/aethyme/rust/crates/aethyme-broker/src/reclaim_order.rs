@@ -14,6 +14,12 @@
 
 use std::cmp::Ordering;
 
+mod budget;
+mod ordering;
+
+pub use budget::{clears_budget, deficit_bytes, over_budget};
+pub use ordering::{order_for, sort_by_order};
+
 /// The rule a plan ordered itself by, and why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,72 +55,6 @@ pub struct ReclaimRanking {
     /// When this stopped being live. Smaller is older.
     pub retained_since_ms: i64,
     pub estimated_bytes: u64,
-}
-
-/// Whether a budget is set and exceeded.
-///
-/// A budget of `0` is off, not "no bytes allowed" -- the same convention the
-/// rest of the retention policy uses for a disabled limit.
-pub fn over_budget(retained_bytes: u64, budget: u64) -> bool {
-    budget > 0 && retained_bytes >= budget
-}
-
-/// How far over the budget the retained bytes are. `0` when within it or when
-/// no budget is set.
-pub fn deficit_bytes(retained_bytes: u64, budget: u64) -> u64 {
-    if budget == 0 {
-        0
-    } else {
-        retained_bytes.saturating_sub(budget)
-    }
-}
-
-/// Whether applying everything in a plan would bring retention under budget.
-///
-/// This is the question the boolean never answered. Being over budget with a
-/// plan that closes the gap is a queue of work; being over budget with a plan
-/// that cannot is a policy that will never be satisfied, and the two should
-/// not read the same.
-pub fn clears_budget(retained_bytes: u64, budget: u64, reclaimable_bytes: u64) -> bool {
-    if budget == 0 {
-        return true;
-    }
-    retained_bytes.saturating_sub(reclaimable_bytes) < budget
-}
-
-pub fn order_for(retained_bytes: u64, budget: u64) -> ReclaimOrder {
-    if over_budget(retained_bytes, budget) {
-        ReclaimOrder::LargestFirst
-    } else {
-        ReclaimOrder::OldestFirst
-    }
-}
-
-/// Total ordering, so a plan is byte-identical across runs on unchanged input.
-///
-/// Both rules fall through to the other criterion and then to `id`. Ties are
-/// common -- empty worktrees all measure zero, worktrees closed by one sweep
-/// share a timestamp -- and a plan whose order wobbles between runs produces a
-/// digest that wobbles with it, which would invalidate an operator's
-/// confirmation for no reason at all.
-pub fn compare(order: ReclaimOrder, left: &ReclaimRanking, right: &ReclaimRanking) -> Ordering {
-    match order {
-        ReclaimOrder::OldestFirst => left
-            .retained_since_ms
-            .cmp(&right.retained_since_ms)
-            .then(right.estimated_bytes.cmp(&left.estimated_bytes))
-            .then(left.id.cmp(&right.id)),
-        ReclaimOrder::LargestFirst => right
-            .estimated_bytes
-            .cmp(&left.estimated_bytes)
-            .then(left.retained_since_ms.cmp(&right.retained_since_ms))
-            .then(left.id.cmp(&right.id)),
-    }
-}
-
-/// Sort in place by `order`, reading each item's ranking facts through `key`.
-pub fn sort_by_order<T>(items: &mut [T], order: ReclaimOrder, key: impl Fn(&T) -> ReclaimRanking) {
-    items.sort_by(|left, right| compare(order, &key(left), &key(right)));
 }
 
 #[cfg(test)]

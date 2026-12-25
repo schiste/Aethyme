@@ -32,6 +32,7 @@ use start_warning::broker_start_warning_with_binary;
 /// stale-binary warning. Entries are path prefixes: one without `.rs` also
 /// covers the modules split out into the directory of that name.
 const BROKER_CORRECTNESS_PATHS: &[&str] = &[
+    "packages/aethyme/rust/crates/aethyme-broker/src/reclaim/",
     "packages/aethyme/rust/crates/aethyme-broker/src/operations",
     "packages/aethyme/rust/crates/aethyme-broker/src/gates",
     "packages/aethyme/rust/crates/aethyme-broker/src/retention.rs",
