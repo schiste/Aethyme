@@ -1,7 +1,5 @@
 //! Why a trash could not be opened.
 
-use super::*;
-
 /// Why a failed system call failed, as a counter-safe cause name: the
 /// process ran out of descriptors, the volume is full or read-only, the
 /// filesystem does not support the call, permission was denied, and so on.

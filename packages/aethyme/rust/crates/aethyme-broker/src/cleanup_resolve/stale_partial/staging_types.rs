@@ -1,7 +1,5 @@
 //! Staging directories and why one is unproven.
 
-use super::*;
-
 /// The staging places of one session's retirement archive, in order of use.
 pub(in super::super) fn retirement_staging_names(session_id: i64) -> [String; 2] {
     [

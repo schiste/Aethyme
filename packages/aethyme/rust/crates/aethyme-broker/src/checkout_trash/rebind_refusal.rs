@@ -1,7 +1,5 @@
 //! Why a row is not rebound after a remount.
 
-use super::*;
-
 /// Why a trash row recorded on another device than its trash's current one
 /// was not rebound to it ([`rebind_rows`]). Each names a counter
 /// (`checkout_trash_rebind_refused_<cause>`) and never a path or an id.

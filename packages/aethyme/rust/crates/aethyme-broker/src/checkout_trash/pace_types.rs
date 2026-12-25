@@ -1,7 +1,5 @@
 //! How much the deleter needs and what the host reports.
 
-use super::*;
-
 /// How fast the deleter may unlink.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeleterPace {

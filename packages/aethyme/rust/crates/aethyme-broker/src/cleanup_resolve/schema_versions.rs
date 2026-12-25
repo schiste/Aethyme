@@ -1,7 +1,5 @@
 //! Schema versions and the retirement archive record file.
 
-use super::*;
-
 pub const CLEANUP_RESOLVE_SCHEMA_VERSION: u32 = 3;
 
 pub(super) const LEGACY_CLEANUP_RESOLVE_SCHEMA_VERSION: u32 = 2;
