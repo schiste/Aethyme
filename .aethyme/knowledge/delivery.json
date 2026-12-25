@@ -152,6 +152,7 @@
     "document_area-git-spawning_8M78Y217VA": {
       "paths": [
         "packages/aethyme/rust/crates/aethyme-broker/src/git.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/git/",
         "packages/aethyme/rust/crates/aethyme-broker/src/git_probe_cache.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/git_checkout_identity.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/git_checkout_identity/"
