@@ -38,6 +38,9 @@ pub(crate) use dir_handles::fstatat_nofollow;
 pub(crate) use dir_handles::open_dir_nofollow;
 pub(crate) use dir_handles::openat_dir_nofollow;
 use empty_trash_removal::remove_trash_if_empty;
+pub(crate) use entry_name_checks::is_broker_entry_name;
+pub(crate) use entry_name_checks::is_broker_entry_name_for;
+pub(crate) use entry_name_checks::registration_of;
 pub(crate) use entry_state_checks::TrashEntryState;
 pub(crate) use entry_state_checks::entry_created_ms;
 pub(crate) use entry_state_checks::stale_unconfirmable;
@@ -74,6 +77,10 @@ pub(crate) use open_checks::open_trash;
 pub(crate) use open_checks::open_trash_classified;
 pub(crate) use open_errors::TrashOpenError;
 pub(crate) use open_errors::errno_cause;
+pub(crate) use rebind_checks::apply_rebind;
+pub(crate) use rebind_checks::rebind_rows;
+pub(crate) use rebind_refusal::RebindRefusal;
+pub(crate) use rebind_tally::RebindTally;
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -85,6 +92,7 @@ pub(crate) use trash_dir::TrashDir;
 pub(crate) use trash_dir::is_directory;
 pub(crate) use trash_dir::new_entry_name;
 
+mod atomic_rename;
 mod dir_handles;
 mod empty_trash_removal;
 mod entry_name_checks;
@@ -99,15 +107,24 @@ mod open_errors;
 mod rebind_checks;
 mod rebind_refusal;
 mod rebind_tally;
+mod strip_failures;
+mod strip_move_removal;
+mod strip_types;
 mod trash_dir;
+mod worktree_move_removal;
+mod worktree_move_steps_removal;
 
-pub(crate) use entry_name_checks::is_broker_entry_name;
-pub(crate) use entry_name_checks::is_broker_entry_name_for;
-pub(crate) use entry_name_checks::registration_of;
-pub(crate) use rebind_checks::apply_rebind;
-pub(crate) use rebind_checks::rebind_rows;
-pub(crate) use rebind_refusal::RebindRefusal;
-pub(crate) use rebind_tally::RebindTally;
+pub(crate) use atomic_rename::rename_noreplace;
+pub(crate) use strip_failures::StripMoveFailure;
+pub(crate) use strip_move_removal::move_directory_to_trash;
+pub(crate) use strip_types::StripMoveRefusal;
+pub(crate) use strip_types::StripMoveStep;
+pub(crate) use strip_types::StrippedDirectory;
+use worktree_move_removal::TrashMove;
+pub(crate) use worktree_move_removal::move_orphan_worktree_to_trash;
+pub(crate) use worktree_move_removal::move_verification_worktree_to_trash;
+pub(crate) use worktree_move_removal::move_worktree_to_trash;
+use worktree_move_steps_removal::move_worktree_to_trash_as;
 
 static TRASH_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -124,537 +141,6 @@ thread_local! {
     /// [`BestEffortEnvironmentsScope`]).
     static ENVIRONMENTS_BEST_EFFORT: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
-}
-
-/// `rename` that refuses to replace an existing destination:
-/// `renameat2(RENAME_NOREPLACE)` on Linux, `renameatx_np(RENAME_EXCL)` on
-/// macOS.
-pub(crate) fn rename_noreplace(
-    from_dir: RawFd,
-    from: &str,
-    to_dir: RawFd,
-    to: &str,
-) -> std::io::Result<()> {
-    let from = c_name(from)?;
-    let to = c_name(to)?;
-    #[cfg(target_os = "linux")]
-    {
-        // The raw syscall, not `libc::renameat2`: musl has no wrapper for it,
-        // so the wrapper fails to link in the static build.
-        // SAFETY: `SYS_renameat2` receives the Linux renameat2 ABI arguments;
-        // both names are NUL-terminated and both descriptors are open.
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                from_dir,
-                from.as_ptr(),
-                to_dir,
-                to.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // <sys/stdio.h>:
-        //   int renameatx_np(int fromfd, const char *from, int tofd,
-        //                    const char *to, unsigned int flags);
-        //   #define RENAME_EXCL 0x00000004
-        unsafe extern "C" {
-            fn renameatx_np(
-                fromfd: libc::c_int,
-                from: *const libc::c_char,
-                tofd: libc::c_int,
-                to: *const libc::c_char,
-                flags: libc::c_uint,
-            ) -> libc::c_int;
-        }
-        const RENAME_EXCL: libc::c_uint = 0x0000_0004;
-        // SAFETY: both names are NUL-terminated; both descriptors are open.
-        checked(unsafe {
-            renameatx_np(from_dir, from.as_ptr(), to_dir, to.as_ptr(), RENAME_EXCL)
-        })?;
-        Ok(())
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _unsupported = (from_dir, from, to_dir, to);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "an exclusive rename is unavailable on this platform",
-        ))
-    }
-}
-
-/// Move `worktree`, a checkout directly inside the broker-owned pool `pool`,
-/// into the pool's trash and drop its Git registration (looked up from
-/// `repo`, whose Git common directory is `common_dir`).
-///
-/// Order: the registration and any lock are checked first (a lock anyone
-/// but the broker placed refuses); environments bound to the checkout are
-/// destroyed (a failure keeps everything in place); `record_pending` stores
-/// the entry's row (the source directory's identity and this process) before
-/// anything moves; the exclusive rename comes next, and a failure there
-/// leaves the checkout exactly as it was. After a successful rename nothing
-/// moves the entry back. The registration, with the broker's lock, goes last.
-/// Nothing in the checkout is unlinked here.
-pub(crate) fn move_worktree_to_trash(
-    repo: &crate::git::GitRepo,
-    common_dir: &Path,
-    pool: &Path,
-    worktree: &Path,
-    session_id: i64,
-    record_pending: &mut dyn FnMut(&Path, &str, TrashRow) -> Result<(), String>,
-) -> Result<TrashedCheckout, String> {
-    move_worktree_to_trash_as(
-        repo,
-        common_dir,
-        pool,
-        worktree,
-        session_id,
-        TrashMove::Checkout,
-        record_pending,
-    )
-}
-
-/// [`move_worktree_to_trash`] for an orphaned checkout: its Git registration
-/// is gone, so none is looked up, locked against or removed; everything else
-/// (the pool, the start reservation, environments, the identity row and the
-/// exclusive rename) is the same.
-pub(crate) fn move_orphan_worktree_to_trash(
-    repo: &crate::git::GitRepo,
-    common_dir: &Path,
-    pool: &Path,
-    worktree: &Path,
-    session_id: i64,
-    record_pending: &mut dyn FnMut(&Path, &str, TrashRow) -> Result<(), String>,
-) -> Result<TrashedCheckout, String> {
-    move_worktree_to_trash_as(
-        repo,
-        common_dir,
-        pool,
-        worktree,
-        session_id,
-        TrashMove::Orphan,
-        record_pending,
-    )
-}
-
-/// What [`move_worktree_to_trash_as`] moves.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TrashMove {
-    /// The session's registered checkout.
-    Checkout,
-    /// A checkout whose registration is gone.
-    Orphan,
-    /// A submit verification slot.
-    Verification,
-}
-
-/// [`move_worktree_to_trash`] for a broker-created worktree that is not the
-/// session's checkout (a submit verification slot): its row is recorded as
-/// `stripped` and `verification`, so nothing reads it as the session's
-/// checkout having gone into the trash, and its bytes are not counted as
-/// strip.
-pub(crate) fn move_verification_worktree_to_trash(
-    repo: &crate::git::GitRepo,
-    common_dir: &Path,
-    pool: &Path,
-    worktree: &Path,
-    session_id: i64,
-    record_pending: &mut dyn FnMut(&Path, &str, TrashRow) -> Result<(), String>,
-) -> Result<TrashedCheckout, String> {
-    move_worktree_to_trash_as(
-        repo,
-        common_dir,
-        pool,
-        worktree,
-        session_id,
-        TrashMove::Verification,
-        record_pending,
-    )
-}
-
-fn move_worktree_to_trash_as(
-    repo: &crate::git::GitRepo,
-    common_dir: &Path,
-    pool: &Path,
-    worktree: &Path,
-    session_id: i64,
-    kind: TrashMove,
-    record_pending: &mut dyn FnMut(&Path, &str, TrashRow) -> Result<(), String>,
-) -> Result<TrashedCheckout, String> {
-    let verification = kind == TrashMove::Verification;
-    let _span = crate::phase_telemetry::span("checkout_trash_move");
-    if worktree.parent() != Some(pool) {
-        return Err(format!(
-            "{} is not directly inside the pool {}",
-            worktree.display(),
-            pool.display()
-        ));
-    }
-    let name = worktree
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| format!("{} has no usable name", worktree.display()))?
-        .to_owned();
-    if let Ok(main_root) = repo.main_root() {
-        crate::start_reservation::refuse_if_start_in_progress(&main_root, worktree)?;
-    }
-    let admin = if kind == TrashMove::Orphan {
-        None
-    } else {
-        Some(registration_of(repo, common_dir, worktree)?)
-    };
-    if let Some(admin) = &admin {
-        match std::fs::read_to_string(admin.join("locked")) {
-            Ok(reason) if reason.trim() == crate::git::BROKER_WORKTREE_LOCK_REASON => {}
-            Ok(reason) => {
-                return Err(format!(
-                    "the worktree is locked ({}); its lock is somebody else's protection",
-                    reason.trim()
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("cannot read the worktree lock: {error}")),
-        }
-    }
-    let trash = open_trash(pool)?;
-    let source = fstatat_nofollow(trash.pool.as_raw_fd(), &name)
-        .map_err(|error| format!("cannot inspect the checkout: {error}"))?;
-    if !is_directory(&source) {
-        return Err(format!("{} is not a real directory", worktree.display()));
-    }
-    // Environments bound to the checkout are destroyed first (their hooks
-    // live in it): a failure keeps everything where it is, and once the
-    // rename succeeds nothing ever moves the entry back into the pool.
-    let mut environments_pending = false;
-    if let Err(reason) = destroy_environments(worktree) {
-        if verification || !ENVIRONMENTS_BEST_EFFORT.with(std::cell::Cell::get) {
-            return Err(format!(
-                "environments bound to the checkout could not be destroyed: {reason}"
-            ));
-        }
-        crate::phase_telemetry::add("checkout_trash_environments_pending", Duration::ZERO);
-        environments_pending = true;
-    }
-    let entry = new_entry_name(session_id);
-    let (creator_pid, creator_started_ms) = this_process_identity();
-    #[allow(clippy::unnecessary_cast)]
-    let mut row = TrashRow {
-        device: source.st_dev as u64,
-        inode: source.st_ino as u64,
-        session_id,
-        failures: 0,
-        pending: true,
-        creator_pid,
-        creator_started_ms,
-        stripped: verification,
-        scratch: false,
-        verification,
-        identity_mismatch: None,
-        environments_pending,
-    };
-    record_pending(&trash.path, &entry, row)?;
-    rename_noreplace(
-        trash.pool.as_raw_fd(),
-        &name,
-        trash.trash.as_raw_fd(),
-        &entry,
-    )
-    .map_err(|error| format!("cannot move the checkout into the trash: {error}"))?;
-    crate::phase_telemetry::add("checkout_trashed", Duration::ZERO);
-    crate::git::forget_cached_worktree_registration(worktree);
-    let registration_removed = match &admin {
-        // An orphan has none to remove.
-        None => true,
-        Some(admin) => match std::fs::remove_dir_all(admin) {
-            Ok(()) => true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-            Err(_) => {
-                crate::phase_telemetry::add("checkout_trash_registration_left", Duration::ZERO);
-                false
-            }
-        },
-    };
-    row.pending = false;
-    Ok(TrashedCheckout {
-        trash_dir: trash.path.clone(),
-        entry,
-        row,
-        registration_removed,
-    })
-}
-
-/// A regenerable directory renamed out of a checkout into the pool's trash.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StrippedDirectory {
-    pub(crate) trash_dir: PathBuf,
-    pub(crate) entry: String,
-    pub(crate) row: TrashRow,
-}
-
-/// Why a directory was not moved out of its checkout.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum StripMoveRefusal {
-    /// A component of the path is a symbolic link, not a directory, or the
-    /// path is malformed.
-    NotARealDirectory(String),
-    /// The directory, or a component above it, is on another device than
-    /// the checkout (a mount point), or the trash is.
-    CrossesDevice,
-    /// Anything else (the trash, the rename, the record): the directory
-    /// stays where it is. Which step failed and why is kept
-    /// ([`StripMoveFailure`]) and counted.
-    Failed(StripMoveFailure),
-}
-
-/// The step of [`move_directory_to_trash`] that failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StripMoveStep {
-    /// The checkout is not directly inside the pool, or has no usable name.
-    Pool,
-    /// Opening (or creating) the pool's checkout trash.
-    TrashOpen,
-    /// Inspecting the checkout, a parent or the trash (`fstat`).
-    Stat,
-    /// Recording the pending trash row in the broker's store.
-    RecordPending,
-    /// The exclusive rename into the trash.
-    Rename,
-}
-
-impl StripMoveStep {
-    pub(crate) fn code(self) -> &'static str {
-        match self {
-            Self::Pool => "pool",
-            Self::TrashOpen => "trash_open",
-            Self::Stat => "stat",
-            Self::RecordPending => "record_pending",
-            Self::Rename => "rename",
-        }
-    }
-}
-
-/// Where a strip move failed and why: the step, the cause as a counter-safe
-/// name ([`errno_cause`], a [`TrashOpenError`] cause, `not_in_pool`,
-/// `no_name`, or for the record `cas_exhausted` / `store_error`), and the
-/// message (which may name a path, and is never a metric key).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StripMoveFailure {
-    pub(crate) step: StripMoveStep,
-    pub(crate) cause: &'static str,
-    pub(crate) message: String,
-}
-
-impl StripMoveFailure {
-    fn io(step: StripMoveStep, error: &std::io::Error) -> Self {
-        Self {
-            step,
-            cause: errno_cause(error),
-            message: error.to_string(),
-        }
-    }
-
-    /// `<step>.<cause>`, the key it is counted under.
-    pub(crate) fn key(&self) -> String {
-        format!("{}.{}", self.step.code(), self.cause)
-    }
-
-    /// The phase counter of this failure, from a fixed mapping (a step and
-    /// cause pair that is not listed counts as `..._<step>_other`).
-    pub(crate) fn counter(&self) -> &'static str {
-        macro_rules! counters {
-            ($($step:literal => [$($cause:literal),+ $(,)?]),+ $(,)?) => {
-                match (self.step.code(), self.cause) {
-                    $($(
-                        ($step, $cause) => {
-                            concat!("checkout_strip_move_failed_", $step, "_", $cause)
-                        }
-                    )+)+
-                    _ => "checkout_strip_move_failed_other",
-                }
-            };
-        }
-        counters! {
-            "pool" => ["not_in_pool", "no_name"],
-            "trash_open" => [
-                "too_many_open_files", "no_space", "unsupported", "denied", "read_only",
-                "not_found", "exists", "busy", "io", "not_a_directory", "interrupted",
-                "other", "unknown", "not_private", "foreign_marker",
-            ],
-            "stat" => [
-                "too_many_open_files", "denied", "not_found", "io", "interrupted",
-                "other", "unknown",
-            ],
-            "record_pending" => ["cas_exhausted", "store_error"],
-            "rename" => [
-                "too_many_open_files", "no_space", "unsupported", "denied", "read_only",
-                "not_found", "exists", "busy", "io", "not_a_directory", "interrupted",
-                "other", "unknown",
-            ],
-        }
-    }
-}
-
-impl std::fmt::Display for StripMoveRefusal {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotARealDirectory(reason) => formatter.write_str(reason),
-            Self::Failed(failure) => formatter.write_str(&failure.message),
-            Self::CrossesDevice => formatter.write_str("the directory is on another device"),
-        }
-    }
-}
-
-/// Move the directory `relative` (slash-separated, inside `worktree`, which
-/// sits directly inside the broker-owned pool `pool`) into the pool's trash
-/// with one exclusive same-volume rename, without reading its contents.
-///
-/// Every component is opened relative to its parent's descriptor without
-/// following a link, and must be a real directory on the checkout's device
-/// (no symlink, no mount point crossed); the trash must be on that device
-/// too, so the rename is O(1) and never a copy. The row is recorded pending
-/// before the rename, exactly as for a checkout; nothing is unlinked here.
-/// The caller has already proved the directory regenerable, ignored, free of
-/// tracked files, and the checkout unused.
-pub(crate) fn move_directory_to_trash(
-    pool: &Path,
-    worktree: &Path,
-    relative: &str,
-    session_id: i64,
-    record_pending: &mut dyn FnMut(&Path, &str, TrashRow) -> Result<(), &'static str>,
-) -> Result<StrippedDirectory, StripMoveRefusal> {
-    use StripMoveRefusal::{CrossesDevice, NotARealDirectory};
-    use StripMoveStep::{Pool, RecordPending, Rename, Stat, TrashOpen};
-    let failed = |step: StripMoveStep, cause: &'static str, message: String| {
-        StripMoveRefusal::Failed(StripMoveFailure {
-            step,
-            cause,
-            message,
-        })
-    };
-    let _span = crate::phase_telemetry::span("checkout_strip_move");
-    if worktree.parent() != Some(pool) {
-        return Err(failed(
-            Pool,
-            "not_in_pool",
-            format!(
-                "{} is not directly inside the pool {}",
-                worktree.display(),
-                pool.display()
-            ),
-        ));
-    }
-    let checkout_name = worktree
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| {
-            failed(
-                Pool,
-                "no_name",
-                format!("{} has no usable name", worktree.display()),
-            )
-        })?
-        .to_owned();
-    let components = relative.split('/').collect::<Vec<_>>();
-    if components
-        .iter()
-        .any(|part| part.is_empty() || *part == "." || *part == ".." || part.contains('\0'))
-    {
-        return Err(NotARealDirectory(format!("invalid path {relative:?}")));
-    }
-    let Some((last, parents)) = components.split_last() else {
-        return Err(NotARealDirectory(format!("invalid path {relative:?}")));
-    };
-    let trash = open_trash_classified(pool)
-        .map_err(|error| failed(TrashOpen, error.cause, error.message))?;
-    let checkout = openat_dir_nofollow(trash.pool.as_raw_fd(), &checkout_name)
-        .map_err(|error| NotARealDirectory(format!("cannot open the checkout: {error}")))?;
-    let checkout_device = fstat(checkout.as_raw_fd())
-        .map_err(|error| StripMoveRefusal::Failed(StripMoveFailure::io(Stat, &error)))?
-        .st_dev;
-    let trash_device = fstat(trash.trash.as_raw_fd())
-        .map_err(|error| StripMoveRefusal::Failed(StripMoveFailure::io(Stat, &error)))?
-        .st_dev;
-    if trash_device != checkout_device {
-        return Err(CrossesDevice);
-    }
-    let mut parent = checkout;
-    for part in parents {
-        let next = openat_dir_nofollow(parent.as_raw_fd(), part).map_err(|error| {
-            NotARealDirectory(format!(
-                "{part} in {relative} is not a real directory: {error}"
-            ))
-        })?;
-        if fstat(next.as_raw_fd())
-            .map_err(|error| StripMoveRefusal::Failed(StripMoveFailure::io(Stat, &error)))?
-            .st_dev
-            != checkout_device
-        {
-            return Err(CrossesDevice);
-        }
-        parent = next;
-    }
-    let source = fstatat_nofollow(parent.as_raw_fd(), last)
-        .map_err(|error| NotARealDirectory(format!("cannot inspect {relative}: {error}")))?;
-    if !is_directory(&source) {
-        return Err(NotARealDirectory(format!(
-            "{relative} is not a real directory"
-        )));
-    }
-    if source.st_dev != checkout_device {
-        return Err(CrossesDevice);
-    }
-    let entry = new_entry_name(session_id);
-    let (creator_pid, creator_started_ms) = this_process_identity();
-    #[allow(clippy::unnecessary_cast)]
-    let mut row = TrashRow {
-        device: source.st_dev as u64,
-        inode: source.st_ino as u64,
-        session_id,
-        failures: 0,
-        pending: true,
-        creator_pid,
-        creator_started_ms,
-        stripped: true,
-        scratch: false,
-        verification: false,
-        identity_mismatch: None,
-        environments_pending: false,
-    };
-    record_pending(&trash.path, &entry, row).map_err(|cause| {
-        failed(
-            RecordPending,
-            cause,
-            format!("cannot record the pending trash row for {relative}: {cause}"),
-        )
-    })?;
-    rename_noreplace(parent.as_raw_fd(), last, trash.trash.as_raw_fd(), &entry).map_err(
-        |error| {
-            if error.raw_os_error() == Some(libc::EXDEV) {
-                CrossesDevice
-            } else {
-                StripMoveRefusal::Failed(StripMoveFailure {
-                    step: Rename,
-                    cause: errno_cause(&error),
-                    message: format!("cannot move {relative} into the trash: {error}"),
-                })
-            }
-        },
-    )?;
-    crate::phase_telemetry::add("checkout_strip_directory_trashed", Duration::ZERO);
-    row.pending = false;
-    Ok(StrippedDirectory {
-        trash_dir: trash.path.clone(),
-        entry,
-        row,
-    })
 }
 
 /// How fast the deleter may unlink.
