@@ -34,10 +34,12 @@
 //! regenerable output may move it here.
 
 pub(crate) use atomic_rename::rename_noreplace;
+pub(crate) use backlog::TrashBacklog;
 pub(crate) use dir_handles::fstat;
 pub(crate) use dir_handles::fstatat_nofollow;
 pub(crate) use dir_handles::open_dir_nofollow;
 pub(crate) use dir_handles::openat_dir_nofollow;
+pub(crate) use drain_pacer::DrainPacer;
 use empty_trash_removal::remove_trash_if_empty;
 pub(crate) use entry_name_checks::is_broker_entry_name;
 pub(crate) use entry_name_checks::is_broker_entry_name_for;
@@ -78,6 +80,16 @@ pub(crate) use open_checks::open_trash;
 pub(crate) use open_checks::open_trash_classified;
 pub(crate) use open_errors::TrashOpenError;
 pub(crate) use open_errors::errno_cause;
+pub(crate) use pace_types::DeleterPace;
+pub(crate) use pace_types::DrainNeed;
+pub(crate) use pace_types::HostPressure;
+pub(crate) use pressure::host_loaded;
+pub(crate) use pressure::sample_host_pressure;
+#[cfg(test)]
+use rate_window::DELETER_MAX_RATE_DEBT;
+#[cfg(test)]
+use rate_window::DELETER_MIN_SLEEP;
+use rate_window::RateWindow;
 pub(crate) use rebind_checks::apply_rebind;
 pub(crate) use rebind_checks::rebind_rows;
 pub(crate) use rebind_refusal::RebindRefusal;
@@ -97,6 +109,7 @@ pub(crate) use strip_types::StrippedDirectory;
 pub(crate) use trash_dir::TrashDir;
 pub(crate) use trash_dir::is_directory;
 pub(crate) use trash_dir::new_entry_name;
+use unlink_limiter::UnlinkLimiter;
 use worktree_move_removal::TrashMove;
 pub(crate) use worktree_move_removal::move_orphan_worktree_to_trash;
 pub(crate) use worktree_move_removal::move_verification_worktree_to_trash;
@@ -115,8 +128,12 @@ mod entry_name_checks;
 mod entry_state_checks;
 mod environment_removal;
 mod identity_checks;
+mod lane_holder;
+mod lane_lock;
+mod lane_lock_removal;
 mod limits;
 mod lock_checks;
+mod locks;
 mod names;
 mod open_checks;
 mod open_errors;
@@ -134,19 +151,17 @@ mod unlink_limiter;
 mod worktree_move_removal;
 mod worktree_move_steps_removal;
 
-pub(crate) use backlog::TrashBacklog;
-pub(crate) use drain_pacer::DrainPacer;
-pub(crate) use pace_types::DeleterPace;
-pub(crate) use pace_types::DrainNeed;
-pub(crate) use pace_types::HostPressure;
-pub(crate) use pressure::host_loaded;
-pub(crate) use pressure::sample_host_pressure;
+pub(crate) use lane_holder::CatchupLaneProbe;
+pub(crate) use lane_holder::catchup_lane_holder;
+pub(crate) use lane_holder::probe_catchup_lane_lock;
+use lane_lock::is_per_repository_lane_lock_name;
+use lane_lock::run_after_lane_lock_hook;
+pub(crate) use lane_lock::try_catchup_lane_lock;
 #[cfg(test)]
-use rate_window::DELETER_MAX_RATE_DEBT;
-#[cfg(test)]
-use rate_window::DELETER_MIN_SLEEP;
-use rate_window::RateWindow;
-use unlink_limiter::UnlinkLimiter;
+pub(crate) use lane_lock_removal::LaneLockReap;
+pub(crate) use lane_lock_removal::reap_idle_lane_locks;
+pub(crate) use locks::CatchupLaneLock;
+pub(crate) use locks::try_deleter_lock;
 
 static TRASH_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -165,326 +180,12 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
-/// The host-wide single-flight deleter lock. It is a kernel file lock, so a
-/// holder that died releases it with its descriptors: a dead owner never
-/// keeps the next deleter out. The file names the current holder.
-pub(crate) struct DeleterLock {
-    _lock: crate::file_lock::ExclusiveFileLock,
-}
-
-/// Take the deleter lock at `path` if nobody holds it.
-pub(crate) fn try_deleter_lock(path: &Path) -> std::io::Result<Option<DeleterLock>> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
-    let Some(lock) = crate::file_lock::ExclusiveFileLock::try_acquire(file)? else {
-        return Ok(None);
-    };
-    crate::warn_unrecorded(
-        "name the checkout trash deleter",
-        lock.record_holder(&format!(
-            "pid {} since {}\n",
-            std::process::id(),
-            crate::clock::epoch_ms()
-        )),
-    );
-    Ok(Some(DeleterLock { _lock: lock }))
-}
-
-/// A catch-up lane lock (the host lane, or a repository's lane-process
-/// lock). Its holder line names the process and repository while it is
-/// held, and is emptied, still under the lock, when it is dropped: a line
-/// that names a live process therefore means the lock is held, and other
-/// processes read it without ever taking the lock.
-pub(crate) struct CatchupLaneLock {
-    lock: crate::file_lock::ExclusiveFileLock,
-}
-
-impl Drop for CatchupLaneLock {
-    fn drop(&mut self) {
-        crate::warn_unrecorded("clear the catch-up lane holder", self.lock.clear_holder());
-    }
-}
-
-/// Attempts to lock a lane lock file that the idle-lock reaper unlinked
-/// under us before the take reports the lane busy.
-const LANE_LOCK_REOPEN_ATTEMPTS: usize = 8;
-
-/// Runs the test hook (nothing outside tests).
-fn run_after_lane_lock_hook() {
-    #[cfg(test)]
-    {
-        // Taken out while it runs, so a hook that itself takes a lane lock
-        // does not re-enter it.
-        let taken = AFTER_LANE_LOCK_HOOK.with(|hook| hook.borrow_mut().take());
-        if let Some(mut run) = taken {
-            run();
-            AFTER_LANE_LOCK_HOOK.with(|hook| {
-                let mut slot = hook.borrow_mut();
-                if slot.is_none() {
-                    *slot = Some(run);
-                }
-            });
-        }
-    }
-}
-
 #[cfg(test)]
 thread_local! {
     /// Test hook run between taking the lock and checking the path, where
     /// the reaper's unlink can land.
     static AFTER_LANE_LOCK_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
-}
-
-/// Take the catch-up lane lock at `path` if nobody holds it, naming this
-/// process and `repository` in its holder line ([`catchup_lane_holder`]).
-///
-/// The idle-lock reaper ([`reap_idle_lane_locks`]) unlinks lock files, so
-/// holding a lock on an open file is not enough: the lock counts only while
-/// `path` still names that file. After locking, the path is checked against
-/// the open file (device and inode) and the take starts again, on the path's
-/// current file, when it does not. Without that, a holder of an unlinked
-/// file and a later creator of a fresh file at the same path would both
-/// believe they hold the lane.
-pub(crate) fn try_catchup_lane_lock(
-    path: &Path,
-    repository: &Path,
-) -> std::io::Result<Option<CatchupLaneLock>> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    for _ in 0..LANE_LOCK_REOPEN_ATTEMPTS {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        let Some(lock) = crate::file_lock::ExclusiveFileLock::try_acquire(file)? else {
-            return Ok(None);
-        };
-        run_after_lane_lock_hook();
-        if !lock.names_path(path) {
-            crate::phase_telemetry::add("checkout_lane_lock_take_path_retry", Duration::ZERO);
-            continue;
-        }
-        crate::warn_unrecorded(
-            "name the checkout trash catch-up lane",
-            lock.record_holder(&format!(
-                "pid {} since {}\n{CATCHUP_LANE_REPOSITORY_PREFIX}{}\n",
-                std::process::id(),
-                crate::clock::epoch_ms(),
-                repository.display()
-            )),
-        );
-        return Ok(Some(CatchupLaneLock { lock }));
-    }
-    // The file kept being replaced under us: report busy, the callers poll.
-    crate::phase_telemetry::add("checkout_lane_lock_take_retries_exhausted", Duration::ZERO);
-    Ok(None)
-}
-
-/// A repository's host-wide lock file name: `<prefix>-<16 hex>.lock`.
-/// Excludes the fixed-name host files (`checkout-trash-catchup.lock`, the
-/// deleter and volume-turn locks): there is one of each, not one per
-/// repository checkout key.
-fn is_per_repository_lane_lock_name(name: &str) -> bool {
-    ["checkout-retirement-lane-", "checkout-trash-catchup-"]
-        .iter()
-        .any(|prefix| {
-            name.strip_prefix(prefix)
-                .and_then(|rest| rest.strip_suffix(".lock"))
-                .is_some_and(|key| {
-                    key.len() == 16 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                })
-        })
-}
-
-/// What one [`reap_idle_lane_locks`] pass did.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
-pub(crate) struct LaneLockReap {
-    pub removed: usize,
-    /// Old files whose lock was held, or that were replaced or vanished
-    /// before the reaper could unlink them: kept.
-    pub held: usize,
-    /// Files modified within the minimum age: kept without being opened.
-    pub young: usize,
-    /// Old files the pass did not reach because of the per-pass bound.
-    pub deferred: usize,
-}
-
-/// Remove per-repository lane lock files in `host_dir` that nobody holds and
-/// that were last modified at least `min_age` before `now`; they otherwise
-/// accumulate without bound (2,894 in a month on one host).
-///
-/// A file is removed only under its own lock: the reaper takes the lock
-/// without blocking (a held lock means a live lane, and keeps the file),
-/// confirms the path still names the locked file, and unlinks while still
-/// holding it. The path cannot change between that check and the unlink,
-/// because creators open an existing path instead of creating one, and the
-/// only other way to unlink it needs the lock held here. A holder that had
-/// the file open but not yet locked finds it locked, or locks it after the
-/// unlink and then fails [`try_catchup_lane_lock`]'s path check and starts
-/// again on a fresh file, so two holders never share one lane.
-///
-/// At most `max_attempts` old files are opened per pass; files within the
-/// minimum age cost one `stat` and do not count against it.
-pub(crate) fn reap_idle_lane_locks(
-    host_dir: &Path,
-    now: std::time::SystemTime,
-    min_age: Duration,
-    max_attempts: usize,
-) -> LaneLockReap {
-    let mut reap = LaneLockReap::default();
-    let Ok(entries) = std::fs::read_dir(host_dir) else {
-        return reap;
-    };
-    let mut attempts = 0usize;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if !name.to_str().is_some_and(is_per_repository_lane_lock_name) {
-            continue;
-        }
-        let path = entry.path();
-        let old_enough = |modified: std::io::Result<std::time::SystemTime>| {
-            modified
-                .ok()
-                .and_then(|at| now.duration_since(at).ok())
-                .is_some_and(|age| age >= min_age)
-        };
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_file() && old_enough(meta.modified()) => {}
-            Ok(meta) if meta.file_type().is_file() => {
-                reap.young += 1;
-                continue;
-            }
-            _ => continue,
-        }
-        if attempts >= max_attempts {
-            reap.deferred += 1;
-            continue;
-        }
-        attempts += 1;
-        // Never creates: a file removed since the listing stays removed.
-        let Ok(file) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-        else {
-            continue;
-        };
-        let Ok(Some(lock)) = crate::file_lock::ExclusiveFileLock::try_acquire(file) else {
-            reap.held += 1;
-            continue;
-        };
-        // Judged again under the lock: a lane that took, used and released
-        // the lock since the listing wrote its holder line and made it young.
-        if !old_enough(lock.modified()) || !lock.names_path(&path) {
-            reap.held += 1;
-            continue;
-        }
-        if std::fs::remove_file(&path).is_ok() {
-            reap.removed += 1;
-        }
-        drop(lock);
-    }
-    reap
-}
-
-/// Holder-line prefix naming the repository whose catch-up lane holds the
-/// lane lock.
-const CATCHUP_LANE_REPOSITORY_PREFIX: &str = "repository ";
-
-/// Who a catch-up lane lock's holder line names.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CatchupLaneHolder {
-    pub(crate) pid: i64,
-    /// `None` for a line written by something other than a lane (an older
-    /// release's probe wrote `pid <n> since <ms>` alone).
-    pub(crate) repository: Option<PathBuf>,
-}
-
-impl CatchupLaneHolder {
-    /// The named process still exists.
-    pub(crate) fn alive(&self) -> bool {
-        crate::blockers::process_alive(self.pid)
-    }
-}
-
-/// What a probe of a catch-up lane lock found.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CatchupLaneProbe {
-    /// Nobody holds the lock: no lane, whatever its holder line says (a
-    /// lane killed without running its drop leaves its line behind).
-    Free,
-    /// Someone holds the lock; its holder line, if it has one.
-    Held(Option<CatchupLaneHolder>),
-}
-
-/// Probe the lane lock at `path`: a non-blocking take that writes nothing
-/// and is released at once, then, only when the lock is held, its holder
-/// line. A missing directory reads as free; any other failure to open or
-/// lock reads as held by an unknown holder, so a probe never mistakes
-/// trouble for a free lane.
-///
-/// Like [`try_catchup_lane_lock`], a lock taken on a file the idle-lock
-/// reaper has since unlinked proves nothing: the probe checks that `path`
-/// still names the locked file and probes again otherwise (counter
-/// `checkout_lane_lock_take_path_retry`). One that keeps losing the race
-/// reads as held (counter `checkout_lane_lock_take_retries_exhausted`).
-pub(crate) fn probe_catchup_lane_lock(path: &Path) -> CatchupLaneProbe {
-    for _ in 0..LANE_LOCK_REOPEN_ATTEMPTS {
-        let opened = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path);
-        match opened.map(crate::file_lock::ExclusiveFileLock::try_acquire) {
-            Ok(Ok(Some(free))) => {
-                run_after_lane_lock_hook();
-                if free.names_path(path) {
-                    return CatchupLaneProbe::Free;
-                }
-                crate::phase_telemetry::add("checkout_lane_lock_take_path_retry", Duration::ZERO);
-            }
-            // No directory for it: nobody can hold it.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return CatchupLaneProbe::Free;
-            }
-            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
-                return CatchupLaneProbe::Held(catchup_lane_holder(path));
-            }
-        }
-    }
-    crate::phase_telemetry::add("checkout_lane_lock_take_retries_exhausted", Duration::ZERO);
-    CatchupLaneProbe::Held(catchup_lane_holder(path))
-}
-
-/// The holder line of the lane lock at `path`, read without taking the
-/// lock; `None` when it is empty, missing or unreadable. Meaningful only
-/// while the lock is held ([`probe_catchup_lane_lock`]).
-pub(crate) fn catchup_lane_holder(path: &Path) -> Option<CatchupLaneHolder> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let pid = text.lines().find_map(|line| {
-        line.strip_prefix("pid ")?
-            .split_whitespace()
-            .next()?
-            .parse()
-            .ok()
-    })?;
-    let repository = text.lines().find_map(|line| {
-        line.strip_prefix(CATCHUP_LANE_REPOSITORY_PREFIX)
-            .map(PathBuf::from)
-    });
-    Some(CatchupLaneHolder { pid, repository })
 }
 
 /// Clear the user-immutable and append-only flags that make an unlink fail
