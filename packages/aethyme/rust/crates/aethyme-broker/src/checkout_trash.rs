@@ -56,6 +56,7 @@ use identity_checks::creator_gone;
 pub(crate) use identity_checks::identity_mismatch;
 pub(crate) use identity_checks::this_process_identity;
 pub(crate) use lane_holder::CatchupLaneProbe;
+#[cfg(test)]
 pub(crate) use lane_holder::catchup_lane_holder;
 pub(crate) use lane_holder::probe_catchup_lane_lock;
 use lane_lock::is_per_repository_lane_lock_name;
@@ -177,7 +178,6 @@ pub(crate) use drain_counters::drain_time_this_process;
 pub(crate) use drain_counters::mark_priority_raised;
 use drain_counters::volume_available_bytes;
 use drain_entry_removal::DrainContext;
-#[cfg(test)]
 #[cfg(test)]
 pub(crate) use drain_entry_removal::drain_trash;
 pub(crate) use drain_entry_removal::drain_trash_paced;

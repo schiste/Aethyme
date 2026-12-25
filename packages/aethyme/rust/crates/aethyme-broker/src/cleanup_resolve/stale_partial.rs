@@ -23,6 +23,7 @@ pub(super) use proven_removal::remove_proven_partial;
 pub(super) use settle_entry::StagingTree;
 pub(super) use settle_entry::settle_retirement_staging;
 pub(super) use settle_entry::settle_spare_staging;
+#[cfg(test)]
 pub(super) use settle_entry::spare_deadline;
 use settle_removal::check_time;
 use settle_removal::proof_git_deadline;
