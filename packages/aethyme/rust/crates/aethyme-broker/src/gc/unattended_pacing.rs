@@ -118,9 +118,9 @@ use host_limits::{
 };
 pub(crate) use host_limits::{HOST_DELETER_ACQUIRE_WAIT, HOST_JUDGING_PERMITS};
 pub(crate) use judging_permit::take_judging_permit;
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 use limits::PSI_IO_SOME_AVG10_LIMIT;
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 use limits::PSI_MEMORY_SOME_AVG10_LIMIT;
 pub(crate) use limits::{
     DEFAULT_UNATTENDED_UNLINKS_PER_SECOND, LOAD_BATCH_WAIT, LOAD_GATE_WAIT, PACING_BATCH_ENTRIES,

@@ -143,7 +143,6 @@ use scheduled_types::{
 pub(crate) use schemas::REFRESH_COMMAND;
 use schemas::SERVICE_ENV_GENERATION;
 use schemas::SERVICE_ENV_UUID;
-#[cfg(test)]
 use schemas::SERVICE_PATH;
 use schemas::{
     CONTROL_SCHEMA, ERROR_SCHEMA, MAX_RECEIPT_BYTES, PLAN_SCHEMA, RECEIPT_SCHEMA, REFRESH_SCHEMA,
