@@ -87,6 +87,9 @@ use file_reads::hash_regular_file_no_follow_until;
 use file_reads::open_regular_file_no_follow;
 use file_reads::permission_mode;
 use file_reads::read_regular_file_no_follow;
+use file_set_checks::recovery_archive_expected_files;
+use file_set_checks::recovery_archive_file_set_until;
+use file_set_checks::verify_recovery_archive_tree;
 pub(crate) use ignored_directories::ArchiveIgnoredDirectoriesScope;
 use ignored_directories::PreservedDirectoryBudget;
 use ignored_directories::preserved_ignored_directory_files;
@@ -94,12 +97,24 @@ use ignored_inventory::ignored_inventory;
 use legacy_digests::legacy_v2_cleanup_resolve_digest;
 use legacy_digests::legacy_v3_cleanup_resolve_digest;
 use legacy_digests::legacy_v4_cleanup_resolve_digest;
+use manifest_checks::validate_archived_files;
+use manifest_checks::validate_ignored_roots;
+use manifest_checks::validate_manifest_identity;
+use manifest_checks::validate_planned_files;
+use manifest_reads::checked_archived_file_bytes;
+use manifest_reads::read_recovery_manifest;
+use manifest_reads::valid_git_object_id;
+use manifest_reads::valid_sha256;
 use manifest_types::IgnoredPolicyProof;
 use manifest_types::PatchRecord;
 pub(crate) use manifest_types::RecoveryArchivePrerequisiteRef;
 use manifest_types::RecoveryBundleIntegrity;
 use manifest_types::RecoveryManifest;
 use manifest_types::RetirementArchiveRecord;
+use payload_checks::verify_recovery_archive_payload_for_plan_until;
+use payload_entry_checks::install_recovery_prerequisite_refs_in_archive;
+use payload_entry_checks::require_no_recovery_prerequisite_refs_for_partial;
+use payload_entry_checks::verify_recovery_archive_payload_for_plan;
 pub use plan_entry_types::ArchivedFile;
 pub(crate) use plan_entry_types::CleanupResolveRetirementContext;
 pub use plan_entry_types::IgnoredPath;
@@ -165,6 +180,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+pub(crate) use tree_checks::verify_recovery_archive_for_plan;
+use tree_checks::verify_recovery_archive_tree_until;
 #[cfg(test)]
 #[cfg(test)]
 use untracked::describe_untracked;
@@ -175,10 +192,14 @@ use untracked::now_ms;
 mod ancestry_memo;
 mod apply_hooks_removal;
 mod apply_removal;
+mod archive_create;
+mod archive_entry_checks;
 mod archive_layout;
+mod archive_queries;
 mod archive_root_list;
 mod archive_root_locations;
 mod archive_root_types;
+mod archive_scan;
 mod archive_sizes;
 mod archive_types;
 mod bundle_roots;
@@ -195,6 +216,7 @@ mod legacy_digests;
 mod manifest_checks;
 mod manifest_reads;
 mod manifest_types;
+mod owned_archive_checks;
 mod payload_checks;
 mod payload_entry_checks;
 mod plan_checks;
@@ -209,6 +231,7 @@ mod restore;
 mod retirement_plan;
 mod retirement_revalidation;
 mod root_identities;
+mod root_inspection;
 mod root_proof_checks;
 mod root_proofs;
 mod schema_versions;
@@ -217,23 +240,16 @@ mod stale_partial;
 mod tree_checks;
 mod untracked;
 
-use file_set_checks::recovery_archive_expected_files;
-use file_set_checks::recovery_archive_file_set_until;
-use file_set_checks::verify_recovery_archive_tree;
-use manifest_checks::validate_archived_files;
-use manifest_checks::validate_ignored_roots;
-use manifest_checks::validate_manifest_identity;
-use manifest_checks::validate_planned_files;
-use manifest_reads::checked_archived_file_bytes;
-use manifest_reads::read_recovery_manifest;
-use manifest_reads::valid_git_object_id;
-use manifest_reads::valid_sha256;
-use payload_checks::verify_recovery_archive_payload_for_plan_until;
-use payload_entry_checks::install_recovery_prerequisite_refs_in_archive;
-use payload_entry_checks::require_no_recovery_prerequisite_refs_for_partial;
-use payload_entry_checks::verify_recovery_archive_payload_for_plan;
-pub(crate) use tree_checks::verify_recovery_archive_for_plan;
-use tree_checks::verify_recovery_archive_tree_until;
+use archive_create::create_exclusive_archive_directory;
+use archive_create::create_new_archive_file;
+use archive_create::create_new_archive_file_handle;
+use archive_create::ensure_archive_directory;
+use archive_entry_checks::archive_entries_under;
+pub(crate) use archive_entry_checks::holds_uncommitted_content;
+use archive_entry_checks::require_real_directory;
+pub(crate) use archive_scan::cleanup_listing_allowance;
+use root_inspection::inspect_archive_root;
+use root_inspection::prepare_archive_root;
 
 static ARCHIVE_STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -262,206 +278,6 @@ thread_local! {
 }
 
 impl Broker {
-    /// Prove `dir` is a complete recovery archive this repository's broker
-    /// wrote, or say why not. Used both to propose an archive and, again, to
-    /// remove one, so nothing is deleted on evidence checked only at review.
-    pub(crate) fn owned_recovery_archive(
-        &self,
-        dir: &Path,
-    ) -> Result<OwnedRecoveryArchive, String> {
-        self.owned_recovery_archive_with(
-            dir,
-            &self.inspected_recovery_archive_roots(),
-            ArchiveProof::Full { deadline: None },
-        )
-    }
-
-    /// [`Self::owned_recovery_archive`] against archive roots inspected
-    /// once by the caller (one inspection per run, not per archive), with
-    /// the proof `proof` asks for. [`ArchiveProof::Metadata`] reads only
-    /// the manifest and the session record: enough to list, size and
-    /// classify, never enough to delete or restore on.
-    pub(crate) fn owned_recovery_archive_with(
-        &self,
-        dir: &Path,
-        roots: &[Result<PathBuf, String>],
-        proof: ArchiveProof,
-    ) -> Result<OwnedRecoveryArchive, String> {
-        let root = archive_root_among(dir, roots)?;
-        let metadata =
-            std::fs::symlink_metadata(dir).map_err(|error| format!("cannot read: {error}"))?;
-        if !metadata.is_dir() {
-            return Err("not a directory".into());
-        }
-        if dir
-            .extension()
-            .is_some_and(|extension| extension == "partial")
-        {
-            return Err("an archive that was never completed".into());
-        }
-        if !dir.parent().is_some_and(|parent| same_path(parent, &root)) {
-            return Err(format!("not directly under {}", root.display()));
-        }
-        let manifest_path = dir.join(MANIFEST_FILE);
-        let bytes = read_recovery_manifest(&manifest_path)
-            .map_err(|reason| format!("no broker manifest; {reason}"))?;
-        let manifest: StoredManifest = serde_json::from_slice(&bytes)
-            .map_err(|error| format!("unreadable manifest: {error}"))?;
-        if !matches!(
-            manifest.schema_version,
-            LEGACY_RECOVERY_ARCHIVE_SCHEMA_VERSION
-                | PREVIOUS_RECOVERY_ARCHIVE_SCHEMA_VERSION
-                | PREVIOUS_BUNDLE_RECOVERY_ARCHIVE_SCHEMA_VERSION
-                | RECOVERY_ARCHIVE_SCHEMA_VERSION
-                | RETIREMENT_RECOVERY_ARCHIVE_SCHEMA_VERSION
-                | PINNED_RETIREMENT_RECOVERY_ARCHIVE_SCHEMA_VERSION
-        ) {
-            return Err(format!(
-                "manifest schema {} is not supported",
-                manifest.schema_version
-            ));
-        }
-        validate_manifest_identity(&manifest)?;
-        if manifest.schema_version == PINNED_RETIREMENT_RECOVERY_ARCHIVE_SCHEMA_VERSION {
-            let retirement_digest = manifest
-                .plan_digest
-                .as_deref()
-                .ok_or_else(|| "schema v6 archive is missing its plan digest".to_owned())?;
-            let expected_name = pinned_retirement_archive_name(
-                manifest.session_id,
-                &manifest.head,
-                retirement_digest,
-            )?;
-            if dir.file_name().and_then(std::ffi::OsStr::to_str) != Some(expected_name.as_str()) {
-                return Err(format!(
-                    "schema v6 archive directory name is not its canonical retirement identity: expected {expected_name}"
-                ));
-            }
-        }
-        // Ownership is decided from the manifest and the session record
-        // first: an archive of another repository or an unknown session is
-        // refused before any of its content is read.
-        if !same_path(Path::new(&manifest.repository), self.main_root()) {
-            return Err(format!(
-                "manifest names another repository: {}",
-                manifest.repository
-            ));
-        }
-        let session = self
-            .store_ref()
-            .session(manifest.session_id)
-            .map_err(|_| format!("session {} is not recorded here", manifest.session_id))?;
-        let short = |branch: &str| branch.trim_start_matches("refs/heads/").to_owned();
-        if short(&session.branch) != short(&manifest.branch_ref) {
-            return Err(format!(
-                "session {} ran on {}, not {}",
-                manifest.session_id, session.branch, manifest.branch_ref
-            ));
-        }
-        let deadline = match proof {
-            ArchiveProof::Metadata => None,
-            ArchiveProof::Full { deadline } => {
-                FULL_ARCHIVE_VERIFICATIONS.with(|count| count.set(count.get() + 1));
-                verify_recovery_archive_tree_until(dir, &manifest, deadline)?;
-                if is_retirement_archive_schema(manifest.schema_version) {
-                    verify_retirement_archive_record_for_manifest(dir, &manifest)?;
-                }
-                Some(deadline)
-            }
-        };
-        let bundle_deadline = |deadline: Option<Instant>| {
-            recovery_bundle_deadline().map(|bundle| deadline.map_or(bundle, |d| d.min(bundle)))
-        };
-        if let Some(deadline) = deadline
-            && manifest.schema_version == RETIREMENT_RECOVERY_ARCHIVE_SCHEMA_VERSION
-        {
-            let proofs = manifest.recovery_root_proofs.as_deref().ok_or_else(|| {
-                "schema v5 archive is missing its recovery root proofs".to_owned()
-            })?;
-            validate_available_root_proofs_from_delivery(
-                self.repo_handle(),
-                &manifest.delivery_targets,
-                proofs,
-            )?;
-            let bundled_roots = recovery_bundle_roots_from_manifest(&manifest)?;
-            if !bundled_roots.is_empty() {
-                verify_recovery_bundle(
-                    self.repo_handle(),
-                    &dir.join(BUNDLE_FILE),
-                    &bundled_roots,
-                    bundle_deadline(deadline)?,
-                )?;
-            }
-        } else if let Some(deadline) = deadline
-            && manifest.schema_version == PINNED_RETIREMENT_RECOVERY_ARCHIVE_SCHEMA_VERSION
-        {
-            let proofs = manifest.recovery_root_proofs.as_deref().ok_or_else(|| {
-                "schema v6 archive is missing its recovery root proofs".to_owned()
-            })?;
-            validate_available_root_proofs_from_delivery(
-                self.repo_handle(),
-                &manifest.delivery_targets,
-                proofs,
-            )?;
-            let bundled_roots = recovery_bundle_roots_from_manifest(&manifest)?;
-            if !bundled_roots.is_empty() {
-                verify_recovery_bundle(
-                    self.repo_handle(),
-                    &dir.join(BUNDLE_FILE),
-                    &bundled_roots,
-                    bundle_deadline(deadline)?,
-                )?;
-            }
-            let prerequisite_refs = manifest
-                .prerequisite_refs
-                .as_deref()
-                .ok_or_else(|| "schema v6 archive is missing its prerequisite refs".to_owned())?;
-            verify_recovery_prerequisite_refs_installed(
-                self.repo_handle(),
-                prerequisite_refs,
-                bundle_deadline(deadline)?,
-            )?;
-        }
-        let recovery_roots = if is_retirement_archive_schema(manifest.schema_version) {
-            manifest
-                .recovery_root_proofs
-                .clone()
-                .ok_or_else(|| "schema v5 archive is missing its recovery root proofs".to_owned())?
-        } else {
-            vec![RecoveryRootProof {
-                ref_name: "HEAD".into(),
-                object_id: manifest.head.clone(),
-                available_from_delivery: !manifest.unlanded_commits.contains(&manifest.head),
-            }]
-        };
-        Ok(OwnedRecoveryArchive {
-            path: dir.to_path_buf(),
-            session_id: manifest.session_id,
-            head: manifest.head,
-            recovery_roots,
-            created_at_ms: manifest.created_at_ms,
-            minimum_archive_retention_ms: manifest.minimum_archive_retention_ms,
-            prerequisite_refs: manifest.prerequisite_refs.clone().unwrap_or_default(),
-            retirement_digest: (manifest.schema_version
-                == PINNED_RETIREMENT_RECOVERY_ARCHIVE_SCHEMA_VERSION)
-                .then(|| manifest.plan_digest.clone())
-                .flatten(),
-            prerequisite_targets: if manifest.schema_version
-                == PINNED_RETIREMENT_RECOVERY_ARCHIVE_SCHEMA_VERSION
-            {
-                manifest.delivery_targets.clone()
-            } else {
-                Vec::new()
-            },
-            holds_uncommitted: holds_uncommitted_content(
-                manifest.staged_patch.bytes,
-                manifest.unstaged_patch.bytes,
-                &manifest.untracked_files,
-                manifest.ignored_files.as_deref(),
-            ),
-        })
-    }
-
     /// Release v6 incremental-bundle prerequisite refs only after the caller
     /// has removed the complete archive tree. Every ref is deleted with its
     /// manifest-bound expected OID in one Git ref transaction.
@@ -476,478 +292,6 @@ impl Broker {
             root.as_deref(),
         )
     }
-
-    /// Whether every preserved root reached the primary checkout or upstream,
-    /// and the archive holds no uncommitted changes. Schema-4 and older archives
-    /// expose only HEAD; schema-5 archives also include recorded/current branch roots.
-    pub(crate) fn recovery_archive_landed(&self, archive: &OwnedRecoveryArchive) -> bool {
-        if archive.holds_uncommitted {
-            return false;
-        }
-        let repo = self.repo_handle();
-        let mut targets = Vec::new();
-        if let Ok(primary) = repo.head_commit() {
-            targets.push(primary);
-        }
-        if let Some((_upstream, head)) = repo.tracking_upstream() {
-            targets.push(head);
-        }
-        !archive.recovery_roots.is_empty()
-            && archive.recovery_roots.iter().all(|root| {
-                targets.iter().any(|target| {
-                    matches!(
-                        crate::work_landed(repo, &root.object_id, target),
-                        Ok(crate::LandingVerdict::Landed { .. })
-                    )
-                })
-            })
-    }
-
-    /// The verified recovery archive root (one of
-    /// [`Self::recovery_archive_roots`]) that `dir` lies directly under.
-    pub(crate) fn recovery_archive_root_of(&self, dir: &Path) -> Result<PathBuf, String> {
-        archive_root_among(dir, &self.inspected_recovery_archive_roots())
-    }
-
-    /// Every [`Self::recovery_archive_roots`] entry, inspected (the verified
-    /// root, or why it is unusable). Resolving the roots plans the worktree
-    /// root and reads configuration, so a scan does it once, not per archive.
-    pub(crate) fn inspected_recovery_archive_roots(&self) -> Vec<Result<PathBuf, String>> {
-        let _span = crate::phase_telemetry::span("recovery_archive_roots_inspect");
-        self.recovery_archive_roots()
-            .into_iter()
-            .map(
-                |configured_root| match inspect_archive_root(&configured_root) {
-                    Ok(Some(root)) => Ok(root),
-                    Ok(None) => Err(format!("{} is missing", configured_root.display())),
-                    Err(error) => Err(format!("unsafe recovery archive root: {}", error.reason)),
-                },
-            )
-            .collect()
-    }
-
-    /// Every archive in this repository's recovery archive directories (the
-    /// pool-side one and the host state one), split into the ones the broker
-    /// can vouch for and the rest (with why). `root` is the host state one.
-    ///
-    /// Fully verifies every archive: for an explicit, exhaustive review
-    /// (`gc plan --full-scan`) only. Unattended and hot paths use
-    /// [`Self::recovery_archive_listing`].
-    pub(crate) fn recovery_archives(&self) -> Result<RecoveryArchiveScan, BrokerOpError> {
-        self.recovery_archive_scan(ArchiveProof::Full { deadline: None }, None, None)
-    }
-
-    /// Every archive classified from cheap metadata only (directory
-    /// listing, manifest, session record; no content is read or hashed),
-    /// stopping at [`LISTING_SHARE`] of what `deadline` leaves once the
-    /// directory entries are read. Entries for which `has_size` is false go
-    /// first, within [`LISTING_FIRST_SHARE`]. The rest starts after
-    /// `resume_after` (the last archive an earlier, interrupted listing
-    /// reached) and wraps, so a listing that keeps hitting its deadline
-    /// still reaches every archive over several runs; entries listed first
-    /// do not move that cursor. Anything acted on must be proven again
-    /// with [`Self::owned_recovery_archive`] first.
-    pub(crate) fn recovery_archive_listing(
-        &self,
-        deadline: Instant,
-        resume_after: Option<&Path>,
-        has_size: HasSize<'_>,
-    ) -> Result<RecoveryArchiveScan, BrokerOpError> {
-        self.recovery_archive_scan(
-            ArchiveProof::Metadata,
-            Some((deadline, has_size)),
-            resume_after,
-        )
-    }
-
-    fn recovery_archive_scan(
-        &self,
-        proof: ArchiveProof,
-        bounded: Option<(Instant, HasSize<'_>)>,
-        resume_after: Option<&Path>,
-    ) -> Result<RecoveryArchiveScan, BrokerOpError> {
-        let roots = self.inspected_recovery_archive_roots();
-        let entries_span = crate::phase_telemetry::span("recovery_archive_listing_entries");
-        let host_root = self.recovery_archive_root()?;
-        let mut unowned = Vec::new();
-        // Host state first, then the pool side, each in name order.
-        let mut paths = archive_entries_under(&host_root, &mut unowned);
-        let pool_root = self.pool_recovery_archive_root(false);
-        if let Some(pool) = &pool_root {
-            paths.extend(archive_entries_under(pool, &mut unowned));
-        }
-        let storage_roots = self.storage_recovery_archive_dirs();
-        for storage in &storage_roots {
-            paths.extend(archive_entries_under(storage, &mut unowned));
-        }
-        let root_failures = unowned.len();
-        drop(entries_span);
-        let start = resume_after.map_or(0, |cursor| listing_resume_index(&paths, cursor));
-        paths.rotate_left(start);
-        let mut owned = Vec::new();
-        let mut classify = |path: &Path| {
-            crate::phase_telemetry::add("recovery_archive_listed", Duration::ZERO);
-            match self.owned_recovery_archive_with(path, &roots, proof) {
-                Ok(archive) => owned.push(archive),
-                Err(reason) => unowned.push((path.to_path_buf(), reason)),
-            }
-        };
-        // The shares are taken here, after the roots are inspected and the
-        // entries read: a slow start shortens the listing, never to nothing
-        // while `deadline` is not reached.
-        let share = |(numerator, denominator): (u32, u32)| {
-            bounded.map(|(deadline, _)| {
-                let now = Instant::now();
-                now + deadline.saturating_duration_since(now) * numerator / denominator
-            })
-        };
-        let deadline = share(LISTING_SHARE);
-        let first_deadline = share(LISTING_FIRST_SHARE);
-        let mut listed_first = std::collections::HashSet::new();
-        if let Some((_, has_size)) = bounded {
-            for path in paths.iter().filter(|path| !has_size(path)) {
-                if first_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                    break;
-                }
-                classify(path);
-                listed_first.insert(path.clone());
-            }
-        }
-        paths.retain(|path| !listed_first.contains(path));
-        let mut last_listed = None;
-        let mut not_listed = Vec::new();
-        let mut paths = paths.into_iter();
-        for (rotated, path) in paths.by_ref().enumerate() {
-            if deadline.is_some_and(|deadline| {
-                Instant::now() >= deadline || listing_stopped_for_test(rotated)
-            }) {
-                crate::phase_telemetry::add("recovery_archive_listing_budget_stop", Duration::ZERO);
-                not_listed.push(path);
-                break;
-            }
-            classify(&path);
-            last_listed = Some(path);
-        }
-        not_listed.extend(paths);
-        Ok(RecoveryArchiveScan {
-            root: host_root,
-            pool_root,
-            storage_roots,
-            owned,
-            unowned,
-            root_failures,
-            skipped_by_budget: not_listed.len(),
-            not_listed,
-            last_listed,
-            listed_first: listed_first.len(),
-        })
-    }
-}
-
-/// Where a listing resumes in `paths` (in listing order) after `cursor`:
-/// just after it when it is still there, else at the first path after it
-/// by name, else from the start.
-fn listing_resume_index(paths: &[PathBuf], cursor: &Path) -> usize {
-    if let Some(index) = paths.iter().position(|path| path == cursor) {
-        return (index + 1) % paths.len().max(1);
-    }
-    paths
-        .iter()
-        .position(|path| path.as_path() > cursor)
-        .unwrap_or(0)
-}
-
-/// How long one cleanup `git status` listing (the eligibility status and
-/// the archive inventory's untracked listing) may take. Any enclosing Git
-/// deadline still applies.
-pub(crate) fn cleanup_listing_allowance() -> std::time::Duration {
-    std::time::Duration::from_secs(15)
-}
-
-/// The archive candidates directly under one configured archive root, in
-/// name order. A root or entry that cannot be read is reported in
-/// `unowned` and contributes no candidates.
-fn archive_entries_under(
-    configured_root: &Path,
-    unowned: &mut Vec<(PathBuf, String)>,
-) -> Vec<PathBuf> {
-    let root = match inspect_archive_root(configured_root) {
-        Ok(Some(root)) => root,
-        Ok(None) => return Vec::new(),
-        Err(error) => {
-            unowned.push((error.path, format!("unsafe archive root: {}", error.reason)));
-            return Vec::new();
-        }
-    };
-    let entries = match std::fs::read_dir(&root) {
-        Ok(entries) => entries,
-        Err(error) => {
-            unowned.push((root, format!("cannot read archive root: {error}")));
-            return Vec::new();
-        }
-    };
-    let mut paths = Vec::new();
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                unowned.push((root, format!("cannot read archive entry: {error}")));
-                return Vec::new();
-            }
-        };
-        // The entry's type from the listing itself (no `lstat` per entry
-        // where the file system reports types, as APFS does; the standard
-        // library falls back to `lstat` where it does not): 2,390 `lstat`
-        // calls were most of a 101 s and a 268 s listing on the busiest
-        // repository. Like `lstat`, the listed type never follows a link.
-        let file_type = match entry.file_type() {
-            Ok(file_type) => file_type,
-            Err(error) => {
-                unowned.push((root, format!("cannot inspect archive entry: {error}")));
-                return Vec::new();
-            }
-        };
-        if !file_type.is_file() || file_type.is_symlink() {
-            paths.push(entry.path());
-        }
-    }
-    paths.sort();
-    paths
-}
-
-/// Whether an archive holds work no commit carries. A manifest without an
-/// `ignored_files` list (schemas 2 to 4, written before ignored files were
-/// archived) does not say what was ignored, so it counts as holding some:
-/// such an archive is never called landed, as the storage worker judges it.
-pub(crate) fn holds_uncommitted_content(
-    staged_patch_bytes: u64,
-    unstaged_patch_bytes: u64,
-    untracked_files: &[ArchivedFile],
-    ignored_files: Option<&[ArchivedFile]>,
-) -> bool {
-    staged_patch_bytes > 0
-        || unstaged_patch_bytes > 0
-        || !untracked_files.is_empty()
-        || ignored_files.is_none_or(|files| !files.is_empty())
-}
-
-fn require_real_directory(path: &Path) -> Result<(), String> {
-    let metadata = std::fs::symlink_metadata(path)
-        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err(format!("{} is not a real directory", path.display()));
-    }
-    Ok(())
-}
-
-/// Validate the configured archive path without following a symlink at the
-/// owned storage anchor, archive parent, or repository-specific root. The
-/// canonical paths must retain the exact expected parent chain.
-#[derive(Debug)]
-struct ArchiveRootError {
-    path: PathBuf,
-    reason: String,
-}
-
-fn inspect_archive_root(path: &Path) -> Result<Option<PathBuf>, ArchiveRootError> {
-    let parent = path.parent().ok_or_else(|| ArchiveRootError {
-        path: path.to_path_buf(),
-        reason: "archive root has no parent directory".into(),
-    })?;
-    let anchor = parent.parent().ok_or_else(|| ArchiveRootError {
-        path: path.to_path_buf(),
-        reason: "archive root has no owned storage anchor".into(),
-    })?;
-
-    for (label, component) in [
-        ("archive storage anchor", anchor),
-        ("archive parent", parent),
-        ("archive root", path),
-    ] {
-        match std::fs::symlink_metadata(component) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-            Ok(_) => {
-                return Err(ArchiveRootError {
-                    path: component.to_path_buf(),
-                    reason: format!("{label} is not a real directory"),
-                });
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(ArchiveRootError {
-                    path: component.to_path_buf(),
-                    reason: format!("cannot inspect {label}: {error}"),
-                });
-            }
-        }
-    }
-
-    let canonical_anchor = std::fs::canonicalize(anchor).map_err(|error| ArchiveRootError {
-        path: anchor.to_path_buf(),
-        reason: format!("cannot resolve archive storage anchor: {error}"),
-    })?;
-    let canonical_parent = std::fs::canonicalize(parent).map_err(|error| ArchiveRootError {
-        path: parent.to_path_buf(),
-        reason: format!("cannot resolve archive parent: {error}"),
-    })?;
-    let canonical_root = std::fs::canonicalize(path).map_err(|error| ArchiveRootError {
-        path: path.to_path_buf(),
-        reason: format!("cannot resolve archive root: {error}"),
-    })?;
-    if canonical_parent.parent() != Some(canonical_anchor.as_path())
-        || canonical_root.parent() != Some(canonical_parent.as_path())
-    {
-        return Err(ArchiveRootError {
-            path: path.to_path_buf(),
-            reason: "archive root does not remain directly beneath its owned storage anchor".into(),
-        });
-    }
-    Ok(Some(canonical_root))
-}
-
-/// Resolve the configured archive root once and reject a symlink at the
-/// archive boundary before any payload write can follow it.
-fn prepare_archive_root(path: &Path) -> Result<PathBuf, String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| "archive root has no parent directory".to_string())?;
-    let anchor = parent
-        .parent()
-        .ok_or_else(|| "archive root has no owned storage anchor".to_string())?;
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => {
-            require_real_directory(anchor)?;
-            require_real_directory(parent)?;
-            require_real_directory(path)?;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            require_real_directory(anchor)?;
-            match std::fs::symlink_metadata(parent) {
-                Ok(_) => require_real_directory(parent)?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    std::fs::create_dir(parent)
-                        .map_err(|error| format!("cannot create archive parent: {error}"))?;
-                    require_real_directory(parent)?;
-                }
-                Err(error) => {
-                    return Err(format!("cannot inspect archive parent: {error}"));
-                }
-            }
-            match std::fs::create_dir(path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => {
-                    return Err(format!("cannot create archive root: {error}"));
-                }
-            }
-            require_real_directory(path)?;
-        }
-        Err(error) => return Err(format!("cannot inspect archive root: {error}")),
-    }
-    inspect_archive_root(path)
-        .map_err(|error| error.reason)?
-        .ok_or_else(|| "archive root disappeared during setup".into())
-}
-
-fn create_exclusive_archive_directory(parent: &Path, name: &str) -> Result<PathBuf, String> {
-    require_real_directory(parent)?;
-    if !is_contained_relative(name) || name.contains('/') {
-        return Err("archive staging directory name is invalid".into());
-    }
-    let path = parent.join(name);
-    std::fs::create_dir(&path)
-        .map_err(|error| format!("cannot exclusively create {}: {error}", path.display()))?;
-    require_real_directory(&path)?;
-    Ok(path)
-}
-
-fn ensure_archive_directory(root: &Path, relative: &Path) -> Result<PathBuf, String> {
-    require_real_directory(root)?;
-    if relative.as_os_str().is_empty() {
-        return Ok(root.to_path_buf());
-    }
-    if relative
-        .components()
-        .any(|component| !matches!(component, Component::Normal(_)))
-    {
-        return Err(format!(
-            "archive directory path is not contained: {}",
-            relative.display()
-        ));
-    }
-    let mut current = root.to_path_buf();
-    for component in relative.components() {
-        let Component::Normal(name) = component else {
-            return Err("archive directory path is not contained".into());
-        };
-        current.push(name);
-        match std::fs::symlink_metadata(&current) {
-            Ok(metadata) => {
-                if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                    return Err(format!(
-                        "archive parent is not a real directory: {}",
-                        current.display()
-                    ));
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                match std::fs::create_dir(&current) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(error) => {
-                        return Err(format!(
-                            "cannot create archive directory {}: {error}",
-                            current.display()
-                        ));
-                    }
-                }
-                require_real_directory(&current)?;
-            }
-            Err(error) => {
-                return Err(format!(
-                    "cannot inspect archive directory {}: {error}",
-                    current.display()
-                ));
-            }
-        }
-    }
-    Ok(current)
-}
-
-fn create_new_archive_file(root: &Path, relative: &str, bytes: &[u8]) -> Result<PathBuf, String> {
-    let (path, mut file) = create_new_archive_file_handle(root, relative)?;
-    file.write_all(bytes)
-        .map_err(|error| format!("cannot write archive file {}: {error}", path.display()))?;
-    file.sync_all()
-        .map_err(|error| format!("cannot sync archive file {}: {error}", path.display()))?;
-    Ok(path)
-}
-
-fn create_new_archive_file_handle(
-    root: &Path,
-    relative: &str,
-) -> Result<(PathBuf, std::fs::File), String> {
-    if !is_contained_relative(relative) {
-        return Err(format!("archive file path is not contained: {relative:?}"));
-    }
-    let relative_path = Path::new(relative);
-    let parent = relative_path.parent().unwrap_or_else(|| Path::new(""));
-    let parent = ensure_archive_directory(root, parent)?;
-    let name = relative_path
-        .file_name()
-        .ok_or_else(|| format!("archive file path has no name: {relative:?}"))?;
-    let path = parent.join(name);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options
-        .open(&path)
-        .map_err(|error| format!("cannot create archive file {}: {error}", path.display()))?;
-    Ok((path, file))
 }
 
 fn recovery_bundle_deadline() -> Result<Instant, String> {
