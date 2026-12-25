@@ -40,7 +40,7 @@ pub(crate) fn without_git_deadline<T>(operation: impl FnOnce() -> T) -> T {
 /// lifting it (`without_git_deadline`) lifts both, so a mutation is never cut
 /// off by whichever scope it did not lift.
 pub(crate) struct GitDeadlineGuard {
-    pub(in super::super) _restore: RestoreGitDeadline,
+    _restore: RestoreGitDeadline,
 }
 
 /// Cap Git commands on the current thread at `deadline`, keeping an earlier

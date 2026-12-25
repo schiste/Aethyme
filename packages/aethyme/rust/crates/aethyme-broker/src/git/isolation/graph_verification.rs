@@ -15,8 +15,8 @@ impl Drop for RestoreGraphVerificationGit {
 /// outer scope on drop. The repository's local `.git/config` remains in
 /// effect.
 pub(crate) struct GraphVerificationGitGuard {
-    pub(in super::super) _restore: RestoreGraphVerificationGit,
-    pub(in super::super) _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+    _restore: RestoreGraphVerificationGit,
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 pub(crate) fn graph_verification_git_guard() -> GraphVerificationGitGuard {
