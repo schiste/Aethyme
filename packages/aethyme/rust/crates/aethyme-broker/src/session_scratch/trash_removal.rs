@@ -97,7 +97,7 @@ pub(super) const STORE_FAILURE: MoveFailure = MoveFailure {
 };
 
 /// The pool's trash, opened for a move, and its device.
-struct TrashForMove {
+pub(super) struct TrashForMove {
     pub(super) trash: crate::checkout_trash::TrashDir,
     pub(super) device: u64,
 }
