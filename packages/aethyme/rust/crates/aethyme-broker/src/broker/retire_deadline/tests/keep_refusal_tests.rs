@@ -113,10 +113,10 @@ fn a_checkout_that_is_elsewhere_or_unreadable_is_kept() {
     std::fs::write(&gates, "in the way").unwrap();
     case.assert_kept("gates_unknown");
 
-    // Git cannot say what state the checkout is in.
+    // Git cannot say whose checkout this is.
     let mut case = Closed::new();
     std::fs::write(case.worktree.join(".git"), "not a pointer").unwrap();
-    case.assert_kept("operation_state_unknown");
+    case.assert_kept("ownership_unknown");
 }
 
 #[test]
@@ -197,10 +197,10 @@ fn cleanup_keeps_a_checkout_whose_commit_lane_or_artifact_state_is_unsafe() {
     }
     drop(lock);
 
-    let run_dir = case.worktree.join(".aethyme/run");
-    let _ = std::fs::remove_dir_all(&run_dir);
-    std::fs::create_dir_all(run_dir.parent().unwrap()).unwrap();
-    std::fs::write(&run_dir, "in the way").unwrap();
+    let runtime = case.broker.main_root().join(".aethyme/run/artifact-use");
+    let _ = std::fs::remove_dir_all(&runtime);
+    std::fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+    std::fs::write(&runtime, "in the way").unwrap();
     for force in [false, true] {
         let error = case.broker.cleanup(case.session.id, force).unwrap_err();
         assert!(
@@ -231,4 +231,29 @@ fn cleanup_keeps_a_dirty_adopted_checkout() {
         "work\n"
     );
     assert!(!is_cleaned(&case.broker, case.session.id));
+}
+
+#[test]
+fn an_open_session_inside_the_checkout_keeps_it() {
+    let mut case = Closed::new();
+    let nested = case.worktree.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    case.sql(&format!(
+        "CREATE TEMP TABLE twin AS SELECT * FROM sessions WHERE id = {{id}}; \
+         UPDATE twin SET id = id + 1000, branch = branch || '-twin', status = 'active', \
+         cleanup_state = 'open', closed_at = NULL, worktree_path = '{}'; \
+         INSERT INTO sessions SELECT * FROM twin",
+        nested.display()
+    ));
+    case.assert_kept("open_session");
+}
+
+/// The same command removes an adopted checkout that holds nothing unsaved.
+#[test]
+fn cleanup_removes_a_clean_adopted_checkout() {
+    let mut case = Closed::new();
+    case.sql("UPDATE sessions SET origin = 'adopted' WHERE id = {id}");
+    case.broker.cleanup(case.session.id, false).unwrap();
+    assert!(!case.worktree.exists());
+    assert!(is_cleaned(&case.broker, case.session.id));
 }

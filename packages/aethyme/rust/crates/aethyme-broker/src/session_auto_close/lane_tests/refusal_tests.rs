@@ -100,6 +100,14 @@ impl Case {
     }
 }
 
+/// Put a file where the artifact-use locks and markers live.
+fn block_artifact_use(main_root: &std::path::Path) {
+    let runtime = main_root.join(".aethyme/run/artifact-use");
+    let _ = std::fs::remove_dir_all(&runtime);
+    std::fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+    std::fs::write(&runtime, "in the way").unwrap();
+}
+
 fn overwrite(path: PathBuf) -> impl FnMut() + 'static {
     move || std::fs::write(&path, "not [ toml or a pointer").unwrap()
 }
@@ -240,8 +248,7 @@ fn a_lock_or_marker_that_cannot_be_used_keeps_the_session() {
 
     let mut case = Case::quiet(80);
     quiet_with_task_lease(&mut case.broker, &case.session, 80);
-    std::fs::create_dir_all(case.worktree.join(".aethyme")).unwrap();
-    std::fs::write(case.worktree.join(".aethyme/run"), "in the way").unwrap();
+    block_artifact_use(case.broker.main_root());
     let mut table = gone_holder_table(&case.broker, &case.session);
     assert_eq!(
         case.abandoned(&mut table),
@@ -602,4 +609,33 @@ fn a_busy_database_stops_the_pass_without_closing() {
         .retire_abandoned_sessions_for_recovery(None)
         .unwrap();
     assert_eq!(report.sessions_retired, 1, "{report:#?}");
+}
+
+#[test]
+fn an_explicit_claim_or_a_live_session_process_keeps_the_session() {
+    let (_owner, _storage, mut broker) = fixture("");
+    let (claimed, worktree) = no_work_session(&mut broker, "claimed, no work");
+    broker
+        .store()
+        .claim_lease(claimed.id, "base.txt", None)
+        .unwrap();
+    quiet(&mut broker, &claimed, 5);
+    let mut table = Table::default();
+    assert_eq!(
+        close_no_work_directly(&mut broker, &claimed, &mut table),
+        Outcome::LeaseHeld
+    );
+    assert_eq!(table.keep_reason(), Some(Reason::NoWorkExplicitClaim));
+    assert!(is_open(&broker, claimed.id));
+    assert!(worktree.is_dir());
+
+    let mut case = Case::quiet(80);
+    case.on_database(&format!(
+        "UPDATE sessions SET pid = {} WHERE id = {{id}}",
+        std::process::id()
+    ))();
+    let mut table = Table::default();
+    assert_eq!(case.abandoned(&mut table), Outcome::ActiveProcess);
+    case.assert_kept(&table, Reason::SessionPidAlive);
+    case.assert_open();
 }
