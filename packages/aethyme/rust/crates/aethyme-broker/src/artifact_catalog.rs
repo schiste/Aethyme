@@ -14,9 +14,15 @@
 //! it acts only on entries marked [`ArtifactKind::unattended`], and only once
 //! the witness is present.
 
+use crate::retention::is_safe_artefact_directory_name;
 use std::path::Path;
 
-use crate::retention::is_safe_artefact_directory_name;
+mod lookup;
+mod witness;
+
+pub(crate) use lookup::is_catalogued;
+pub(crate) use lookup::is_reviewed_only;
+pub(crate) use lookup::unattended_witness;
 
 /// Evidence that a directory with a catalogued name really is the build
 /// output that name suggests.
@@ -27,30 +33,6 @@ pub(crate) enum ArtifactWitness {
     /// The directory holds at least one entry. Used where no marker file
     /// exists; an empty directory holds nothing worth reclaiming.
     NonEmptyDirectory,
-}
-
-impl ArtifactWitness {
-    /// The entry that must outlive the rest of the removal, if there is one.
-    ///
-    /// A witness file classifies the directory, so taking it first turns an
-    /// interrupted removal into a directory GC can no longer explain. A
-    /// directory witnessed only by being non-empty needs no such care: while
-    /// anything is left it still witnesses itself.
-    pub(crate) fn deferrable_entry(self) -> Option<&'static str> {
-        match self {
-            Self::File(name) => Some(name),
-            Self::NonEmptyDirectory => None,
-        }
-    }
-
-    pub(crate) fn confirms(self, path: &Path) -> bool {
-        match self {
-            Self::File(name) => path.join(name).is_file(),
-            Self::NonEmptyDirectory => std::fs::read_dir(path)
-                .map(|mut entries| entries.next().is_some())
-                .unwrap_or(false),
-        }
-    }
 }
 
 /// One catalogued build-output directory name.
@@ -108,38 +90,6 @@ pub(crate) const CATALOG: &[ArtifactKind] = &[
         unattended: false,
     },
 ];
-
-fn configured(name: &str, extras: &[String]) -> bool {
-    extras
-        .iter()
-        .any(|candidate| is_safe_artefact_directory_name(candidate) && candidate == name)
-}
-
-/// Whether a reviewed path may propose `name`: any built-in entry, plus
-/// configured names. Configuration never removes a built-in name.
-pub(crate) fn is_catalogued(name: &str, extras: &[String]) -> bool {
-    CATALOG.iter().any(|kind| kind.name == name) || configured(name, extras)
-}
-
-/// The witness the unattended sweep requires for `name`, if it may sweep it
-/// at all. Built-in entries keep their built-in witness even when a
-/// configuration repeats the name, so configuration cannot weaken one; a
-/// configured name is an explicit opt-in and is witnessed by being non-empty.
-pub(crate) fn unattended_witness(name: &str, extras: &[String]) -> Option<ArtifactWitness> {
-    match CATALOG.iter().find(|kind| kind.name == name) {
-        Some(kind) if kind.unattended => Some(kind.witness),
-        Some(_) => configured(name, extras).then_some(ArtifactWitness::NonEmptyDirectory),
-        None => configured(name, extras).then_some(ArtifactWitness::NonEmptyDirectory),
-    }
-}
-
-/// Whether `name` is a built-in entry that only reviewed paths may remove.
-pub(crate) fn is_reviewed_only(name: &str, extras: &[String]) -> bool {
-    CATALOG
-        .iter()
-        .any(|kind| kind.name == name && !kind.unattended)
-        && !configured(name, extras)
-}
 
 #[cfg(test)]
 mod tests {
