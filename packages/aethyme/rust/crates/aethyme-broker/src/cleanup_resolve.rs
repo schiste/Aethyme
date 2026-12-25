@@ -129,6 +129,8 @@ mod archive_layout;
 mod archive_root_list;
 mod archive_root_locations;
 mod archive_root_types;
+mod archive_sizes;
+mod archive_types;
 mod checked_root_checks;
 mod compaction_removal;
 mod deadline_checks;
@@ -143,6 +145,9 @@ mod plan_checks;
 mod plan_entry;
 mod plan_entry_types;
 mod plan_types;
+mod record_build;
+mod record_checks;
+mod record_fields;
 mod restore;
 mod retirement_plan;
 mod retirement_revalidation;
@@ -150,6 +155,37 @@ mod schema_versions;
 mod special_node_checks;
 mod stale_partial;
 mod untracked;
+
+use archive_sizes::MAX_RECOVERY_ARCHIVE_TREE_DEPTH;
+use archive_sizes::MAX_RECOVERY_ARCHIVE_TREE_ENTRIES;
+use archive_sizes::MAX_RECOVERY_MANIFEST_BYTES;
+use archive_sizes::add_archive_size;
+use archive_sizes::archive_root_among;
+use archive_sizes::require_recovery_archive_headroom;
+use archive_sizes::same_path;
+pub(crate) use archive_types::ArchiveProof;
+use archive_types::HasSize;
+use archive_types::LISTING_FIRST_SHARE;
+use archive_types::LISTING_SHARE;
+pub(crate) use archive_types::OwnedRecoveryArchive;
+pub(crate) use archive_types::RecoveryArchiveScan;
+use archive_types::StoredManifest;
+#[cfg(test)]
+use archive_types::listing_stopped_for_test;
+#[cfg(not(test))]
+use archive_types::listing_stopped_for_test;
+use record_build::known_recovery_archive_payload_bytes;
+use record_build::retirement_archive_record_bytes;
+use record_build::retirement_archive_record_for_plan;
+#[cfg(test)]
+use record_build::retirement_content_identity_sha256;
+use record_checks::read_retirement_archive_record;
+use record_checks::verify_retirement_archive_record_for_content_identity;
+use record_checks::verify_retirement_archive_record_for_manifest;
+use record_checks::verify_retirement_archive_record_for_plan;
+use record_fields::create_retirement_archive_record;
+use record_fields::retirement_archive_record_sha256;
+use record_fields::validate_retirement_archive_record_fields;
 
 static ARCHIVE_STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -162,134 +198,6 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
-/// The complete manifest shape the broker has written. Unknown fields are
-/// refused so a newer archive cannot be treated as empty by an older reader.
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StoredManifest {
-    schema_version: u32,
-    created_at_ms: i64,
-    #[serde(default)]
-    minimum_archive_retention_ms: Option<u64>,
-    #[serde(default)]
-    retirement_record_sha256: Option<String>,
-    aethyme_version: String,
-    repository: String,
-    session_id: i64,
-    task: Option<String>,
-    worktree_path: String,
-    branch_ref: String,
-    #[serde(default)]
-    branch_tip: Option<String>,
-    #[serde(default)]
-    checkout_branch_ref: Option<String>,
-    #[serde(default)]
-    checkout_branch_tip: Option<String>,
-    #[serde(default)]
-    recovery_root_proofs_sha256: Option<String>,
-    #[serde(default)]
-    recovery_root_proofs: Option<Vec<RecoveryRootProof>>,
-    #[serde(default)]
-    delivery_targets_sha256: Option<String>,
-    #[serde(default)]
-    prerequisite_refs: Option<Vec<RecoveryArchivePrerequisiteRef>>,
-    disposition: String,
-    head: String,
-    base: Option<String>,
-    delivery_targets: Vec<String>,
-    landing: serde_json::Value,
-    bundle: Option<String>,
-    #[serde(default)]
-    bundle_bytes: Option<u64>,
-    #[serde(default)]
-    bundle_sha256: Option<String>,
-    unlanded_commits: Vec<String>,
-    staged_patch: StoredPatch,
-    unstaged_patch: StoredPatch,
-    untracked_directory: String,
-    untracked_files: Vec<ArchivedFile>,
-    /// Absent in archive schemas v1 through v3. `None` in schemas v2 through
-    /// v4 is incomplete and therefore cannot establish that ignored data is absent.
-    #[serde(default)]
-    ignored_directory: Option<String>,
-    #[serde(default)]
-    ignored_paths: Option<Vec<IgnoredPath>>,
-    #[serde(default)]
-    ignored_files: Option<Vec<ArchivedFile>>,
-    #[serde(default)]
-    ignored_policy_sha256: Option<String>,
-    #[serde(default)]
-    plan_digest: Option<String>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StoredPatch {
-    file: String,
-    bytes: u64,
-    sha256: String,
-}
-
-/// An archive the broker can vouch for: this repository wrote it, for a
-/// session this repository records.
-#[derive(Debug)]
-pub(crate) struct OwnedRecoveryArchive {
-    pub path: PathBuf,
-    pub session_id: i64,
-    pub head: String,
-    /// Every exact recovery root that must reach a current delivery target before GC can call the archive redundant.
-    pub recovery_roots: Vec<RecoveryRootProof>,
-    pub created_at_ms: i64,
-    /// Immutable minimum archive age copied from the reviewed retirement plan.
-    pub minimum_archive_retention_ms: Option<u64>,
-    /// Exact repository-local refs retaining incremental-bundle prerequisites.
-    /// These may only be removed after the complete archive tree is removed.
-    pub prerequisite_refs: Vec<RecoveryArchivePrerequisiteRef>,
-    /// Captured v6 archive identity used to validate the exact ref namespace.
-    pub retirement_digest: Option<String>,
-    pub prerequisite_targets: Vec<String>,
-    /// Staged, unstaged, untracked or protected ignored changes -- work no
-    /// commit carries, so no delivery target can ever hold it.
-    pub holds_uncommitted: bool,
-}
-
-/// This repository's archive directory and what is in it.
-#[derive(Debug)]
-pub(crate) struct RecoveryArchiveScan {
-    pub root: PathBuf,
-    /// The pool-side directory, when a pool is bound and identified.
-    pub pool_root: Option<PathBuf>,
-    /// The directories on storage roots (`[placement]`) that exist.
-    pub storage_roots: Vec<PathBuf>,
-    pub owned: Vec<OwnedRecoveryArchive>,
-    /// Everything else, with why the broker cannot vouch for it.
-    pub unowned: Vec<(PathBuf, String)>,
-    /// How many of the first `unowned` entries are archive directories whose
-    /// own listing failed: what is in them is in no other field.
-    pub root_failures: usize,
-    /// Entries not classified because the scan reached its deadline.
-    pub skipped_by_budget: usize,
-    /// Those entries, in the order a resumed listing would reach them.
-    pub not_listed: Vec<PathBuf>,
-    /// The last entry the rotation classified: where an interrupted listing
-    /// resumes. Never an entry classified ahead of it.
-    pub last_listed: Option<PathBuf>,
-    /// Entries classified ahead of the rotation (no size known yet).
-    pub listed_first: usize,
-}
-
-/// How much of an archive [`Broker::owned_recovery_archive_with`] proves.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum ArchiveProof {
-    /// Manifest, identity, repository and session record only: cheap
-    /// metadata for listing, sizing and classifying. Never enough to
-    /// delete or restore on.
-    Metadata,
-    /// The whole tree, its integrity records, bundle and refs, before the
-    /// archive's content is relied on or destroyed.
-    Full { deadline: Option<Instant> },
-}
-
 #[cfg(test)]
 thread_local! {
     /// Test hook: a scan with a deadline stops, as if it had passed, once its
@@ -298,407 +206,11 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
-fn listing_stopped_for_test(listed: usize) -> bool {
-    LISTING_STOPS_AFTER_FOR_TEST.with(|stop| stop.get().is_some_and(|stop| listed >= stop))
-}
-
-#[cfg(not(test))]
-fn listing_stopped_for_test(_listed: usize) -> bool {
-    false
-}
-
-/// Whether an archive, by path, already has a usable size.
-type HasSize<'a> = &'a dyn Fn(&Path) -> bool;
-
-/// The listing's share of what its deadline leaves once the directory
-/// entries are read, as `(numerator, denominator)`; the rest is for the
-/// caller's size walks. A listing that used it all left none, so nothing it
-/// reached was ever walked until some listing completed.
-const LISTING_SHARE: (u32, u32) = (3, 4);
-
-/// The part of that share, of the same whole, that entries with no size yet
-/// may use ahead of the rotation: the rotation always keeps the larger part.
-const LISTING_FIRST_SHARE: (u32, u32) = (1, 4);
-
 thread_local! {
     /// Full archive proofs run on this thread, so tests can prove a path
     /// classifies archives without reading their content.
     pub(crate) static FULL_ARCHIVE_VERIFICATIONS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
-}
-
-/// The verified root among `roots` that `dir` lies directly under.
-fn archive_root_among(dir: &Path, roots: &[Result<PathBuf, String>]) -> Result<PathBuf, String> {
-    if roots.is_empty() {
-        return Err("no recovery archive root".into());
-    }
-    let mut reasons = Vec::new();
-    for root in roots {
-        match root {
-            Ok(root) => {
-                if dir.parent().is_some_and(|parent| same_path(parent, root)) {
-                    return Ok(root.clone());
-                }
-                reasons.push(format!("not directly under {}", root.display()));
-            }
-            Err(reason) => reasons.push(reason.clone()),
-        }
-    }
-    Err(reasons.join("; "))
-}
-
-fn same_path(left: &Path, right: &Path) -> bool {
-    let canonical =
-        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    canonical(left) == canonical(right)
-}
-
-const MAX_RECOVERY_ARCHIVE_TREE_ENTRIES: usize = 250_000;
-
-const MAX_RECOVERY_ARCHIVE_TREE_DEPTH: usize = 128;
-
-const MAX_RECOVERY_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
-
-/// Check the known archive payload plus the configured reserve requirement
-/// against the destination volume. When needed, the bundle's enforced maximum
-/// is included; filesystem allocation overhead and concurrent writes are not,
-/// so this known-minimum admission check does not guarantee the reserve remains.
-fn require_recovery_archive_headroom(
-    available_bytes: Option<u64>,
-    known_payload_bytes: u64,
-) -> Result<(), String> {
-    let required = known_payload_bytes
-        .checked_add(crate::DEFAULT_GATE_HEADROOM_BYTES)
-        .ok_or_else(|| "known archive size plus the storage reserve overflows u64".to_owned())?;
-    let available_bytes = available_bytes.ok_or_else(|| {
-        "cannot measure free space on the archive destination volume; the worktree was left in place"
-            .to_owned()
-    })?;
-    if available_bytes < required {
-        return Err(format!(
-            "archive destination has {available_bytes} free bytes, below the {required} bytes required for the known payload plus the {}-byte reserve. The bundle maximum is included when needed; filesystem allocation overhead and concurrent writes are not, so this known-minimum check does not guarantee the reserve will remain available; the worktree was left in place",
-            crate::DEFAULT_GATE_HEADROOM_BYTES
-        ));
-    }
-    Ok(())
-}
-
-fn add_archive_size(total: &mut u64, bytes: u64, label: &str) -> Result<(), String> {
-    *total = total.checked_add(bytes).ok_or_else(|| {
-        format!("known recovery archive size overflows u64 while counting {label}")
-    })?;
-    Ok(())
-}
-
-fn known_recovery_archive_payload_bytes(plan: &CleanupResolvePlan) -> Result<u64, String> {
-    let mut total = 0_u64;
-    add_archive_size(&mut total, plan.staged_patch_bytes, STAGED_PATCH_FILE)?;
-    add_archive_size(&mut total, plan.unstaged_patch_bytes, UNSTAGED_PATCH_FILE)?;
-    if recovery_bundle_required(plan) {
-        add_archive_size(&mut total, MAX_RECOVERY_BUNDLE_BYTES, BUNDLE_FILE)?;
-    }
-
-    let worktree = Path::new(&plan.worktree_path);
-    for file in plan.untracked_files.iter().chain(&plan.ignored_files) {
-        let bytes = if file.symlink {
-            let path = worktree.join(&file.path);
-            let target = std::fs::read_link(&path)
-                .map_err(|error| format!("cannot measure archived link {}: {error}", file.path))?;
-            u64::try_from(target.as_os_str().as_encoded_bytes().len())
-                .map_err(|_| format!("archived link target is too large: {}", file.path))?
-        } else {
-            file.bytes
-        };
-        add_archive_size(&mut total, bytes, &file.path)?;
-    }
-
-    // The manifest reader's limit is the conservative upper bound reserved
-    // for its encoded contents. The generated README has a smaller fixed cap.
-    add_archive_size(&mut total, MAX_RECOVERY_MANIFEST_BYTES, MANIFEST_FILE)?;
-    add_archive_size(&mut total, MAX_RECOVERY_README_BYTES, README_FILE)?;
-    Ok(total)
-}
-
-fn retirement_content_identity_sha256(plan: &CleanupResolvePlan) -> Result<String, String> {
-    let minimum_archive_retention_ms = plan
-        .minimum_archive_retention_ms
-        .ok_or_else(|| "retirement plan has no immutable archive retention floor".to_owned())?;
-    let allow_adopted = plan
-        .retirement_allow_adopted
-        .ok_or_else(|| "retirement plan has no explicit adopted-origin mode".to_owned())?;
-    let authorization_ignored_paths = authorization_ignored_paths(&plan.ignored_paths);
-    let mut recovery_root_identities = plan
-        .recovery_root_proofs
-        .iter()
-        .map(|proof| (proof.ref_name.as_str(), proof.object_id.as_str()))
-        .collect::<Vec<_>>();
-    recovery_root_identities.sort_unstable();
-    recovery_root_identities.dedup();
-    let input = RetirementContentIdentityInputV1 {
-        schema_version: CLEANUP_RESOLVE_SCHEMA_VERSION,
-        recovery_archive_schema_version: plan.recovery_archive_schema_version,
-        session_id: plan.session_id,
-        repository_path: &plan.repository_path,
-        worktree_path: &plan.worktree_path,
-        target_origin: plan.target_origin.as_str(),
-        allow_adopted,
-        minimum_archive_retention_ms,
-        owner_witness_sha256: plan.retirement_witness_sha256.as_deref(),
-        branch_ref: &plan.branch_ref,
-        branch_tip: plan.branch_tip.as_deref(),
-        checkout_branch_ref: plan.checkout_branch_ref.as_deref(),
-        checkout_branch_tip: plan.checkout_branch_tip.as_deref(),
-        head: &plan.head,
-        staged_patch_bytes: plan.staged_patch_bytes,
-        staged_patch_sha256: &plan.staged_patch_sha256,
-        unstaged_patch_bytes: plan.unstaged_patch_bytes,
-        unstaged_patch_sha256: &plan.unstaged_patch_sha256,
-        untracked_files: &plan.untracked_files,
-        untracked_bytes: plan.untracked_bytes,
-        ignored_paths: &authorization_ignored_paths,
-        ignored_files: &plan.ignored_files,
-        ignored_bytes: plan.ignored_bytes,
-        ignored_policy_sha256: &plan.ignored_policy_sha256,
-        recovery_root_identities,
-    };
-    let bytes = serde_json::to_vec(&input)
-        .map_err(|error| format!("cannot encode retirement content identity: {error}"))?;
-    let mut hasher = Sha256::new();
-    hasher.update(b"aethyme-cleanup-retirement-content-v1\0");
-    hasher.update(bytes);
-    Ok(format!("{:x}", hasher.finalize()))
-}
-
-fn retirement_archive_record_for_plan(
-    plan: &CleanupResolvePlan,
-    archive_created_at_ms: i64,
-) -> Result<RetirementArchiveRecord, String> {
-    let minimum_archive_retention_ms = plan
-        .minimum_archive_retention_ms
-        .ok_or_else(|| "retirement plan has no immutable archive retention floor".to_owned())?;
-    let allow_adopted = plan
-        .retirement_allow_adopted
-        .ok_or_else(|| "retirement plan has no explicit adopted-origin mode".to_owned())?;
-    let is_pinned_retirement =
-        plan.recovery_archive_schema_version == PINNED_RETIREMENT_RECOVERY_ARCHIVE_SCHEMA_VERSION;
-    let record = RetirementArchiveRecord {
-        schema_version: if is_pinned_retirement {
-            PINNED_RETIREMENT_ARCHIVE_RECORD_SCHEMA_VERSION
-        } else {
-            RETIREMENT_ARCHIVE_RECORD_SCHEMA_VERSION
-        },
-        session_id: plan.session_id,
-        plan_digest: plan.digest.clone(),
-        target_origin: plan.target_origin.as_str().to_owned(),
-        allow_adopted,
-        minimum_archive_retention_ms,
-        archive_created_at_ms,
-        content_identity_sha256: retirement_content_identity_sha256(plan)?,
-        owner_witness_sha256: plan.retirement_witness_sha256.clone(),
-        delivery_targets_sha256: delivery_targets_sha256(&plan.delivery_targets)?,
-        worktree_path: plan.worktree_path.clone(),
-        branch_ref: plan.branch_ref.clone(),
-        branch_tip: plan.branch_tip.clone(),
-        checkout_branch_ref: plan.checkout_branch_ref.clone(),
-        checkout_branch_tip: plan.checkout_branch_tip.clone(),
-        recovery_root_proofs_sha256: recovery_root_proofs_sha256(&plan.recovery_root_proofs)?,
-        head: plan.head.clone(),
-        delivery_targets: is_pinned_retirement.then(|| plan.delivery_targets.clone()),
-        prerequisite_refs: is_pinned_retirement
-            .then(|| {
-                recovery_archive_prerequisite_refs(
-                    plan.session_id,
-                    &plan.digest,
-                    &plan.delivery_targets,
-                )
-            })
-            .transpose()?,
-    };
-    validate_retirement_archive_record_fields(&record)?;
-    Ok(record)
-}
-
-fn retirement_archive_record_bytes(
-    plan: &CleanupResolvePlan,
-    archive_created_at_ms: i64,
-) -> Result<Vec<u8>, String> {
-    let record = retirement_archive_record_for_plan(plan, archive_created_at_ms)?;
-    serde_json::to_vec(&record).map_err(|error| format!("cannot encode retirement record: {error}"))
-}
-
-fn retirement_archive_record_sha256(
-    root: &Path,
-    plan: &CleanupResolvePlan,
-) -> Result<String, String> {
-    verify_retirement_archive_record_for_plan(root, plan)?;
-    let (_, bytes) = read_retirement_archive_record(root)?;
-    Ok(sha256_hex(&bytes))
-}
-
-fn create_retirement_archive_record(root: &Path, plan: &CleanupResolvePlan) -> Result<(), String> {
-    let bytes = retirement_archive_record_bytes(plan, now_ms())?;
-    create_new_archive_file(root, RETIREMENT_ARCHIVE_RECORD_FILE, &bytes).map(|_| ())
-}
-
-fn validate_retirement_archive_record_fields(
-    record: &RetirementArchiveRecord,
-) -> Result<(), String> {
-    if !matches!(
-        record.schema_version,
-        RETIREMENT_ARCHIVE_RECORD_SCHEMA_VERSION | PINNED_RETIREMENT_ARCHIVE_RECORD_SCHEMA_VERSION
-    ) || record.session_id <= 0
-        || !valid_sha256(&record.plan_digest)
-        || !matches!(record.target_origin.as_str(), "spawned" | "adopted")
-        || (record.target_origin == "adopted" && !record.allow_adopted)
-        || record.minimum_archive_retention_ms < MIN_RECOVERY_ARCHIVE_RETENTION_MS
-        || record.archive_created_at_ms < 0
-        || !valid_sha256(&record.content_identity_sha256)
-        || record
-            .owner_witness_sha256
-            .as_deref()
-            .is_some_and(|value| !valid_sha256(value))
-        || record.worktree_path.is_empty()
-        || !Path::new(&record.worktree_path).is_absolute()
-        || !record.branch_ref.starts_with("refs/heads/")
-        || record
-            .branch_tip
-            .as_deref()
-            .is_some_and(|tip| !valid_git_object_id(tip))
-        || record
-            .checkout_branch_ref
-            .as_deref()
-            .is_some_and(|branch| !branch.starts_with("refs/heads/") || branch == "HEAD")
-        || record
-            .checkout_branch_tip
-            .as_deref()
-            .is_some_and(|tip| !valid_git_object_id(tip) || tip != record.head)
-        || record.checkout_branch_ref.is_some() != record.checkout_branch_tip.is_some()
-        || !valid_sha256(&record.delivery_targets_sha256)
-        || !valid_sha256(&record.recovery_root_proofs_sha256)
-        || !valid_git_object_id(&record.head)
-        || (record.schema_version == RETIREMENT_ARCHIVE_RECORD_SCHEMA_VERSION
-            && (record.delivery_targets.is_some() || record.prerequisite_refs.is_some()))
-        || (record.schema_version == PINNED_RETIREMENT_ARCHIVE_RECORD_SCHEMA_VERSION
-            && validate_retirement_record_prerequisites(record).is_err())
-    {
-        return Err("retirement record is incomplete or malformed".into());
-    }
-    Ok(())
-}
-
-fn validate_retirement_record_prerequisites(
-    record: &RetirementArchiveRecord,
-) -> Result<(), String> {
-    let targets = record.delivery_targets.as_deref().ok_or_else(|| {
-        "schema v6 retirement record is missing captured delivery targets".to_owned()
-    })?;
-    if !targets.iter().all(|target| valid_git_object_id(target))
-        || delivery_targets_sha256(targets)? != record.delivery_targets_sha256
-    {
-        return Err("schema v6 retirement record delivery targets are malformed".into());
-    }
-    let expected =
-        recovery_archive_prerequisite_refs(record.session_id, &record.plan_digest, targets)?;
-    if record.prerequisite_refs.as_deref() != Some(expected.as_slice()) {
-        return Err(
-            "schema v6 retirement record prerequisite refs do not match its delivery snapshot"
-                .into(),
-        );
-    }
-    Ok(())
-}
-
-fn read_retirement_archive_record(
-    root: &Path,
-) -> Result<(RetirementArchiveRecord, Vec<u8>), String> {
-    let path = root.join(RETIREMENT_ARCHIVE_RECORD_FILE);
-    let bytes = read_regular_file_no_follow(&path, MAX_RETIREMENT_ARCHIVE_RECORD_BYTES)
-        .map_err(|error| format!("cannot safely read retirement record: {error}"))?;
-    let record: RetirementArchiveRecord = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("unreadable retirement record: {error}"))?;
-    validate_retirement_archive_record_fields(&record)?;
-    Ok((record, bytes))
-}
-
-fn verify_retirement_archive_record_for_plan(
-    root: &Path,
-    plan: &CleanupResolvePlan,
-) -> Result<(), String> {
-    let (actual, _) = read_retirement_archive_record(root)?;
-    let expected = retirement_archive_record_for_plan(plan, actual.archive_created_at_ms)?;
-    if actual != expected {
-        return Err("retirement record does not match the reviewed plan".into());
-    }
-    Ok(())
-}
-
-fn verify_retirement_archive_record_for_content_identity(
-    root: &Path,
-    plan: &CleanupResolvePlan,
-) -> Result<(), String> {
-    let (actual, _) = read_retirement_archive_record(root)?;
-    let mut expected = retirement_archive_record_for_plan(plan, actual.archive_created_at_ms)?;
-    let mut actual = actual;
-    // A target may advance while a verified incomplete staging directory is
-    // waiting for its next attempt. Its delivery envelope must be rebuilt, but
-    // the archive directory is ours to restart only if its source identity is
-    // unchanged. The refreshed delivery vectors remain covered by the normal
-    // exact-plan confirmation below before any source mutation.
-    actual.plan_digest.clear();
-    expected.plan_digest.clear();
-    actual.delivery_targets_sha256.clear();
-    expected.delivery_targets_sha256.clear();
-    actual.recovery_root_proofs_sha256.clear();
-    expected.recovery_root_proofs_sha256.clear();
-    if plan.recovery_archive_schema_version == PINNED_RETIREMENT_RECOVERY_ARCHIVE_SCHEMA_VERSION {
-        actual.delivery_targets = None;
-        expected.delivery_targets = None;
-        actual.prerequisite_refs = None;
-        expected.prerequisite_refs = None;
-    }
-    if actual != expected {
-        return Err(
-            "retirement staging record does not match the current source content identity".into(),
-        );
-    }
-    Ok(())
-}
-
-fn verify_retirement_archive_record_for_manifest(
-    root: &Path,
-    manifest: &StoredManifest,
-) -> Result<(), String> {
-    let (record, bytes) = read_retirement_archive_record(root)?;
-    let record_sha256 = sha256_hex(&bytes);
-    if Some(record_sha256.as_str()) != manifest.retirement_record_sha256.as_deref()
-        || Some(record.session_id) != Some(manifest.session_id)
-        || Some(record.plan_digest.as_str()) != manifest.plan_digest.as_deref()
-        || Some(record.minimum_archive_retention_ms) != manifest.minimum_archive_retention_ms
-        || record.archive_created_at_ms != manifest.created_at_ms
-        || record.worktree_path != manifest.worktree_path
-        || record.branch_ref != manifest.branch_ref
-        || record.branch_tip != manifest.branch_tip
-        || record.checkout_branch_ref != manifest.checkout_branch_ref
-        || record.checkout_branch_tip != manifest.checkout_branch_tip
-        || Some(record.recovery_root_proofs_sha256.as_str())
-            != manifest.recovery_root_proofs_sha256.as_deref()
-        || Some(record.delivery_targets_sha256.as_str())
-            != manifest.delivery_targets_sha256.as_deref()
-        || record.head != manifest.head
-        || record.prerequisite_refs.as_deref() != manifest.prerequisite_refs.as_deref()
-        || record
-            .delivery_targets
-            .as_deref()
-            .is_some_and(|targets| targets != manifest.delivery_targets)
-        || (manifest.schema_version == RETIREMENT_RECOVERY_ARCHIVE_SCHEMA_VERSION
-            && record.schema_version != RETIREMENT_ARCHIVE_RECORD_SCHEMA_VERSION)
-        || (manifest.schema_version == PINNED_RETIREMENT_RECOVERY_ARCHIVE_SCHEMA_VERSION
-            && record.schema_version != PINNED_RETIREMENT_ARCHIVE_RECORD_SCHEMA_VERSION)
-    {
-        return Err("retirement record does not match its archive manifest".into());
-    }
-    Ok(())
 }
 
 fn recovery_bundle_required(plan: &CleanupResolvePlan) -> bool {
