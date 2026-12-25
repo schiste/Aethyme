@@ -887,6 +887,9 @@ fn the_disk_step_removes_toolchains_only_below_its_threshold() {
 fn macos_nightly_runs_the_whole_workspace_suite() {
     let nightly = workflow("macos-nightly.yml");
     let job = block(&nightly, "  rust-tests-macos-full:");
+    // The only run of the suite on Apple Silicon: the release's macOS tests
+    // run on Intel Macs.
+    assert!(job.contains(&"    runs-on: macos-15"));
     assert!(job.contains(&"        run: ../scripts/test-like-ci.sh --full"));
     assert!(job.contains(&"        run: cargo test --locked --workspace --examples"));
     assert!(job.contains(&"        run: cargo test --locked --workspace --doc"));
@@ -902,7 +905,8 @@ fn macos_nightly_warms_the_release_test_cache() {
     let release = workflow("macos-tests.yml");
     let warm = block(&nightly, "  macos-release-test-cache:").join("\n");
     let build = block(&release, "  macos-tests-build:").join("\n");
-    assert!(warm.contains("runs-on: macos-15") && build.contains("runs-on: macos-15"));
+    // The cache key names the architecture, so both must use one runner.
+    assert!(warm.contains("runs-on: macos-26-intel") && build.contains("runs-on: macos-26-intel"));
     for shared in [
         "toolchain: stable",
         "workspaces: packages/aethyme/rust",
@@ -1225,7 +1229,7 @@ fn macos_tests_run_the_workspace_suite_per_release() {
         "  macos-tests-examples-doctests:",
     ] {
         assert!(
-            block(&macos, job).contains(&"    runs-on: macos-15"),
+            block(&macos, job).contains(&"    runs-on: macos-26-intel"),
             "{job}"
         );
     }
@@ -1246,11 +1250,11 @@ fn macos_tests_run_the_workspace_suite_per_release() {
     assert!(build.contains(&"          shared-key: rust-tests-macos"));
     assert!(build.contains(&"          save-if: ${{ github.ref == 'refs/heads/main' }}"));
 
-    // The shards: the Linux shard command, divided into two partitions, each
+    // The shards: the Linux shard command, divided into four partitions, each
     // of which the matrix names.
     let shard = block(&macos, "  macos-tests-shard:");
     assert!(shard.contains(&"      fail-fast: false"));
-    assert!(shard.contains(&"        shard: [1, 2]"));
+    assert!(shard.contains(&"        shard: [1, 2, 3, 4]"));
     let oss_shard: Vec<String> = run_lines(&oss, "  rust-tests-shard:")
         .into_iter()
         .filter(|line| line.contains("--from-archive"))
@@ -1259,7 +1263,7 @@ fn macos_tests_run_the_workspace_suite_per_release() {
     // Only OSS CI has a ten-shard plan; macOS splits the same command by hash.
     let command = oss_shard[0].replace(
         "plan:${{ matrix.shard }}/10\"",
-        "hash:${{ matrix.shard }}/2\"",
+        "hash:${{ matrix.shard }}/4\"",
     );
     assert!(
         run_lines(&macos, "  macos-tests-shard:").contains(&command),

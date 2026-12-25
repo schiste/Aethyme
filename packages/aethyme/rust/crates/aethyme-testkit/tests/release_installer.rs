@@ -82,12 +82,16 @@ fn stable_installer_fetches_verifies_and_updates_the_binary_pair() {
         format!("{digest}  {archive}\n"),
     )
     .unwrap();
-    let targets = [
+    let mut targets = vec![
         "aarch64-apple-darwin",
         "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
         "x86_64-unknown-linux-musl",
     ];
+    // An Intel Mac installs from a release that still carries its archive.
+    if !targets.contains(&target) {
+        targets.push(target);
+    }
     let artifacts = targets
         .iter()
         .map(|artifact_target| {

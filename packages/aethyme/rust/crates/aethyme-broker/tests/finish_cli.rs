@@ -575,10 +575,12 @@ fn finish_timeout_does_not_kill_worktree_removal_after_the_session_closes() {
     let bin = tmp.path().join("slow-remove-bin");
     std::fs::create_dir_all(&bin).unwrap();
     let shim = bin.join("git");
-    // Removal outlasts the 2-second finish budget; every check stays fast.
+    // Removal outlasts the finish budget; the checks before it must not. They
+    // did outlast 2 seconds on a loaded Intel Mac runner, where finish then
+    // rightly attempted no removal.
     std::fs::write(
         &shim,
-        "#!/bin/sh\nif [ \"$1\" = worktree ] && [ \"$2\" = remove ]; then /bin/sleep 4; fi\nexec \"$AETHYME_TEST_REAL_GIT\" \"$@\"\n",
+        "#!/bin/sh\nif [ \"$1\" = worktree ] && [ \"$2\" = remove ]; then /bin/sleep 11; fi\nexec \"$AETHYME_TEST_REAL_GIT\" \"$@\"\n",
     )
     .unwrap();
     let mut permissions = std::fs::metadata(&shim).unwrap().permissions();
@@ -594,7 +596,7 @@ fn finish_timeout_does_not_kill_worktree_removal_after_the_session_closes() {
             "--session",
             &session_arg,
             "--timeout",
-            "2",
+            "10",
             "--json",
         ])
         .current_dir(tmp.path())
