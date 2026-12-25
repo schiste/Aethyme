@@ -458,7 +458,8 @@
       "paths": [
         "packages/aethyme/rust/crates/aethyme-broker/src/session_freshen.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/session_freshen/",
-        "packages/aethyme/rust/crates/aethyme-broker/src/session_push.rs"
+        "packages/aethyme/rust/crates/aethyme-broker/src/session_push.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/session_push/"
       ]
     },
     "document_area-session-scratch_FBPX43FAK5": {
