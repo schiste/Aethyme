@@ -2105,3 +2105,56 @@ fn preparation_refused_before_any_step_runs_nothing() {
     assert_eq!(counted.runs(), (0, 0));
     assert!(!counted.record_path().exists(), "nothing was recorded");
 }
+
+#[test]
+fn preparation_refused_an_install_slot_records_nothing_and_runs_no_step() {
+    use aethyme_broker::{
+        HOST_RESOURCE_REQUEST_SCHEMA_VERSION, HostResourceCoordinator, HostResourceKind,
+        HostResourceRequest, HostResourceRequirement,
+    };
+
+    let counted = Counted::new("mkdir -p node_modules");
+    let state = counted.temp.path().join("host-state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        state.join("preparation.toml"),
+        "[installs]\nmax_concurrent = 1\n",
+    )
+    .unwrap();
+    // This process holds the only install slot.
+    HostResourceCoordinator::open(&state.join("host-resources.db"))
+        .unwrap()
+        .acquire(&HostResourceRequest {
+            schema_version: HOST_RESOURCE_REQUEST_SCHEMA_VERSION,
+            request_id: "held-install".into(),
+            repository: "another-repository".into(),
+            worktree_fingerprint: "a".repeat(64),
+            run_id: "held-install".into(),
+            ttl_seconds: 600,
+            holder_pid: Some(std::process::id()),
+            resources: vec![HostResourceRequirement {
+                key: "preparation_install".into(),
+                resource: HostResourceKind::Capacity {
+                    pool: "aethyme-prepare-installs".into(),
+                    units: 1,
+                    limit: 1,
+                    pressure: None,
+                },
+            }],
+        })
+        .unwrap();
+
+    let refused = counted.cli(&[
+        "submit",
+        "prepare",
+        "--session",
+        &counted.session,
+        "--wait",
+        "0s",
+    ]);
+    assert_eq!(refused.status.code(), Some(6), "{refused:?}");
+    let message = json_error::message(&refused);
+    assert!(message.contains("install"), "{message}");
+    assert_eq!(counted.runs(), (0, 0));
+    assert!(!counted.record_path().exists(), "nothing was recorded");
+}
