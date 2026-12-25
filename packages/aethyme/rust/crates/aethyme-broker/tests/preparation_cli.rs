@@ -1887,3 +1887,178 @@ fn benchmark_two_sessions_with_the_same_lockfile_on_a_real_pnpm_project() {
         println!("{}", rows.join("\n"));
     }
 }
+
+/// Two steps that count how often their commands ran.
+struct Counted {
+    temp: tempfile::TempDir,
+    session: String,
+}
+
+impl Counted {
+    fn new(first: &str) -> Self {
+        let temp = fixture();
+        let step = |name: &str, command: &str, output: &str, cache: &str| {
+            format!(
+                "[[steps]]\nname = \"{name}\"\ncommand = [\"sh\", \"-c\", '{command}']\n\
+                 inputs = [\"Cargo.lock\"]\noutputs = [\"{output}\"]\n{cache}\n"
+            )
+        };
+        let config = format!(
+            "schema_version = 1\n{}{}",
+            step(
+                "first",
+                &format!("mkdir -p .aethyme/run && echo x >> .aethyme/run/first && {first}"),
+                "node_modules/",
+                "cache = \"repository_shared\"",
+            ),
+            step(
+                "second",
+                "echo x >> .aethyme/run/second && mkdir -p target",
+                "target/",
+                "",
+            ),
+        );
+        std::fs::write(temp.path().join(".aethyme/prepare.toml"), config).unwrap();
+        git(temp.path(), &["add", ".aethyme/prepare.toml"]);
+        git(temp.path(), &["commit", "-qm", "counted steps"]);
+        let mut counted = Self {
+            temp,
+            session: String::new(),
+        };
+        let adopted = success_json(counted.cli(&["start", "--adopt", ".", "--task", "counted"]));
+        counted.session = adopted["id"].as_i64().unwrap().to_string();
+        counted
+    }
+
+    fn cli(&self, args: &[&str]) -> Output {
+        let mut args = args.to_vec();
+        args.push("--json");
+        common::broker_cli(CLI, &args)
+            .current_dir(self.temp.path())
+            .env(
+                "AETHYME_HOST_STATE_DIR",
+                self.temp.path().join("host-state"),
+            )
+            .env(
+                "AETHYME_HOST_CACHE_DIR",
+                self.temp.path().join("host-cache"),
+            )
+            .output()
+            .unwrap()
+    }
+
+    fn prepare(&self) -> Output {
+        self.cli(&["submit", "prepare", "--session", &self.session])
+    }
+
+    fn state(&self) -> serde_json::Value {
+        success_json(self.cli(&["submit", "prepare", "status", "--session", &self.session]))["state"]
+            .clone()
+    }
+
+    fn runs(&self) -> (usize, usize) {
+        let count = |name: &str| {
+            std::fs::read_to_string(self.temp.path().join(".aethyme/run").join(name))
+                .map_or(0, |text| text.lines().count())
+        };
+        (count("first"), count("second"))
+    }
+
+    fn record_path(&self) -> std::path::PathBuf {
+        self.temp.path().join(format!(
+            ".aethyme/run/preparation/session-{}.json",
+            self.session
+        ))
+    }
+
+    /// Leave the record as a preparer that stopped after `finished` steps
+    /// would: in progress under a lease it no longer holds.
+    fn interrupt_after(&self, finished: usize) {
+        let (lease, generation): (String, i64) =
+            rusqlite::Connection::open(self.temp.path().join("host-state/host-resources.db"))
+                .unwrap()
+                .query_row(
+                    "SELECT lease_id, generation FROM resource_leases
+                     WHERE state = 'released' ORDER BY generation DESC LIMIT 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(self.record_path()).unwrap()).unwrap();
+        record["state"] = "in_progress".into();
+        record["completed_at"] = serde_json::Value::Null;
+        record["host_lease_id"] = lease.into();
+        record["host_lease_generation"] = generation.into();
+        record["steps"].as_array_mut().unwrap().truncate(finished);
+        std::fs::write(self.record_path(), serde_json::to_vec(&record).unwrap()).unwrap();
+        assert_eq!(self.state(), "interrupted");
+    }
+}
+
+#[test]
+fn an_interrupted_run_that_had_finished_every_step_is_accepted_without_running_again() {
+    let counted = Counted::new("mkdir -p node_modules");
+    success_json(counted.prepare());
+    counted.interrupt_after(2);
+    let report = success_json(counted.prepare());
+    assert_eq!(report["state"], "current");
+    assert_eq!(report["steps"], serde_json::json!([]));
+    assert!(
+        report["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("verified after an interrupted preparation"),
+        "{report}"
+    );
+    assert_eq!(counted.runs(), (1, 1));
+    assert_eq!(counted.state(), "current");
+}
+
+#[test]
+fn an_interrupted_run_resumes_after_its_last_finished_step() {
+    let counted = Counted::new("mkdir -p node_modules");
+    success_json(counted.prepare());
+    counted.interrupt_after(1);
+    let report = success_json(counted.prepare());
+    assert_eq!(report["state"], "current");
+    assert_eq!(counted.runs(), (1, 2), "only the unfinished step ran");
+}
+
+#[test]
+fn an_interrupted_run_with_a_missing_output_installs_everything_again() {
+    let counted = Counted::new("mkdir -p node_modules");
+    success_json(counted.prepare());
+    counted.interrupt_after(2);
+    std::fs::remove_dir_all(counted.temp.path().join("target")).unwrap();
+    let report = success_json(counted.prepare());
+    assert_eq!(report["state"], "current");
+    assert_eq!(counted.runs(), (2, 2));
+}
+
+#[test]
+fn a_step_that_leaves_no_usable_output_is_never_recorded_as_ready() {
+    for first in ["true", "ln -s .aethyme node_modules"] {
+        let counted = Counted::new(first);
+        let output = counted.prepare();
+        assert!(!output.status.success(), "{first}");
+        let message = json_error::message(&output);
+        assert!(message.contains("node_modules"), "{first}: {message}");
+        assert_eq!(counted.state(), "failed", "{first}");
+        assert_eq!(counted.runs(), (1, 0), "{first}: the next step ran");
+    }
+}
+
+#[test]
+fn a_cache_root_replaced_while_a_step_runs_fails_the_preparation() {
+    let counted = Counted::new(
+        "mkdir -p node_modules && root=\"$(dirname \"$(dirname \"$AETHYME_PREPARE_CACHE_DIR\")\")\" \
+         && mv \"$root\" \"$root.moved\" && mkdir \"$root\"",
+    );
+    let output = counted.prepare();
+    assert!(!output.status.success());
+    let message = json_error::message(&output);
+    assert!(message.contains("preparation-cache root"), "{message}");
+    assert_eq!(counted.state(), "failed");
+    assert_eq!(counted.runs(), (1, 0));
+}
