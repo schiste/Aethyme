@@ -14,7 +14,7 @@ pub(crate) struct ManagedChargeContext<'a> {
 }
 
 #[derive(Debug)]
-struct AttemptChargeMetadata {
+pub(super) struct AttemptChargeMetadata {
     pub(super) request_sha256: String,
     pub(super) input_sha256: String,
     pub(super) input_manifest_sha256: String,

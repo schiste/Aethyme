@@ -231,7 +231,6 @@ use retained_result::verify_manifest_objects;
 pub use schemas::CANDIDATE_MANIFEST_SCHEMA;
 pub use schemas::RESOLUTION_REQUEST_SCHEMA;
 pub use schemas::SYNTHESIZED_GROUP_SCHEMA;
-use schemas::field;
 pub use settling::resume_attempt_import;
 use status_row::attempt_status_conn;
 use status_row::parse_digest_hex;

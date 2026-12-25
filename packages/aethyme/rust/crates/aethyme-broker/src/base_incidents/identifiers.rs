@@ -1,7 +1,5 @@
 //! Validating operator-supplied identifiers.
 
-use super::*;
-
 pub(crate) fn invalid(reason: impl Into<String>) -> crate::BrokerError {
     crate::BrokerError::InvalidBaseFailureIncident(reason.into())
 }
