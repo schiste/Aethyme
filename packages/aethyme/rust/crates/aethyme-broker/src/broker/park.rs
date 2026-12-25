@@ -81,306 +81,47 @@ use super::*;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-/// Meta key: parked sessions (JSON: session id to [`ParkedCheckout`]).
-pub(crate) const CHECKOUT_PARKED_KEY: &str = "checkout_park.parked";
-/// Meta key: sessions refused for a reason that lasts (JSON: session id to
-/// `[last_activity_at, refused_at_ms]`); not examined again for
-/// [`PARK_REFUSAL_BACKOFF_MS`] unless their activity moves, so the same
-/// refused sessions cannot take every pass.
-const CHECKOUT_PARK_REFUSED_KEY: &str = "checkout_park.refused";
-/// Meta key: the sessions in [`CHECKOUT_PARK_REFUSED_KEY`] whose refusal is
-/// the report-only `would_park_dirty` (JSON: list of session ids). The
-/// refusal record carries no reason, so this is what lets turning
-/// [`PARK_DIRTY_ENABLED_KEY`] on end those refusals at once. A refusal
-/// written before this record existed has no entry and ends with its back-off.
-const CHECKOUT_PARK_REPORT_ONLY_KEY: &str = "checkout_park.refused_report_only";
-/// Parks per pass, at most.
-pub(crate) const PARKS_PER_PASS: usize = 10;
-/// Sessions examined per pass, at most (each may ask the remote once).
-const EXAMINED_PER_PASS: usize = 40;
-/// How long a lasting refusal keeps a session from being examined again.
-const PARK_REFUSAL_BACKOFF_MS: i64 = 2 * 3_600_000;
-/// Remembered records at most; the lowest ids go first.
-const PARK_MEMO_MAX: usize = 16_384;
-/// The longest one checkout may take to judge and move.
-const PARK_CHECKOUT_BUDGET: Duration = Duration::from_secs(20);
-/// The budget of the claimed half of a park (the identity proof, the
-/// re-checks, the reflog pins and the move into the trash), given afresh
-/// after the verdict: the verdict, the remote listing and the pass's own
-/// share can leave nothing of the run's deadline, and Git calls under a
-/// spent deadline stop at once ("stopped at its limit"), so the pins refused
-/// the move on every checkout that passed its verdict.
-const PARK_MOVE_BUDGET: Duration = Duration::from_secs(30);
-/// The budget of a park's snapshot, given afresh after the verdict and not
-/// derived from the pass's share of the run: half of what the share left
-/// (7 to 8 s on the busiest repository) ended every snapshot of a checkout on
-/// an external disk at its deadline (`checkout_snapshot_failed_deadline`), so
-/// nothing ever parked. Retirement's snapshots there took 5 s at the median
-/// and 23 s at the worst; 60 s is more than twice that worst case and half of
-/// [`super::snapshot::SNAPSHOT_BUDGET`], the most any snapshot may take. A
-/// snapshot that completes is kept and reused (`checkout_snapshot_reused`) by
-/// the next attempt, so even a park that refuses afterwards costs little the
-/// second time. Bounded by [`ParkReport::more_remaining`]: a pass ends after
-/// the first snapshot that needed more than the pass's share.
-const PARK_SNAPSHOT_BUDGET: Duration = Duration::from_secs(60);
-const _: () = assert!(PARK_SNAPSHOT_BUDGET.as_secs() <= super::snapshot::SNAPSHOT_BUDGET.as_secs());
-/// How long a session must have been stale or idle before a checkout that
-/// may hold unsaved work is parked: the retirement deadline's three days.
-pub(crate) const PARK_IDLE_AFTER_MS: i64 = super::retire_deadline::FORCE_AFTER_MS;
-/// Whether a checkout holding unsaved work (a snapshot with more than its
-/// HEAD, or a HEAD off the session branch) is parked, when
-/// [`PARK_DIRTY_ENABLED_KEY`] says nothing. On since the report-only counter
-/// never fired on the busiest repository; `false` in the meta key returns to
-/// report-only.
-pub(crate) const PARK_DIRTY_ENABLED_DEFAULT: bool = true;
-/// Meta key overriding [`PARK_DIRTY_ENABLED_DEFAULT`] (`true` or `false`).
-pub(crate) const PARK_DIRTY_ENABLED_KEY: &str = "checkout_park.dirty_enabled";
-/// The fingerprint of the note left for a parked session.
-pub(crate) const PARK_NOTE_FINGERPRINT: &str = "checkout-parked";
+mod limits;
+mod plan_types;
+mod refusal;
+mod report_types;
+mod restore_commands;
 
-/// The explicit discard of a dirty park's unsaved work, allowed by
-/// [`Broker::guard_dirty_parked_close`] and recorded only once the close or
-/// cleanup that it allowed has succeeded.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DirtyParkDiscard {
-    head: String,
-    reason: String,
-}
-
-/// What was recorded when a checkout was parked.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ParkedCheckout {
-    pub branch: String,
-    /// The commit the checkout, the branch and the remote branch shared.
-    pub head: String,
-    /// The checkout's path, where a restore recreates it.
-    pub path: String,
-    pub parked_at_ms: i64,
-    /// The envelope commit of the snapshot taken for the park, recorded only
-    /// when the checkout held unsaved work (its snapshot held more than its
-    /// HEAD, or that HEAD was not on the session branch): where that work is.
-    /// `None` for a clean park, and for a record made before parks took a
-    /// snapshot (clean by construction).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snapshot: Option<String>,
-}
-
-/// What one park pass did.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ParkReport {
-    pub examined: usize,
-    pub parked: usize,
-    /// Of `parked`, checkouts that held unsaved work.
-    pub parked_dirty: usize,
-    /// Checkouts holding unsaved work that report-only mode kept.
-    pub would_park_dirty: usize,
-    /// Sessions skipped: a lasting refusal still backing off.
-    pub skipped_backoff: usize,
-    /// Refusals by reason code.
-    pub refused: BTreeMap<&'static str, usize>,
-    /// Candidates were left for the next pass (cap or deadline).
-    pub more_remaining: bool,
-}
-
-/// Why a session's checkout is not parked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ParkRefusal {
-    NotStale,
-    HolderUnknown,
-    CheckoutMissing,
-    NotOwned,
-    OperationRunning,
-    OperationUnknown,
-    GateRunning,
-    GatesUnknown,
-    StartReserved,
-    OpenSession,
-    ProcessUsingCheckout,
-    ProcessUseUnknown,
-    /// An unexpired explicit lease holds the session before its idle window.
-    ExplicitLease,
-    /// The checkout holds unsaved work and the session is not yet idle long
-    /// enough, or its files moved within that time.
-    DirtyNotIdle,
-    /// Report-only: the checkout holds unsaved work and
-    /// [`PARK_DIRTY_ENABLED_KEY`] is off.
-    WouldParkDirty,
-    SnapshotNestedRepository,
-    SnapshotIndexFlags,
-    SnapshotSubmoduleUnsaved,
-    SnapshotTooLarge,
-    SnapshotEnvironmentDenied,
-    /// Any other snapshot failure (time, Git, I/O, an unborn HEAD): nothing
-    /// is removed that the snapshot does not hold.
-    SnapshotFailed,
-    /// The snapshot ran out of its whole fresh budget ([`PARK_SNAPSHOT_BUDGET`]):
-    /// the checkout is too slow to snapshot, and examining it first on every
-    /// run would stall the lane behind it, so it is backed off like a lasting
-    /// refusal (the refused map, [`PARK_REFUSAL_BACKOFF_MS`]) and the pass
-    /// goes on to the next candidate.
-    SnapshotDeadline,
-    /// The parked-record map is full of records of dirty parks, which are
-    /// never evicted: no new park is recorded.
-    RecordsFull,
-    NotExamined,
-    LifecycleBusy,
-    Changed,
-    /// A lock on the checkout is held right now (a live producer, or
-    /// the protocol or the lock could not be read): transient.
-    CheckoutBusy,
-    /// The checkout's artifact-use lock is free but producer markers remain
-    /// that are not proved gone: lasting, backed off like the other lasting
-    /// refusals (the refused map), which clears when the session's activity
-    /// moves.
-    CheckoutUnknownProducer,
-    TrashRefused,
-    WorktreeState,
-}
-
-impl ParkRefusal {
-    /// The reason code, as shown in reports.
-    pub(crate) const fn code(self) -> &'static str {
-        match self {
-            Self::NotStale => "not_stale",
-            Self::HolderUnknown => "holder_unknown",
-            Self::CheckoutMissing => "checkout_missing",
-            Self::NotOwned => "not_owned",
-            Self::OperationRunning => "operation_running",
-            Self::OperationUnknown => "operation_unknown",
-            Self::GateRunning => "gate_running",
-            Self::GatesUnknown => "gates_unknown",
-            Self::StartReserved => "start_reserved",
-            Self::OpenSession => "open_session",
-            Self::ProcessUsingCheckout => "process_using_checkout",
-            Self::ProcessUseUnknown => "process_use_unknown",
-            Self::ExplicitLease => "explicit_lease",
-            Self::DirtyNotIdle => "dirty_not_idle",
-            Self::WouldParkDirty => "would_park_dirty",
-            Self::SnapshotNestedRepository => "nested_repository",
-            Self::SnapshotIndexFlags => "index_flags",
-            Self::SnapshotSubmoduleUnsaved => "submodule_unsaved",
-            Self::SnapshotTooLarge => "too_large",
-            Self::SnapshotEnvironmentDenied => "environment_denied",
-            Self::SnapshotFailed => "snapshot_failed",
-            Self::SnapshotDeadline => "snapshot_deadline",
-            Self::RecordsFull => "records_full",
-            Self::NotExamined => "not_examined",
-            Self::LifecycleBusy => "lifecycle_busy",
-            Self::Changed => "changed",
-            Self::CheckoutBusy => "checkout_busy",
-            Self::CheckoutUnknownProducer => "checkout_unknown_producer",
-            Self::TrashRefused => "trash_refused",
-            Self::WorktreeState => "worktree_state",
-        }
-    }
-
-    /// The counter one refusal for this reason adds.
-    pub(crate) const fn counter(self) -> &'static str {
-        match self {
-            Self::NotStale => "checkout_park_refused_not_stale",
-            Self::HolderUnknown => "checkout_park_refused_holder_unknown",
-            Self::CheckoutMissing => "checkout_park_refused_checkout_missing",
-            Self::NotOwned => "checkout_park_refused_not_owned",
-            Self::OperationRunning => "checkout_park_refused_operation_running",
-            Self::OperationUnknown => "checkout_park_refused_operation_unknown",
-            Self::GateRunning => "checkout_park_refused_gate_running",
-            Self::GatesUnknown => "checkout_park_refused_gates_unknown",
-            Self::StartReserved => "checkout_park_refused_start_reserved",
-            Self::OpenSession => "checkout_park_refused_open_session",
-            Self::ProcessUsingCheckout => "checkout_park_refused_process_using_checkout",
-            Self::ProcessUseUnknown => "checkout_park_refused_process_use_unknown",
-            Self::ExplicitLease => "checkout_park_refused_explicit_lease",
-            Self::DirtyNotIdle => "checkout_park_refused_dirty_not_idle",
-            Self::WouldParkDirty => "checkout_park_refused_would_park_dirty",
-            Self::SnapshotNestedRepository => "checkout_park_refused_nested_repository",
-            Self::SnapshotIndexFlags => "checkout_park_refused_index_flags",
-            Self::SnapshotSubmoduleUnsaved => "checkout_park_refused_submodule_unsaved",
-            Self::SnapshotTooLarge => "checkout_park_refused_too_large",
-            Self::SnapshotEnvironmentDenied => "checkout_park_refused_environment_denied",
-            Self::SnapshotFailed => "checkout_park_refused_snapshot_failed",
-            Self::SnapshotDeadline => "checkout_park_refused_snapshot_deadline",
-            Self::RecordsFull => "checkout_park_refused_records_full",
-            Self::NotExamined => "checkout_park_refused_not_examined",
-            Self::LifecycleBusy => "checkout_park_refused_lifecycle_busy",
-            Self::Changed => "checkout_park_refused_changed",
-            Self::CheckoutBusy => "checkout_park_refused_checkout_busy",
-            Self::CheckoutUnknownProducer => "checkout_park_refused_checkout_unknown_producer",
-            Self::TrashRefused => "checkout_park_refused_trash_refused",
-            Self::WorktreeState => "checkout_park_refused_worktree_state",
-        }
-    }
-
-    /// The counter a hard stop adds besides its refusal counter: something
-    /// in or around the checkout that no deadline, switch or age overrides.
-    pub(crate) const fn hard_stop_counter(self) -> Option<&'static str> {
-        Some(match self {
-            Self::ProcessUsingCheckout => "checkout_park_hard_stop_process_using_checkout",
-            Self::ProcessUseUnknown => "checkout_park_hard_stop_process_use_unknown",
-            Self::CheckoutBusy => "checkout_park_hard_stop_checkout_busy",
-            Self::CheckoutUnknownProducer => "checkout_park_hard_stop_checkout_unknown_producer",
-            Self::SnapshotNestedRepository => "checkout_park_hard_stop_nested_repository",
-            Self::SnapshotIndexFlags => "checkout_park_hard_stop_index_flags",
-            Self::SnapshotSubmoduleUnsaved => "checkout_park_hard_stop_submodule_unsaved",
-            Self::SnapshotTooLarge => "checkout_park_hard_stop_too_large",
-            Self::SnapshotEnvironmentDenied => "checkout_park_hard_stop_environment_denied",
-            Self::SnapshotFailed => "checkout_park_hard_stop_snapshot_failed",
-            Self::SnapshotDeadline => "checkout_park_hard_stop_snapshot_deadline",
-            _ => return None,
-        })
-    }
-
-    /// A refusal that outlasts a pass and is not asked again for
-    /// [`PARK_REFUSAL_BACKOFF_MS`] unless the session's activity moves;
-    /// every other refusal is judged again at the next pass.
-    const fn lasting(self) -> bool {
-        matches!(
-            self,
-            Self::NotOwned
-                | Self::CheckoutMissing
-                | Self::WorktreeState
-                | Self::DirtyNotIdle
-                | Self::WouldParkDirty
-                | Self::SnapshotNestedRepository
-                | Self::SnapshotIndexFlags
-                | Self::SnapshotSubmoduleUnsaved
-                | Self::SnapshotTooLarge
-                | Self::SnapshotDeadline
-                | Self::CheckoutUnknownProducer
-        )
-    }
-
-    /// The refusal a failed snapshot is.
-    fn from_snapshot(error: &super::snapshot::SnapshotError) -> Self {
-        match error.cause() {
-            "nested_repository" => Self::SnapshotNestedRepository,
-            "index_flags" => Self::SnapshotIndexFlags,
-            "submodule_unsaved" => Self::SnapshotSubmoduleUnsaved,
-            "too_large" => Self::SnapshotTooLarge,
-            "environment_denied" => Self::SnapshotEnvironmentDenied,
-            "deadline" if !neutered(ParkCheck::DeadlineBackoff) => Self::SnapshotDeadline,
-            _ => Self::SnapshotFailed,
-        }
-    }
-}
-
-/// One check of the rule that a test can skip.
+use limits::CHECKOUT_PARK_REFUSED_KEY;
+use limits::CHECKOUT_PARK_REPORT_ONLY_KEY;
+pub(crate) use limits::CHECKOUT_PARKED_KEY;
+use limits::EXAMINED_PER_PASS;
+use limits::PARK_CHECKOUT_BUDGET;
+pub(crate) use limits::PARK_DIRTY_ENABLED_DEFAULT;
+pub(crate) use limits::PARK_DIRTY_ENABLED_KEY;
+pub(crate) use limits::PARK_IDLE_AFTER_MS;
+use limits::PARK_MEMO_MAX;
+use limits::PARK_MOVE_BUDGET;
+pub(crate) use limits::PARK_NOTE_FINGERPRINT;
+use limits::PARK_REFUSAL_BACKOFF_MS;
+use limits::PARK_SNAPSHOT_BUDGET;
+pub(crate) use limits::PARKS_PER_PASS;
 #[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ParkCheck {
-    Stale,
-    Operation,
-    ProcessUse,
-    IdleActivity,
-    ExplicitLease,
-    WorktreeState,
-    AcceptExisting,
-    BranchCleanup,
-    IdentityProof,
-    MoveBudget,
-    ClaimTreeRecheck,
-    SnapshotBudget,
-    DeadlineBackoff,
-}
+pub(crate) use plan_types::ParkCheck;
+#[cfg(not(test))]
+use plan_types::ParkCheck;
+pub(crate) use plan_types::ParkPlan;
+pub(crate) use plan_types::ParkRestore;
+#[cfg(test)]
+pub(crate) use plan_types::neuter_for_test;
+#[cfg(test)]
+use plan_types::neutered;
+#[cfg(not(test))]
+use plan_types::neutered;
+pub(crate) use refusal::ParkRefusal;
+pub(crate) use report_types::DirtyParkDiscard;
+pub(crate) use report_types::ParkReport;
+pub(crate) use report_types::ParkedCheckout;
+pub(crate) use restore_commands::command_restores_parked_checkout;
+use restore_commands::restore_and_prepare_command;
+use restore_commands::restore_only_command;
+
+const _: () = assert!(PARK_SNAPSHOT_BUDGET.as_secs() <= super::snapshot::SNAPSHOT_BUDGET.as_secs());
 
 #[cfg(test)]
 thread_local! {
@@ -393,131 +134,6 @@ thread_local! {
     static SNAPSHOT_FAILS_DEADLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SNAPSHOT_OVERRAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static NEUTERED: std::cell::RefCell<Vec<ParkCheck>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Skip every check in `checks` on this thread until cleared (tests only).
-#[cfg(test)]
-pub(crate) fn neuter_for_test(checks: &[ParkCheck]) {
-    NEUTERED.with(|neutered| *neutered.borrow_mut() = checks.to_vec());
-}
-
-#[cfg(test)]
-fn neutered(check: ParkCheck) -> bool {
-    NEUTERED.with(|neutered| neutered.borrow().contains(&check))
-}
-
-#[cfg(not(test))]
-#[allow(dead_code)]
-#[derive(Clone, Copy)]
-enum ParkCheck {
-    Stale,
-    Operation,
-    ProcessUse,
-    IdleActivity,
-    ExplicitLease,
-    WorktreeState,
-    AcceptExisting,
-    BranchCleanup,
-    IdentityProof,
-    MoveBudget,
-    ClaimTreeRecheck,
-    SnapshotBudget,
-    DeadlineBackoff,
-}
-
-#[cfg(not(test))]
-const fn neutered(_check: ParkCheck) -> bool {
-    false
-}
-
-/// What a judgement proved, and then what the snapshot holds.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ParkPlan {
-    /// The checkout's HEAD; once the snapshot is taken, the snapshot's.
-    pub head: String,
-    pub worktree: PathBuf,
-    /// The session may have unsaved work parked: stale or idle for
-    /// [`PARK_IDLE_AFTER_MS`], and its files quiet that long.
-    pub idle_quiet: bool,
-    /// The snapshot's envelope and `working_tree_hash` once it is taken.
-    pub snapshot: Option<(String, String)>,
-    /// The snapshot holds more than its HEAD, or the HEAD is off the branch.
-    pub dirty: bool,
-}
-
-/// A restored checkout, for the command's output.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ParkRestore {
-    pub path: PathBuf,
-    pub head: String,
-    /// What the checkout was recreated from.
-    pub source: &'static str,
-    /// The command that rebuilds the dependencies a restore never brings
-    /// back, when the repository declares a preparation.
-    pub next_action: Option<String>,
-    /// The restore from the snapshot, when the park held unsaved work: its
-    /// status and next step are the retired checkout's (`restore.snapshot`).
-    pub snapshot: Option<super::retire::CheckoutRestored>,
-}
-
-impl ParkRestore {
-    /// The lines printed after a restore.
-    pub(crate) fn lines(&self, session_id: i64) -> Vec<String> {
-        let mut lines = Vec::new();
-        if let Some(snapshot) = &self.snapshot {
-            // The snapshot's own warnings (conflicts, a moved base, commits
-            // off the branch) come first; its closing and dependency lines
-            // are replaced by ours.
-            lines.extend(snapshot.lines().into_iter().filter(|line| {
-                !line.starts_with("Restored the checkout at ")
-                    && !line.starts_with("Dependencies are not restored")
-            }));
-        }
-        lines.push(format!(
-            "Restored the parked checkout of session {session_id} at {} from {} (HEAD {}).",
-            self.path.display(),
-            self.source,
-            self.head
-        ));
-        if let Some(next) = &self.next_action {
-            lines.push(format!(
-                "Dependencies are not restored; prepare the session again before building or testing: {next}"
-            ));
-        }
-        lines
-    }
-}
-
-/// Commands that write in the session's checkout: for an open parked
-/// session they recreate it first. Reads (`status`, `readiness`, `doctor`)
-/// show the parked state and the command that restores, and `finish`, `close`
-/// and `cleanup` close a parked session without a checkout.
-pub(crate) fn command_restores_parked_checkout(subcommand: &str) -> bool {
-    matches!(
-        subcommand,
-        "push"
-            | "submit"
-            | "exec"
-            | "prepare"
-            | "advance"
-            | "sync"
-            | "commit"
-            | "git"
-            | "gh"
-            | "gates"
-    )
-}
-
-/// The command that restores a parked session's checkout for a repository
-/// that declares a preparation: it restores, then prepares.
-fn restore_and_prepare_command(session_id: i64) -> String {
-    crate::preparation::prepare_command(session_id)
-}
-
-/// The harmless write command that restores a parked session's checkout for
-/// a repository that declares no preparation.
-fn restore_only_command(session_id: i64) -> String {
-    format!("aethyme broker advanced exec --session {session_id} -- true")
 }
 
 /// The parked record of `session_id`, read from `store` (a snapshot is
