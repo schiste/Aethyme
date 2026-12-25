@@ -1,7 +1,5 @@
 //! The commands that bring a parked checkout back.
 
-use super::*;
-
 /// Commands that write in the session's checkout: for an open parked
 /// session they recreate it first. Reads (`status`, `readiness`, `doctor`)
 /// show the parked state and the command that restores, and `finish`, `close`

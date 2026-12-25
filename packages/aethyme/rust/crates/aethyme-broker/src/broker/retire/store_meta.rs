@@ -1,7 +1,5 @@
 //! Compare-and-set of one store meta value.
 
-use super::*;
-
 /// Why a compare-and-set update of a meta value failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in super::super) enum MetaUpdateFailure {

@@ -1,7 +1,5 @@
 //! The counter of each keep code and which keeps are remembered.
 
-use super::*;
-
 /// The phase counter of one keep, by code.
 pub(super) fn kept_counter(code: &'static str) -> &'static str {
     match code {

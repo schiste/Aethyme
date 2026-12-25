@@ -1,7 +1,5 @@
 //! The class of each keep code.
 
-use super::*;
-
 /// What a keep code means for the retirement decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CodeClass {

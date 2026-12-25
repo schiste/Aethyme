@@ -1,7 +1,5 @@
 //! The counter names of forced removals and hard stops.
 
-use super::*;
-
 /// The counter of `prefix` plus `code`, from the fixed set of codes that can
 /// be overridden or stop a retirement (anything else counts as `other`).
 macro_rules! per_code {

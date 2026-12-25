@@ -1,7 +1,5 @@
 //! Back-off, caps and process-use budgets of remembered keeps.
 
-use super::*;
-
 /// A remembered keep is judged again after this long, by attempt: 1 h, then
 /// 6 h, then every 24 h. A changed HEAD or index is judged at once.
 pub(super) const RETIRE_KEEP_BACKOFF_MS: [i64; 3] = [3_600_000, 6 * 3_600_000, 24 * 3_600_000];

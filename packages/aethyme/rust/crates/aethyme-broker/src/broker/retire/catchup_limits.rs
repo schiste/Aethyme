@@ -1,7 +1,5 @@
 //! Timing of the deleter lock and of the continuing catch-up lane.
 
-use super::*;
-
 /// How long a retirement drain waits for the host-wide deleter lock: a
 /// little more than one catch-up slice ([`TRASH_CATCHUP_SLICE`]), which
 /// releases it between slices.

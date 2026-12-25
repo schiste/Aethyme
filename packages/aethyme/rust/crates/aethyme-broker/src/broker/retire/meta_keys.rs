@@ -1,7 +1,5 @@
 //! Meta keys under which retirement keeps its state.
 
-use super::*;
-
 /// Meta key: when the retirement lane is next due (epoch ms). Absent means
 /// due, so a repository's existing leftovers are judged on the first run.
 pub(crate) const CHECKOUT_RETIREMENT_DUE_KEY: &str = "checkout_retirement.due_at_ms";

@@ -1,7 +1,5 @@
 //! Why a checkout is not parked.
 
-use super::*;
-
 /// Why a session's checkout is not parked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ParkRefusal {

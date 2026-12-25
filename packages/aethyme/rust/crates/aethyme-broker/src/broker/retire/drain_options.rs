@@ -1,7 +1,5 @@
 //! How one trash drain takes the deleter lock and paces itself.
 
-use super::*;
-
 /// The volumes (device numbers) the trash rows' entries are on, each once.
 pub(super) fn trash_row_devices(rows: &crate::checkout_trash::TrashRows) -> Vec<u64> {
     let mut devices: Vec<u64> = rows
