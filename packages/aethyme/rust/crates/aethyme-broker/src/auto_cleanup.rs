@@ -26,130 +26,92 @@
 //! proof; there is nothing to restore, because by proof the commits are on the
 //! remote.
 
+use crate::types::{Session, SessionCleanupState, SessionOrigin};
+use crate::{Broker, BrokerOpError, GitRepo};
+use fast_judging::{CheckKind, timed};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::types::{Session, SessionCleanupState, SessionOrigin};
-use crate::{Broker, BrokerOpError, GitRepo};
+mod built_in_rules;
+mod fast_judging;
+mod idle_strip_config;
+mod operation_config;
+mod pass_limits;
+mod policy;
+mod policy_globs;
+mod policy_parse;
+mod retirement_limits;
+mod selection_limits;
+mod stash_list_memo;
+mod venv_marker_config;
+mod venv_marker_effective;
+
+use built_in_rules::BUILD_MANIFESTS;
+pub use built_in_rules::BUILT_IN_REGENERABLE;
+use built_in_rules::GLOB_PROBES;
+pub(crate) use idle_strip_config::IDLE_STRIP_CONFIG_KEY;
+pub(crate) use idle_strip_config::idle_strip_after_ms;
+pub(crate) use idle_strip_config::parse_idle_strip_after_hours;
+pub(crate) use operation_config::ABANDONED_OPERATION_CONFIG_KEY;
+use operation_config::MAX_ABANDONED_OPERATION_AFTER_HOURS;
+pub(crate) use operation_config::RECOVERY_ARCHIVE_BOUND_CONFIG_KEY;
+pub(crate) use operation_config::parse_abandoned_operation_after_hours;
+pub(crate) use operation_config::parse_recovery_archive_bound_gib;
+pub(crate) use operation_config::recovery_archive_bound_bytes;
+use pass_limits::AUTO_CLEANUP_CURSOR_KEY;
+use pass_limits::AUTO_CLEANUP_CURSOR_VERSION;
+pub(crate) use pass_limits::AUTO_CLEANUP_LAST_REPORT_KEY;
+use pass_limits::AUTO_CLEANUP_MAX_SELECTED_PER_PASS;
+pub(crate) use pass_limits::AUTO_COMPACTION_MIN_BUDGET;
+use pass_limits::CLEANUP_COHORT_SCAN_PAGE_SIZE;
+use pass_limits::CLEANUP_COHORT_SCAN_ROWS_PER_SECOND;
+use pass_limits::CLEANUP_COHORT_UNBOUNDED_PAGE_CAP;
+pub(crate) use pass_limits::CleanupCohortScanProgress;
+pub use policy::AutoCleanupPolicy;
+pub(crate) use policy::CLEANUP_CONFIG_KEYS;
+pub(crate) use policy::PRUNE_STALE_GIT_LITTER_KEY;
+use policy_globs::file_glob_set;
+use policy_globs::validate_regenerable_glob;
+use retirement_limits::LANDED_BUDGET_BACKOFF_BASE_MS;
+use retirement_limits::LANDED_BUDGET_BACKOFF_KEY;
+use retirement_limits::LANDED_BUDGET_BACKOFF_MAX_ENTRIES;
+use retirement_limits::LANDED_BUDGET_BACKOFF_MAX_MS;
+use retirement_limits::LANDED_SEARCH_HOLD_LIMIT;
+use retirement_limits::SESSION_RETIREMENT_BUDGET_HOLD_KEY;
+use retirement_limits::SESSION_RETIREMENT_CURSOR_KEY;
+use retirement_limits::SESSION_RETIREMENT_CURSOR_VERSION;
+use retirement_limits::SESSION_RETIREMENT_NOT_DUE_KEY;
+use retirement_limits::SESSION_RETIREMENT_NOT_DUE_MAX;
+use retirement_limits::SESSION_RETIREMENT_PAGE_SIZE;
+use selection_limits::IGNORED_BLOCKER_LIMIT;
+pub(crate) use selection_limits::KEEP_MEMO_KEY;
+use selection_limits::KEEP_MEMO_MAX_AGE_MS;
+use selection_limits::KEEP_MEMO_MAX_ENTRIES;
+use selection_limits::KEEP_MEMO_VERSION;
+use selection_limits::PRIORITY_CANDIDATE_LIMIT;
+use selection_limits::PRIORITY_DEFER_MS;
+use selection_limits::PRIORITY_GROUPS_PER_PASS;
+pub(crate) use selection_limits::PRIORITY_MEMO_KEY;
+use selection_limits::PRIORITY_MEMO_MAX_ENTRIES;
+use selection_limits::PRIORITY_QUEUE_LIMIT;
+use selection_limits::PRIORITY_REJUDGE_MS;
+pub(crate) use selection_limits::RemovalSelection;
+pub(crate) use selection_limits::STEADY_LAP_GROUPS_PER_PASS;
+#[cfg(test)]
+pub(crate) use venv_marker_config::MAX_VENV_MARKERS;
+pub(crate) use venv_marker_config::VENV_MARKERS_CONFIG_KEY;
+pub(crate) use venv_marker_config::parse_venv_markers;
+use venv_marker_config::tip_venv_markers;
+pub(crate) use venv_marker_config::venv_markers;
+pub(crate) use venv_marker_effective::effective_venv_markers;
+pub(crate) use venv_marker_effective::effective_venv_markers_checked;
+pub(crate) use venv_marker_effective::venv_markers_gained;
+pub(crate) use venv_marker_effective::venv_markers_record;
 
 /// Closed checkouts whose leaked artifact-use markers one apply pass may
 /// reconcile; the rest wait for the next pass.
+
 const AUTO_RECONCILE_MAX_CHECKOUTS_PER_PASS: usize = 16;
-
-mod fast_judging;
-mod stash_list_memo;
-use fast_judging::{CheckKind, timed};
-
-/// Fallback classification for ignored files and artifact-root symlinks.
-/// Each directory is recognised by its exact name and the
-/// evidence that proves what it is (#588). A name alone proves nothing:
-/// `build/` and `dist/` routinely hold source, assets or data that a
-/// repository happens to ignore, so they count only beside the manifest that
-/// produces them.
-///
-/// | Directory | Counts only when |
-/// | --- | --- |
-/// | `node_modules` | always (package manager output) |
-/// | `.pnpm-store` | nonempty package-manager store (shared artifact witness) |
-/// | `target` | a sibling `Cargo.toml`, or `CACHEDIR.TAG` inside |
-/// | `.venv` | `pyvenv.cfg` inside |
-/// | `build`, `dist` | a sibling `package.json`, `setup.py`, `pyproject.toml` or `CMakeLists.txt` |
-/// | `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache` | always (tool caches) |
-/// | `.hypothesis` | only Hypothesis's own entries (`examples`, `unicode_data`, ...), and no protected name beneath |
-/// | `playwright-report` | only `index.html`, `data/` and `trace/`, and no protected name beneath |
-/// | `test-results` | Playwright's `.last-run.json` status file inside, and no protected name beneath |
-/// | any other name | a `CACHEDIR.TAG` with the standard signature inside, and no protected name (`.env*`, keys, credentials, databases, `.aethyme`) anywhere beneath it |
-///
-/// Names are compared as whole path components: `target-notes/`,
-/// `my_build/` and `targets.json` are not build output.
-pub const BUILT_IN_REGENERABLE: &[&str] = &[
-    "node_modules",
-    ".pnpm-store",
-    "target",
-    ".venv",
-    "build",
-    "dist",
-    "__pycache__",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
-    ".hypothesis",
-    "playwright-report",
-    "test-results",
-];
-
-/// Manifests whose presence beside `build/` or `dist/` proves it is output.
-const BUILD_MANIFESTS: &[&str] = &[
-    "package.json",
-    "setup.py",
-    "pyproject.toml",
-    "CMakeLists.txt",
-];
-
-/// Paths a configured `regenerable` glob must never match: secrets, data and
-/// ordinary root files. A glob that matches any of them is rejected at load.
-const GLOB_PROBES: &[&str] = &[
-    ".env",
-    ".env.local",
-    "secrets.key",
-    "cert.pem",
-    "data.sqlite",
-    "app.db",
-    "notes.txt",
-    "README.md",
-    ".aethyme",
-];
-
-/// Meta key holding the last auto-cleanup report, which `status` and
-/// `gc plan` show.
-pub(crate) const AUTO_CLEANUP_LAST_REPORT_KEY: &str = "auto_cleanup.last_report";
-const AUTO_CLEANUP_CURSOR_KEY: &str = "auto_cleanup.cursor";
-const AUTO_CLEANUP_CURSOR_VERSION: u32 = 3;
-const CLEANUP_COHORT_SCAN_PAGE_SIZE: usize = 16;
-/// Sessions per second a paced cohort-index lap resolves at most in the
-/// detached worker. Each one canonicalizes a checkout path and looks up its
-/// Git directory; a full lap over several thousand sessions then spreads
-/// over tens of seconds instead of one burst of filesystem and SQLite work.
-const CLEANUP_COHORT_SCAN_ROWS_PER_SECOND: u32 = 256;
-/// Where a paced cohort-index refresh stopped.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct CleanupCohortScanProgress {
-    /// The index state after the last page, `None` when it has none.
-    pub(crate) state: Option<crate::store::cleanup_cohort::CleanupCohortScanState>,
-    /// The unattended pacer stopped the lap for critical memory pressure.
-    pub(crate) pressure_stopped: bool,
-}
-/// Paging under capacity pressure never selects more checkouts for removal
-/// in one pass than a single page could before (32 groups), so removal is
-/// no faster per pass than it was; it only stops spending passes on pages
-/// of checkouts it keeps.
-const AUTO_CLEANUP_MAX_SELECTED_PER_PASS: usize = 32;
-const CLEANUP_COHORT_UNBOUNDED_PAGE_CAP: usize = 128;
-/// The background compact lane admits an archive attempt only when it can
-/// reserve this much time after the alias snapshot and ownership proof.
-pub(crate) const AUTO_COMPACTION_MIN_BUDGET: Duration = Duration::from_secs(60);
-const SESSION_RETIREMENT_CURSOR_KEY: &str = "auto_cleanup.session_retirement_cursor";
-const SESSION_RETIREMENT_CURSOR_VERSION: u32 = 1;
-const SESSION_RETIREMENT_PAGE_SIZE: usize = 128;
-/// A landed proof that alone exhausts a pass this long is passed over for the
-/// rest of the lap instead of holding the retirement cursor.
-const LANDED_SEARCH_HOLD_LIMIT: Duration = Duration::from_secs(10);
-/// Meta key naming the session a pass left the retirement cursor on because
-/// its landed proof ran out of budget. The next pass judges it once more and
-/// then moves on whatever the answer, so one session never holds every later
-/// session back for more than one pass.
-const SESSION_RETIREMENT_BUDGET_HOLD_KEY: &str = "auto_cleanup.session_retirement_budget_hold";
-/// Meta key: sessions whose landed proof ran out of budget (JSON: session id
-/// to consecutive exhaustions and the time until which it is not asked).
-const LANDED_BUDGET_BACKOFF_KEY: &str = "auto_cleanup.landed_budget_backoff";
-const LANDED_BUDGET_BACKOFF_BASE_MS: i64 = 3_600_000;
-const LANDED_BUDGET_BACKOFF_MAX_MS: i64 = 24 * 3_600_000;
-const LANDED_BUDGET_BACKOFF_MAX_ENTRIES: usize = 4_096;
-/// Meta key of [`NotDueMemo`]: when each session the abandonment window kept
-/// for recent activity can first be due.
-const SESSION_RETIREMENT_NOT_DUE_KEY: &str = "auto_cleanup.session_retirement_not_due";
-/// Entries the not-due memo keeps at most (the nearest due times win).
-const SESSION_RETIREMENT_NOT_DUE_MAX: usize = 4096;
 
 /// When each open session the abandonment window kept for recent activity
 /// can first be due again: its newest activity (session row, checkout Git
@@ -226,6 +188,7 @@ impl NotDueMemo {
         );
     }
 }
+
 /// Bound discovery of ignored roots before whole-checkout cleanup considers
 /// their existing policy classifications.
 const IGNORED_PATH_LISTING_BUDGET: Duration = Duration::from_secs(15);
@@ -574,571 +537,6 @@ fn auto_cleanup_lap_range<T>(
     let end = candidates
         .partition_point(|candidate| session_id(candidate) <= cursor.high_water_session_id);
     start..end
-}
-
-/// `[cleanup] abandoned_operation_after_hours`: a merge, rebase, cherry-pick,
-/// revert or bisect left in progress in a closed session's checkout longer
-/// than this is archived (state, index and changed files) and the checkout
-/// retired.
-pub(crate) const ABANDONED_OPERATION_CONFIG_KEY: &str = "abandoned_operation_after_hours";
-/// The default of [`ABANDONED_OPERATION_CONFIG_KEY`].
-pub(crate) const DEFAULT_ABANDONED_OPERATION_AFTER_HOURS: i64 = 24;
-const MAX_ABANDONED_OPERATION_AFTER_HOURS: i64 = 24 * 365;
-
-/// Parse [`ABANDONED_OPERATION_CONFIG_KEY`]; absent is the default.
-pub(crate) fn parse_abandoned_operation_after_hours(
-    value: Option<&toml::Value>,
-) -> Result<i64, String> {
-    match value {
-        None => Ok(DEFAULT_ABANDONED_OPERATION_AFTER_HOURS),
-        Some(toml::Value::Integer(hours))
-            if (1..=MAX_ABANDONED_OPERATION_AFTER_HOURS).contains(hours) =>
-        {
-            Ok(*hours)
-        }
-        Some(_) => Err(format!(
-            "[cleanup] {ABANDONED_OPERATION_CONFIG_KEY} must be a whole number of hours between 1 and {MAX_ABANDONED_OPERATION_AFTER_HOURS}"
-        )),
-    }
-}
-
-/// `[cleanup] recovery_archive_bound_gib`: the most this repository's
-/// recovery archives (both archive directories) may hold together, in GiB;
-/// `0` turns the bound off. Over it, the oldest archives whose content has
-/// fully landed are removed first; an archive holding work that exists
-/// nowhere else is never removed for size (advice instead).
-pub(crate) const RECOVERY_ARCHIVE_BOUND_CONFIG_KEY: &str = "recovery_archive_bound_gib";
-/// The default of [`RECOVERY_ARCHIVE_BOUND_CONFIG_KEY`].
-pub(crate) const DEFAULT_RECOVERY_ARCHIVE_BOUND_GIB: i64 = 20;
-const MAX_RECOVERY_ARCHIVE_BOUND_GIB: i64 = 1 << 20;
-
-/// Parse [`RECOVERY_ARCHIVE_BOUND_CONFIG_KEY`]; absent is the default.
-pub(crate) fn parse_recovery_archive_bound_gib(value: Option<&toml::Value>) -> Result<i64, String> {
-    match value {
-        None => Ok(DEFAULT_RECOVERY_ARCHIVE_BOUND_GIB),
-        Some(toml::Value::Integer(gib)) if (0..=MAX_RECOVERY_ARCHIVE_BOUND_GIB).contains(gib) => {
-            Ok(*gib)
-        }
-        Some(_) => Err(format!(
-            "[cleanup] {RECOVERY_ARCHIVE_BOUND_CONFIG_KEY} must be a whole number of GiB between 0 and {MAX_RECOVERY_ARCHIVE_BOUND_GIB}"
-        )),
-    }
-}
-
-/// [`RECOVERY_ARCHIVE_BOUND_CONFIG_KEY`] of the primary checkout's config,
-/// in bytes (`0`: off). An unreadable or invalid value keeps the default
-/// (the cleanup policy loader reports it).
-pub(crate) fn recovery_archive_bound_bytes(main_root: &Path) -> u64 {
-    let gib = (|| -> Result<i64, String> {
-        let Some((path, text)) = crate::cleanup_config::cleanup_config_toml(main_root)
-            .map_err(|error| error.to_string())?
-        else {
-            return parse_recovery_archive_bound_gib(None);
-        };
-        let root: toml::Value = toml::from_str(&text)
-            .map_err(|error| format!("cannot parse {}: {error}", path.display()))?;
-        parse_recovery_archive_bound_gib(
-            root.get("cleanup")
-                .and_then(|cleanup| cleanup.get(RECOVERY_ARCHIVE_BOUND_CONFIG_KEY)),
-        )
-    })()
-    .unwrap_or(DEFAULT_RECOVERY_ARCHIVE_BOUND_GIB);
-    u64::try_from(gib).unwrap_or(0).saturating_mul(1 << 30)
-}
-
-/// `[cleanup]` key: hours of inactivity after which an open session's
-/// catalogued regenerable directories are stripped (`0` turns it off).
-pub(crate) const IDLE_STRIP_CONFIG_KEY: &str = "idle_strip_after_hours";
-/// The default of [`IDLE_STRIP_CONFIG_KEY`].
-pub(crate) const DEFAULT_IDLE_STRIP_AFTER_HOURS: i64 = 4;
-
-/// Parse [`IDLE_STRIP_CONFIG_KEY`]; absent is the default.
-pub(crate) fn parse_idle_strip_after_hours(value: Option<&toml::Value>) -> Result<i64, String> {
-    match value {
-        None => Ok(DEFAULT_IDLE_STRIP_AFTER_HOURS),
-        Some(toml::Value::Integer(hours))
-            if (0..=MAX_ABANDONED_OPERATION_AFTER_HOURS).contains(hours) =>
-        {
-            Ok(*hours)
-        }
-        Some(_) => Err(format!(
-            "[cleanup] {IDLE_STRIP_CONFIG_KEY} must be a whole number of hours between 0 (off) and {MAX_ABANDONED_OPERATION_AFTER_HOURS}"
-        )),
-    }
-}
-
-/// [`IDLE_STRIP_CONFIG_KEY`] of the primary checkout's config, in
-/// milliseconds; `0` is off. An unreadable or invalid value turns it off
-/// (the cleanup policy loader reports it): an unattended strip only runs
-/// when the setting is known.
-pub(crate) fn idle_strip_after_ms(main_root: &Path) -> i64 {
-    let hours = (|| -> Result<i64, String> {
-        let Some((path, text)) = crate::cleanup_config::cleanup_config_toml(main_root)
-            .map_err(|error| error.to_string())?
-        else {
-            return parse_idle_strip_after_hours(None);
-        };
-        let root: toml::Value = toml::from_str(&text)
-            .map_err(|error| format!("cannot parse {}: {error}", path.display()))?;
-        parse_idle_strip_after_hours(
-            root.get("cleanup")
-                .and_then(|cleanup| cleanup.get(IDLE_STRIP_CONFIG_KEY)),
-        )
-    })()
-    .unwrap_or(0);
-    hours.saturating_mul(3_600_000)
-}
-
-/// `[cleanup]` key: exact file names a repository's own tooling writes at
-/// the top of a Python virtual environment, which the strip pass then
-/// accepts beside `pyvenv.cfg` (it already accepts what environment tools
-/// write: `CACHEDIR.TAG`, `.gitignore`, `.lock`).
-pub(crate) const VENV_MARKERS_CONFIG_KEY: &str = "venv_markers";
-/// Names [`VENV_MARKERS_CONFIG_KEY`] may declare, at most.
-pub(crate) const MAX_VENV_MARKERS: usize = 16;
-/// Characters one declared marker name may have, at most.
-const MAX_VENV_MARKER_LEN: usize = 128;
-
-/// Parse [`VENV_MARKERS_CONFIG_KEY`]; absent is none. Each entry is one
-/// exact file name: no path separator, no glob character, not `.` or `..`,
-/// and never a name that holds credentials by convention (`.env`,
-/// `.env.<anything>`, `.envrc`, `.netrc`, `.npmrc`, `.pypirc`).
-pub(crate) fn parse_venv_markers(value: Option<&toml::Value>) -> Result<Vec<String>, String> {
-    let Some(value) = value else {
-        return Ok(Vec::new());
-    };
-    let names = value
-        .as_array()
-        .and_then(|items| {
-            items
-                .iter()
-                .map(|item| item.as_str().map(str::to_string))
-                .collect::<Option<Vec<_>>>()
-        })
-        .ok_or_else(|| {
-            format!("[cleanup] {VENV_MARKERS_CONFIG_KEY} must be a list of file names")
-        })?;
-    if names.len() > MAX_VENV_MARKERS {
-        return Err(format!(
-            "[cleanup] {VENV_MARKERS_CONFIG_KEY} holds at most {MAX_VENV_MARKERS} names"
-        ));
-    }
-    for name in &names {
-        let credential = name == ".env"
-            || name.starts_with(".env.")
-            || matches!(name.as_str(), ".envrc" | ".netrc" | ".npmrc" | ".pypirc");
-        if name.is_empty()
-            || name.len() > MAX_VENV_MARKER_LEN
-            || name == "."
-            || name == ".."
-            || name.chars().any(|c| {
-                matches!(c, '/' | '\\' | '*' | '?' | '[' | ']' | '{' | '}') || c.is_control()
-            })
-            || credential
-        {
-            return Err(format!(
-                "[cleanup] {VENV_MARKERS_CONFIG_KEY} entry {name:?} must be one exact file name (no path separator, no glob character, at most {MAX_VENV_MARKER_LEN} characters, not a credentials file such as .env)"
-            ));
-        }
-    }
-    Ok(names)
-}
-
-/// [`VENV_MARKERS_CONFIG_KEY`] of the primary checkout's config. An
-/// unreadable or invalid value declares nothing (the cleanup policy loader
-/// reports it), so the strip keeps such environments.
-pub(crate) fn venv_markers(main_root: &Path) -> Vec<String> {
-    (|| -> Result<Vec<String>, String> {
-        let Some((path, text)) = crate::cleanup_config::cleanup_config_toml(main_root)
-            .map_err(|error| error.to_string())?
-        else {
-            return Ok(Vec::new());
-        };
-        let root: toml::Value = toml::from_str(&text)
-            .map_err(|error| format!("cannot parse {}: {error}", path.display()))?;
-        parse_venv_markers(
-            root.get("cleanup")
-                .and_then(|cleanup| cleanup.get(VENV_MARKERS_CONFIG_KEY)),
-        )
-    })()
-    .unwrap_or_default()
-}
-
-/// The most the integration-tip blob read may take; past it the marker
-/// list falls back to the working copy's.
-const TIP_VENV_MARKERS_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// [`VENV_MARKERS_CONFIG_KEY`] as declared on the default branch's tip
-/// (`origin/HEAD` as last fetched, never fetched here), read as a Git blob.
-/// The primary checkout trails that tip by design, so a marker merged there
-/// is invisible to [`venv_markers`] until the checkout catches up. A missing
-/// ref, blob, parse error, invalid value or Git failure declares nothing.
-fn tip_venv_markers(main_root: &Path) -> Result<Vec<String>, ()> {
-    let _span = crate::phase_telemetry::span("checkout_strip_venv_markers_tip_read");
-    crate::git::with_git_deadline(TIP_VENV_MARKERS_BUDGET, || {
-        let repo = crate::GitRepo::at_known_root(main_root);
-        // `Err` is only a Git failure or timeout: the tip could not be read,
-        // which is not the same as the tip declaring nothing.
-        let Some((_, commit)) = repo.origin_head_default_checked().map_err(|_| ())? else {
-            return Ok(Vec::new());
-        };
-        let text = match repo.config_at_resolved_commit_checked(&commit, "config") {
-            Ok(Some(text)) => text,
-            Ok(None) | Err(crate::GitError::Config(_)) => return Ok(Vec::new()),
-            Err(_) => return Err(()),
-        };
-        let Ok(toml_text) = text.toml_text() else {
-            return Ok(Vec::new());
-        };
-        let Ok(root) = toml::from_str::<toml::Value>(&toml_text) else {
-            return Ok(Vec::new());
-        };
-        Ok(parse_venv_markers(
-            root.get("cleanup")
-                .and_then(|cleanup| cleanup.get(VENV_MARKERS_CONFIG_KEY)),
-        )
-        .unwrap_or_default())
-    })
-}
-
-/// The markers a strip pass honours and whether the tip could be read.
-pub(crate) struct EffectiveVenvMarkers {
-    pub(crate) names: Vec<String>,
-    /// The tip was read (or held no usable declaration); `false` after a Git
-    /// failure or timeout, when `names` may be missing tip markers.
-    pub(crate) tip_read: bool,
-}
-
-/// The markers a strip pass honours: [`venv_markers`] (the primary
-/// checkout's config) united with those declared on the default branch's
-/// tip ([`tip_venv_markers`]).
-///
-/// Merged policy is authoritative: the tip can only add markers, and a local
-/// edit of the checkout's config can never remove one the default branch
-/// declares. The tip is read once per worker run (shared by every pass and
-/// thread through the run's `[cleanup]` source, read on the first caller's
-/// thread so its Git deadline applies); outside a run each call reads it
-/// once. Counts the distinct markers only the tip declared as
-/// `checkout_strip_venv_markers_from_integration`, and a failed read as
-/// `checkout_strip_venv_markers_tip_read_failed`, each once per run (once
-/// per command outside a run).
-pub(crate) fn effective_venv_markers_checked(main_root: &Path) -> EffectiveVenvMarkers {
-    let mut names = venv_markers(main_root);
-    let (tip, first) =
-        crate::cleanup_config::tip_venv_markers_once(main_root, || tip_venv_markers(main_root));
-    let tip_read = tip.is_ok();
-    if !tip_read && first {
-        crate::phase_telemetry::add(
-            "checkout_strip_venv_markers_tip_read_failed",
-            std::time::Duration::ZERO,
-        );
-    }
-    for name in tip.unwrap_or_default() {
-        if !names.contains(&name) {
-            if first {
-                crate::phase_telemetry::add(
-                    "checkout_strip_venv_markers_from_integration",
-                    std::time::Duration::ZERO,
-                );
-            }
-            names.push(name);
-        }
-    }
-    EffectiveVenvMarkers { names, tip_read }
-}
-
-/// [`effective_venv_markers_checked`]'s names.
-pub(crate) fn effective_venv_markers(main_root: &Path) -> Vec<String> {
-    effective_venv_markers_checked(main_root).names
-}
-
-/// Whether `markers` holds a name `stored` (the set a strip memo was written
-/// under) lacks. Only a gained marker makes the strip keep less, so only it
-/// sends remembered sessions back to be judged; a lost one (a failed tip
-/// read, a removed declaration) only makes the strip keep more.
-pub(crate) fn venv_markers_gained(stored: &[String], markers: &[String]) -> bool {
-    markers.iter().any(|name| !stored.contains(name))
-}
-
-/// The sorted names a strip memo records.
-pub(crate) fn venv_markers_record(markers: &[String]) -> Vec<String> {
-    let mut names = markers.to_vec();
-    names.sort();
-    names.dedup();
-    names
-}
-
-/// `[cleanup]` key: turn off the ref-backlog lane (`ref_backlog.rs`).
-pub(crate) const PRUNE_STALE_GIT_LITTER_KEY: &str = "prune_stale_git_litter";
-
-/// Every key `[cleanup]` may hold, whichever reader consumes it: the one
-/// list both [`AutoCleanupPolicy`]'s parser (which refuses any other key)
-/// and `certify`'s known-key table use.
-pub(crate) const CLEANUP_CONFIG_KEYS: &[&str] = &[
-    "auto_remove",
-    "strict",
-    "ignored_directory_sweep",
-    "regenerable",
-    "keep",
-    crate::gc::unattended_pacing::UNLINK_RATE_CONFIG_KEY,
-    ABANDONED_OPERATION_CONFIG_KEY,
-    RECOVERY_ARCHIVE_BOUND_CONFIG_KEY,
-    VENV_MARKERS_CONFIG_KEY,
-    IDLE_STRIP_CONFIG_KEY,
-    "delete_merged_session_branches",
-    PRUNE_STALE_GIT_LITTER_KEY,
-    crate::jj_op_history::KEEP_CONFIG_KEY,
-    crate::jj_orphan_workspaces::CONFIG_KEY,
-    crate::cleanup_whole_setting::RETIRE_ADOPTED_AFTER_DAYS.key,
-    crate::cleanup_whole_setting::PRUNE_DEAD_REGISTRATIONS.key,
-    crate::stale_session_policy::LANDED_KEY,
-    crate::stale_session_policy::PUSHED_KEY,
-    crate::stale_session_policy::UNPUSHED_KEY,
-    crate::stale_session_policy::NOTICE_KEY,
-    crate::stale_session_policy::AUTO_CLOSE_KEY,
-    crate::stale_session_policy::RESCUE_KEY,
-];
-
-/// `[cleanup]` in `.aethyme/config.toml`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AutoCleanupPolicy {
-    /// On by default. `false` turns automatic checkout removal off.
-    pub auto_remove: bool,
-    /// Require a checkout with no ignored leftovers. Otherwise only recognized
-    /// or configured build-output directories are disposable.
-    pub strict: bool,
-    /// Allow the background artifact sweep to reclaim arbitrary Git-ignored
-    /// directory roots in retained closed checkouts. Defaults off so existing
-    /// checkouts keep the whole-worktree grace unless an operator enables this
-    /// in-place cleanup lane after its host protocol is ready.
-    pub ignored_directory_sweep: bool,
-    /// Extra globs, relative to the worktree root, that count as regenerable
-    /// in addition to [`BUILT_IN_REGENERABLE`].
-    pub regenerable: Vec<String>,
-    /// Globs matched against the worktree path, or its final component, that
-    /// are never removed automatically.
-    pub keep: Vec<String>,
-}
-
-impl Default for AutoCleanupPolicy {
-    fn default() -> Self {
-        Self {
-            auto_remove: true,
-            strict: false,
-            ignored_directory_sweep: false,
-            regenerable: Vec::new(),
-            keep: Vec::new(),
-        }
-    }
-}
-
-impl AutoCleanupPolicy {
-    /// Read `[cleanup]`. A missing file or table is the default policy; an
-    /// unreadable one is an error, which the sweep turns into "removal off"
-    /// rather than guessing what the operator meant.
-    ///
-    /// The detached worker reads it from the default branch when its run
-    /// resolved so (the `cleanup_config` module); everything else reads the
-    /// primary checkout's working copy.
-    pub fn load(main_root: &Path) -> Result<Self, String> {
-        // `.aethyme/config.toml`, `.yaml` or `.yml` (#1223), as TOML text.
-        let Some((path, text)) = crate::cleanup_config::cleanup_config_toml(main_root)
-            .map_err(|error| error.to_string())?
-        else {
-            return Ok(Self::default());
-        };
-        Self::from_config_toml(&path, &text)
-    }
-
-    /// `[cleanup]` of one config text (TOML), validated as [`Self::load`]
-    /// does; `path` names where the text came from in messages.
-    pub(crate) fn from_config_toml(path: &Path, text: &str) -> Result<Self, String> {
-        let root: toml::Value = toml::from_str(text)
-            .map_err(|error| format!("cannot parse {}: {error}", path.display()))?;
-        let Some(table) = root.get("cleanup") else {
-            return Ok(Self::default());
-        };
-        let table = table
-            .as_table()
-            .ok_or_else(|| "[cleanup] must be a table".to_string())?;
-        let mut policy = Self::default();
-        for (key, value) in table {
-            // One list of keys, shared with `certify`: a key missing from it
-            // is refused here before any arm can accept it.
-            if !CLEANUP_CONFIG_KEYS.contains(&key.as_str()) {
-                return Err(format!("[cleanup] has no key {key:?}"));
-            }
-            match key.as_str() {
-                "auto_remove" => {
-                    policy.auto_remove = value
-                        .as_bool()
-                        .ok_or_else(|| "[cleanup] auto_remove must be true or false".to_string())?;
-                }
-                "strict" => {
-                    policy.strict = value
-                        .as_bool()
-                        .ok_or_else(|| "[cleanup] strict must be true or false".to_string())?;
-                }
-                "ignored_directory_sweep" => {
-                    policy.ignored_directory_sweep = value.as_bool().ok_or_else(|| {
-                        "[cleanup] ignored_directory_sweep must be true or false".to_string()
-                    })?;
-                }
-                "regenerable" | "keep" => {
-                    let list = value
-                        .as_array()
-                        .and_then(|items| {
-                            items
-                                .iter()
-                                .map(|item| item.as_str().map(str::to_string))
-                                .collect::<Option<Vec<_>>>()
-                        })
-                        .ok_or_else(|| format!("[cleanup] {key} must be a list of strings"))?;
-                    for glob in &list {
-                        if key == "regenerable" {
-                            validate_regenerable_glob(glob)?;
-                        } else {
-                            globset::Glob::new(glob).map_err(|error| {
-                                format!("[cleanup] {key} glob {glob:?}: {error}")
-                            })?;
-                        }
-                    }
-                    if key == "regenerable" {
-                        policy.regenerable = list;
-                    } else {
-                        policy.keep = list;
-                    }
-                }
-                "unattended_unlinks_per_second" => {} // Parsed by gc::unattended_pacing.
-                "delete_merged_session_branches" => {
-                    // Read by the merged-branch lane; validated here.
-                    value.as_bool().ok_or_else(|| {
-                        "[cleanup] delete_merged_session_branches must be true or false".to_string()
-                    })?;
-                }
-                PRUNE_STALE_GIT_LITTER_KEY => {
-                    // Read by the ref-backlog lane; validated here.
-                    value.as_bool().ok_or_else(|| {
-                        format!("[cleanup] {PRUNE_STALE_GIT_LITTER_KEY} must be true or false")
-                    })?;
-                }
-                crate::jj_op_history::KEEP_CONFIG_KEY => {
-                    // Read by the JJ operation-history lane; validated here.
-                    crate::jj_op_history::parse_keep(Some(value))?;
-                }
-                crate::jj_orphan_workspaces::CONFIG_KEY => {
-                    // Read by the JJ orphan workspace lane; validated here.
-                    crate::jj_orphan_workspaces::parse_per_pass(Some(value))?;
-                }
-                key if key == crate::cleanup_whole_setting::RETIRE_ADOPTED_AFTER_DAYS.key => {
-                    // Read by the checkout retirement lane; validated here.
-                    crate::cleanup_whole_setting::RETIRE_ADOPTED_AFTER_DAYS.parse(Some(value))?;
-                }
-                key if key == crate::cleanup_whole_setting::PRUNE_DEAD_REGISTRATIONS.key => {
-                    // Read by the dead registration lane; validated here.
-                    crate::cleanup_whole_setting::PRUNE_DEAD_REGISTRATIONS.parse(Some(value))?;
-                }
-                ABANDONED_OPERATION_CONFIG_KEY => {
-                    // Read by the checkout retirement lane; validated here.
-                    parse_abandoned_operation_after_hours(Some(value))?;
-                }
-                RECOVERY_ARCHIVE_BOUND_CONFIG_KEY => {
-                    // Read by the checkout retirement lane; validated here.
-                    parse_recovery_archive_bound_gib(Some(value))?;
-                }
-                VENV_MARKERS_CONFIG_KEY => {
-                    // Read by the strip pass; validated here.
-                    parse_venv_markers(Some(value))?;
-                }
-                IDLE_STRIP_CONFIG_KEY => {
-                    // Read by the idle strip pass; validated here.
-                    parse_idle_strip_after_hours(Some(value))?;
-                }
-                // Read by the abandonment window's per-class gate; validated here.
-                key if crate::stale_session_policy::is_policy_key(key) => {
-                    crate::stale_session_policy::validate_key(key, value)?;
-                }
-                other => return Err(format!("[cleanup] has no key {other:?}")),
-            }
-        }
-        Ok(policy)
-    }
-
-    /// Strict mode (or an unreadable policy) leaves ignored output to an
-    /// explicit reviewed cleanup instead of a background artifact sweep.
-    pub(crate) fn artifact_sweep_allowed(main_root: &Path) -> bool {
-        Self::load(main_root).is_ok_and(|policy| !policy.strict)
-    }
-
-    fn glob_set(globs: &[String]) -> globset::GlobSet {
-        let mut builder = globset::GlobSetBuilder::new();
-        for glob in globs {
-            if let Ok(glob) = globset::Glob::new(glob) {
-                builder.add(glob);
-            }
-        }
-        builder
-            .build()
-            .unwrap_or_else(|_| globset::GlobSet::empty())
-    }
-
-    /// Whether `path` (or its final component) matches a `keep` pin.
-    pub fn is_pinned(&self, worktree: &Path) -> bool {
-        if self.keep.is_empty() {
-            return false;
-        }
-        let set = Self::glob_set(&self.keep);
-        set.is_match(worktree)
-            || worktree
-                .file_name()
-                .is_some_and(|name| set.is_match(Path::new(name)))
-    }
-
-    /// Whether a configured `regenerable` glob names this directory (or
-    /// link), relative to the worktree root. `*` may cross `/` here, as it
-    /// always has for directory roots.
-    fn configured_regenerable_dir(&self, relative_dir: &str) -> bool {
-        !self.regenerable.is_empty() && Self::glob_set(&self.regenerable).is_match(relative_dir)
-    }
-
-    /// Whether a configured `regenerable` glob names this standalone regular
-    /// file by its whole path relative to the worktree root. Stricter than
-    /// the directory match so a pattern written for directories does not
-    /// reach files in unrelated places: `*`, `?` and `[...]` stay within one
-    /// path component, and a pattern containing `**` never names a file.
-    fn configured_regenerable_file(&self, relative_file: &str) -> bool {
-        !self.regenerable.is_empty() && file_glob_set(&self.regenerable).is_match(relative_file)
-    }
-}
-
-/// The matcher [`AutoCleanupPolicy::configured_regenerable_file`] uses.
-fn file_glob_set(globs: &[String]) -> globset::GlobSet {
-    let mut builder = globset::GlobSetBuilder::new();
-    for glob in globs.iter().filter(|glob| !glob.contains("**")) {
-        if let Ok(glob) = globset::GlobBuilder::new(glob)
-            .literal_separator(true)
-            .build()
-        {
-            builder.add(glob);
-        }
-    }
-    builder
-        .build()
-        .unwrap_or_else(|_| globset::GlobSet::empty())
-}
-
-/// A `[cleanup] regenerable` glob is valid when it compiles and matches none
-/// of [`GLOB_PROBES`], under either the directory or the file rule.
-fn validate_regenerable_glob(glob: &str) -> Result<(), String> {
-    let matcher = globset::Glob::new(glob)
-        .map_err(|error| format!("[cleanup] regenerable glob {glob:?}: {error}"))?
-        .compile_matcher();
-    if let Some(probe) = GLOB_PROBES.iter().find(|probe| matcher.is_match(probe)) {
-        return Err(format!(
-            "[cleanup] regenerable glob {glob:?} matches {probe:?}; it may only name regenerable output"
-        ));
-    }
-    Ok(())
 }
 
 /// Whether any component of `relative` is a protected name
@@ -1854,7 +1252,9 @@ pub struct AutoKeptCheckout {
 /// Keep-reason prefixes of the gate check. Each contains the
 /// `a gate may be running` needle, so all three keep code `gate_running`.
 pub(crate) const GATE_RUNNING_OWN_SESSION: &str = "a gate may be running (own session)";
+
 pub(crate) const GATE_RUNNING_PATH: &str = "a gate may be running (this checkout's path)";
+
 pub(crate) const GATE_RUNNING_UNKNOWN_OWNER: &str = "a gate may be running (owner unknown)";
 
 /// The `gate_keep` value of a `gate_running` keep reason, if it says which
@@ -3282,6 +2682,7 @@ impl ClosedCohortPurpose {
 /// The re-proof that authorized a reclaim whose saved spawn witness no longer
 /// matched exactly: macOS renumbered the mounts of a schema-2 witness.
 pub(crate) const OWNERSHIP_REPROOF_DEVICE_RENUMBER: &str = "device_renumber";
+
 /// The re-proof that authorized a reclaim whose saved identity recorded
 /// volume UUIDs that still match today while the device numbers changed (a
 /// finish-cleanup recovery proof saved before a remount).
@@ -3456,11 +2857,14 @@ pub(crate) fn ownership_reproof_refusal_counter(reason: &str) -> &'static str {
 /// Keep-reason phrase for a spawned row that never persisted a witness.
 const OWNERSHIP_WITNESS_NEVER_RECORDED: &str =
     "spawn-time worktree instance witness was never recorded";
+
 /// Keep-reason phrase for a schema-1 witness, which has no spawn generation.
 const OWNERSHIP_WITNESS_LEGACY: &str =
     "spawn-time worktree instance witness is a legacy record without a spawn generation";
+
 /// Keep-reason phrase for a checkout only adopted sessions use.
 const OWNERSHIP_ADOPTED_ONLY: &str = "only adopted sessions use this checkout";
+
 /// Keep-reason phrase for a closed checkout whose directory is gone.
 const CHECKOUT_DIRECTORY_MISSING: &str = "the checkout directory no longer exists";
 
@@ -3503,14 +2907,23 @@ pub(crate) struct RenumberReproofEvidence {
 }
 
 const REGISTRATION_REFUSAL: &str = "this repository does not register the checkout";
+
 const REPROOF_NOTHING_TO_REPROVE: &str = "the identity matches exactly, so nothing was re-proven";
+
 const REPROOF_NOT_SPAWNED: &str = "the session was not spawned by the broker";
+
 const REPROOF_NOT_CLOSED: &str = "the session is not closed";
+
 const REPROOF_SESSION_PATH: &str = "the session row names another path";
+
 const REPROOF_OUTSIDE_BROKER_ROOT: &str = "the checkout is not under the broker worktree root";
+
 const REPROOF_OTHER_REPOSITORY: &str = "the checkout's .git does not point into this repository";
+
 const REPROOF_NOT_ON_SESSION_BRANCH: &str = "the checkout is not on the session branch";
+
 const REPROOF_HEAD_NOT_BRANCH_TIP: &str = "the checkout HEAD is not the session branch tip";
+
 const REPROOF_HEAD_MOVED: &str = "the checkout HEAD moved from the commit the broker recorded";
 
 /// Decide the device-renumber re-proof. `None` means every condition holds;
@@ -4093,6 +3506,7 @@ pub(crate) fn resolve_live_worktree_paths(
 
 /// Paths resolved one after another below this many; above, in parallel.
 const PARALLEL_RESOLVE_MIN: usize = 16;
+
 /// Threads resolving paths at once, the calling thread included.
 const PARALLEL_RESOLVE_THREADS: usize = 8;
 
@@ -4231,9 +3645,11 @@ fn now_ms() -> i64 {
 
 /// The most output one proof-3 listing may print before it counts as failed.
 const PROOF_GIT_OUTPUT_LIMIT: usize = 256 * 1024 * 1024;
+
 /// Ignored entries one combined cleanliness listing may report before the
 /// checkout counts as unknown (the ignored-path listing's own cap).
 const PROOF_IGNORED_ENTRY_LIMIT: usize = 16_384;
+
 /// The longest ignored path one combined listing may report.
 const PROOF_IGNORED_PATH_BYTES: usize = 4_096;
 
@@ -4687,6 +4103,7 @@ fn ignored_reason_from_status(
 /// [`ignored_directory_holds_no_files`] walks read together before they stop
 /// and call the directory being walked not empty.
 const EMPTY_IGNORED_DIRECTORY_ENTRY_LIMIT: usize = 4_096;
+
 /// Directory levels one walk descends before it calls the directory not
 /// empty.
 const EMPTY_IGNORED_DIRECTORY_DEPTH_LIMIT: usize = 128;
@@ -5188,58 +4605,6 @@ fn cleanup_cohort_page_cap() -> usize {
     CLEANUP_COHORT_UNBOUNDED_PAGE_CAP
 }
 
-/// Meta key of the remembered keep verdicts for closed checkouts kept for a
-/// reason only a change lifts: ignored leftovers, uncommitted changes,
-/// unmarked tracked deletions, commits not contained (see
-/// [`fast_judging::keep_memo_entry_holds`]).
-pub(crate) const KEEP_MEMO_KEY: &str = "auto_cleanup.keep_memo";
-const KEEP_MEMO_VERSION: u32 = 1;
-/// Remembered verdicts kept at most; the oldest go first.
-const KEEP_MEMO_MAX_ENTRIES: usize = 4096;
-/// A remembered verdict is re-proved at least this often even when nothing
-/// it fingerprints changed.
-const KEEP_MEMO_MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
-/// Ignored roots recorded per kept checkout.
-const IGNORED_BLOCKER_LIMIT: usize = 16;
-
-/// Meta key of the closed-checkout groups the removal lane last judged ahead
-/// of its lap, so a kept one yields to the others before it is judged again.
-pub(crate) const PRIORITY_MEMO_KEY: &str = "auto_cleanup.priority_memo";
-/// Priority groups one pass judges with the full proofs, taking turns with
-/// the lap page.
-const PRIORITY_GROUPS_PER_PASS: usize = 8;
-/// Priority groups one pass reads after the priority memo, so groups the
-/// database or the keep memo decides do not use up its judged share.
-const PRIORITY_QUEUE_LIMIT: usize = 64;
-/// Lap groups one steady (no capacity pressure) selection judges at most,
-/// after the priority lane, so the lap still reaches old removable
-/// checkouts the priority lane never names, at a lower rate than under
-/// pressure. Read with the existing cursor; never a full listing.
-pub(crate) const STEADY_LAP_GROUPS_PER_PASS: usize = 16;
-
-/// Which closed-checkout lanes one removal selection runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RemovalSelection {
-    /// The capacity probe decides: under pressure the priority lane and a
-    /// lap that goes on page by page while time remains, otherwise one lap
-    /// page.
-    Probe,
-    /// The background worker without capacity pressure: the priority lane,
-    /// then at most [`STEADY_LAP_GROUPS_PER_PASS`] groups of the lap. No
-    /// capacity probe runs.
-    Steady,
-}
-/// Priority candidates read per pass before the memo filters them.
-const PRIORITY_CANDIDATE_LIMIT: usize = 256;
-/// A kept or selected priority group is judged again after this long, or at
-/// once when its merged state changes.
-const PRIORITY_REJUDGE_MS: i64 = 30 * 60_000;
-/// A deferred priority group (its proofs ran out of time) is judged ahead of
-/// the lap again after this long, so it cannot hold every pass.
-const PRIORITY_DEFER_MS: i64 = 5 * 60_000;
-/// Remembered priority verdicts kept at most; the oldest go first.
-const PRIORITY_MEMO_MAX_ENTRIES: usize = 4096;
-
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct PriorityMemoEntry {
     judged_at_ms: i64,
@@ -5420,6 +4785,7 @@ impl PriorityMemo {
         }
     }
 }
+
 /// Names `blocked_by_ignored` lists, most common first.
 const BLOCKED_BY_IGNORED_LIMIT: usize = 10;
 
@@ -5694,9 +5060,12 @@ pub(crate) fn blocked_by_ignored_from_meta(raw: Option<&str>) -> Vec<BlockedByIg
 /// session head, the fetched default-branch tip and the session's pull
 /// request and representation evidence stay the same.
 const LANDED_DECLINE_MEMO_KEY: &str = "auto_cleanup.landed_decline_memo";
+
 const LANDED_DECLINE_MEMO_MAX_ENTRIES: usize = 4096;
+
 /// The checkout worker's rest from its session lane ([`SessionLaneRest`]).
 const SESSION_LANE_REST_KEY: &str = "auto_cleanup.session_lane_rest";
+
 /// How long that lane rests after a whole round over the open sessions: the
 /// worker's own retry, so each worker run asks every session once.
 const SESSION_LANE_REST_MS: i64 = 10 * 60_000;
@@ -5714,6 +5083,7 @@ struct SessionLaneRest {
 /// Where the likely-landed queue resumes, so one session whose proof keeps
 /// running out of budget cannot hold the front of the queue.
 const LIKELY_LANDED_CURSOR_KEY: &str = "auto_cleanup.likely_landed_after";
+
 /// Likely-landed sessions one pass may take, before the oldest-first cursor.
 const LIKELY_LANDED_PASS_LIMIT: usize = 64;
 
@@ -5994,8 +5364,10 @@ const CAPACITY_PROBE_MIN_BUDGET: Duration = Duration::from_secs(1);
 /// too short to run the listing (a broker open's inline sweep) and the
 /// background worker's admission still see capacity pressure.
 pub(crate) const CHECKOUT_USAGE_KEY: &str = "auto_cleanup.checkout_usage";
+
 /// How long a recorded count stands in for a fresh one.
 const CHECKOUT_USAGE_MAX_AGE_MS: i64 = 15 * 60 * 1_000;
+
 /// A recorded count this recent stands in for a fresh one in a long pass's
 /// pressure probe (the worker records one at the start of every slice).
 const CHECKOUT_USAGE_REUSE_MS: i64 = 60 * 1_000;
@@ -11288,6 +10660,27 @@ impl Broker {
             return Ok(None);
         };
         self.auto_remove_disposable_checkouts(deadline).map(Some)
+    }
+}
+
+fn ensure_auto_cleanup_path_absent(path: &Path) -> Result<(), BrokerOpError> {
+    let args = format!("remove {}", path.display());
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(BrokerOpError::Git(crate::GitError::Git {
+            args,
+            stderr: format!(
+                "Git reported worktree removal but {} still exists; retained it because its identity is unproven",
+                path.display()
+            ),
+        })),
+        Err(error) => Err(BrokerOpError::Git(crate::GitError::Git {
+            args,
+            stderr: format!(
+                "could not verify that {} is absent after Git worktree removal; retained it: {error}",
+                path.display()
+            ),
+        })),
     }
 }
 
@@ -22370,27 +21763,6 @@ rescue_unpushed_after_days = 3
         assert!(last.continued, "{last:#?}");
         assert_eq!(last.removed, 0, "{last:#?}");
         assert!(kept.iter().all(|path| path.exists()));
-    }
-}
-
-fn ensure_auto_cleanup_path_absent(path: &Path) -> Result<(), BrokerOpError> {
-    let args = format!("remove {}", path.display());
-    match std::fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Ok(_) => Err(BrokerOpError::Git(crate::GitError::Git {
-            args,
-            stderr: format!(
-                "Git reported worktree removal but {} still exists; retained it because its identity is unproven",
-                path.display()
-            ),
-        })),
-        Err(error) => Err(BrokerOpError::Git(crate::GitError::Git {
-            args,
-            stderr: format!(
-                "could not verify that {} is absent after Git worktree removal; retained it: {error}",
-                path.display()
-            ),
-        })),
     }
 }
 
