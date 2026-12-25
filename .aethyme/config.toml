@@ -141,6 +141,7 @@ paths = [
 #   bytes from a PATH wrapper made every worktree on the machine read dirty
 #   and permanently ineligible for cleanup -- with nothing failing anywhere.
     "packages/aethyme/rust/crates/aethyme-broker/src/git.rs",
+    "packages/aethyme/rust/crates/aethyme-broker/src/git/**",
 ]
 
 # Note that `git.rs` widens the list past "files that authorize something" to
