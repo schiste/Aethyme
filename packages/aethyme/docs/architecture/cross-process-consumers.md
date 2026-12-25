@@ -1565,7 +1565,7 @@ The abandonment window (`session_abandoned_after_hours`, for example `1`) may
 now close an idle session before the window of its work class (`[cleanup]
 stale_*_close_after_hours`), but only when nothing on the session can be lost.
 The rule is evaluated afresh on every look, and again under both claims right
-before the close transaction. It runs cheapest first (`abandonment_safety.rs`)
+before the close transaction. It runs cheapest first (`abandonment_safety/safety_verdict.rs`)
 and requires all of these:
 
 - no merge, rebase, cherry-pick, revert or bisect in progress;
