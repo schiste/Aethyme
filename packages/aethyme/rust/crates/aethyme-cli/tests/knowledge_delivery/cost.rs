@@ -57,7 +57,11 @@ fn only_an_edit_of_a_governed_path_opens_the_catalogue() {
         held["phase_timings_ms"]["knowledge_branch"].is_number(),
         "{held}"
     );
-    assert_eq!(held["phase_counts"]["knowledge_snapshot"], 1, "{held}");
+    // A row leaves out a count of one when the span has a timing, so a load
+    // that took a millisecond shows only there.
+    let timed = u64::from(held["phase_timings_ms"]["knowledge_snapshot"].is_number());
+    let loads = held["phase_counts"]["knowledge_snapshot"].as_u64();
+    assert_eq!(loads.unwrap_or(timed), 1, "{held}");
     let children = held["git_child_by_subcommand"].to_string();
     assert!(!children.contains("rev_parse"), "{held}");
     // Nor does a prompt of an agent that was shown nothing.
