@@ -11,6 +11,13 @@
 
 use crate::version::BinaryBuild;
 
+mod comparison;
+mod record;
+
+pub use comparison::replacement;
+pub use record::record;
+pub use record::recorded;
+
 /// The build a session recorded, as read back from its event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedInstall {
@@ -19,89 +26,6 @@ pub struct RecordedInstall {
     pub describe: Option<String>,
     pub commit: Option<String>,
     pub recorded_at_ms: i64,
-}
-
-/// Record the build running this command as the session's installed build.
-/// Best effort: a session exists whether or not this succeeds.
-pub fn record(store: &mut crate::BrokerStore, session_id: i64) {
-    let engine = crate::install_health::version_banner(crate::install_health::ENGINE_BINARY);
-    if let Err(error) = store.append_event(
-        crate::events::SESSION_INSTALL_RECORDED,
-        Some(session_id),
-        Some(&crate::events::session_install_recorded_payload(
-            &crate::version::current_binary_build(),
-            engine.as_deref(),
-        )),
-    ) {
-        eprintln!("warning: could not record session {session_id}'s installed build: {error}");
-    }
-}
-
-/// The session's recorded build, or `None` when it has none or it is unreadable.
-pub fn recorded(store: &crate::BrokerStore, session_id: i64) -> Option<RecordedInstall> {
-    let event = store.latest_session_install_event(session_id).ok()??;
-    let payload: serde_json::Value = serde_json::from_str(event.payload_json.as_deref()?).ok()?;
-    let text = |key: &str| payload.get(key)?.as_str().map(str::to_string);
-    Some(RecordedInstall {
-        version: text("version")?,
-        revision: text("revision").or_else(|| text("describe")),
-        describe: text("describe"),
-        commit: text("commit"),
-        recorded_at_ms: event.ts,
-    })
-}
-
-/// A build's identity for comparison. Full revisions include tracked dirty
-/// state; historical events may only carry a legacy `describe` value.
-fn identity(version: &str, revision: Option<&str>, commit: Option<&str>) -> String {
-    if let Some(revision) = revision.filter(|revision| is_exact_revision(revision)) {
-        return format!("{version} ({revision})");
-    }
-    match commit {
-        Some(commit) => commit.to_string(),
-        None => format!("{version} ({})", revision.unwrap_or("unknown revision")),
-    }
-}
-
-fn is_exact_revision(revision: &str) -> bool {
-    let oid = revision.strip_suffix("-dirty").unwrap_or(revision);
-    matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-/// `Some((recorded, current))` when the installed build differs from the
-/// session's record. Compare package version and exact full revisions when
-/// both sides carry them so a tracked dirty build differs from a clean build
-/// of the same commit. Otherwise compare commit OIDs when both are known; if
-/// either is missing, compare package version and legacy `describe` labels so
-/// adding commit metadata alone does not appear to replace the build.
-pub fn replacement(recorded: &RecordedInstall, current: &BinaryBuild) -> Option<(String, String)> {
-    let recorded_revision = recorded
-        .revision
-        .as_deref()
-        .or(recorded.describe.as_deref());
-    let current_revision = current.revision.as_deref().or(current.describe.as_deref());
-    let both_have_exact_revisions = recorded_revision.is_some_and(is_exact_revision)
-        && current_revision.is_some_and(is_exact_revision);
-    let both_have_commits = recorded.commit.is_some() && current.commit.is_some();
-    let before = identity(
-        &recorded.version,
-        recorded_revision,
-        recorded.commit.as_deref(),
-    );
-    let after = identity(
-        &current.version,
-        current_revision,
-        current.commit.as_deref(),
-    );
-    let changed = if both_have_exact_revisions {
-        before != after
-    } else if both_have_commits {
-        recorded.commit.as_deref() != current.commit.as_deref()
-    } else {
-        (recorded.version.as_str(), recorded.describe.as_deref())
-            != (current.version.as_str(), current.describe.as_deref())
-    };
-    changed.then_some((before, after))
 }
 
 /// `install.replaced` advice for each live session whose recorded build is

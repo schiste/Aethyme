@@ -5,10 +5,26 @@
 //! checkout itself. In that case, compare the running binary's build
 //! revision/commit to the repository's `aethyme/integration` branch.
 
-use std::path::Path;
-
 use crate::git::{GitError, GitRepo};
 use crate::merge::PromoteConfig;
+use std::path::Path;
+
+mod commits;
+mod drift_status;
+mod inspection;
+mod labels;
+mod start_warning;
+
+use commits::is_aethyme_source_checkout;
+use commits::non_empty;
+use commits::resolve_binary_commit;
+pub(crate) use inspection::inspect_version_with_binary;
+use labels::binary_label;
+use labels::commitish_from_label;
+use labels::short_commit;
+pub(crate) use start_warning::broker_start_warning;
+#[cfg(test)]
+use start_warning::broker_start_warning_with_binary;
 
 /// Changes that can make an installed broker unsafe to use with the source
 /// checkout it is coordinating. Keep this list deliberately narrow: a docs,
@@ -57,26 +73,6 @@ pub enum VersionDriftStatus {
     Unknown,
 }
 
-impl VersionDriftStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Current => "current",
-            Self::BehindIntegration => "behind integration",
-            Self::ReleaseBehindIntegration => "release behind integration",
-            Self::AheadOfIntegration => "ahead of integration",
-            Self::NotAethymeSource => "not aethyme source",
-            Self::Unknown => "unknown",
-        }
-    }
-
-    pub fn is_drift(self) -> bool {
-        matches!(
-            self,
-            Self::BehindIntegration | Self::ReleaseBehindIntegration
-        )
-    }
-}
-
 pub fn current_binary_build() -> BinaryBuild {
     let identity = aethyme_engine::build_identity::current();
     let revision = non_empty(Some(identity.revision.as_str()));
@@ -93,252 +89,6 @@ pub fn current_binary_build() -> BinaryBuild {
 
 pub fn inspect_version(main_root: &Path) -> VersionDriftReport {
     inspect_version_with_binary(main_root, current_binary_build())
-}
-
-/// Return the one-time advisory shown before a new session is created when
-/// this broker binary predates correctness changes already on local `main`.
-///
-/// This is intentionally separate from [`inspect_version`]. Doctor compares
-/// a binary with the integration tip and is useful for a full installation
-/// diagnosis; session start needs a cheaper, non-blocking check against the
-/// enrolled checkout's `main`, and must not treat unrelated source drift as a
-/// correctness risk. A missing local `main`, an unresolvable build revision,
-/// or unrelated history is inconclusive and therefore silent.
-pub(crate) fn broker_start_warning(main_root: &Path) -> Option<String> {
-    broker_start_warning_with_binary(main_root, current_binary_build())
-}
-
-fn broker_start_warning_with_binary(main_root: &Path, binary: BinaryBuild) -> Option<String> {
-    if !is_aethyme_source_checkout(main_root) {
-        return None;
-    }
-    let repo = GitRepo::discover(main_root).ok()?;
-    let main = repo.resolve_ref("refs/heads/main")?;
-    let binary_commit = resolve_binary_commit(&repo, &binary)?;
-    if binary_commit == main || !repo.is_ancestor(&binary_commit, &main) {
-        return None;
-    }
-
-    let mut changed = repo
-        .changed_between(&binary_commit, &main)
-        .ok()?
-        .into_iter()
-        .filter(|path| BROKER_CORRECTNESS_PATHS.iter().any(|p| path.starts_with(p)))
-        .collect::<Vec<_>>();
-    if changed.is_empty() {
-        return None;
-    }
-    changed.sort();
-    changed.dedup();
-
-    let binary_label = binary_label(&binary);
-    Some(format!(
-        concat!(
-            "installed broker build {} ({}) predates main {}; newer ",
-            "broker correctness changes affect {}; this is advisory and the session will ",
-            "continue, but reinstall Aethyme before relying on broker operations",
-        ),
-        binary_label,
-        binary_commit,
-        main,
-        changed.join(", ")
-    ))
-}
-
-pub(crate) fn inspect_version_with_binary(
-    main_root: &Path,
-    binary: BinaryBuild,
-) -> VersionDriftReport {
-    let integration_branch = PromoteConfig::load(main_root).branch;
-    let repo_is_aethyme_source = is_aethyme_source_checkout(main_root);
-    let repo = match GitRepo::discover(main_root) {
-        Ok(repo) => repo,
-        Err(error) => {
-            let message = match error {
-                GitError::NotARepository { .. } => {
-                    "not inside a git repository; cannot compare CLI build to repo state"
-                }
-                GitError::TimedOut { .. } => {
-                    "Git repository inspection timed out; cannot compare CLI build to repo state"
-                }
-                _ => {
-                    "Git repository inspection unavailable; cannot compare CLI build to repo state"
-                }
-            };
-            return VersionDriftReport {
-                binary,
-                repo_is_aethyme_source,
-                integration_branch,
-                integration_head: None,
-                integration_describe: None,
-                release_tag: None,
-                status: VersionDriftStatus::Unknown,
-                message: message.into(),
-            };
-        }
-    };
-    let integration_ref = format!("refs/heads/{integration_branch}");
-    let integration_head = repo.resolve_ref(&integration_ref);
-    let integration_describe = integration_head
-        .as_deref()
-        .and_then(|head| repo.describe_ref(head));
-    let release_tag = integration_head
-        .as_deref()
-        .and_then(|head| repo.nearest_tag(head));
-
-    if !repo_is_aethyme_source {
-        return VersionDriftReport {
-            binary,
-            repo_is_aethyme_source,
-            integration_branch,
-            integration_head,
-            integration_describe,
-            release_tag,
-            status: VersionDriftStatus::NotAethymeSource,
-            message: "not an Aethyme source checkout; binary/source drift is not comparable here"
-                .into(),
-        };
-    }
-
-    let Some(integration) = integration_head.as_deref() else {
-        return VersionDriftReport {
-            binary,
-            repo_is_aethyme_source,
-            integration_branch,
-            integration_head,
-            integration_describe,
-            release_tag,
-            status: VersionDriftStatus::Unknown,
-            message: "integration branch is missing; cannot compare CLI build to repo state".into(),
-        };
-    };
-
-    let binary_commit = resolve_binary_commit(&repo, &binary);
-    let Some(binary_commit) = binary_commit else {
-        return VersionDriftReport {
-            binary,
-            repo_is_aethyme_source,
-            integration_branch,
-            integration_head: Some(integration.to_string()),
-            integration_describe,
-            release_tag,
-            status: VersionDriftStatus::Unknown,
-            message: "running CLI build did not expose a commit that resolves in this repo".into(),
-        };
-    };
-
-    let binary_label = binary_label(&binary);
-    let release_commit = release_tag
-        .as_deref()
-        .and_then(|tag| repo.resolve_ref(&format!("refs/tags/{tag}")));
-    let integration_label = integration_describe
-        .as_deref()
-        .unwrap_or_else(|| short_commit(integration));
-    let (status, message) = if binary_commit == integration {
-        (
-            VersionDriftStatus::Current,
-            format!("running CLI {binary_label} matches {integration_branch} {integration_label}"),
-        )
-    } else if repo.is_ancestor(&binary_commit, integration) {
-        if release_commit.as_deref() == Some(binary_commit.as_str()) {
-            (
-                VersionDriftStatus::ReleaseBehindIntegration,
-                format!(
-                    "running CLI is on release {}; {integration_branch} is at {integration_label} with newer unreleased broker changes",
-                    binary_label
-                ),
-            )
-        } else {
-            (
-                VersionDriftStatus::BehindIntegration,
-                format!(
-                    "running CLI {binary_label} is older than {integration_branch} {integration_label}; reinstall from integration or a newer release"
-                ),
-            )
-        }
-    } else if repo.is_ancestor(integration, &binary_commit) {
-        (
-            VersionDriftStatus::AheadOfIntegration,
-            format!(
-                "running CLI {binary_label} is newer than this repo's {integration_branch} {integration_label}"
-            ),
-        )
-    } else {
-        (
-            VersionDriftStatus::Unknown,
-            format!(
-                "running CLI {binary_label} and {integration_branch} {integration_label} are unrelated; cannot determine drift"
-            ),
-        )
-    };
-
-    VersionDriftReport {
-        binary,
-        repo_is_aethyme_source,
-        integration_branch,
-        integration_head: Some(integration.to_string()),
-        integration_describe,
-        release_tag,
-        status,
-        message,
-    }
-}
-
-fn non_empty(value: Option<&str>) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-}
-
-fn is_aethyme_source_checkout(root: &Path) -> bool {
-    root.join("packages/aethyme/rust/crates/aethyme-broker/Cargo.toml")
-        .is_file()
-        && root
-            .join("packages/aethyme/rust/crates/aethyme-engine/Cargo.toml")
-            .is_file()
-}
-
-fn resolve_binary_commit(repo: &GitRepo, binary: &BinaryBuild) -> Option<String> {
-    if let Some(commit) = binary
-        .commit
-        .as_deref()
-        .and_then(|commit| repo.resolve_ref(commit))
-    {
-        return Some(commit);
-    }
-    if let Some(revision) = binary.revision.as_deref()
-        && let Some(commitish) = commitish_from_label(revision)
-        && let Some(commit) = repo.resolve_ref(&commitish)
-    {
-        return Some(commit);
-    }
-    let legacy_describe = binary.describe.as_deref()?;
-    let commitish = commitish_from_label(legacy_describe)?;
-    repo.resolve_ref(&commitish)
-}
-
-fn commitish_from_label(label: &str) -> Option<String> {
-    let clean = label.strip_suffix("-dirty").unwrap_or(label);
-    if let Some((_, suffix)) = clean.rsplit_once("-g")
-        && !suffix.is_empty()
-        && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Some(suffix.to_string());
-    }
-    Some(clean.to_string())
-}
-
-fn binary_label(binary: &BinaryBuild) -> String {
-    binary
-        .revision
-        .clone()
-        .or_else(|| binary.describe.clone())
-        .unwrap_or_else(|| binary.version.clone())
-}
-
-fn short_commit(commit: &str) -> &str {
-    &commit[..12.min(commit.len())]
 }
 
 #[cfg(test)]

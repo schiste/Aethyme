@@ -24,12 +24,27 @@
 //! changing the binaries is explicit and confirmed; this caches an *answer*,
 //! which is the part that was never the dangerous half.
 
-use std::path::PathBuf;
-
+use crate::host_state::{default_host_cache_dir, protect_host_state_path};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::path::PathBuf;
 
-use crate::host_state::{default_host_cache_dir, protect_host_state_path};
+mod attempts;
+mod entries;
+mod fetch;
+mod freshness;
+
+pub use attempts::claim_refresh_attempt;
+pub use entries::age_seconds;
+pub use entries::cache_path;
+use entries::read_entry;
+use entries::write_entry;
+pub use fetch::fetch_manifest_cached;
+pub use fetch::needs_refresh;
+pub use fetch::read_fresh;
+pub use freshness::describe_age;
+pub use freshness::is_fresh;
+pub use freshness::ttl_seconds;
 
 pub const CACHE_SCHEMA_VERSION: u32 = 1;
 
@@ -39,6 +54,7 @@ pub const CACHE_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_TTL_SECONDS: i64 = 6 * 60 * 60;
 
 const CACHE_SUBDIRECTORY: &str = "update-manifests";
+
 const TTL_ENVIRONMENT_VARIABLE: &str = "AETHYME_UPDATE_CACHE_TTL_SECONDS";
 
 /// One cached fetch, keyed by the URL it came from.
@@ -69,240 +85,6 @@ pub struct ManifestFetch {
     /// Age of the bytes. Zero for a live fetch.
     pub age_seconds: i64,
     pub source: ManifestSource,
-}
-
-impl ManifestFetch {
-    /// A one-line note when the bytes are not live, or `None` when they are.
-    ///
-    /// Returned rather than printed: the JSON renderers must not grow prose,
-    /// and the hook needs the same sentence in a different envelope.
-    pub fn freshness_note(&self) -> Option<String> {
-        match &self.source {
-            ManifestSource::Network => None,
-            ManifestSource::Cache => Some(format!(
-                "cached release manifest, {}",
-                describe_age(self.age_seconds)
-            )),
-            ManifestSource::StaleCacheAfterFailure(error) => Some(format!(
-                "offline: kept the expired cached manifest ({}) because the fetch failed: {error}",
-                describe_age(self.age_seconds)
-            )),
-        }
-    }
-}
-
-/// Render an age the way a person reads one.
-pub fn describe_age(age_seconds: i64) -> String {
-    match age_seconds {
-        age if age < 90 => "just now".to_string(),
-        age if age < 90 * 60 => format!("{}m old", age / 60),
-        age if age < 48 * 60 * 60 => format!("{}h old", age / 3600),
-        age => format!("{}d old", age / (24 * 3600)),
-    }
-}
-
-/// The configured lifetime, where zero disables caching entirely.
-///
-/// An unparseable value falls back to the default rather than failing: a typo
-/// in an environment variable must not break `update check`.
-pub fn ttl_seconds() -> i64 {
-    match std::env::var(TTL_ENVIRONMENT_VARIABLE) {
-        Ok(raw) => raw
-            .trim()
-            .parse::<i64>()
-            .unwrap_or(DEFAULT_TTL_SECONDS)
-            .max(0),
-        Err(_) => DEFAULT_TTL_SECONDS,
-    }
-}
-
-/// Whether an entry fetched at `fetched_at_unix_ms` is still within `ttl_seconds`.
-///
-/// A timestamp in the future means the clock moved backwards since the write.
-/// That counts as expired: refetching is the recoverable direction, trusting it
-/// would pin the entry until the clock caught up.
-pub fn is_fresh(fetched_at_unix_ms: i64, now_unix_ms: i64, ttl_seconds: i64) -> bool {
-    let age = age_seconds(fetched_at_unix_ms, now_unix_ms);
-    age >= 0 && age < ttl_seconds
-}
-
-pub fn age_seconds(fetched_at_unix_ms: i64, now_unix_ms: i64) -> i64 {
-    (now_unix_ms - fetched_at_unix_ms) / 1000
-}
-
-/// Fetch `url`, serving a fresh cached copy instead when one exists.
-///
-/// `fetch` is injected so the policy above is testable without a network.
-pub fn fetch_manifest_cached(
-    url: &str,
-    now_unix_ms: i64,
-    refresh: bool,
-    fetch: impl FnOnce(&str) -> Result<Vec<u8>, String>,
-) -> Result<ManifestFetch, String> {
-    let ttl = ttl_seconds();
-    // Disabling the cache disables the stale fallback with it: a zero TTL is a
-    // request for live answers only, not for old ones on a bad day.
-    let cached = (ttl > 0).then(|| read_entry(url)).flatten();
-
-    if !refresh
-        && let Some(entry) = &cached
-        && is_fresh(entry.fetched_at_unix_ms, now_unix_ms, ttl)
-    {
-        return Ok(ManifestFetch {
-            bytes: entry.body.clone().into_bytes(),
-            age_seconds: age_seconds(entry.fetched_at_unix_ms, now_unix_ms),
-            source: ManifestSource::Cache,
-        });
-    }
-
-    match fetch(url) {
-        Ok(bytes) => {
-            if ttl > 0 {
-                write_entry(url, &bytes, now_unix_ms);
-            }
-            Ok(ManifestFetch {
-                bytes,
-                age_seconds: 0,
-                source: ManifestSource::Network,
-            })
-        }
-        // Expired is not worthless. An answer from this morning is a better
-        // basis for "are you current?" than refusing to answer at all, as long
-        // as its age travels with it.
-        Err(error) => match cached {
-            Some(entry) => Ok(ManifestFetch {
-                bytes: entry.body.clone().into_bytes(),
-                age_seconds: age_seconds(entry.fetched_at_unix_ms, now_unix_ms).max(0),
-                source: ManifestSource::StaleCacheAfterFailure(error),
-            }),
-            None => Err(error),
-        },
-    }
-}
-
-/// The cached manifest for `url` if one is present and unexpired.
-///
-/// The read-only half, for callers that must never touch the network:
-/// returns `None` rather than fetching, so a cold cache costs nothing.
-pub fn read_fresh(url: &str, now_unix_ms: i64) -> Option<ManifestFetch> {
-    let ttl = ttl_seconds();
-    if ttl == 0 {
-        return None;
-    }
-    let entry = read_entry(url)?;
-    if !is_fresh(entry.fetched_at_unix_ms, now_unix_ms, ttl) {
-        return None;
-    }
-    Some(ManifestFetch {
-        bytes: entry.body.clone().into_bytes(),
-        age_seconds: age_seconds(entry.fetched_at_unix_ms, now_unix_ms),
-        source: ManifestSource::Cache,
-    })
-}
-
-/// True when nothing usable is cached for `url`, so a caller that only reads
-/// knows it will keep getting nothing until someone refreshes.
-pub fn needs_refresh(url: &str, now_unix_ms: i64) -> bool {
-    ttl_seconds() > 0 && read_fresh(url, now_unix_ms).is_none()
-}
-
-/// The file an entry for `url` lives in.
-///
-/// The URL is hashed rather than escaped: it already encodes the channel and
-/// any `AETHYME_RELEASE_BASE_URL` override, so one hash per distinct question
-/// is exactly the granularity wanted, and no URL can escape the directory.
-pub fn cache_path(url: &str) -> Option<PathBuf> {
-    let digest = Sha256::digest(url.as_bytes());
-    Some(
-        default_host_cache_dir()?
-            .join(CACHE_SUBDIRECTORY)
-            .join(format!("{digest:x}.json")),
-    )
-}
-
-/// Record that a refresh for `url` is being attempted, returning whether this
-/// caller is the one that should attempt it.
-///
-/// A failed fetch writes no entry, so without this an offline machine would
-/// launch a fresh attempt at every single session start and never stop. The
-/// marker expires on the same clock as the entry it is standing in for, so a
-/// machine that comes back online retries on the next ordinary boundary.
-///
-/// Best effort in both directions: if the marker cannot be written, the answer
-/// is "go ahead", because failing to throttle is better than never refreshing.
-pub fn claim_refresh_attempt(url: &str, now_unix_ms: i64) -> bool {
-    let Some(path) = attempt_path(url) else {
-        return true;
-    };
-    if let Ok(raw) = std::fs::read_to_string(&path)
-        && let Ok(last) = raw.trim().parse::<i64>()
-        && is_fresh(last, now_unix_ms, ttl_seconds())
-    {
-        return false;
-    }
-    if let Some(directory) = path.parent() {
-        let _ = std::fs::create_dir_all(directory);
-        let _ = protect_host_state_path(directory, true);
-    }
-    // A throttle marker that cannot be written only means the next call
-    // checks again; the check itself must not fail over it.
-    let _ = std::fs::write(&path, now_unix_ms.to_string());
-    true
-}
-
-fn attempt_path(url: &str) -> Option<PathBuf> {
-    let digest = Sha256::digest(url.as_bytes());
-    Some(
-        default_host_cache_dir()?
-            .join(CACHE_SUBDIRECTORY)
-            .join(format!("{digest:x}.attempt")),
-    )
-}
-
-fn read_entry(url: &str) -> Option<CachedManifest> {
-    let path = cache_path(url)?;
-    let raw = std::fs::read_to_string(&path).ok()?;
-    let entry: CachedManifest = serde_json::from_str(&raw).ok()?;
-    // A schema bump or a hash collision both mean "not the entry I wanted".
-    // Both are handled by ignoring it, which degrades to a live fetch.
-    (entry.schema_version == CACHE_SCHEMA_VERSION && entry.url == url).then_some(entry)
-}
-
-/// Best-effort write. A cache that cannot be written is a slower `update
-/// check`, never a failed one, so every error here is dropped on purpose.
-fn write_entry(url: &str, bytes: &[u8], now_unix_ms: i64) {
-    let Ok(body) = std::str::from_utf8(bytes) else {
-        return;
-    };
-    let Some(path) = cache_path(url) else {
-        return;
-    };
-    let Some(directory) = path.parent() else {
-        return;
-    };
-    if std::fs::create_dir_all(directory).is_err() {
-        return;
-    }
-    let _ = protect_host_state_path(directory, true);
-
-    let entry = CachedManifest {
-        schema_version: CACHE_SCHEMA_VERSION,
-        url: url.to_string(),
-        fetched_at_unix_ms: now_unix_ms,
-        body: body.to_string(),
-    };
-    let Ok(encoded) = serde_json::to_vec_pretty(&entry) else {
-        return;
-    };
-    let Ok(temporary) = tempfile::NamedTempFile::new_in(directory) else {
-        return;
-    };
-    if std::fs::write(temporary.path(), &encoded).is_err() {
-        return;
-    }
-    if temporary.persist(&path).is_ok() {
-        let _ = protect_host_state_path(&path, false);
-    }
 }
 
 #[cfg(test)]

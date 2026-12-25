@@ -6,13 +6,22 @@
 //! separate lets later compatibility policy continue an accepted session
 //! without silently refreshing either authority boundary.
 
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+mod digests;
+mod managed_paths;
+
+use digests::gate_definition_digest;
+use digests::read_repository_schema;
+pub use digests::repository_state_digest;
+pub use managed_paths::detect_repository_mode;
+pub use managed_paths::repository_managed_paths;
 
 pub const CANONICAL_REPOSITORY_MARKER_PATH: &str = ".aethyme/repository.json";
+
 pub const LOCAL_REPOSITORY_MARKER_PATH: &str = ".aethyme/local/repository.json";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -20,15 +29,6 @@ pub const LOCAL_REPOSITORY_MARKER_PATH: &str = ".aethyme/local/repository.json";
 pub enum RepositoryDeploymentMode {
     Canonical,
     LocalOnly,
-}
-
-impl RepositoryDeploymentMode {
-    pub fn marker_path(self) -> &'static str {
-        match self {
-            Self::Canonical => CANONICAL_REPOSITORY_MARKER_PATH,
-            Self::LocalOnly => LOCAL_REPOSITORY_MARKER_PATH,
-        }
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -63,124 +63,6 @@ impl RepositoryContract {
             backfilled,
         })
     }
-}
-
-pub fn detect_repository_mode(repo: &Path) -> RepositoryDeploymentMode {
-    if repo.join(LOCAL_REPOSITORY_MARKER_PATH).is_file()
-        || repo
-            .join(aethyme_enhance::local::LOCAL_MARKER_PATH)
-            .is_file()
-    {
-        RepositoryDeploymentMode::LocalOnly
-    } else {
-        RepositoryDeploymentMode::Canonical
-    }
-}
-
-pub fn repository_managed_paths(mode: RepositoryDeploymentMode) -> Vec<String> {
-    let mut paths = BTreeSet::new();
-    paths.extend([
-        ".aethyme/config.toml".into(),
-        crate::gates::GATES_CONFIG_RELPATH.into(),
-        mode.marker_path().into(),
-    ]);
-    match mode {
-        RepositoryDeploymentMode::Canonical => {
-            paths.insert(".gitignore".into());
-            paths.insert("AGENTS.md".into());
-            paths.insert("CLAUDE.md".into());
-            paths.extend(
-                aethyme_enhance::deploy::TARGETS
-                    .iter()
-                    .map(|(path, _)| (*path).into()),
-            );
-        }
-        RepositoryDeploymentMode::LocalOnly => {
-            paths.insert(aethyme_enhance::local::LOCAL_MARKER_PATH.into());
-            paths.insert(aethyme_enhance::local::LOCAL_POLICY_PATH.into());
-            paths.extend(
-                aethyme_enhance::deploy::TARGETS
-                    .iter()
-                    .filter(|(path, _)| *path != "CLAUDE.md")
-                    .map(|(path, _)| (*path).into()),
-            );
-        }
-    }
-    paths.insert(aethyme_enhance::deploy::SETTINGS_FILE.into());
-    paths.extend([
-        aethyme_enhance::AGENTS_OVERRIDE_PATH.into(),
-        aethyme_enhance::onboarding::ONBOARDING_JSON_PATH.into(),
-        aethyme_enhance::onboarding::ACT_STARTER_JSON_PATH.into(),
-        aethyme_enhance::onboarding::ONBOARDING_CLAUDE_PATH.into(),
-        aethyme_enhance::onboarding::ONBOARDING_CODEX_PATH.into(),
-        aethyme_enhance::onboarding::ACT_CLAUDE_PATH.into(),
-        aethyme_enhance::onboarding::ACT_CODEX_PATH.into(),
-    ]);
-    paths.into_iter().collect()
-}
-
-pub fn repository_state_digest(
-    repo: &Path,
-    mode: RepositoryDeploymentMode,
-) -> Result<String, String> {
-    let mut hasher = Sha256::new();
-    for relative in repository_managed_paths(mode) {
-        hasher.update(relative.as_bytes());
-        let path = repo.join(&relative);
-        match std::fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => hasher.update(b"symlink"),
-            Ok(metadata) if metadata.is_file() => {
-                hasher.update(b"file");
-                hasher
-                    .update(std::fs::read(&path).map_err(|error| format!("{relative}: {error}"))?);
-            }
-            Ok(_) => hasher.update(b"other"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => hasher.update(b"missing"),
-            Err(error) => return Err(format!("{relative}: {error}")),
-        }
-    }
-    Ok(format!("{:x}", hasher.finalize()))
-}
-
-fn read_repository_schema(
-    repo: &Path,
-    mode: RepositoryDeploymentMode,
-) -> Result<Option<u32>, String> {
-    let relative = mode.marker_path();
-    let path = repo.join(relative);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("{relative}: {error}")),
-    };
-    let marker: RepositoryMarker = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("{relative} is not a valid repository marker: {error}"))?;
-    Ok(Some(marker.schema_version))
-}
-
-/// Digest of the gate definitions in whichever format they are written
-/// (#1223): the TOML file's bytes as before, or a YAML file's bytes.
-fn gate_definition_digest(repo: &Path) -> Result<Option<String>, String> {
-    match aethyme_config::resolve_config_path(&repo.join(aethyme_config::CONFIG_DIR), "gates") {
-        Ok(Some(path)) => {
-            let name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            file_digest_if_present(repo, &format!("{}/{name}", aethyme_config::CONFIG_DIR))
-        }
-        Ok(None) => Ok(None),
-        Err(error) => Err(error.to_string()),
-    }
-}
-
-fn file_digest_if_present(repo: &Path, relative: &str) -> Result<Option<String>, String> {
-    let bytes = match std::fs::read(repo.join(relative)) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("{relative}: {error}")),
-    };
-    Ok(Some(format!("{:x}", Sha256::digest(bytes))))
 }
 
 #[cfg(test)]

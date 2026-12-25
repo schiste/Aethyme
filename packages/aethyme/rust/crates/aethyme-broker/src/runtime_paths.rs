@@ -1,6 +1,10 @@
+mod rules;
+
 pub(crate) const MANAGED_GITIGNORE_BEGIN_MARKER: &str = "# aethyme-broker:begin";
+
 const MANAGED_GITIGNORE_BEGIN_LINE: &str =
     "# aethyme-broker:begin (managed block — do not edit inside)";
+
 pub(crate) const MANAGED_GITIGNORE_END_LINE: &str = "# aethyme-broker:end";
 
 #[derive(Clone, Copy, Debug)]
@@ -14,48 +18,6 @@ enum RuntimePathKind {
 struct RuntimePathRule {
     gitignore_pattern: &'static str,
     kind: RuntimePathKind,
-}
-
-impl RuntimePathRule {
-    const fn exact(gitignore_pattern: &'static str) -> Self {
-        Self {
-            gitignore_pattern,
-            kind: RuntimePathKind::Exact,
-        }
-    }
-
-    const fn directory(gitignore_pattern: &'static str) -> Self {
-        Self {
-            gitignore_pattern,
-            kind: RuntimePathKind::Directory,
-        }
-    }
-
-    const fn file_prefix(gitignore_pattern: &'static str) -> Self {
-        Self {
-            gitignore_pattern,
-            kind: RuntimePathKind::FilePrefix,
-        }
-    }
-
-    fn matches(self, path: &str) -> bool {
-        match self.kind {
-            RuntimePathKind::Exact => {
-                path == self.gitignore_pattern
-                    || path
-                        .strip_prefix(self.gitignore_pattern)
-                        .is_some_and(|suffix| suffix.starts_with('/'))
-            }
-            RuntimePathKind::Directory => path.starts_with(self.gitignore_pattern),
-            RuntimePathKind::FilePrefix => {
-                let prefix = self
-                    .gitignore_pattern
-                    .strip_suffix('*')
-                    .expect("file-prefix rules end in *");
-                path.starts_with(prefix)
-            }
-        }
-    }
 }
 
 const BROKER_RUNTIME_PATH_RULES: &[RuntimePathRule] = &[
