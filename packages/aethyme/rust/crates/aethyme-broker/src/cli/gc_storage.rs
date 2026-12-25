@@ -73,7 +73,7 @@ use sweep_service::preflight_managed_gc_tick;
 use sweep_service::run_gc_sweep_service;
 #[cfg(not(target_os = "macos"))]
 use sweep_service::run_gc_sweep_service;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 pub(super) use sweep_service::service_confirmation;
 use sweep_view::render_gc_sweep;
 #[cfg(test)]
