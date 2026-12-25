@@ -8,6 +8,11 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+use completion_removal::clear_completed_with_root_guard;
+#[cfg(test)]
+use completion_removal::clear_completed_with_sync_and_root_guard;
+use control_file_publish::publish_control_file_with_root_guard;
+use control_file_removal::{clear_fresh_stage_proof_with_root_guard, remove_control_file};
 use debt_reproof_records::{
     filesystem_key_text, parse_filesystem_key, unproven_record_key, unproven_renumbered_record,
 };
@@ -24,9 +29,13 @@ use debt_volume_recording::{
     bind_observed_debt_volume, in_cache_records_name, payload_cache_root_bytes,
 };
 use errors::{component, deadline_error, invalid_record, recovery_error};
+use fresh_stage::ensure_fresh_stage_with_root_guard;
+use fresh_stage_checks::{validate_fresh_stage_source, validate_fresh_stage_state};
 use fresh_stage_codec::{
     decode_fresh_stage_intent, decode_fresh_stage_proof, encode_fresh_stage_intent,
 };
+use fresh_stage_reading::{read_fresh_stage_intent, read_fresh_stage_proof};
+use fresh_stage_selection::select_fresh_stage_intent;
 use fresh_store::{create_fresh_store_with_root_guard, recovery_step_at};
 use hex::{encode_hex, is_hex};
 pub(crate) use identity::DirectoryIdentity;
@@ -40,6 +49,14 @@ pub(crate) use journal_walk::{
 };
 use probing::open_real_directory_chain;
 pub(crate) use probing::{cache_root_absent_under_observed_parent, probe};
+pub(crate) use record_codec::encode;
+use record_codec::{ReadComponent, decode_retained, read_component};
+pub(crate) use record_publish::publish_with_root_guard;
+use record_publish::restore_from_journal_with_root_guard;
+pub(crate) use record_reading::read;
+use record_reading::{
+    directory_names, has_fixed_retired_store, read_or_promote_scratch_with_root_guard,
+};
 use recover_removal::recover_inner_with_root_guard;
 pub(crate) use recovery_types::{
     DebtInventory, DebtProbe, RecoveryError, RecoveryProgress, RecoveryStep,
@@ -75,6 +92,7 @@ pub(crate) use root_types::{
     InitializedPreparationCacheRoot, PreparationCacheRootCapture, PreparationCacheRootCaptureState,
 };
 use serde::{Deserialize, Serialize};
+use stage_transaction::stage_transaction_debt;
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, OsString};
 use std::fs::File;
@@ -86,11 +104,18 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tree_witness::prepare_tree_witness;
+use tree_witness_checks::{
+    verify_named_rotation_tree, verify_retained_sidecar, verify_tree_witness,
+    verify_tree_witness_bytes,
+};
 use volume_refusal::{debt_volume_refusal, debt_volume_refusal_condition};
 use volume_scope::RenumberedVolumeScope;
 
 #[path = "preparation_rotation_debt/completion_removal.rs"]
 mod completion_removal;
+#[path = "preparation_rotation_debt/component_checks.rs"]
+mod component_checks;
 #[path = "preparation_rotation_debt/control_file_publish.rs"]
 mod control_file_publish;
 #[path = "preparation_rotation_debt/control_file_removal.rs"]
@@ -109,8 +134,20 @@ mod debt_types;
 mod debt_volume_checks;
 #[path = "preparation_rotation_debt/debt_volume_recording.rs"]
 mod debt_volume_recording;
+#[path = "preparation_rotation_debt/directory_checks.rs"]
+mod directory_checks;
+#[path = "preparation_rotation_debt/directory_open.rs"]
+mod directory_open;
+#[path = "preparation_rotation_debt/directory_scan.rs"]
+mod directory_scan;
+#[path = "preparation_rotation_debt/entry_removal.rs"]
+mod entry_removal;
+#[path = "preparation_rotation_debt/entry_rename.rs"]
+mod entry_rename;
 #[path = "preparation_rotation_debt/errors.rs"]
 mod errors;
+#[path = "preparation_rotation_debt/file_create.rs"]
+mod file_create;
 #[path = "preparation_rotation_debt/fresh_stage.rs"]
 mod fresh_stage;
 #[path = "preparation_rotation_debt/fresh_stage_checks.rs"]
@@ -131,6 +168,8 @@ mod hex;
 mod identity;
 #[path = "preparation_rotation_debt/identity_checks.rs"]
 mod identity_checks;
+#[path = "preparation_rotation_debt/identity_reading.rs"]
+mod identity_reading;
 #[path = "preparation_rotation_debt/inventory.rs"]
 mod inventory;
 #[path = "preparation_rotation_debt/journal_recovery.rs"]
@@ -139,6 +178,8 @@ mod journal_recovery;
 mod journal_recovery_removal;
 #[path = "preparation_rotation_debt/journal_walk.rs"]
 mod journal_walk;
+#[path = "preparation_rotation_debt/ownership_checks.rs"]
+mod ownership_checks;
 #[path = "preparation_rotation_debt/probing.rs"]
 mod probing;
 #[path = "preparation_rotation_debt/proof_components.rs"]
@@ -179,6 +220,8 @@ mod root_types;
 mod stage_components;
 #[path = "preparation_rotation_debt/stage_transaction.rs"]
 mod stage_transaction;
+#[path = "preparation_rotation_debt/transaction_id.rs"]
+mod transaction_id;
 #[path = "preparation_rotation_debt/tree_witness.rs"]
 mod tree_witness;
 #[path = "preparation_rotation_debt/tree_witness_checks.rs"]
@@ -188,29 +231,29 @@ mod volume_refusal;
 #[path = "preparation_rotation_debt/volume_scope.rs"]
 mod volume_scope;
 
-use completion_removal::clear_completed_with_root_guard;
-#[cfg(test)]
-use completion_removal::clear_completed_with_sync_and_root_guard;
-use control_file_publish::publish_control_file_with_root_guard;
-use control_file_removal::{clear_fresh_stage_proof_with_root_guard, remove_control_file};
-use fresh_stage::ensure_fresh_stage_with_root_guard;
-use fresh_stage_checks::{validate_fresh_stage_source, validate_fresh_stage_state};
-use fresh_stage_reading::{read_fresh_stage_intent, read_fresh_stage_proof};
-use fresh_stage_selection::select_fresh_stage_intent;
-pub(crate) use record_codec::encode;
-use record_codec::{ReadComponent, decode_retained, read_component};
-pub(crate) use record_publish::publish_with_root_guard;
-use record_publish::restore_from_journal_with_root_guard;
-pub(crate) use record_reading::read;
-use record_reading::{
-    directory_names, has_fixed_retired_store, read_or_promote_scratch_with_root_guard,
+use component_checks::ensure_component_identity;
+use directory_checks::{
+    directory_contains_only, directory_is_empty, directory_is_empty_at,
+    preparation_root_contains_only_names,
 };
-use stage_transaction::stage_transaction_debt;
-use tree_witness::prepare_tree_witness;
-use tree_witness_checks::{
-    verify_named_rotation_tree, verify_retained_sidecar, verify_tree_witness,
-    verify_tree_witness_bytes,
+use directory_open::{open_cache_root, open_directory, open_directory_at};
+use directory_scan::directory_contains_only_names;
+#[cfg(target_os = "linux")]
+use directory_scan::directory_errno_location;
+#[cfg(target_os = "macos")]
+use directory_scan::directory_errno_location;
+use entry_removal::{remove_scratch, unlink_component};
+use entry_rename::rename_noreplace;
+use file_create::{
+    create_regular_exclusive, normalize_created_directory_mode, normalize_created_file_mode,
+    stat_component,
 };
+use identity_reading::{directory_identity_at, entry_exists, identity_for_directory};
+use ownership_checks::{
+    current_effective_uid, ensure_original_source_unchanged, is_owned_cache_directory,
+    is_private_owned_file,
+};
+pub(crate) use transaction_id::new_transaction_id;
 
 const SCHEMA: &str = "aethyme.preparation-cache-rotation-debt";
 
@@ -476,508 +519,6 @@ fn clear_completed_with_sync(
     sync_root: impl FnOnce(&File) -> io::Result<()>,
 ) -> io::Result<()> {
     clear_completed_with_sync_and_root_guard(cache_root, retained, sync_root, &mut || Ok(()))
-}
-
-fn create_regular_exclusive(parent_fd: RawFd, name: &CStr) -> io::Result<File> {
-    // SAFETY: parent_fd is a live directory fd and name is a NUL-terminated
-    // single component. O_EXCL creates a new descriptor without following links.
-    let fd = unsafe {
-        libc::openat(
-            parent_fd,
-            name.as_ptr(),
-            libc::O_WRONLY
-                | libc::O_CREAT
-                | libc::O_EXCL
-                | libc::O_NOFOLLOW
-                | libc::O_CLOEXEC
-                | libc::O_NONBLOCK,
-            0o600 as libc::mode_t as libc::c_uint,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fd is the fresh descriptor returned by the successful openat
-    // above; ownership is transferred to File exactly once.
-    let file = unsafe { File::from_raw_fd(fd) };
-    normalize_created_file_mode(&file, 0o600 as libc::mode_t)?;
-    let metadata = file.metadata()?;
-    if !is_private_owned_file(&metadata) {
-        return Err(invalid_record(
-            "new rotation witness is not a private regular file",
-        ));
-    }
-    Ok(file)
-}
-
-fn normalize_created_file_mode(file: &File, mode: libc::mode_t) -> io::Result<()> {
-    // SAFETY: file is a live descriptor for an entry created by this call.
-    if unsafe { libc::fchmod(file.as_raw_fd(), mode) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let metadata = file.metadata()?;
-    if !is_private_owned_file(&metadata) || u64::from(metadata.mode() & 0o777) != u64::from(mode) {
-        return Err(invalid_record(
-            "new private storage file did not retain its required owner mode",
-        ));
-    }
-    Ok(())
-}
-
-fn normalize_created_directory_mode(
-    parent_fd: RawFd,
-    name: &CStr,
-    mode: libc::mode_t,
-) -> io::Result<()> {
-    let before = stat_component(parent_fd, name)?;
-    if before.st_mode & libc::S_IFMT != libc::S_IFDIR || before.st_uid != current_effective_uid() {
-        return Err(invalid_record(
-            "new preparation-cache namespace is not an owner-controlled directory",
-        ));
-    }
-    // SAFETY: parent_fd is pinned and name is a single component. The
-    // no-follow flag prevents changing a replacement symlink target.
-    if unsafe { libc::fchmodat(parent_fd, name.as_ptr(), mode, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let after = stat_component(parent_fd, name)?;
-    if after.st_mode & libc::S_IFMT != libc::S_IFDIR
-        || after.st_uid != current_effective_uid()
-        || after.st_dev != before.st_dev
-        || after.st_ino != before.st_ino
-        || after.st_mode & 0o777 != mode
-    {
-        return Err(invalid_record(
-            "new preparation-cache namespace identity or owner mode changed",
-        ));
-    }
-    Ok(())
-}
-
-fn stat_component(parent_fd: RawFd, name: &CStr) -> io::Result<libc::stat> {
-    let mut stat = MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: parent_fd is live and name is a single NUL-terminated
-    // component; stat points to writable storage.
-    if unsafe {
-        libc::fstatat(
-            parent_fd,
-            name.as_ptr(),
-            stat.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } != 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fstatat returned success and initialized the result.
-    Ok(unsafe { stat.assume_init() })
-}
-
-fn open_cache_root(path: &Path) -> io::Result<File> {
-    let directory = open_directory(path)?;
-    if !is_owned_cache_directory(&directory.metadata()?) {
-        return Err(invalid_record(
-            "preparation cache root must be user-owned and not group/world-writable",
-        ));
-    }
-    Ok(directory)
-}
-
-fn open_directory(path: &Path) -> io::Result<File> {
-    let path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| invalid_record("cache root path contains NUL"))?;
-    // SAFETY: path is a live NUL-terminated CString and open returns a new fd.
-    let fd = unsafe { libc::open(path.as_ptr(), DIRECTORY_FLAGS) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fd is the fresh descriptor returned by successful open above.
-    let directory = unsafe { File::from_raw_fd(fd) };
-    if !directory.metadata()?.is_dir() {
-        return Err(invalid_record("cache root is not a directory"));
-    }
-    Ok(directory)
-}
-
-fn open_directory_at(parent_fd: RawFd, name: &CStr) -> io::Result<File> {
-    // SAFETY: parent_fd is a live directory fd and name is a NUL-terminated
-    // single component. openat returns a new fd on success.
-    let fd = unsafe { libc::openat(parent_fd, name.as_ptr(), DIRECTORY_FLAGS) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fd is the fresh descriptor returned by successful openat above.
-    let directory = unsafe { File::from_raw_fd(fd) };
-    if !directory.metadata()?.is_dir() {
-        return Err(invalid_record("cache entry is not a directory"));
-    }
-    Ok(directory)
-}
-
-fn directory_is_empty_at(parent_fd: RawFd, name: &CStr) -> io::Result<bool> {
-    let directory = open_directory_at(parent_fd, name)?;
-    directory_is_empty(&directory)
-}
-
-fn directory_is_empty(directory: &File) -> io::Result<bool> {
-    directory_contains_only(directory, None)
-}
-
-/// Return true when the pinned directory has no entries except an optional
-/// single known component. The directory stream is opened relative to the
-/// retained descriptor so path replacement cannot redirect this check.
-fn directory_contains_only(directory: &File, allowed: Option<&CStr>) -> io::Result<bool> {
-    let allowed = allowed.map(CStr::to_bytes).into_iter().collect::<Vec<_>>();
-    directory_contains_only_names(directory, &allowed)
-}
-
-fn preparation_root_contains_only_names(
-    directory: &File,
-    allowed: &[&[u8]],
-    deadline: Instant,
-) -> io::Result<bool> {
-    if allowed.len() > PREPARATION_ROOT_MAX_ENTRIES {
-        return Err(invalid_record(
-            "preparation-cache root entry allowlist exceeds its bound",
-        ));
-    }
-    let dot = CString::new(".").expect("constant is a valid C string");
-    // SAFETY: directory is a live directory fd and dot is one component.
-    let fd = unsafe { libc::openat(directory.as_raw_fd(), dot.as_ptr(), DIRECTORY_FLAGS) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fdopendir takes ownership of the successfully opened fd.
-    let stream = unsafe { libc::fdopendir(fd) };
-    if stream.is_null() {
-        let error = io::Error::last_os_error();
-        // SAFETY: fdopendir failed and did not consume fd.
-        unsafe { libc::close(fd) };
-        return Err(error);
-    }
-    let mut found = Vec::<Vec<u8>>::with_capacity(allowed.len());
-    loop {
-        if Instant::now() >= deadline {
-            // SAFETY: stream is still live and is closed exactly once.
-            unsafe { libc::closedir(stream) };
-            return Err(deadline_error());
-        }
-        // SAFETY: errno is the current thread's writable error slot.
-        unsafe { *directory_errno_location() = 0 };
-        // SAFETY: stream is live and readdir returns storage owned by stream.
-        let entry = unsafe { libc::readdir(stream) };
-        if entry.is_null() {
-            // SAFETY: errno is the current thread's readable error slot.
-            let errno = unsafe { *directory_errno_location() };
-            // SAFETY: stream is live and is closed exactly once.
-            let close_result = unsafe { libc::closedir(stream) };
-            if errno != 0 {
-                return Err(io::Error::from_raw_os_error(errno));
-            }
-            if close_result != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            return Ok(true);
-        }
-        // SAFETY: d_name is NUL-terminated storage owned by the live stream.
-        let entry_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-        if entry_name == b"." || entry_name == b".." {
-            continue;
-        }
-        let finder_metadata_is_regular = entry_name != b".DS_Store"
-            || matches!(
-                stat_component(
-                    directory.as_raw_fd(),
-                    &component(".DS_Store").expect("constant is a valid component"),
-                ),
-                Ok(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFREG
-            );
-        if found.len() >= allowed.len()
-            || !allowed.contains(&entry_name)
-            || !finder_metadata_is_regular
-            || found.iter().any(|known| known.as_slice() == entry_name)
-        {
-            // SAFETY: stream is live and is closed exactly once.
-            let close_result = unsafe { libc::closedir(stream) };
-            if close_result != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            return Ok(false);
-        }
-        found.push(entry_name.to_vec());
-    }
-}
-
-fn directory_contains_only_names(directory: &File, allowed: &[&[u8]]) -> io::Result<bool> {
-    let dot = CString::new(".").expect("constant is a valid C string");
-    // SAFETY: directory is a live directory descriptor and dot is a single
-    // NUL-terminated component. openat returns an independent descriptor.
-    let fd = unsafe { libc::openat(directory.as_raw_fd(), dot.as_ptr(), DIRECTORY_FLAGS) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fd is a readable directory descriptor transferred from File;
-    // fdopendir owns it on success.
-    let stream = unsafe { libc::fdopendir(fd) };
-    if stream.is_null() {
-        let error = io::Error::last_os_error();
-        // SAFETY: fdopendir failed and therefore did not consume fd.
-        unsafe { libc::close(fd) };
-        return Err(error);
-    }
-    loop {
-        // SAFETY: the returned errno pointer is thread-local and writable.
-        unsafe { *directory_errno_location() = 0 };
-        // SAFETY: stream is the live DIR* returned by fdopendir and is closed
-        // only after this entry has been consumed.
-        let entry = unsafe { libc::readdir(stream) };
-        if entry.is_null() {
-            // SAFETY: errno pointer is thread-local and readable on this thread.
-            let errno = unsafe { *directory_errno_location() };
-            // SAFETY: stream is the live DIR* returned by fdopendir and is
-            // closed exactly once here.
-            unsafe { libc::closedir(stream) };
-            if errno != 0 {
-                return Err(io::Error::from_raw_os_error(errno));
-            }
-            return Ok(true);
-        }
-        // SAFETY: entry points into stream-owned readdir storage and d_name is
-        // NUL-terminated; the bytes are copied/inspected before the next call.
-        let entry_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-        if entry_name != b"." && entry_name != b".." && !allowed.contains(&entry_name) {
-            // SAFETY: stream is the live DIR* returned by fdopendir and is
-            // closed exactly once here.
-            unsafe { libc::closedir(stream) };
-            return Ok(false);
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn directory_errno_location() -> *mut libc::c_int {
-    // SAFETY: libc returns the current thread's errno slot.
-    unsafe { libc::__errno_location() }
-}
-
-#[cfg(target_os = "macos")]
-fn directory_errno_location() -> *mut libc::c_int {
-    // SAFETY: libc returns the current thread's errno slot.
-    unsafe { libc::__error() }
-}
-
-static NEXT_TRANSACTION: AtomicU64 = AtomicU64::new(1);
-
-pub(crate) fn new_transaction_id() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos() as u64)
-        .unwrap_or_default();
-    format!(
-        "{nanos:016x}{:08x}{:08x}",
-        std::process::id(),
-        NEXT_TRANSACTION.fetch_add(1, Ordering::Relaxed) as u32
-    )
-}
-
-fn identity_for_directory(directory: &File) -> io::Result<DirectoryIdentity> {
-    let metadata = directory.metadata()?;
-    if !is_owned_cache_directory(&metadata) {
-        return Err(invalid_record(
-            "cache directory must be user-owned and not group/world-writable",
-        ));
-    }
-    Ok(DirectoryIdentity {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-        filesystem_id: filesystem_id(directory.as_raw_fd())?,
-    })
-}
-
-fn directory_identity_at(parent_fd: RawFd, name: &CStr) -> io::Result<Option<DirectoryIdentity>> {
-    match open_directory_at(parent_fd, name) {
-        Ok(directory) => identity_for_directory(&directory).map(Some),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-fn filesystem_id(fd: RawFd) -> io::Result<String> {
-    let mut stat = MaybeUninit::<libc::statfs>::zeroed();
-    // SAFETY: fd is a live directory descriptor and stat points to writable
-    // storage for the complete statfs result.
-    if unsafe { libc::fstatfs(fd, stat.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fstatfs returned success and initialized the complete structure.
-    let stat = unsafe { stat.assume_init() };
-    let fsid = std::ptr::addr_of!(stat.f_fsid).cast::<u8>();
-    // SAFETY: fsid points to the live f_fsid field and the length is exactly
-    // that field's initialized size; the slice is read-only.
-    let bytes = unsafe { std::slice::from_raw_parts(fsid, mem::size_of_val(&stat.f_fsid)) };
-    let mut encoded = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        write!(&mut encoded, "{byte:02x}").expect("writing to String cannot fail");
-    }
-    Ok(encoded)
-}
-
-fn entry_exists(parent_fd: RawFd, name: &CStr) -> io::Result<bool> {
-    let mut stat = MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: parent_fd is a live directory descriptor; name is a valid
-    // component and stat points to writable storage for fstatat's result.
-    if unsafe {
-        libc::fstatat(
-            parent_fd,
-            name.as_ptr(),
-            stat.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } == 0
-    {
-        return Ok(true);
-    }
-    let error = io::Error::last_os_error();
-    if error.kind() == io::ErrorKind::NotFound {
-        Ok(false)
-    } else {
-        Err(error)
-    }
-}
-
-fn ensure_original_source_unchanged(
-    root_fd: RawFd,
-    debt: &RotationDebt,
-    current_name: &CStr,
-    retired_name: &CStr,
-    committed_name: &CStr,
-) -> io::Result<()> {
-    let current = directory_identity_at(root_fd, current_name)?;
-    if !current.is_some_and(|identity| identity.same_directory(&debt.original_store))
-        || entry_exists(root_fd, retired_name)?
-        || entry_exists(root_fd, committed_name)?
-    {
-        return Err(invalid_record(
-            "original cache store changed before rotation debt publication",
-        ));
-    }
-    Ok(())
-}
-
-fn current_effective_uid() -> u32 {
-    // SAFETY: geteuid has no pointer or memory preconditions.
-    unsafe { libc::geteuid() }
-}
-
-fn is_private_owned_file(metadata: &std::fs::Metadata) -> bool {
-    metadata.is_file()
-        && metadata.nlink() == 1
-        && metadata.uid() == current_effective_uid()
-        && metadata.mode() & 0o077 == 0
-}
-
-fn is_owned_cache_directory(metadata: &std::fs::Metadata) -> bool {
-    metadata.is_dir() && metadata.uid() == current_effective_uid() && metadata.mode() & 0o022 == 0
-}
-
-fn remove_scratch(parent_fd: RawFd, name: &CStr, expected: &ReadComponent) -> io::Result<()> {
-    let current = read_component(parent_fd, name)?
-        .ok_or_else(|| invalid_record("rotation scratch disappeared before removal"))?;
-    if current.identity != expected.identity || current.bytes != expected.bytes {
-        return Err(invalid_record("rotation scratch changed before removal"));
-    }
-    ensure_component_identity(parent_fd, name, expected.identity)?;
-    unlink_component(parent_fd, name)
-}
-
-fn ensure_component_identity(
-    parent_fd: RawFd,
-    name: &CStr,
-    expected: FileIdentity,
-) -> io::Result<()> {
-    let mut stat = MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: parent_fd is a live directory descriptor; name is a valid
-    // component and stat points to writable storage for fstatat's result.
-    if unsafe {
-        libc::fstatat(
-            parent_fd,
-            name.as_ptr(),
-            stat.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } != 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fstatat returned success and initialized the complete structure.
-    let stat = unsafe { stat.assume_init() };
-    #[cfg(target_os = "linux")]
-    let device = stat.st_dev;
-    #[cfg(target_os = "macos")]
-    let device = u64::try_from(stat.st_dev)
-        .map_err(|_| invalid_record("negative device number in rotation witness"))?;
-    if stat.st_mode & libc::S_IFMT != libc::S_IFREG
-        || stat.st_nlink != 1
-        || stat.st_uid != current_effective_uid()
-        || stat.st_mode & 0o077 != 0
-        || device != expected.device
-        || stat.st_ino != expected.inode
-    {
-        return Err(invalid_record("rotation witness identity changed"));
-    }
-    Ok(())
-}
-
-fn rename_noreplace(
-    parent_fd: RawFd,
-    from: &CStr,
-    to_parent_fd: RawFd,
-    to: &CStr,
-) -> io::Result<()> {
-    #[cfg(target_os = "macos")]
-    // SAFETY: both directory descriptors are live; from/to are NUL-terminated
-    // single components and RENAME_EXCL prevents replacement of the target.
-    let result = unsafe {
-        libc::renameatx_np(
-            parent_fd,
-            from.as_ptr(),
-            to_parent_fd,
-            to.as_ptr(),
-            libc::RENAME_EXCL,
-        )
-    };
-    #[cfg(target_os = "linux")]
-    // SAFETY: `SYS_renameat2` receives the Linux renameat2 ABI arguments;
-    // both directory descriptors are live, `from` and `to` are valid
-    // NUL-terminated single components, and RENAME_NOREPLACE forbids replacing
-    // an existing target. A syscall failure is returned below without fallback.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            parent_fd,
-            from.as_ptr(),
-            to_parent_fd,
-            to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-fn unlink_component(parent_fd: RawFd, name: &CStr) -> io::Result<()> {
-    // SAFETY: parent_fd is a live directory descriptor and name is a
-    // NUL-terminated single component. Callers revalidate the exact inode and
-    // hold the repository-scoped cooperative lease before unlinking.
-    if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), 0) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
 }
 
 /// Test support: the identity `live` had under another disk slot.
