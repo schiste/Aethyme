@@ -39,11 +39,15 @@ use candidate_apply_removal::{
     apply_preparation_candidate_with_optional_binding_and_observer,
 };
 use candidate_shape_checks::{is_enrolled_primary_checkout, validate_preparation_candidate_shape};
+use candidates::{EntryBuilder, candidates_for_root};
 use context::{
     capture_storage_context_for_path, validate_storage_context,
     worktree_volume_cache_bindings_for_context,
 };
 pub use error::StorageError;
+use git_storage::inspect_git_storage;
+#[cfg(test)]
+use git_storage::inspect_git_storage_until;
 pub use kinds::{
     StorageCandidateKind, StorageDirectoryKind, StorageFilesystemKind, StorageMarkerStatus,
     StorageSource,
@@ -57,6 +61,7 @@ use liveness_checks::resolve_preparation_liveness_before;
 use liveness_checks::{PreparationCacheLiveness, resolve_preparation_liveness};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use observed_empty_checks::preparation_cache_is_observed_empty;
+use owner_inspection::inspect_owner;
 use owner_retention_checks::OwnerSources;
 pub use plan_types::{
     StorageGitEntry, StoragePlan, StoragePreparationCandidate, StoragePreparationEntry,
@@ -67,6 +72,7 @@ use planning::build_apply_plan;
 use planning::build_plan;
 pub use planning::storage_plan;
 pub(crate) use planning::storage_plan_with_context;
+use primary_checkout::inspect_primary_checkout;
 use primary_inspection::{
     PRIMARY_ARTIFACT_IDLE_MS, directory_modified_within, inspect_primary_checkouts,
 };
@@ -84,9 +90,13 @@ use rotation_accounting::account_rotation_recovery;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use rotation_lap::{PreparationRotationJournalLap, preparation_rotation_journal_root_identity};
 use sha2::{Digest, Sha256};
+use sizes::{observed_inodes, observed_size, warm_one_storage_size_record};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use summary::sized_sum;
+use summary::summarise;
 use sweep_coverage_removal::sweep_preparation_cache_with_coverage_and_observer;
 #[cfg(test)]
 use sweep_lease::preparation_cache_lease_request;
@@ -100,14 +110,17 @@ pub(crate) use sweep_report::{PreparationCacheCoverageDeferral, PreparationCache
 
 mod apply_removal;
 mod apply_types;
+mod bookkeeping_checks;
 mod cache_bindings;
 mod cache_inspection_verdict;
 mod cache_key_checks;
 mod cache_tree_removal;
 mod candidate_apply_removal;
+mod candidate_removal;
 mod candidate_shape_checks;
 mod candidates;
 mod context;
+mod empty_root_removal;
 mod error;
 mod git_storage;
 mod kinds;
@@ -127,6 +140,8 @@ mod report_types;
 mod retired_store_layout;
 mod root_inspection;
 mod root_layout;
+mod root_listing;
+mod root_marker;
 mod rotation_accounting;
 mod rotation_lap;
 mod sizes;
@@ -136,16 +151,13 @@ mod sweep_lease;
 mod sweep_recovery;
 mod sweep_report;
 
-use candidates::{EntryBuilder, candidates_for_root};
-use git_storage::inspect_git_storage;
+use bookkeeping_checks::is_broker_bookkeeping;
+use candidate_removal::{apply_candidate, apply_primary_candidate};
+use empty_root_removal::remove_empty_root;
 #[cfg(test)]
-use git_storage::inspect_git_storage_until;
-use owner_inspection::inspect_owner;
-use primary_checkout::inspect_primary_checkout;
-use sizes::{observed_inodes, observed_size, warm_one_storage_size_record};
-#[cfg(test)]
-use summary::sized_sum;
-use summary::summarise;
+use root_listing::storage_root_entries_with_limit;
+use root_listing::{storage_layout_with_context, storage_root_entries};
+use root_marker::{host_policy, read_marker};
 
 pub const STORAGE_PLAN_SCHEMA_VERSION: u32 = 3;
 
@@ -704,512 +716,6 @@ fn apply_preparation_candidate_with_binding_and_observer(
         Some(binding),
         observer,
     )
-}
-
-fn apply_candidate(
-    candidate: &StorageCandidate,
-    storage_layout: &StorageRootLayout,
-) -> Result<u64, String> {
-    let storage_root = normalise(storage_layout.path());
-    let candidate_root = normalise(&candidate.root_path);
-    let current_marker_root = match candidate.kind {
-        StorageCandidateKind::OrphanRoot | StorageCandidateKind::EmptyRoot => {
-            candidate.path.as_path()
-        }
-        StorageCandidateKind::StrayDirectory => candidate.root_path.as_path(),
-        StorageCandidateKind::PrimaryArtifact => {
-            return Err("primary artifacts use the primary-checkout apply lane".into());
-        }
-        StorageCandidateKind::PreparationEntry => {
-            return Err("preparation cache entries use the preparation apply lane".into());
-        }
-    };
-    let root_matches_layout = if storage_layout.is_direct() {
-        candidate_root == storage_root
-    } else {
-        is_direct_child(&candidate_root, &storage_root)
-    };
-    if !root_matches_layout {
-        return Err("reviewed root is outside the selected storage layout".into());
-    }
-    if candidate.kind == StorageCandidateKind::StrayDirectory
-        && !is_direct_child(
-            &normalise(&candidate.path),
-            &normalise(&candidate.root_path),
-        )
-    {
-        return Err("stray directory is not a direct child of its reviewed root".into());
-    }
-    // Session creation/adoption/removal use this same repository-wide lock.
-    // Take it before rechecking ownership and the root marker so a start that
-    // has passed its own final claim cannot race the last bookkeeping unlink.
-    // Stray checkouts need the same exclusion: worktree-add may be between
-    // creating its `.git` pointer and registering the checkout in Git.
-    let _lifecycle_claim = match candidate.kind {
-        StorageCandidateKind::EmptyRoot | StorageCandidateKind::StrayDirectory => Some(
-            crate::file_lock::acquire_repository_lifecycle_lock(&candidate.repository_root)
-                .map_err(|error| format!("cannot acquire repository lifecycle lock: {error}"))?,
-        ),
-        _ => None,
-    };
-    let observation = read_marker(current_marker_root);
-    let Some(marker) = observation.marker else {
-        return Err("ownership marker disappeared or became unreadable".into());
-    };
-    let Some(marker_bytes) = observation.bytes.as_deref() else {
-        return Err("ownership marker could not be hashed".into());
-    };
-    let observed_digest = format!("{:x}", Sha256::digest(marker_bytes));
-    if observed_digest != candidate.marker_sha256
-        || marker.repository_key != candidate.repository_key
-        || marker.repository_root != candidate.repository_root
-    {
-        return Err("ownership marker changed since the reviewed plan".into());
-    }
-    match candidate.kind {
-        StorageCandidateKind::OrphanRoot => {
-            if is_real_directory(&candidate.repository_root) {
-                return Err("owning repository reappeared".into());
-            }
-            // Re-checked at removal: an archive may have appeared since review.
-            if let Some(reason) = crate::gc::orphan_root_archive_refusal(&candidate.path) {
-                return Err(reason);
-            }
-            remove_candidate_tree(&candidate.path, Some(WORKTREE_ROOT_MARKER))
-        }
-        StorageCandidateKind::StrayDirectory => {
-            if has_git_marker(&candidate.path) != candidate.git_marker {
-                return Err("stray directory Git marker changed since the reviewed plan".into());
-            }
-            if !is_real_directory(&candidate.repository_root) {
-                return Err("owning repository disappeared; review a new plan".into());
-            }
-            let sources = inspect_owner(&candidate.repository_root, &candidate.root_path)?;
-            let path = normalise(&candidate.path);
-            if sources.git_registered.contains(&path) {
-                return Err("Git worktree registration appeared".into());
-            }
-            if sources.ledger_claimed.contains_key(&path) {
-                return Err("session ledger claim appeared".into());
-            }
-            // A start reserves its destination before `git worktree add`
-            // registers it, outside the lifecycle claim held here.
-            if crate::start_reservation::path_is_reserved(
-                &candidate.repository_root,
-                &candidate.path,
-            ) {
-                return Err("a running broker start has reserved this checkout path".into());
-            }
-            if !is_real_directory(&candidate.path) {
-                return Err("stray directory disappeared or is no longer a real directory".into());
-            }
-            remove_candidate_tree(&candidate.path, None)
-        }
-        StorageCandidateKind::EmptyRoot => {
-            if !is_real_directory(&candidate.repository_root) {
-                return Err("owning repository disappeared; review a new plan".into());
-            }
-            let sources = inspect_owner(&candidate.repository_root, &candidate.path)?;
-            if let Some(reason) = sources.empty_root_retention_reason(&candidate.path) {
-                return Err(format!(
-                    "durable worktree-root binding recheck refused removal: {reason}"
-                ));
-            }
-            if !sources.git_registered.is_empty() {
-                return Err("Git worktree registration appeared".into());
-            }
-            if sources.has_unretired_claim() {
-                return Err("a session now claims a worktree under this root".into());
-            }
-            remove_empty_root(&candidate.path)
-        }
-        StorageCandidateKind::PrimaryArtifact => {
-            unreachable!("primary artifacts are rejected before host-root matching")
-        }
-        StorageCandidateKind::PreparationEntry => {
-            Err("preparation cache entries use the preparation apply lane".into())
-        }
-    }
-}
-
-fn apply_primary_candidate(candidate: &StoragePrimaryCandidate) -> Result<u64, String> {
-    if !is_enrolled_primary_checkout(&candidate.checkout_path) {
-        return Err("primary checkout is no longer enrolled".into());
-    }
-    let repo = GitRepo::discover(&candidate.checkout_path)
-        .map_err(|error| format!("cannot inspect primary checkout: {error}"))?;
-    let main_root = repo
-        .main_root()
-        .map_err(|error| format!("cannot resolve primary checkout root: {error}"))?;
-    if normalise(&main_root) != normalise(&candidate.checkout_path) {
-        return Err("primary checkout no longer resolves to its reviewed Git main root".into());
-    }
-    let dirty_paths = repo
-        .dirty_paths()
-        .map_err(|error| format!("cannot inspect primary checkout dirtiness: {error}"))?;
-    if !dirty_paths.is_empty() {
-        return Err(format!(
-            "primary checkout is dirty; refusing the whole checkout ({} path(s))",
-            dirty_paths.len()
-        ));
-    }
-    let name = candidate.name.strip_prefix("./").unwrap_or(&candidate.name);
-    if name.is_empty() {
-        return Err("primary artifact name is empty".into());
-    }
-    let current_policy = crate::load_retention_policy(&candidate.checkout_path)
-        .map_err(|error| format!("cannot load primary checkout retention policy: {error}"))?;
-    if !is_artefact_directory_with_extras(name, &current_policy.artefact_directories) {
-        return Err("primary artifact is no longer in the configured regenerable catalog".into());
-    }
-    if !repo.path_is_ignored(name) {
-        return Err("primary artifact is no longer ignored by Git".into());
-    }
-    if repo
-        .is_tracked(name)
-        .map_err(|error| format!("cannot determine whether primary artifact is tracked: {error}"))?
-    {
-        return Err("primary artifact contains tracked files".into());
-    }
-    if !is_direct_child(
-        &normalise(&candidate.path),
-        &normalise(&candidate.checkout_path),
-    ) {
-        return Err("primary artifact is not a direct child of its reviewed checkout".into());
-    }
-    remove_candidate_tree(&candidate.path, None)
-}
-
-fn remove_candidate_tree(path: &Path, witness: Option<&str>) -> Result<u64, String> {
-    if !is_real_directory(path) {
-        return Err("candidate is no longer a real directory".into());
-    }
-    let tree = PinnedTreeRemoval::open(path).map_err(|error| error.to_string())?;
-    // Reporting-only logical lengths observed by the guarded unlink walk;
-    // this does not claim physical disk space recovered or require a prewalk.
-    match tree.remove_with_observed_file_bytes(witness, None) {
-        Ok((TreeRemoval::Complete, bytes)) => Ok(bytes),
-        Ok((TreeRemoval::Interrupted, _)) => Err("directory removal was interrupted".into()),
-        Err(error) => Err(error.source.to_string()),
-    }
-}
-
-/// Whether a dotted root entry is something the broker itself wrote there.
-///
-/// Exact matches only. An operator who edited the build defaults, or anything
-/// else that left a file here, has put content in the root that no plan was
-/// written to judge, so the root stops being empty.
-fn is_broker_bookkeeping(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    if name == WORKTREE_ROOT_MARKER
-        || name == ".DS_Store"
-        || (name.starts_with(".aethyme-reclaim-plan-") && name.ends_with(".json"))
-    {
-        return is_regular_file(path);
-    }
-    // Session scratch directories go with their sessions (the checkout
-    // retirement lane removes them); they are not content of the root.
-    if name == crate::session_scratch::SCRATCH_CONTAINER {
-        return is_real_directory(path)
-            && crate::session_scratch::container_holds_only_scratch(path);
-    }
-    if name != ".cargo" || !is_real_directory(path) {
-        return false;
-    }
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return false;
-    };
-    entries.flatten().all(|entry| {
-        let child = entry.path();
-        match entry.file_name().to_str() {
-            Some(".DS_Store") => is_regular_file(&child),
-            Some("config.toml") => {
-                is_regular_file(&child)
-                    && std::fs::read(&child)
-                        .is_ok_and(|bytes| bytes == crate::broker::WORKTREE_CARGO_CONFIG.as_bytes())
-            }
-            _ => false,
-        }
-    })
-}
-
-/// Remove a reviewed empty root, re-proving that it still holds only broker
-/// bookkeeping.
-///
-/// Entry by entry rather than as a tree, and the directory itself with
-/// `remove_dir`: a worktree a concurrent `broker start` adds after the check
-/// makes that final step fail rather than be deleted with the root. The marker
-/// goes last so an interrupted removal leaves a root that still names its owner.
-fn remove_empty_root(root: &Path) -> Result<u64, String> {
-    if !is_real_directory(root) {
-        return Err("root is no longer a real directory".into());
-    }
-    let entries = std::fs::read_dir(root)
-        .map_err(|error| format!("cannot enumerate root: {error}"))?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("cannot enumerate root: {error}"))?;
-    if let Some(unexpected) = entries.iter().find(|path| !is_broker_bookkeeping(path)) {
-        return Err(format!(
-            "root now holds {}, which is not broker bookkeeping",
-            unexpected.display()
-        ));
-    }
-    // Never deleted here: scratch directories are removed through the paced
-    // trash by the checkout retirement lane, after which the root can go.
-    if entries.iter().any(|path| {
-        path.file_name() == Some(crate::session_scratch::SCRATCH_CONTAINER.as_ref())
-            && crate::session_scratch::container_has_entries(path)
-    }) {
-        return Err(
-            "root still holds session scratch directories; the checkout retirement lane removes them first"
-                .into(),
-        );
-    }
-    let mut freed = 0_u64;
-    let mut remove_file = |path: &Path| -> Result<(), String> {
-        freed += std::fs::symlink_metadata(path).map_or(0, |metadata| metadata.len());
-        std::fs::remove_file(path).map_err(|error| format!("{}: {error}", path.display()))
-    };
-    let (marker, rest): (Vec<_>, Vec<_>) = entries
-        .into_iter()
-        .partition(|path| path.file_name() == Some(WORKTREE_ROOT_MARKER.as_ref()));
-    for path in rest {
-        if is_real_directory(&path) {
-            for child in std::fs::read_dir(&path)
-                .map_err(|error| format!("{}: {error}", path.display()))?
-                .flatten()
-            {
-                remove_file(&child.path())?;
-            }
-            std::fs::remove_dir(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-        } else {
-            remove_file(&path)?;
-        }
-    }
-    for path in marker {
-        remove_file(&path)?;
-    }
-    std::fs::remove_dir(root).map_err(|error| format!("{}: {error}", root.display()))?;
-    Ok(freed)
-}
-
-fn storage_layout_with_context(
-    main_root: &Path,
-    context: &crate::broker::BrokerStorageContext,
-) -> Result<StorageRootLayout, StorageError> {
-    let repository = GitRepo::discover(main_root)?;
-    let git_common_dir = repository.git_common_dir()?;
-    let plan = crate::broker::lifecycle::plan_worktree_root_with_context(
-        main_root,
-        Some(&git_common_dir),
-        context,
-    );
-    storage_layout_from_worktree_root_plan(&plan)
-}
-
-fn storage_layout_from_worktree_root_plan(
-    plan: &crate::broker::WorktreeRootPlan,
-) -> Result<StorageRootLayout, StorageError> {
-    if let Some(reason) = &plan.storage_context_refusal {
-        return Err(StorageError::Unavailable {
-            reason: reason.clone(),
-        });
-    }
-
-    let layout = match plan.preferred_source {
-        Some(crate::broker::WorktreeRootSource::LibraryOverride) => plan
-            .preferred_root
-            .as_ref()
-            .map(|root| StorageRootLayout::DirectRoot(root.clone())),
-        Some(crate::broker::WorktreeRootSource::RepositoryConfig)
-            if plan.preferred_unavailable_reason.is_some() =>
-        {
-            plan.host_state_fallback_root
-                .as_deref()
-                .and_then(Path::parent)
-                .map(|root| StorageRootLayout::KeyedContainer(root.to_path_buf()))
-        }
-        Some(
-            crate::broker::WorktreeRootSource::RepositoryConfig
-            | crate::broker::WorktreeRootSource::EnvironmentOverride
-            | crate::broker::WorktreeRootSource::HostState,
-        ) => plan
-            .root_container
-            .as_ref()
-            .map(|root| StorageRootLayout::KeyedContainer(root.clone())),
-        Some(crate::broker::WorktreeRootSource::RepositoryFallback) => plan
-            .preferred_root
-            .as_ref()
-            .map(|root| StorageRootLayout::KeyedContainer(root.clone())),
-        None => None,
-    };
-    let Some(layout) = layout else {
-        let reason = if let Some(unavailable) = &plan.preferred_unavailable_reason {
-            format!(
-                "the configured worktree root is unavailable and no captured host-state fallback is available: {unavailable}; set AETHYME_WORKTREE_ROOT or AETHYME_HOST_STATE_DIR explicitly"
-            )
-        } else {
-            "no eligible captured host-state directory is available; set AETHYME_WORKTREE_ROOT or AETHYME_HOST_STATE_DIR explicitly".to_string()
-        };
-        return Err(StorageError::Unavailable { reason });
-    };
-
-    if path_is_inside(&plan.repository_root, layout.path()) {
-        return Err(StorageError::Unavailable {
-            reason: format!(
-                "{} resolves inside repository {}; choose an external host storage root",
-                layout.path().display(),
-                plan.repository_root.display()
-            ),
-        });
-    }
-    Ok(layout)
-}
-
-/// Return the roots represented by a selected storage layout. Keyed
-/// containers enumerate their repository children; a direct root is itself
-/// the one repository root and its children are sessions beneath that root.
-fn storage_root_entries(
-    storage_root: &Path,
-    layout: &StorageRootLayout,
-) -> Result<Vec<PathBuf>, StorageError> {
-    storage_root_entries_with_limit(storage_root, layout, STORAGE_ROOT_MAX_ENTRIES)
-}
-
-fn storage_root_entries_with_limit(
-    storage_root: &Path,
-    layout: &StorageRootLayout,
-    max_entries: usize,
-) -> Result<Vec<PathBuf>, StorageError> {
-    match std::fs::symlink_metadata(storage_root) {
-        Ok(metadata) if metadata.is_dir() => {
-            if layout.is_direct() {
-                return Ok(vec![storage_root.to_path_buf()]);
-            }
-            let entries = std::fs::read_dir(storage_root).map_err(|source| StorageError::Io {
-                path: storage_root.to_path_buf(),
-                source,
-            })?;
-            let mut paths = Vec::new();
-            for entry in entries {
-                let entry = entry.map_err(|source| StorageError::Io {
-                    path: storage_root.to_path_buf(),
-                    source,
-                })?;
-                if paths.len() >= max_entries {
-                    return Err(StorageError::Unavailable {
-                        reason: "storage-root inventory exceeded its entry bound".into(),
-                    });
-                }
-                paths.push(entry.path());
-            }
-            paths.sort_by(|left, right| left.to_string_lossy().cmp(&right.to_string_lossy()));
-            Ok(paths)
-        }
-        Ok(_) => Err(StorageError::Unavailable {
-            reason: format!("{} is not a directory", storage_root.display()),
-        }),
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(source) => Err(StorageError::Io {
-            path: storage_root.to_path_buf(),
-            source,
-        }),
-    }
-}
-
-fn host_policy(main_root: &Path) -> (crate::RetentionPolicy, Vec<String>) {
-    match crate::load_retention_policy(main_root) {
-        Ok(policy) => (policy, Vec::new()),
-        Err(error) => (
-            crate::RetentionPolicy::default(),
-            vec![format!(
-                "could not load the invoking repository's retention policy; using the default {} day orphan grace period: {error}",
-                crate::RetentionPolicy::default().orphan_worktree_roots_days
-            )],
-        ),
-    }
-}
-
-fn read_marker(root: &Path) -> MarkerObservation {
-    let path = root.join(WORKTREE_ROOT_MARKER);
-    let metadata = match std::fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return MarkerObservation {
-                status: StorageMarkerStatus::Missing,
-                marker: None,
-                bytes: None,
-                error: Some(format!("{} is missing", path.display())),
-            };
-        }
-        Err(error) => {
-            return MarkerObservation {
-                status: StorageMarkerStatus::Invalid,
-                marker: None,
-                bytes: None,
-                error: Some(format!("cannot inspect {}: {error}", path.display())),
-            };
-        }
-    };
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return MarkerObservation {
-            status: StorageMarkerStatus::Invalid,
-            marker: None,
-            bytes: None,
-            error: Some(format!("{} is not a regular file", path.display())),
-        };
-    }
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return MarkerObservation {
-                status: StorageMarkerStatus::Invalid,
-                marker: None,
-                bytes: None,
-                error: Some(format!("cannot read {}: {error}", path.display())),
-            };
-        }
-    };
-    let marker = match serde_json::from_slice::<WorktreeRootMarker>(&bytes) {
-        Ok(marker)
-            if marker.schema_version == WORKTREE_ROOT_SCHEMA_VERSION
-                && !marker.repository_key.is_empty()
-                && marker.repository_root.is_absolute() =>
-        {
-            marker
-        }
-        Ok(marker) => {
-            return MarkerObservation {
-                status: StorageMarkerStatus::Invalid,
-                marker: None,
-                bytes: Some(bytes),
-                error: Some(format!(
-                    "{} has invalid ownership-marker fields (schema {}, key {:?}, repository root {})",
-                    path.display(),
-                    marker.schema_version,
-                    marker.repository_key,
-                    marker.repository_root.display()
-                )),
-            };
-        }
-        Err(error) => {
-            return MarkerObservation {
-                status: StorageMarkerStatus::Invalid,
-                marker: None,
-                bytes: Some(bytes),
-                error: Some(format!("{} is unreadable: {error}", path.display())),
-            };
-        }
-    };
-    MarkerObservation {
-        status: StorageMarkerStatus::Valid,
-        marker: Some(marker),
-        bytes: Some(bytes),
-        error: None,
-    }
 }
 
 pub const STORAGE_ATTRIBUTION_SCHEMA_VERSION: u32 = 1;
