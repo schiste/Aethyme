@@ -79,6 +79,7 @@ pub use report_types::{
     ArtifactSweepBlockerExample, ArtifactSweepBlockerSummary, ArtifactSweepLastReport,
     ArtifactSweepOutcome,
 };
+pub(super) use request_keys::SESSION_RETIREMENT_STATE_CAS_ATTEMPTS;
 pub(super) use request_keys::{
     ARTIFACT_SWEEP_COALESCED_REQUESTS_KEY, ARTIFACT_SWEEP_LEGACY_SCALAR_MAX_BYTES,
     ARTIFACT_SWEEP_META_PREFIX, ARTIFACT_SWEEP_PACING_SUMMARY_KEY,

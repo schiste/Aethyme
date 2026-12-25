@@ -1,7 +1,5 @@
 //! Which value the visitor is reading.
 
-use super::*;
-
 /// A command metric row's `ts` read through a full JSON tree: `None` for a
 /// line `serde_json::Value` rejects or whose last top-level `ts` is not an
 /// `i64`. This was the trim rule until 2026-11-26 and is kept as the oracle

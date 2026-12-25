@@ -34,9 +34,9 @@ use identity_checks::gc_state_file_identity_with_link_limit;
 pub use limits::GC_PLAN_SCHEMA_VERSION;
 use limits::{
     GC_JOURNAL_ARCHIVE_DIRECTORY, GC_JOURNAL_ARCHIVE_MAX_BYTES, GC_JOURNAL_ARCHIVE_MAX_COUNT,
-    GC_JOURNAL_ARCHIVE_PREFIX, GC_JOURNAL_ARCHIVE_SUFFIX, gc_journal_schema_is_revocable,
-    is_sha256_digest,
+    gc_journal_schema_is_revocable, is_sha256_digest,
 };
+pub(super) use limits::{GC_JOURNAL_ARCHIVE_PREFIX, GC_JOURNAL_ARCHIVE_SUFFIX};
 pub(super) use limits::{
     GC_LEGACY_PLAN_SCHEMA_VERSION, MILLIS_PER_DAY, gc_journal_archive_directory_scan_has_budget,
     gc_journal_schema_is_resumable,

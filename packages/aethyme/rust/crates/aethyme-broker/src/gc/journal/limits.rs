@@ -1,7 +1,5 @@
 //! Schema versions, archive bounds and the checks on them.
 
-use super::*;
-
 pub const GC_PLAN_SCHEMA_VERSION: u32 = 4;
 
 pub(in super::super) const GC_LEGACY_PLAN_SCHEMA_VERSION: u32 = 3;

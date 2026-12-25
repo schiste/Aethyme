@@ -1,7 +1,5 @@
 //! Paging through closed sessions.
 
-use super::*;
-
 /// One complete circular lap, fetched in bounded pages. Querying the next page
 /// is deferred until the caller has checked its deadline. The durable cursor
 /// advances only when a candidate is actually taken by the caller.

@@ -1,7 +1,5 @@
 //! Meta keys of the sweep, its cursor and its diagnostics.
 
-use super::*;
-
 /// `meta` key holding the last autonomous artifact sweep time.
 pub(in super::super) const ARTIFACT_SWEEP_STAMP_KEY: &str = "gc.artifact_sweep.last_run_ms";
 

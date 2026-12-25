@@ -67,6 +67,8 @@ use discovery::{
 };
 pub(crate) use discovery::{cutoff, orphan_root_archive_refusal, utc_day_floor_ms};
 pub use journal::GC_PLAN_SCHEMA_VERSION;
+#[cfg(test)]
+use journal::{GC_JOURNAL_ARCHIVE_PREFIX, GC_JOURNAL_ARCHIVE_SUFFIX};
 use journal::{
     GC_LEGACY_PLAN_SCHEMA_VERSION, GcJournal, MILLIS_PER_DAY, check_deadline, deadline_expired,
     gc_journal_age_reference_ms, gc_journal_schema_is_resumable, gc_recovery_action, load_journal,
@@ -112,11 +114,8 @@ use removal_slice::{
 use removal_slice::{
     ARTIFACT_WORKER_CAPACITY_REMOVAL_LAP_PROGRESS_RETRY_MS,
     ARTIFACT_WORKER_CAPACITY_REMOVAL_LAP_RETRY_MS, ARTIFACT_WORKER_CAPACITY_REMOVAL_MIN_SLICE,
-    ARTIFACT_WORKER_CAPACITY_REMOVAL_PRESSURE_RETRY_MS,
-    ARTIFACT_WORKER_CAPACITY_REMOVAL_RETRY_AFTER_KEY, ARTIFACT_WORKER_CAPACITY_REMOVAL_RETRY_MS,
+    ARTIFACT_WORKER_CAPACITY_REMOVAL_PRESSURE_RETRY_MS, ARTIFACT_WORKER_CAPACITY_REMOVAL_RETRY_MS,
     ARTIFACT_WORKER_LOAD_THROTTLE_GAP_MS, ARTIFACT_WORKER_MEMORY_WARNING_THROTTLE_GAP_MS,
-    ARTIFACT_WORKER_STEADY_REMOVAL_HARD_RETRY_AFTER_KEY,
-    ARTIFACT_WORKER_STEADY_REMOVAL_IDLE_STREAK_KEY, ARTIFACT_WORKER_STEADY_REMOVAL_RETRY_AFTER_KEY,
     capacity_lock_gap, capacity_removal_retry_ms, capacity_slice_blocked_by_pressure,
     capacity_slice_selection_ran, capacity_slice_stop_before_pass, capacity_stop_retry_ms,
     out_of_time_retry_ms, percent_of, pressure_blocked_retry_ms, slice_made_no_progress,
@@ -126,6 +125,7 @@ use removal_slice::{
 pub(crate) use removal_slice::{CapacitySliceLimits, CheckoutRemovalTrigger};
 #[cfg(test)]
 pub(crate) use removal_slice::{CapacitySliceStop, CapacitySliceSummary, SlicePressure};
+use sweep_state::SESSION_RETIREMENT_STATE_CAS_ATTEMPTS;
 use sweep_state::{
     ARTIFACT_SCAN_DEPTH, ARTIFACT_SWEEP_BLOCKED_PATHS_KEY,
     ARTIFACT_SWEEP_BLOCKED_PATHS_VALUE_MAX_BYTES, ARTIFACT_SWEEP_COALESCED_REQUESTS_KEY,
@@ -203,9 +203,7 @@ use worker_lanes::{
     last_artifact_sweep_lane, note_artifact_sweep_lane, run_compact_checkout_candidates,
 };
 #[cfg(test)]
-use worker_process::{
-    ARTIFACT_SWEEP_WORKER_LOCK_RELPATH, artifact_sweep_worker_lock_file, newer_installed_pair,
-};
+use worker_process::host_deleter_lock_directory;
 #[cfg(test)]
 pub(crate) use worker_process::{HARD_RETRY_BETWEEN_SLICES, acquire_artifact_sweep_worker_lock};
 pub(crate) use worker_process::{
@@ -218,10 +216,12 @@ pub(crate) use worker_process::{
     take_artifact_sweep_worker_lock_after_handoff, trash_deleter_io_switch,
     try_artifact_sweep_worker_lock, try_host_artifact_worker_slot, wait_for_host_deleter_slot,
 };
+#[cfg(test)]
+use worker_process::{artifact_sweep_worker_lock_file, newer_installed_pair};
 use worker_process::{
     artifact_worker_binaries, artifact_worker_process_is_suppressed,
-    configure_artifact_worker_process_group, host_deleter_lock_directory,
-    note_continuation_upgrade, real_broker_run_dir, running_worker_binaries, worker_retry_pending,
+    configure_artifact_worker_process_group, note_continuation_upgrade, real_broker_run_dir,
+    running_worker_binaries, worker_retry_pending,
 };
 
 impl<'de> serde::de::Visitor<'de> for JsonShape {

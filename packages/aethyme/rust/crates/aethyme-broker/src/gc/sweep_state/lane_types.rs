@@ -1,7 +1,5 @@
 //! Which lane ran, and the checkout trash backlog.
 
-use super::*;
-
 /// What the artifact cache lane of one sweep pass did: it ran, or why it
 /// returned without inspecting the namespace. A pass that reclaimed nothing
 /// says which.

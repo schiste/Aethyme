@@ -1,7 +1,5 @@
 //! Dropping records of paths that are gone.
 
-use super::*;
-
 /// Drop paths that are conclusively absent or no longer directories. Keep
 /// symlinks for the per-worktree authority check, and preserve metadata errors
 /// as blockers rather than mistaking them for completed removals.
