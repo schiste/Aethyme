@@ -162,6 +162,8 @@ mod tests {
 /// `origin`: the merged-pull-request window and the abandonment window.
 #[cfg(all(test, unix))]
 mod lane_tests {
+    mod refusal_tests;
+
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::process::Command;

@@ -453,6 +453,10 @@ thread_local! {
     /// Test seam: the pass deadline the late probe is asked under.
     pub(crate) static DEADLINE_AT_LATE_PROBE: std::cell::Cell<Option<std::time::Instant>> =
         const { std::cell::Cell::new(None) };
+    /// Test seam: just after the operation claim, before anything is read
+    /// again under it.
+    pub(crate) static UNDER_OPERATION_CLAIM: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
     /// Test seam: after the reproof and the claims, just before the landed
     /// proof is re-checked under them.
     pub(crate) static BEFORE_LANDED_RECHECK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
