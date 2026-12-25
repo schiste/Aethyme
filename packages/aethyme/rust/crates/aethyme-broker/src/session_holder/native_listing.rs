@@ -1,5 +1,6 @@
 //! Building a table from a native listing.
 
+#[cfg(any(target_os = "macos", all(test, unix)))]
 use super::*;
 
 /// A process's command line, read natively for a row a native listing

@@ -1,7 +1,5 @@
 //! Which command lines are agent runtimes.
 
-use super::*;
-
 /// Whether a command line is an agent runtime: its executable is `claude` or
 /// `codex` (including Codex's native `codex-*` binary), or it is `node`
 /// running one of them.

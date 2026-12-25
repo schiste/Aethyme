@@ -58,6 +58,7 @@ pub use caller::caller;
 pub use caller::caller_in;
 pub use foreign::find_foreign;
 pub(crate) use foreign::foreign_process_advice;
+#[cfg(not(target_os = "linux"))]
 pub(crate) use foreign::working_directories;
 pub(crate) use holder_queries::held_by_caller;
 pub(crate) use holder_queries::recorded_holder_is;

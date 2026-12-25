@@ -3,7 +3,7 @@
 use super::*;
 
 impl GhCliPullRequestReader {
-    fn run(args: &[String]) -> Result<String, String> {
+    pub(super) fn run(args: &[String]) -> Result<String, String> {
         let mut command = std::process::Command::new("gh");
         command.args(args);
         match crate::bounded_output::output_limited(
@@ -34,7 +34,12 @@ impl GhCliPullRequestReader {
         }
     }
 
-    fn list(repository: &str, selector: [&str; 2], state: &str, limit: usize) -> Vec<String> {
+    pub(super) fn list(
+        repository: &str,
+        selector: [&str; 2],
+        state: &str,
+        limit: usize,
+    ) -> Vec<String> {
         [
             "pr",
             "list",

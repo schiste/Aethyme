@@ -1,5 +1,6 @@
 //! Retrying a `KERN_PROC_ALL` listing.
 
+#[cfg(any(target_os = "macos", all(test, unix)))]
 use super::*;
 
 /// The two-call `KERN_PROC_ALL` pattern: `size_query` asks how many bytes

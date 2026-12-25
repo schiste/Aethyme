@@ -1,7 +1,5 @@
 //! Messages about host resources.
 
-use super::*;
-
 /// A host resource (a build or cache slot) that is busy right now.
 pub(crate) fn host_resource_busy(what: &str, retry_after_secs: Option<u64>) -> String {
     let retry = retry_after_secs

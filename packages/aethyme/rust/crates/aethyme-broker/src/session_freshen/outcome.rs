@@ -1,7 +1,5 @@
 //! Judging what a catch-up did.
 
-use super::*;
-
 /// What a catch-up did, judged by the branch head rather than the sync
 /// result: a head that moved is applied even when a later step failed, and a
 /// failure that left the head alone is a clean failure.
