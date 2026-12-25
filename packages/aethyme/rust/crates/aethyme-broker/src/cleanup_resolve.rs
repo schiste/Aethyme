@@ -105,6 +105,7 @@ use git_budget::recovery_bundle_deadline;
 use git_budget::recovery_git_budget;
 #[cfg(test)]
 use git_budget::stream_recovery_command_stdout;
+use git_budget::write_recovery_bundle_to_file;
 use git_output::run_recovery_git_output_limited;
 use git_output::run_recovery_git_output_with_input_limited;
 pub(crate) use ignored_directories::ArchiveIgnoredDirectoriesScope;

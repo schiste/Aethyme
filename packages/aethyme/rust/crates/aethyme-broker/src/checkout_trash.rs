@@ -55,10 +55,12 @@ pub(crate) use identity_checks::TrashRow;
 use identity_checks::creator_gone;
 pub(crate) use identity_checks::identity_mismatch;
 pub(crate) use identity_checks::this_process_identity;
+use lane_holder::CATCHUP_LANE_REPOSITORY_PREFIX;
 pub(crate) use lane_holder::CatchupLaneProbe;
 #[cfg(test)]
 pub(crate) use lane_holder::catchup_lane_holder;
 pub(crate) use lane_holder::probe_catchup_lane_lock;
+use lane_lock::LANE_LOCK_REOPEN_ATTEMPTS;
 use lane_lock::is_per_repository_lane_lock_name;
 use lane_lock::run_after_lane_lock_hook;
 pub(crate) use lane_lock::try_catchup_lane_lock;
@@ -95,7 +97,6 @@ pub(crate) use open_errors::errno_cause;
 pub(crate) use pace_types::DeleterPace;
 pub(crate) use pace_types::DrainNeed;
 pub(crate) use pace_types::HostPressure;
-pub(crate) use pressure::host_loaded;
 pub(crate) use pressure::sample_host_pressure;
 #[cfg(test)]
 use rate_window::DELETER_MAX_RATE_DEBT;

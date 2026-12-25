@@ -4,7 +4,7 @@ use super::*;
 
 /// Holder-line prefix naming the repository whose catch-up lane holds the
 /// lane lock.
-const CATCHUP_LANE_REPOSITORY_PREFIX: &str = "repository ";
+pub(super) const CATCHUP_LANE_REPOSITORY_PREFIX: &str = "repository ";
 
 /// Who a catch-up lane lock's holder line names.
 #[derive(Debug, Clone, PartialEq, Eq)]

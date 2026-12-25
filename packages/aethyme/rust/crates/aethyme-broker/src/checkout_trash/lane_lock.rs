@@ -4,7 +4,7 @@ use super::*;
 
 /// Attempts to lock a lane lock file that the idle-lock reaper unlinked
 /// under us before the take reports the lane busy.
-const LANE_LOCK_REOPEN_ATTEMPTS: usize = 8;
+pub(super) const LANE_LOCK_REOPEN_ATTEMPTS: usize = 8;
 
 /// Runs the test hook (nothing outside tests).
 pub(super) fn run_after_lane_lock_hook() {

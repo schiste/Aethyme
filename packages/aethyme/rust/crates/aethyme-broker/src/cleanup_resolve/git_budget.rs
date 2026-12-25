@@ -68,7 +68,7 @@ pub(super) fn stream_recovery_command_stdout(
     }
 }
 
-fn write_recovery_bundle_to_file(
+pub(super) fn write_recovery_bundle_to_file(
     checkout: &GitRepo,
     excluded: &[String],
     additional_roots: &[String],
