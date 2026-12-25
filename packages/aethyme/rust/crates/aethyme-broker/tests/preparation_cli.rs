@@ -1892,6 +1892,7 @@ fn benchmark_two_sessions_with_the_same_lockfile_on_a_real_pnpm_project() {
 struct Counted {
     temp: tempfile::TempDir,
     session: String,
+    cache_root: Option<tempfile::TempDir>,
 }
 
 impl Counted {
@@ -1924,6 +1925,7 @@ impl Counted {
         let mut counted = Self {
             temp,
             session: String::new(),
+            cache_root: None,
         };
         let adopted = success_json(counted.cli(&["start", "--adopt", ".", "--task", "counted"]));
         counted.session = adopted["id"].as_i64().unwrap().to_string();
@@ -1933,7 +1935,8 @@ impl Counted {
     fn cli(&self, args: &[&str]) -> Output {
         let mut args = args.to_vec();
         args.push("--json");
-        common::broker_cli(CLI, &args)
+        let mut command = common::broker_cli(CLI, &args);
+        command
             .current_dir(self.temp.path())
             .env(
                 "AETHYME_HOST_STATE_DIR",
@@ -1942,9 +1945,11 @@ impl Counted {
             .env(
                 "AETHYME_HOST_CACHE_DIR",
                 self.temp.path().join("host-cache"),
-            )
-            .output()
-            .unwrap()
+            );
+        if let Some(root) = &self.cache_root {
+            command.env("AETHYME_PREPARATION_CACHE_ROOT", root.path());
+        }
+        command.output().unwrap()
     }
 
     fn prepare(&self) -> Output {
@@ -2054,19 +2059,47 @@ fn a_step_that_leaves_no_usable_output_is_never_recorded_as_ready() {
 
 #[test]
 fn a_cache_root_replaced_while_a_step_runs_fails_the_preparation() {
-    let counted = Counted::new(
-        "mkdir -p node_modules && if [ -e .aethyme/run/replace ]; then \
-         root=\"$(dirname \"$(dirname \"$AETHYME_PREPARE_CACHE_DIR\")\")\" \
-         && mv \"$root\" \"$root.moved\" && mkdir \"$root\"; fi",
+    // Only an operator-named root has a captured identity to compare with.
+    let mut counted = Counted::new(
+        "mkdir -p node_modules \
+         && root=\"$(dirname \"$(dirname \"$AETHYME_PREPARE_CACHE_DIR\")\")\" \
+         && mv \"$root\" \"$root.moved\" && mkdir \"$root\"",
     );
-    // The first preparation creates the root whose identity the next captures.
-    success_json(counted.prepare());
-    std::fs::write(counted.temp.path().join(".aethyme/run/replace"), "").unwrap();
-    std::fs::write(counted.temp.path().join("Cargo.lock"), "changed\n").unwrap();
+    counted.cache_root = Some(common::canonical_tempdir());
     let output = counted.prepare();
     assert!(!output.status.success());
     let message = json_error::message(&output);
     assert!(message.contains("preparation-cache root"), "{message}");
-    assert_eq!(counted.state(), "failed");
-    assert_eq!(counted.runs(), (2, 1));
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(counted.record_path()).unwrap()).unwrap();
+    assert_eq!(record["state"], "failed");
+    assert_eq!(counted.runs(), (1, 0));
+}
+
+#[test]
+fn preparation_refused_before_any_step_runs_nothing() {
+    let counted = Counted::new("mkdir -p node_modules");
+    let offline = counted.cli(&[
+        "submit",
+        "prepare",
+        "--session",
+        &counted.session,
+        "--offline",
+    ]);
+    assert!(!offline.status.success());
+    let message = json_error::message(&offline);
+    assert!(message.contains("first"), "{message}");
+
+    std::fs::write(
+        counted.temp.path().join(".aethyme/gates.toml"),
+        "[[gate]]\nname =\n",
+    )
+    .unwrap();
+    let unreadable = counted.prepare();
+    assert!(!unreadable.status.success());
+    let message = json_error::message(&unreadable);
+    assert!(message.contains("gates.toml"), "{message}");
+
+    assert_eq!(counted.runs(), (0, 0));
+    assert!(!counted.record_path().exists(), "nothing was recorded");
 }

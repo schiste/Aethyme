@@ -590,6 +590,7 @@ fn early_verification_yields_no_outcome_instead_of_waiting() {
     })]);
     let mut heavy = synthetic_gate("early", true, "touch ran");
     heavy.max_load_per_cpu = Some(1.0);
+    heavy.resource_wait_seconds = 1;
     let outcomes = Selected::new(&Early, &loaded)
         .run(&fixture, &mut store, &heavy)
         .unwrap();

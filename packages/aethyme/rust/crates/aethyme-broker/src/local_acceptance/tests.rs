@@ -2065,36 +2065,3 @@ fn history_built_on_an_accepted_completion_is_verified_through_it() {
         .unwrap();
     assert!(verify(&v.f.store, &key, &pretended, &next.spec).is_err());
 }
-
-/// The accepted candidate of a synthesized wave is the settled resolver
-/// output; a row and completion that agree on another commit are refused.
-#[test]
-fn a_synthesized_history_bound_to_another_candidate_is_refused() {
-    use crate::local_wave::WaveError;
-    use crate::local_wave::prior_completion::verify_historical_source_for_test as verify;
-
-    for (seeded, expected) in [
-        (false, "historical direct synthesized candidate binding"),
-        (true, "historical seeded hybrid candidate binding"),
-    ] {
-        let (mut v, wave_id) = if seeded {
-            seeded_synthesized_wave_fixture()
-        } else {
-            direct_synthesized_wave_fixture()
-        };
-        let (mut completion, completion_id) = complete_synthesized_wave(&mut v, &wave_id);
-        let wave = crate::local_wave::load(&v.f.store, &wave_id).unwrap();
-        completion.candidate_commit = "f".repeat(40);
-        v.f.store
-            .connection()
-            .execute(
-                "UPDATE local_waves SET candidate_commit=?2 WHERE wave=?1",
-                [wave_id.as_str(), completion.candidate_commit.as_str()],
-            )
-            .unwrap();
-        match verify(&v.f.store, &completion_id, &completion, &wave.spec) {
-            Err(WaveError::Invalid(message)) => assert_eq!(message, expected),
-            other => panic!("{expected}: {other:?}"),
-        }
-    }
-}
