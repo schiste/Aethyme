@@ -156,6 +156,7 @@ mod root_layout;
 mod root_listing;
 mod root_marker;
 mod rotation_accounting;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod rotation_lap;
 mod sizes;
 mod summary;
