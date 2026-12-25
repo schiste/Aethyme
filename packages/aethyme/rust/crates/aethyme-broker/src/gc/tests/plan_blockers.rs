@@ -202,7 +202,6 @@ fn unpublished_and_unresolved_state_is_named_with_its_age() {
 
     let named = f.broker.gc_plan().unwrap();
 
-    assert!(reasons(&named, "accepted_checkpoint")[0].contains("accepted provenance"));
     assert_eq!(reasons(&named, "publication_exposure").len(), 2);
     assert_eq!(reasons(&named, "unresolved_operation").len(), 1);
     assert_eq!(named.publication_exposure_expiries.len(), 2);
@@ -215,13 +214,20 @@ fn unpublished_and_unresolved_state_is_named_with_its_age() {
     assert_eq!(exposure.oldest_id, Some(2));
     assert!(exposure.age_exceeded);
 
-    // A cleaned session's pin is releasable, and is listed once.
+    // A closed session's pin is releasable, and is listed once.
+    assert_eq!(named.checkpoint_pin_releases.len(), 1);
+    let pinned = reasons(&named, "accepted_checkpoint");
+    assert_eq!(pinned.len(), 1, "{pinned:?}");
+    assert!(pinned[0].starts_with(&format!("session {session}: ")));
+
+    // Once released, the session still names the entry as its provenance.
     f.sql(&format!(
-        "UPDATE sessions SET status = 'cleaned' WHERE id = {session}"
+        "INSERT INTO gc_checkpoint_pin_releases (session_id, queue_entry_id, released_at)
+             VALUES ({session}, 71, 1)"
     ));
-    let releasable = f.broker.gc_plan().unwrap();
-    assert_eq!(releasable.checkpoint_pin_releases.len(), 1);
-    let blocked = reasons(&releasable, "accepted_checkpoint");
-    assert_eq!(blocked.len(), 1, "{blocked:?}");
-    assert!(blocked[0].starts_with(&format!("session {session}: ")));
+    let released = f.broker.gc_plan().unwrap();
+    assert!(released.checkpoint_pin_releases.is_empty());
+    let pinned = reasons(&released, "accepted_checkpoint");
+    assert_eq!(pinned.len(), 1, "{pinned:?}");
+    assert!(pinned[0].contains("accepted provenance"), "{pinned:?}");
 }

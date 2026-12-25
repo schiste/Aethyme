@@ -395,7 +395,8 @@ fn a_cache_in_use_or_of_unknown_use_stays_journaled() {
     let cases = [
         ("checkout lifecycle is contended", "contended"),
         ("checkout lifecycle is unavailable", "unavailable"),
-        ("an active or unknown gate use was found", "producer"),
+        ("artifact-use claim is contended", "producer"),
+        ("an active or unknown gate use was found", "abandoned"),
         ("artifact-use inventory failed", "inventory"),
     ];
     for (reason, case) in cases {
@@ -424,6 +425,12 @@ fn a_cache_in_use_or_of_unknown_use_stays_journaled() {
                     "gc-test:apply",
                 ));
             }
+            "abandoned" => drop(managed_test_artifact_producer(
+                &f.root,
+                &f.worktree,
+                f.session,
+                "gc-test:apply",
+            )),
             _ => {
                 let mut producer = managed_test_artifact_producer(
                     &f.root,
@@ -602,4 +609,34 @@ fn environment_cache_candidates_that_cannot_be_proven_stay_journaled() {
     assert_failure(&report, "/nowhere/bound: ");
     assert!(report.environment_caches_reclaimed.is_empty());
     assert_eq!(f.pending().remaining_environment_caches.len(), 2);
+}
+
+#[test]
+fn a_reviewed_checkout_that_cannot_be_removed_stays_journaled() {
+    let mut f = apply();
+    f.worktree_candidate();
+    let parent = f.worktree.parent().unwrap().to_path_buf();
+    let mode = std::fs::metadata(&parent).unwrap().permissions();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let report = f.run();
+    std::fs::set_permissions(&parent, mode).unwrap();
+
+    assert_failure(&report, &format!("session {}: ", f.session));
+    assert!(!report.complete);
+    assert!(report.sessions_cleaned.is_empty());
+    assert_eq!(f.pending().remaining_worktrees.len(), 1);
+    assert!(f.worktree.join("README.md").is_file());
+}
+
+#[test]
+fn an_orphan_root_that_is_already_gone_is_dropped_without_claiming_it() {
+    let (_fixture, mut broker, root, digest) = registered_orphan_fixture();
+    std::fs::remove_dir_all(&root).unwrap();
+
+    let report = broker.gc_apply(&digest).unwrap();
+
+    assert!(report.complete, "{report:?}");
+    assert!(report.orphans_removed.is_empty());
+    assert_eq!(report.reclaimed_bytes, 0);
 }

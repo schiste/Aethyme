@@ -242,7 +242,14 @@ fn a_checkout_whose_ignore_rules_cannot_be_read_keeps_its_cache() {
 
         let outcome = drain(&mut f.broker, &f.root);
 
-        assert_blocked(&outcome, "ignored_directory_listing_unavailable");
+        assert_blocked(
+            &outcome,
+            if ignored_sweep {
+                "ignored_directory_listing_unavailable"
+            } else {
+                "git_ignore_check_unavailable"
+            },
+        );
         assert!(f.first.2.is_dir(), "ignored_sweep={ignored_sweep}");
         assert!(!f.second.2.exists(), "ignored_sweep={ignored_sweep}");
     }
@@ -272,7 +279,7 @@ fn a_session_row_whose_folder_cannot_be_inspected_keeps_the_checkout() {
 fn a_row_that_changes_during_the_pass_is_not_acted_on() {
     let changes = [
         "UPDATE sessions SET updated_at = updated_at + 1",
-        "UPDATE sessions SET status = 'active'",
+        "UPDATE sessions SET cleanup_state = 'open', status = 'active'",
         "UPDATE sessions SET cleanup_state = 'cleaned'",
         "UPDATE sessions SET branch = 'agent/moved'",
         "UPDATE sessions SET origin = 'adopted'",
@@ -291,13 +298,8 @@ fn a_row_that_changes_during_the_pass_is_not_acted_on() {
 
         let outcome = drain(&mut f.broker, &f.root);
 
-        let status = f.broker.store().session(f.second.0).unwrap();
-        let diagnosis = format!(
-            "{change}: {status:?} {outcome:?} {}",
-            swept_events(&mut f.broker)
-        );
-        assert!(!f.first.2.exists(), "{diagnosis}");
-        assert!(f.second.2.join("payload").is_file(), "{diagnosis}");
+        assert!(!f.first.2.exists(), "{change}");
+        assert!(f.second.2.join("payload").is_file(), "{change}");
         assert_blocked(&outcome, "closed_checkout_session_changed");
         assert!(queued(&mut f.broker).is_empty(), "{change}");
     }
