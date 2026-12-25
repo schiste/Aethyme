@@ -78,15 +78,6 @@
 //! is no longer open.
 
 use super::*;
-use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
-
-mod limits;
-mod plan_types;
-mod refusal;
-mod report_types;
-mod restore_commands;
-
 use limits::CHECKOUT_PARK_REFUSED_KEY;
 use limits::CHECKOUT_PARK_REPORT_ONLY_KEY;
 pub(crate) use limits::CHECKOUT_PARKED_KEY;
@@ -120,6 +111,21 @@ pub(crate) use report_types::ParkedCheckout;
 pub(crate) use restore_commands::command_restores_parked_checkout;
 use restore_commands::restore_and_prepare_command;
 use restore_commands::restore_only_command;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+mod dirty_close;
+mod limits;
+mod parked_queries;
+mod parked_records;
+mod plan_types;
+mod refusal;
+mod report_types;
+mod restore_commands;
+
+use parked_records::insert_parked_bounded;
+pub(crate) use parked_records::parked_checkout_in;
+pub(crate) use parked_records::parked_session_ids_in;
 
 const _: () = assert!(PARK_SNAPSHOT_BUDGET.as_secs() <= super::snapshot::SNAPSHOT_BUDGET.as_secs());
 
@@ -136,271 +142,7 @@ thread_local! {
     static NEUTERED: std::cell::RefCell<Vec<ParkCheck>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The parked record of `session_id`, read from `store` (a snapshot is
-/// enough).
-pub(crate) fn parked_checkout_in(
-    store: &crate::BrokerStore,
-    session_id: i64,
-) -> Option<ParkedCheckout> {
-    store
-        .meta_get(CHECKOUT_PARKED_KEY)
-        .ok()
-        .flatten()
-        .and_then(|value| serde_json::from_str::<BTreeMap<i64, ParkedCheckout>>(&value).ok())
-        .and_then(|mut parked| parked.remove(&session_id))
-}
-
-/// The sessions whose checkout is recorded as parked, read from `store`.
-/// `None` when the record cannot be read or parsed: the caller then treats
-/// no session as parked.
-pub(crate) fn parked_session_ids_in(
-    store: &crate::BrokerStore,
-) -> Option<std::collections::BTreeSet<i64>> {
-    let value = store.meta_get(CHECKOUT_PARKED_KEY).ok()?;
-    let Some(value) = value else {
-        return Some(std::collections::BTreeSet::new());
-    };
-    serde_json::from_str::<BTreeMap<i64, ParkedCheckout>>(&value)
-        .ok()
-        .map(|parked| parked.into_keys().collect())
-}
-
-/// Record `record` for `session_id` in `stored`, keeping at most `max`
-/// records: the lowest-id clean record goes first, and a record of a park
-/// that held unsaved work is never evicted. `false` (nothing inserted) when
-/// the map is full of such records.
-fn insert_parked_bounded(
-    stored: &mut BTreeMap<i64, ParkedCheckout>,
-    session_id: i64,
-    record: ParkedCheckout,
-    max: usize,
-) -> bool {
-    if !stored.contains_key(&session_id) && stored.len() >= max {
-        let Some(evict) = stored
-            .iter()
-            .find(|(_, parked)| parked.snapshot.is_none())
-            .map(|(id, _)| *id)
-        else {
-            return false;
-        };
-        stored.remove(&evict);
-    }
-    stored.insert(session_id, record);
-    true
-}
-
 impl Broker {
-    /// The parked record of `session_id`, if its checkout is parked.
-    pub(crate) fn parked_checkout(&self, session_id: i64) -> Option<ParkedCheckout> {
-        parked_checkout_in(self.store_ref(), session_id)
-    }
-
-    /// Whether `session`'s parked checkout held work Git does not name: its
-    /// snapshot held more than its HEAD (staged, unstaged or untracked
-    /// files, an operation in progress), or that HEAD was not on the session
-    /// branch. Decided when the checkout was parked and recorded with it
-    /// (`ParkedCheckout::snapshot`), so a branch that moves later cannot turn
-    /// a clean park into one, nor the reverse. `false` for a session that is
-    /// not parked.
-    pub(crate) fn parked_holds_unsaved_work(&self, session: &Session) -> bool {
-        self.parked_checkout(session.id)
-            .is_some_and(|parked| parked.snapshot.is_some())
-    }
-
-    /// The commit a parked session's checkout was parked at, while its
-    /// checkout is absent and the kept branch still holds that commit: the
-    /// auto-close lanes judge a parked session by it instead of by a
-    /// checkout's HEAD. `None` for any other session, and for a parked
-    /// session that held unsaved work: it has no clean checkout to judge,
-    /// so no lane may take it for one.
-    pub(crate) fn parked_head(&self, session: &Session) -> Option<String> {
-        if !std::fs::symlink_metadata(&session.worktree_path)
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        {
-            return None;
-        }
-        let parked = self.parked_checkout(session.id)?;
-        if parked.snapshot.is_some() {
-            return None;
-        }
-        let tip = self
-            .repo_handle()
-            .resolve_ref(&format!("refs/heads/{}", parked.branch))?;
-        (parked.path == session.worktree_path
-            && parked.branch == session.branch
-            && tip == parked.head)
-            .then_some(parked.head)
-    }
-
-    /// Of `sessions`, those [`Self::parked_head`] would answer for, judged
-    /// by branch tips the caller already listed: the parked records are read
-    /// once and no Git runs, so a queue can ask for every session it holds.
-    pub(crate) fn cleanly_parked_among<'a>(
-        &self,
-        sessions: impl Iterator<Item = &'a Session>,
-        tips: &BTreeMap<String, String>,
-    ) -> std::collections::BTreeSet<i64> {
-        let parked = self
-            .store_ref()
-            .meta_get(CHECKOUT_PARKED_KEY)
-            .ok()
-            .flatten()
-            .and_then(|value| serde_json::from_str::<BTreeMap<i64, ParkedCheckout>>(&value).ok())
-            .unwrap_or_default();
-        sessions
-            .filter(|session| {
-                parked.get(&session.id).is_some_and(|parked| {
-                    parked.snapshot.is_none()
-                        && parked.path == session.worktree_path
-                        && parked.branch == session.branch
-                        && tips.get(&format!("refs/heads/{}", parked.branch)) == Some(&parked.head)
-                        && std::fs::symlink_metadata(&session.worktree_path)
-                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                })
-            })
-            .map(|session| session.id)
-            .collect()
-    }
-
-    /// Park `session_id` as the pass would, without its judgement: record
-    /// the commit the kept branch holds and remove the checkout (tests only).
-    #[cfg(test)]
-    pub(crate) fn park_for_test(&mut self, session_id: i64) {
-        let session = self.store_ref().session(session_id).unwrap();
-        let head = self
-            .repo_handle()
-            .resolve_ref(&format!("refs/heads/{}", session.branch))
-            .expect("the session branch exists");
-        let record = ParkedCheckout {
-            branch: session.branch.clone(),
-            head,
-            path: session.worktree_path.clone(),
-            parked_at_ms: crate::clock::epoch_ms(),
-            snapshot: None,
-        };
-        self.update_meta_json(
-            CHECKOUT_PARKED_KEY,
-            |stored: &mut BTreeMap<i64, ParkedCheckout>| {
-                insert_parked_bounded(stored, session_id, record.clone(), PARK_MEMO_MAX);
-            },
-        )
-        .unwrap();
-        self.repo
-            .worktree_remove_registered(Path::new(&session.worktree_path), true)
-            .unwrap();
-    }
-
-    /// [`Self::park_for_test`] for a checkout holding unsaved work: the
-    /// snapshot is taken and recorded as a dirty park records it (tests only).
-    #[cfg(test)]
-    pub(crate) fn park_dirty_for_test(&mut self, session_id: i64) {
-        let session = self.store_ref().session(session_id).unwrap();
-        let worktree = PathBuf::from(&session.worktree_path);
-        let snapshot = self
-            .snapshot_for_retirement_within(&session, &worktree, Duration::from_secs(60))
-            .expect("the checkout can be snapshotted");
-        let record = ParkedCheckout {
-            branch: session.branch.clone(),
-            head: snapshot.head,
-            path: session.worktree_path.clone(),
-            parked_at_ms: crate::clock::epoch_ms(),
-            snapshot: Some(snapshot.envelope),
-        };
-        self.update_meta_json(
-            CHECKOUT_PARKED_KEY,
-            |stored: &mut BTreeMap<i64, ParkedCheckout>| {
-                insert_parked_bounded(stored, session_id, record.clone(), PARK_MEMO_MAX);
-            },
-        )
-        .unwrap();
-        self.repo
-            .worktree_remove_registered(&worktree, true)
-            .unwrap();
-    }
-
-    /// The command that restores `session_id`'s parked checkout: the prepare
-    /// command when the repository declares a preparation (the restore marks
-    /// it stale), otherwise a no-op `exec`, which does not depend on one.
-    pub(crate) fn parked_restore_command(&self, session_id: i64) -> String {
-        match crate::preparation::load_config(self.main_root()) {
-            Ok(Some(_)) => restore_and_prepare_command(session_id),
-            _ => restore_only_command(session_id),
-        }
-    }
-
-    /// Whether a checkout holding unsaved work is parked (and not only
-    /// counted): [`PARK_DIRTY_ENABLED_KEY`], else [`PARK_DIRTY_ENABLED_DEFAULT`].
-    pub(crate) fn park_dirty_enabled(&self) -> bool {
-        match self.store_ref().meta_get(PARK_DIRTY_ENABLED_KEY) {
-            Ok(Some(value)) => match value.trim() {
-                "true" => true,
-                "false" => false,
-                _ => PARK_DIRTY_ENABLED_DEFAULT,
-            },
-            _ => PARK_DIRTY_ENABLED_DEFAULT,
-        }
-    }
-
-    /// Record the discard that [`Self::guard_dirty_parked_close`] allowed, now
-    /// that the close or cleanup it allowed has succeeded. A close that failed
-    /// records nothing: the work is still in the snapshot.
-    pub(crate) fn record_dirty_park_discard(
-        &mut self,
-        session: &Session,
-        discard: Option<DirtyParkDiscard>,
-    ) -> Result<(), BrokerOpError> {
-        let Some(discard) = discard else {
-            return Ok(());
-        };
-        self.record_abandoned_unpushed(session, &discard.head, 0, &discard.reason)?;
-        crate::phase_telemetry::add("checkout_park_close_discarded_unsaved", Duration::ZERO);
-        Ok(())
-    }
-
-    /// `finish`, `close` and `cleanup` of a session parked with unsaved work:
-    /// the checkout is absent, so nothing would stop them closing a session
-    /// whose only copy of its edits is the snapshot. Without `discard` this
-    /// refuses as a present dirty checkout does, naming the snapshot ref and
-    /// the commands that bring the work back; with it (`--abandon --reason`,
-    /// `cleanup --force`) the discard is recorded and the ref is left to its
-    /// 30-day expiry after the close. `Ok(None)` for any session not parked
-    /// dirty or closed without a discard; with one, the discard to record
-    /// through [`Self::record_dirty_park_discard`] once the close succeeds.
-    pub(crate) fn guard_dirty_parked_close(
-        &self,
-        session: &Session,
-        discard: Option<&str>,
-    ) -> Result<Option<DirtyParkDiscard>, BrokerOpError> {
-        if !self.parked_holds_unsaved_work(session) {
-            return Ok(None);
-        }
-        let snapshot = super::snapshot::snapshot_ref(session.id);
-        let Some(reason) = discard else {
-            crate::phase_telemetry::add("checkout_park_close_refused_unsaved", Duration::ZERO);
-            return Err(BrokerOpError::DirtyWorktree {
-                id: session.id,
-                reason: format!(
-                    "worktree has uncommitted changes: they are parked in {snapshot} (the checkout was removed); \
-                     restore them with `{}` or `aethyme broker start --reuse`, then commit them, or discard them \
-                     explicitly with --abandon --reason \"<why>\" (cleanup: --force)",
-                    self.parked_restore_command(session.id)
-                ),
-            });
-        };
-        let head = self
-            .parked_checkout(session.id)
-            .map_or_else(String::new, |parked| parked.head);
-        Ok(Some(DirtyParkDiscard {
-            head,
-            reason: format!("unsaved work in {snapshot} discarded: {reason}"),
-        }))
-    }
-
-    /// Every parked session.
-    pub(crate) fn parked_checkouts(&self) -> BTreeMap<i64, ParkedCheckout> {
-        self.meta_json(CHECKOUT_PARKED_KEY)
-    }
-
     /// Park the checkouts of stale or idle open sessions, oldest activity
     /// first, at most `cap` parks and [`EXAMINED_PER_PASS`] examinations,
     /// until `deadline`, with the evidence of `run` (one open-file
