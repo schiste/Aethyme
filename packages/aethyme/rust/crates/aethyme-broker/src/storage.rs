@@ -31,6 +31,8 @@ pub use kinds::{
     StorageCandidateKind, StorageDirectoryKind, StorageFilesystemKind, StorageMarkerStatus,
     StorageSource,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use observed_empty_checks::preparation_cache_is_observed_empty;
 use owner_retention_checks::OwnerSources;
 pub use plan_types::{
     StorageGitEntry, StoragePlan, StoragePreparationCandidate, StoragePreparationEntry,
@@ -51,40 +53,15 @@ pub use report_types::{
 };
 use root_inspection::inspect_root;
 use root_layout::{DiskObservation, MarkerObservation, StorageRootLayout};
-use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-mod apply_removal;
-mod apply_types;
-mod context;
-mod error;
-mod kinds;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-mod observed_empty_checks;
-mod owner_retention_checks;
-mod plan_types;
-mod planning;
-mod primary_inspection;
-mod recovery_archives;
-mod report_types;
-mod root_inspection;
-mod root_layout;
-mod rotation_accounting;
-mod rotation_lap;
-mod sweep_coverage_removal;
-mod sweep_lease;
-mod sweep_recovery;
-mod sweep_report;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use observed_empty_checks::preparation_cache_is_observed_empty;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use rotation_accounting::account_journal_rotation_recovery;
 use rotation_accounting::account_rotation_recovery;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use rotation_lap::{PreparationRotationJournalLap, preparation_rotation_journal_root_identity};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sweep_coverage_removal::sweep_preparation_cache_with_coverage_and_observer;
 #[cfg(test)]
 use sweep_lease::preparation_cache_lease_request;
@@ -95,6 +72,64 @@ use sweep_lease::{
 pub(crate) use sweep_recovery::recover_preparation_caches_for_bindings;
 use sweep_report::preparation_cache_sweep_report;
 pub(crate) use sweep_report::{PreparationCacheCoverageDeferral, PreparationCacheSweepReport};
+
+mod apply_removal;
+mod apply_types;
+mod cache_bindings;
+mod cache_inspection_verdict;
+mod cache_key_checks;
+mod cache_tree_removal;
+mod candidate_apply_removal;
+mod candidate_shape_checks;
+mod context;
+mod error;
+mod kinds;
+mod live_keys;
+mod live_roots;
+mod liveness_checks;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod observed_empty_checks;
+mod owner_retention_checks;
+mod plan_types;
+mod planning;
+mod primary_inspection;
+mod recovery_archives;
+mod report_types;
+mod retired_store_layout;
+mod root_inspection;
+mod root_layout;
+mod rotation_accounting;
+mod rotation_lap;
+mod sweep_coverage_removal;
+mod sweep_lease;
+mod sweep_recovery;
+mod sweep_report;
+
+use cache_bindings::{discover_additional_worktree_cache_bindings, worktree_volume_cache_paths};
+use cache_inspection_verdict::inspect_preparation_cache_with_liveness;
+use cache_key_checks::{
+    is_lowercase_hex, is_preparation_cache_key, is_shared_package_store,
+    preparation_cache_repository_identity,
+};
+use cache_tree_removal::{
+    PACKAGE_STORE_MEASUREMENT_MAX_ENTRIES, remove_preparation_cache_tree_with_binding_and_observer,
+    remove_retired_package_store,
+};
+use candidate_apply_removal::apply_preparation_candidate_with_binding;
+#[cfg(test)]
+use candidate_apply_removal::{
+    apply_preparation_candidate_with_optional_binding,
+    apply_preparation_candidate_with_optional_binding_and_observer,
+};
+use candidate_shape_checks::{is_enrolled_primary_checkout, validate_preparation_candidate_shape};
+use live_keys::current_preparation_keys;
+#[cfg(test)]
+use live_roots::preparation_live_root_children;
+use live_roots::{preparation_live_roots, preparation_live_roots_with_reader};
+#[cfg(test)]
+use liveness_checks::resolve_preparation_liveness_before;
+use liveness_checks::{PreparationCacheLiveness, resolve_preparation_liveness};
+use retired_store_layout::retired_preparation_store_layout;
 
 pub const STORAGE_PLAN_SCHEMA_VERSION: u32 = 3;
 
@@ -563,36 +598,6 @@ fn discover_preparation_live_roots_from_roots(
     Ok(roots.into_iter().collect())
 }
 
-fn current_preparation_keys(
-    roots: &[PathBuf],
-    deadline: std::time::Instant,
-) -> Result<BTreeSet<String>, StorageError> {
-    let mut keys = BTreeSet::new();
-    for root in roots {
-        check_preparation_sweep_deadline(deadline)?;
-        // Inventory can contain direct regular-file roots (for example, a
-        // .DS_Store entry). They cannot contain a checkout, so omit them from
-        // cache liveness. Do not treat any other lstat result as safe; defer
-        // to the shared reader so its existing error handling remains
-        // authoritative for symlinks, special files, and I/O failures.
-        if matches!(
-            std::fs::symlink_metadata(root),
-            Ok(metadata) if metadata.file_type().is_file()
-        ) {
-            continue;
-        }
-        let key = crate::preparation::current_cache_key_before(root, Some(deadline)).map_err(
-            |error| StorageError::Unavailable {
-                reason: format!("checkout preparation liveness is unknown: {error}"),
-            },
-        )?;
-        if let Some(key) = key {
-            keys.insert(key);
-        }
-    }
-    Ok(keys)
-}
-
 #[cfg(test)]
 fn read_worktree_marker_for_liveness(
     root: &Path,
@@ -618,386 +623,6 @@ fn read_worktree_marker_for_liveness(
     Ok(Some(marker))
 }
 
-fn preparation_live_roots(
-    main_root: &Path,
-    primary_checkouts: &[StoragePrimaryCheckout],
-    roots: &[StorageRoot],
-    verified_worktree_cache_paths: &BTreeSet<PathBuf>,
-) -> Result<Vec<PathBuf>, StorageError> {
-    let mut enumerate_children = preparation_live_root_children;
-    preparation_live_roots_with_reader(
-        main_root,
-        primary_checkouts,
-        roots,
-        verified_worktree_cache_paths,
-        &mut enumerate_children,
-    )
-}
-
-fn preparation_live_roots_with_reader<F>(
-    main_root: &Path,
-    primary_checkouts: &[StoragePrimaryCheckout],
-    roots: &[StorageRoot],
-    verified_worktree_cache_paths: &BTreeSet<PathBuf>,
-    enumerate_children: &mut F,
-) -> Result<Vec<PathBuf>, StorageError>
-where
-    F: FnMut(&Path) -> Result<Vec<PathBuf>, StorageError>,
-{
-    let mut enumerate_verified_children = |parent: &Path| {
-        let children = enumerate_children(parent)?;
-        for child in &children {
-            if child.file_name().is_some_and(|name| {
-                name == std::ffi::OsStr::new(
-                    crate::broker::lifecycle::WORKTREE_VOLUME_PREPARATION_CACHE_ROOT,
-                )
-            }) && !verified_worktree_cache_paths.contains(child)
-            {
-                return Err(StorageError::Unavailable {
-                    reason: format!(
-                        "live-root inventory found an unverified reserved preparation-cache child at {}; cache liveness is incomplete",
-                        child.display()
-                    ),
-                });
-            }
-        }
-        Ok(children)
-    };
-    let mut live_roots = primary_checkouts
-        .iter()
-        .map(|checkout| normalise(&checkout.path))
-        .collect::<Vec<_>>();
-    live_roots.push(normalise(main_root));
-    // Use the same population for inventory and immediate deletion checks.
-    // Session worktrees, not just primary checkouts, consume shared entries.
-    for root in roots {
-        // `inspect_root` already knows that a non-directory entry is not a
-        // storage container, and that a Git checkout placed at the container
-        // level is never reconciled as one. Preserve the observed path without
-        // walking through it. Cache liveness distinguishes regular files,
-        // which cannot contain a checkout, from symlinks and other unresolved
-        // types, which keep the inventory unknown.
-        if root.filesystem_kind != StorageFilesystemKind::Directory
-            || root.marker_status == StorageMarkerStatus::NotApplicable
-        {
-            // Keep the observed spelling: `normalise` canonicalizes symlinks,
-            // which would turn an unknown root into its target.
-            live_roots.push(root.path.clone());
-            continue;
-        }
-        for child_path in enumerate_verified_children(&root.path)? {
-            if !verified_worktree_cache_paths.contains(&child_path) {
-                live_roots.push(normalise(&child_path));
-            }
-        }
-    }
-    // Include sessions from every exact captured placement root that carries
-    // a valid cache. A fallback root may not be in the currently selected
-    // storage layout, but its live worktrees still protect shared cache keys.
-    for cache_path in verified_worktree_cache_paths {
-        let Some(placement_root) = cache_path.parent() else {
-            continue;
-        };
-        for child_path in enumerate_verified_children(placement_root)? {
-            if child_path != *cache_path {
-                live_roots.push(normalise(&child_path));
-            }
-        }
-    }
-    live_roots.sort();
-    live_roots.dedup();
-    Ok(live_roots)
-}
-
-fn preparation_live_root_children(root: &Path) -> Result<Vec<PathBuf>, StorageError> {
-    let metadata = std::fs::symlink_metadata(root).map_err(|source| StorageError::Io {
-        path: root.to_path_buf(),
-        source,
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(StorageError::Unavailable {
-            reason: format!(
-                "live-root inventory path {} is not a real directory; cache liveness is incomplete",
-                root.display()
-            ),
-        });
-    }
-    let children = std::fs::read_dir(root).map_err(|source| StorageError::Io {
-        path: root.to_path_buf(),
-        source,
-    })?;
-    let mut paths = Vec::new();
-    for child in children {
-        let child = child.map_err(|source| StorageError::Io {
-            path: root.to_path_buf(),
-            source,
-        })?;
-        let path = child.path();
-        let file_type = child.file_type().map_err(|source| StorageError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        if file_type.is_symlink() {
-            return Err(StorageError::Unavailable {
-                reason: format!(
-                    "live-root inventory encountered a symlink at {}; cache liveness is incomplete",
-                    path.display()
-                ),
-            });
-        }
-        if !file_type.is_dir() {
-            if child.file_name()
-                == std::ffi::OsStr::new(
-                    crate::broker::lifecycle::WORKTREE_VOLUME_PREPARATION_CACHE_ROOT,
-                )
-            {
-                return Err(StorageError::Unavailable {
-                    reason: format!(
-                        "live-root inventory found a reserved preparation-cache child that is not a real directory at {}; cache liveness is incomplete",
-                        path.display()
-                    ),
-                });
-            }
-            continue;
-        }
-        paths.push(path);
-    }
-    Ok(paths)
-}
-
-fn discover_additional_worktree_cache_bindings(
-    main_root: &Path,
-    placement_roots: &[PathBuf],
-    host_resource_db_path: Option<&Path>,
-    existing_bindings: &[crate::broker::PreparationCacheRootBinding],
-    this_repository: Option<&ThisRepository>,
-) -> Vec<crate::broker::PreparationCacheRootBinding> {
-    let Some(resource_db_path) = host_resource_db_path else {
-        return Vec::new();
-    };
-    let existing_paths = worktree_volume_cache_paths(existing_bindings);
-    let main_root = normalise(main_root);
-    let discovery_started = Instant::now();
-
-    crate::git::with_git_deadline(WORKTREE_CACHE_ROOT_DISCOVERY_BUDGET, || {
-        let mut bindings = Vec::new();
-        for placement_root in placement_roots {
-            if discovery_started.elapsed() >= WORKTREE_CACHE_ROOT_DISCOVERY_BUDGET {
-                break;
-            }
-            let placement_metadata = match std::fs::symlink_metadata(placement_root) {
-                Ok(metadata) => metadata,
-                Err(_) => continue,
-            };
-            if placement_metadata.file_type().is_symlink() || !placement_metadata.is_dir() {
-                continue;
-            }
-            let cache_root = placement_root
-                .join(crate::broker::lifecycle::WORKTREE_VOLUME_PREPARATION_CACHE_ROOT);
-            if existing_paths.contains(&cache_root) {
-                continue;
-            }
-            let cache_metadata = match std::fs::symlink_metadata(&cache_root) {
-                Ok(metadata) => metadata,
-                Err(_) => continue,
-            };
-            if cache_metadata.file_type().is_symlink() || !cache_metadata.is_dir() {
-                continue;
-            }
-
-            let marker_path = placement_root.join(WORKTREE_ROOT_MARKER);
-            let marker_bytes = match crate::preparation::read_bounded_regular_file_for_liveness(
-                &marker_path,
-                WORKTREE_ROOT_MARKER_MAX_BYTES,
-                discovery_started + WORKTREE_CACHE_ROOT_DISCOVERY_BUDGET,
-            ) {
-                Ok(Some(bytes)) => bytes,
-                Ok(None) | Err(_) => continue,
-            };
-            let marker = match serde_json::from_slice::<WorktreeRootMarker>(&marker_bytes) {
-                Ok(marker)
-                    if marker.schema_version == WORKTREE_ROOT_SCHEMA_VERSION
-                        && !marker.repository_key.is_empty() =>
-                {
-                    marker
-                }
-                Ok(_) | Err(_) => continue,
-            };
-            let marker_root = normalise(&marker.repository_root);
-            let repository_key_matches = if marker_root == main_root {
-                this_repository.is_some_and(|repository| {
-                    repository.main_root == main_root && repository.key == marker.repository_key
-                })
-            } else {
-                let Ok(repository) = GitRepo::discover(&marker.repository_root) else {
-                    continue;
-                };
-                let Ok(common_dir) = repository.git_common_dir() else {
-                    continue;
-                };
-                let Some(owner_root) = common_dir.parent() else {
-                    continue;
-                };
-                normalise(owner_root) == marker_root
-                    && crate::host_state::repository_key(owner_root, Some(&common_dir))
-                        == marker.repository_key
-            };
-            if !repository_key_matches
-                || discovery_started.elapsed() >= WORKTREE_CACHE_ROOT_DISCOVERY_BUDGET
-            {
-                continue;
-            }
-
-            let binding =
-                match crate::broker::lifecycle::capture_worktree_volume_preparation_cache_root(
-                    placement_root,
-                    &marker,
-                    resource_db_path,
-                ) {
-                    Ok(Some(binding)) => binding,
-                    Ok(None) | Err(_) => continue,
-                };
-            if binding.validate().is_err()
-                || binding
-                    .root_guard
-                    .as_ref()
-                    .and_then(|guard| guard.placement_root.as_ref())
-                    .is_none()
-            {
-                continue;
-            }
-            bindings.push(binding);
-        }
-        bindings.sort_by(|left, right| left.path.cmp(&right.path));
-        bindings.dedup_by(|left, right| left.path == right.path);
-        bindings
-    })
-}
-
-fn worktree_volume_cache_paths(
-    bindings: &[crate::broker::PreparationCacheRootBinding],
-) -> BTreeSet<PathBuf> {
-    bindings
-        .iter()
-        .filter_map(|binding| {
-            binding
-                .root_guard
-                .as_ref()?
-                .placement_root
-                .as_ref()
-                .map(|placement_root| {
-                    placement_root
-                        .path
-                        .join(crate::broker::lifecycle::WORKTREE_VOLUME_PREPARATION_CACHE_ROOT)
-                })
-        })
-        .collect()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PreparationCacheLiveness {
-    Known(BTreeSet<String>),
-    Unknown,
-}
-
-fn resolve_preparation_liveness(live_roots: &[PathBuf]) -> PreparationCacheLiveness {
-    let deadline = Instant::now() + PREPARATION_PLAN_LIVENESS_BUDGET;
-    resolve_preparation_liveness_before(
-        live_roots,
-        deadline,
-        Instant::now,
-        |root, root_deadline| {
-            crate::preparation::current_cache_key_before(root, Some(root_deadline))
-        },
-    )
-}
-
-fn resolve_preparation_liveness_before<F, N, E>(
-    live_roots: &[PathBuf],
-    deadline: Instant,
-    mut now: N,
-    mut resolve_key: F,
-) -> PreparationCacheLiveness
-where
-    F: FnMut(&Path, Instant) -> Result<Option<String>, E>,
-    N: FnMut() -> Instant,
-{
-    let mut live_keys = BTreeSet::new();
-    for root in live_roots {
-        let started_at = now();
-        if started_at >= deadline {
-            return PreparationCacheLiveness::Unknown;
-        }
-        let root_deadline = started_at
-            .checked_add(PREPARATION_PLAN_LIVENESS_ROOT_BUDGET)
-            .map_or(deadline, |root_deadline| root_deadline.min(deadline));
-
-        let before = match std::fs::symlink_metadata(root) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => metadata,
-            Ok(metadata) if metadata.file_type().is_file() => continue,
-            Ok(_) | Err(_) => return PreparationCacheLiveness::Unknown,
-        };
-        if now() >= root_deadline || now() >= deadline {
-            return PreparationCacheLiveness::Unknown;
-        }
-
-        let key = match resolve_key(root, root_deadline) {
-            Ok(key) => key,
-            Err(_) => return PreparationCacheLiveness::Unknown,
-        };
-        if now() >= root_deadline || now() >= deadline {
-            return PreparationCacheLiveness::Unknown;
-        }
-
-        let after = match std::fs::symlink_metadata(root) {
-            Ok(metadata) => metadata,
-            Err(_) => return PreparationCacheLiveness::Unknown,
-        };
-        if !same_preparation_root_version(&before, &after)
-            || now() >= root_deadline
-            || now() >= deadline
-        {
-            return PreparationCacheLiveness::Unknown;
-        }
-        if let Some(key) = key {
-            live_keys.insert(key);
-        }
-    }
-    PreparationCacheLiveness::Known(live_keys)
-}
-
-fn same_preparation_root_version(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
-    if !before.is_dir()
-        || !after.is_dir()
-        || before.file_type().is_symlink()
-        || after.file_type().is_symlink()
-    {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-
-        before.dev() == after.dev()
-            && before.ino() == after.ino()
-            && before.mtime() == after.mtime()
-            && before.mtime_nsec() == after.mtime_nsec()
-            && before.ctime() == after.ctime()
-            && before.ctime_nsec() == after.ctime_nsec()
-    }
-    #[cfg(not(unix))]
-    {
-        let created_before = before.created().ok();
-        let created_after = after.created().ok();
-        let modified_before = before.modified().ok();
-        let modified_after = after.modified().ok();
-        created_before.is_some()
-            && created_before == created_after
-            && modified_before.is_some()
-            && modified_before == modified_after
-    }
-}
-
 #[cfg(test)]
 fn inspect_preparation_cache(
     cache_root: &Path,
@@ -1010,316 +635,6 @@ fn inspect_preparation_cache(
 ) {
     let liveness = resolve_preparation_liveness(live_roots);
     inspect_preparation_cache_with_liveness(cache_root, &liveness, scan, records)
-}
-
-fn inspect_preparation_cache_with_liveness(
-    cache_root: &Path,
-    liveness: &PreparationCacheLiveness,
-    scan: crate::SizeScan,
-    records: &mut crate::measurement::SizeRecords,
-) -> (
-    Vec<StoragePreparationEntry>,
-    Vec<StoragePreparationCandidate>,
-) {
-    let liveness_unknown = matches!(liveness, PreparationCacheLiveness::Unknown);
-
-    let mut entries = Vec::new();
-    let Ok(repositories) = std::fs::read_dir(cache_root) else {
-        return (entries, Vec::new());
-    };
-    for repository in repositories.flatten() {
-        let repository_path = repository.path();
-        if !is_real_directory(&repository_path) {
-            continue;
-        }
-        let repository_name = repository.file_name().to_string_lossy().into_owned();
-        let Some((_, retired)) = preparation_cache_repository_identity(&repository_name) else {
-            entries.push(retained_preparation_entry(
-                repository_path,
-                repository_name,
-                String::new(),
-                "repository directory name is not a managed preparation-cache identity; retained",
-            ));
-            continue;
-        };
-        if retired {
-            if liveness_unknown {
-                entries.push(retained_preparation_entry(
-                    repository_path,
-                    repository_name,
-                    String::new(),
-                    "checkout preparation liveness could not be verified; retaining cache entries",
-                ));
-                continue;
-            }
-            let managed_layout = retired_preparation_store_layout(&repository_path, None);
-            let estimated_bytes = managed_layout
-                .then(|| observed_size(&repository_path, scan, records))
-                .flatten();
-            let estimated_inodes = managed_layout
-                .then(|| observed_inodes(&repository_path, records))
-                .flatten();
-            entries.push(StoragePreparationEntry {
-                path: repository_path,
-                repository: repository_name,
-                key: String::new(),
-                estimated_bytes,
-                estimated_inodes,
-                reclaimable: managed_layout,
-                reason: if managed_layout {
-                    "retired preparation-cache store from a completed budget rotation".into()
-                } else {
-                    "retired preparation-cache store has an unknown layout; retained".into()
-                },
-            });
-            continue;
-        }
-        let Ok(keys) = std::fs::read_dir(&repository_path) else {
-            entries.push(retained_preparation_entry(
-                repository_path,
-                repository_name,
-                String::new(),
-                "preparation-cache keys could not be inspected; retained",
-            ));
-            continue;
-        };
-        for key_entry in keys.flatten() {
-            let path = key_entry.path();
-            let key = key_entry.file_name().to_string_lossy().into_owned();
-            if is_real_directory(&path) && is_shared_package_store(&key) {
-                entries.push(retained_preparation_entry(
-                    path,
-                    repository_name.clone(),
-                    key,
-                    "repository-wide package store shared by every input set; removed only by a whole-store rotation",
-                ));
-                continue;
-            }
-            if !is_real_directory(&path) || !is_preparation_cache_key(&key) {
-                entries.push(retained_preparation_entry(
-                    path,
-                    repository_name.clone(),
-                    key,
-                    "preparation-cache key path does not match the managed layout; retained",
-                ));
-                continue;
-            }
-            let live = match liveness {
-                PreparationCacheLiveness::Known(live_keys) => live_keys.contains(&key),
-                PreparationCacheLiveness::Unknown => true,
-            };
-            // Measuring is the expensive half, so a live entry is counted but
-            // never walked: its size cannot change the decision.
-            let estimated_bytes = if !live {
-                observed_size(&path, scan, records)
-            } else {
-                None
-            };
-            let estimated_inodes = if !live {
-                observed_inodes(&path, records)
-            } else {
-                None
-            };
-            let reason = if liveness_unknown {
-                "checkout preparation liveness could not be verified; retaining cache entries"
-                    .into()
-            } else if live {
-                "a checkout on this host still computes this key".into()
-            } else {
-                "no checkout on this host computes this key; its inputs have changed".into()
-            };
-            entries.push(StoragePreparationEntry {
-                path,
-                repository: repository_name.clone(),
-                key,
-                estimated_bytes,
-                estimated_inodes,
-                reclaimable: !live,
-                reason,
-            });
-        }
-    }
-    entries.sort_by(|left, right| left.path.cmp(&right.path));
-    let candidates = entries
-        .iter()
-        .filter(|entry| entry.reclaimable)
-        .map(|entry| StoragePreparationCandidate {
-            path: entry.path.clone(),
-            repository: entry.repository.clone(),
-            key: entry.key.clone(),
-            estimated_bytes: entry.estimated_bytes,
-            estimated_inodes: entry.estimated_inodes,
-            reason: entry.reason.clone(),
-        })
-        .collect::<Vec<_>>();
-    (entries, candidates)
-}
-
-fn retained_preparation_entry(
-    path: PathBuf,
-    repository: String,
-    key: String,
-    reason: &str,
-) -> StoragePreparationEntry {
-    StoragePreparationEntry {
-        path,
-        repository,
-        key,
-        estimated_bytes: None,
-        estimated_inodes: None,
-        reclaimable: false,
-        reason: reason.into(),
-    }
-}
-
-fn is_lowercase_hex(value: &str, length: usize) -> bool {
-    value.len() == length
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn is_preparation_cache_key(value: &str) -> bool {
-    is_lowercase_hex(value, 12)
-}
-
-/// The repository-wide package-manager store beside the digest keys.
-fn is_shared_package_store(value: &str) -> bool {
-    value == crate::preparation::package_store::SHARED_PACKAGE_STORE_DIR
-}
-
-/// Entries a sweep's bounded package-store measurement may visit.
-const PACKAGE_STORE_MEASUREMENT_MAX_ENTRIES: usize = 200_000;
-
-/// Remove a retired package store within `deadline`, counting it as one
-/// removed entry when complete. Returns whether it is gone.
-fn remove_retired_package_store(
-    path: &Path,
-    deadline: std::time::Instant,
-    root_binding: Option<&crate::broker::PreparationCacheRootBinding>,
-    removed: &mut usize,
-    filesystem_entries_reclaimed: &mut usize,
-) -> bool {
-    let started = Instant::now();
-    let result = remove_preparation_cache_tree_with_binding_and_observer(
-        path,
-        Some(deadline),
-        root_binding,
-        &mut || Ok(()),
-    );
-    crate::phase_telemetry::add("package_store_retired_removal", started.elapsed());
-    match result {
-        Ok((TreeRemoval::Complete, count)) => {
-            *removed = removed.saturating_add(1);
-            *filesystem_entries_reclaimed = filesystem_entries_reclaimed.saturating_add(count);
-            true
-        }
-        Ok((TreeRemoval::Interrupted, count)) => {
-            *filesystem_entries_reclaimed = filesystem_entries_reclaimed.saturating_add(count);
-            false
-        }
-        Err(error) => {
-            *filesystem_entries_reclaimed =
-                filesystem_entries_reclaimed.saturating_add(error.entries_reclaimed);
-            false
-        }
-    }
-}
-
-fn preparation_cache_repository_identity(name: &str) -> Option<(&str, bool)> {
-    if is_lowercase_hex(name, 64) {
-        return Some((name, false));
-    }
-
-    let (repository, retired_suffix) = name.split_once(".retired-")?;
-    if !is_lowercase_hex(repository, 64) {
-        return None;
-    }
-    let (timestamp_text, process_id_text) = retired_suffix.split_once('-')?;
-    let timestamp = timestamp_text.parse::<u128>().ok()?;
-    let process_id = process_id_text.parse::<u32>().ok()?;
-    if process_id == 0
-        || timestamp.to_string() != timestamp_text
-        || process_id.to_string() != process_id_text
-    {
-        return None;
-    }
-    Some((repository, true))
-}
-
-fn retired_preparation_store_layout(path: &Path, deadline: Option<std::time::Instant>) -> bool {
-    if !is_real_directory(path) {
-        return false;
-    }
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return false;
-    };
-    let mut examined = 0_usize;
-    for entry in entries {
-        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-            return false;
-        }
-        examined += 1;
-        if examined > PREPARATION_RETIRED_STORE_MAX_KEYS {
-            return false;
-        }
-        let Ok(entry) = entry else {
-            return false;
-        };
-        let Ok(file_type) = entry.file_type() else {
-            return false;
-        };
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if file_type.is_symlink()
-            || !file_type.is_dir()
-            || !(is_preparation_cache_key(&name)
-                || is_shared_package_store(&name)
-                || crate::preparation::package_store::is_retired_store_name(&name))
-        {
-            return false;
-        }
-    }
-    deadline.is_none_or(|deadline| std::time::Instant::now() < deadline)
-}
-
-/// Remove a preparation-cache tree while revalidating its captured root
-/// before every unlink and any witness restoration.
-fn remove_preparation_cache_tree_with_binding_and_observer(
-    path: &Path,
-    deadline: Option<std::time::Instant>,
-    root_binding: Option<&crate::broker::PreparationCacheRootBinding>,
-    observer: &mut impl FnMut() -> std::io::Result<()>,
-) -> Result<(TreeRemoval, usize), crate::gc::TreeRemovalError> {
-    let validate_binding = || {
-        if let Some(binding) = root_binding {
-            binding.validate().map_err(|error| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("captured preparation-cache root changed: {error}"),
-                )
-            })?;
-        }
-        Ok(())
-    };
-    validate_binding().map_err(|source| crate::gc::TreeRemovalError {
-        source,
-        entries_reclaimed: 0,
-    })?;
-    let result = remove_condemned_tree_with_progress_and_guard(path, None, deadline, || {
-        observer()?;
-        validate_binding()
-    });
-    match result {
-        Ok((outcome, entries_reclaimed)) => {
-            validate_binding().map_err(|source| crate::gc::TreeRemovalError {
-                source,
-                entries_reclaimed,
-            })?;
-            Ok((outcome, entries_reclaimed))
-        }
-        Err(error) => Err(error),
-    }
 }
 
 #[cfg(test)]
@@ -1356,44 +671,6 @@ fn apply_preparation_candidate_with_root_identity(
     )
 }
 
-fn apply_preparation_candidate_with_binding(
-    candidate: &StoragePreparationCandidate,
-    live_roots: &[PathBuf],
-    resource_db_path: &Path,
-    binding: &crate::broker::PreparationCacheRootBinding,
-) -> Result<u64, String> {
-    binding
-        .validate()
-        .map_err(|error| format!("captured preparation-cache root changed: {error}"))?;
-    apply_preparation_candidate_with_optional_binding(
-        candidate,
-        live_roots,
-        resource_db_path,
-        &binding.path,
-        binding.identity.as_deref(),
-        Some(binding),
-    )
-}
-
-fn apply_preparation_candidate_with_optional_binding(
-    candidate: &StoragePreparationCandidate,
-    live_roots: &[PathBuf],
-    resource_db_path: &Path,
-    cache_root: &Path,
-    expected_root_identity: Option<&[u8]>,
-    root_binding: Option<&crate::broker::PreparationCacheRootBinding>,
-) -> Result<u64, String> {
-    apply_preparation_candidate_with_optional_binding_and_observer(
-        candidate,
-        live_roots,
-        resource_db_path,
-        cache_root,
-        expected_root_identity,
-        root_binding,
-        &mut || Ok(()),
-    )
-}
-
 #[cfg(test)]
 fn apply_preparation_candidate_with_binding_and_observer(
     candidate: &StoragePreparationCandidate,
@@ -1411,192 +688,6 @@ fn apply_preparation_candidate_with_binding_and_observer(
         Some(binding),
         observer,
     )
-}
-
-fn apply_preparation_candidate_with_optional_binding_and_observer(
-    candidate: &StoragePreparationCandidate,
-    live_roots: &[PathBuf],
-    resource_db_path: &Path,
-    cache_root: &Path,
-    expected_root_identity: Option<&[u8]>,
-    root_binding: Option<&crate::broker::PreparationCacheRootBinding>,
-    observer: &mut impl FnMut() -> std::io::Result<()>,
-) -> Result<u64, String> {
-    let deadline = std::time::Instant::now() + PREPARATION_APPLY_DEADLINE;
-    let (lease_repository, retired) = validate_preparation_candidate_shape(candidate, cache_root)?;
-    if !crate::preparation::preparation_cache_root_identity_matches(
-        cache_root,
-        expected_root_identity,
-    ) {
-        return Err("captured preparation-cache root changed; review a fresh storage plan".into());
-    }
-    let mut coordinator = None;
-    let grant = acquire_preparation_cache_lease(
-        &mut coordinator,
-        resource_db_path,
-        cache_root,
-        lease_repository,
-        deadline,
-    )
-    .map_err(|error| match error {
-        PreparationCacheLeaseError::Busy => {
-            "preparation cache is currently in use; no entry was removed".into()
-        }
-        PreparationCacheLeaseError::Deadline => {
-            "preparation-cache lease deadline elapsed; no entry was removed".into()
-        }
-        PreparationCacheLeaseError::Unavailable(reason) => {
-            format!("cannot safely acquire preparation-cache lease: {reason}")
-        }
-    })?;
-    if let Some(binding) = root_binding {
-        binding
-            .validate()
-            .map_err(|error| format!("captured preparation-cache root changed: {error}"))?;
-    }
-    let result = apply_preparation_candidate_under_lease(
-        candidate,
-        live_roots,
-        cache_root,
-        expected_root_identity,
-        deadline,
-        retired,
-        root_binding,
-        observer,
-    );
-    release_preparation_cache_lease(&mut coordinator, &grant);
-    result
-}
-
-// The removal sequence keeps its validated roots, deadline, lease kind, and
-// observer explicit so each safety check remains visible at the call site.
-#[allow(clippy::too_many_arguments)]
-fn apply_preparation_candidate_under_lease(
-    candidate: &StoragePreparationCandidate,
-    live_roots: &[PathBuf],
-    cache_root: &Path,
-    expected_root_identity: Option<&[u8]>,
-    deadline: std::time::Instant,
-    retired: bool,
-    root_binding: Option<&crate::broker::PreparationCacheRootBinding>,
-    observer: &mut impl FnMut() -> std::io::Result<()>,
-) -> Result<u64, String> {
-    if let Some(binding) = root_binding {
-        binding
-            .validate()
-            .map_err(|error| format!("captured preparation-cache root changed: {error}"))?;
-    }
-    if !crate::preparation::preparation_cache_root_identity_matches(
-        cache_root,
-        expected_root_identity,
-    ) {
-        return Err("captured preparation-cache root changed; review a fresh storage plan".into());
-    }
-    let repository_path = cache_root.join(&candidate.repository);
-    if retired {
-        if candidate.path != repository_path
-            || candidate.path.parent() != Some(cache_root)
-            || !is_real_directory(cache_root)
-            || !retired_preparation_store_layout(&candidate.path, Some(deadline))
-        {
-            return Err("retired preparation cache no longer has a managed layout".into());
-        }
-    } else {
-        for root in live_roots {
-            let metadata = std::fs::symlink_metadata(root).map_err(|error| {
-                format!(
-                    "cannot verify preparation liveness at {}: {error}",
-                    root.display()
-                )
-            })?;
-            if metadata.file_type().is_file() {
-                // A regular file cannot be a checkout. Recheck its type at
-                // apply time so a replacement symlink or special file refuses.
-                continue;
-            }
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err(format!(
-                    "cannot verify preparation liveness at {}; it is not a real directory",
-                    root.display()
-                ));
-            }
-            let key = crate::preparation::current_cache_key_before(root, Some(deadline))
-                .map_err(|error| format!("cannot verify preparation liveness: {error}"))?;
-            if key.as_deref() == Some(candidate.key.as_str()) {
-                return Err("a checkout now computes this key again; it is no longer dead".into());
-            }
-        }
-        if candidate.path.parent() != Some(repository_path.as_path())
-            || candidate.path.file_name().and_then(|name| name.to_str())
-                != Some(candidate.key.as_str())
-            || !is_real_directory(cache_root)
-            || !is_real_directory(&repository_path)
-            || !is_real_directory(&candidate.path)
-        {
-            return Err("cache entry is no longer a directory".into());
-        }
-    }
-    let usage = crate::disk_headroom::directory_usage_bounded(&candidate.path, deadline)
-        .ok_or_else(|| "cache entry size could not be verified before the deadline".to_string())?;
-    if check_preparation_sweep_deadline(deadline).is_err()
-        || !is_real_directory(cache_root)
-        || !crate::preparation::preparation_cache_root_identity_matches(
-            cache_root,
-            expected_root_identity,
-        )
-        || !is_real_directory(&candidate.path)
-        || (!retired && !is_real_directory(&repository_path))
-        || (retired && !retired_preparation_store_layout(&candidate.path, Some(deadline)))
-    {
-        return Err("cache entry changed before removal; review a fresh storage plan".into());
-    }
-    if let Some(binding) = root_binding {
-        binding.validate().map_err(|error| {
-            format!("captured preparation-cache root changed before removal: {error}")
-        })?;
-    }
-    match remove_preparation_cache_tree_with_binding_and_observer(
-        &candidate.path,
-        Some(deadline),
-        root_binding,
-        observer,
-    )
-    .map(|(outcome, _entries_reclaimed)| outcome)
-    .map_err(|error| format!("cannot remove cache entry: {}", error.source))?
-    {
-        TreeRemoval::Complete => Ok(usage.bytes),
-        TreeRemoval::Interrupted => {
-            Err("cache removal deadline elapsed; review a fresh storage plan".into())
-        }
-    }
-}
-
-fn validate_preparation_candidate_shape<'a>(
-    candidate: &'a StoragePreparationCandidate,
-    cache_root: &Path,
-) -> Result<(&'a str, bool), String> {
-    let (lease_repository, retired) = preparation_cache_repository_identity(&candidate.repository)
-        .ok_or_else(|| {
-            "preparation-cache repository identity is not a managed lowercase digest".to_string()
-        })?;
-    let repository_path = cache_root.join(&candidate.repository);
-    if retired {
-        if !candidate.key.is_empty() || candidate.path != repository_path {
-            return Err("retired preparation-cache candidate has an invalid path shape".into());
-        }
-    } else if !is_preparation_cache_key(&candidate.key)
-        || candidate.path.parent() != Some(repository_path.as_path())
-        || candidate.path.file_name().and_then(|name| name.to_str()) != Some(candidate.key.as_str())
-    {
-        return Err(
-            "preparation-cache candidate does not match the managed repository/key layout".into(),
-        );
-    }
-    Ok((lease_repository, retired))
-}
-
-fn is_enrolled_primary_checkout(path: &Path) -> bool {
-    aethyme_config::config_exists(&path.join(aethyme_config::CONFIG_DIR), "config")
 }
 
 fn inspect_primary_checkout(
