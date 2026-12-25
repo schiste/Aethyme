@@ -47,6 +47,24 @@ use archive_layout::STAGED_PATCH_FILE;
 use archive_layout::UNSTAGED_PATCH_FILE;
 use archive_layout::UNTRACKED_DIRECTORY;
 pub(crate) use archive_root_types::CheckedArchiveRoot;
+use archive_sizes::MAX_RECOVERY_ARCHIVE_TREE_DEPTH;
+use archive_sizes::MAX_RECOVERY_ARCHIVE_TREE_ENTRIES;
+use archive_sizes::MAX_RECOVERY_MANIFEST_BYTES;
+use archive_sizes::add_archive_size;
+use archive_sizes::archive_root_among;
+use archive_sizes::require_recovery_archive_headroom;
+use archive_sizes::same_path;
+pub(crate) use archive_types::ArchiveProof;
+use archive_types::HasSize;
+use archive_types::LISTING_FIRST_SHARE;
+use archive_types::LISTING_SHARE;
+pub(crate) use archive_types::OwnedRecoveryArchive;
+pub(crate) use archive_types::RecoveryArchiveScan;
+use archive_types::StoredManifest;
+#[cfg(test)]
+use archive_types::listing_stopped_for_test;
+#[cfg(not(test))]
+use archive_types::listing_stopped_for_test;
 use deadline_checks::check_archive_deadline;
 use deadline_checks::check_archive_deadline_io;
 use deadline_checks::effective_archive_deadline;
@@ -86,6 +104,18 @@ pub use plan_types::CleanupResolveOutcome;
 pub use plan_types::CleanupResolvePlan;
 pub use plan_types::RecoveryLandingAssessment;
 pub use plan_types::RecoveryLandingState;
+use record_build::known_recovery_archive_payload_bytes;
+use record_build::retirement_archive_record_bytes;
+use record_build::retirement_archive_record_for_plan;
+#[cfg(test)]
+use record_build::retirement_content_identity_sha256;
+use record_checks::read_retirement_archive_record;
+use record_checks::verify_retirement_archive_record_for_content_identity;
+use record_checks::verify_retirement_archive_record_for_manifest;
+use record_checks::verify_retirement_archive_record_for_plan;
+use record_fields::create_retirement_archive_record;
+use record_fields::retirement_archive_record_sha256;
+use record_fields::validate_retirement_archive_record_fields;
 pub(crate) use restore::{
     ArchiveRestore, restore_incomplete, restore_incomplete_marker, restore_recovery_archive,
     restore_staging_path,
@@ -131,6 +161,7 @@ mod archive_root_locations;
 mod archive_root_types;
 mod archive_sizes;
 mod archive_types;
+mod bundle_roots;
 mod checked_root_checks;
 mod compaction_removal;
 mod deadline_checks;
@@ -145,47 +176,41 @@ mod plan_checks;
 mod plan_entry;
 mod plan_entry_types;
 mod plan_types;
+mod proof_digests;
 mod record_build;
 mod record_checks;
 mod record_fields;
 mod restore;
 mod retirement_plan;
 mod retirement_revalidation;
+mod root_identities;
+mod root_proof_checks;
+mod root_proofs;
 mod schema_versions;
 mod special_node_checks;
 mod stale_partial;
 mod untracked;
 
-use archive_sizes::MAX_RECOVERY_ARCHIVE_TREE_DEPTH;
-use archive_sizes::MAX_RECOVERY_ARCHIVE_TREE_ENTRIES;
-use archive_sizes::MAX_RECOVERY_MANIFEST_BYTES;
-use archive_sizes::add_archive_size;
-use archive_sizes::archive_root_among;
-use archive_sizes::require_recovery_archive_headroom;
-use archive_sizes::same_path;
-pub(crate) use archive_types::ArchiveProof;
-use archive_types::HasSize;
-use archive_types::LISTING_FIRST_SHARE;
-use archive_types::LISTING_SHARE;
-pub(crate) use archive_types::OwnedRecoveryArchive;
-pub(crate) use archive_types::RecoveryArchiveScan;
-use archive_types::StoredManifest;
+use bundle_roots::recovery_archive_prerequisite_refs;
+use bundle_roots::recovery_bundle_refs;
+use bundle_roots::recovery_bundle_roots;
+use bundle_roots::recovery_bundle_roots_from_manifest;
+use proof_digests::delivery_targets_sha256;
+use proof_digests::is_retirement_archive_schema;
+use proof_digests::pinned_retirement_archive_name;
+use proof_digests::recovery_root_proofs_sha256;
+pub(crate) use root_identities::delivery_targets_prefer_exact;
+use root_identities::recovery_bundle_required;
+use root_identities::recovery_root_identities_for_plan_parts;
+use root_identities::recovery_root_is_available;
+use root_proof_checks::validate_available_root_proofs_from_delivery;
+use root_proof_checks::validate_delivery_prerequisites_remain_current;
+use root_proof_checks::validate_root_proof_delivery_availability;
+use root_proof_checks::validate_root_proof_identities;
+use root_proofs::recovery_root_proofs_for_plan_parts;
+use root_proofs::root_available_from_delivery;
 #[cfg(test)]
-use archive_types::listing_stopped_for_test;
-#[cfg(not(test))]
-use archive_types::listing_stopped_for_test;
-use record_build::known_recovery_archive_payload_bytes;
-use record_build::retirement_archive_record_bytes;
-use record_build::retirement_archive_record_for_plan;
-#[cfg(test)]
-use record_build::retirement_content_identity_sha256;
-use record_checks::read_retirement_archive_record;
-use record_checks::verify_retirement_archive_record_for_content_identity;
-use record_checks::verify_retirement_archive_record_for_manifest;
-use record_checks::verify_retirement_archive_record_for_plan;
-use record_fields::create_retirement_archive_record;
-use record_fields::retirement_archive_record_sha256;
-use record_fields::validate_retirement_archive_record_fields;
+use root_proofs::root_available_from_delivery_during_plan;
 
 static ARCHIVE_STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -211,353 +236,6 @@ thread_local! {
     /// classifies archives without reading their content.
     pub(crate) static FULL_ARCHIVE_VERIFICATIONS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
-}
-
-fn recovery_bundle_required(plan: &CleanupResolvePlan) -> bool {
-    !recovery_bundle_roots(plan).is_empty()
-}
-
-fn recovery_root_identities_for_plan_parts(
-    head: &str,
-    branch_ref: &str,
-    branch_tip: Option<&str>,
-    checkout_branch_ref: Option<&str>,
-    checkout_branch_tip: Option<&str>,
-) -> Result<Vec<(String, String)>, String> {
-    let mut roots = std::collections::BTreeMap::from([("HEAD".to_owned(), head.to_owned())]);
-    if let Some(tip) = branch_tip {
-        match roots.insert(branch_ref.to_owned(), tip.to_owned()) {
-            Some(previous) if previous != tip => {
-                return Err("one branch ref resolved to two different archive roots".into());
-            }
-            _ => {}
-        }
-    }
-    if let (Some(reference), Some(tip)) = (checkout_branch_ref, checkout_branch_tip) {
-        match roots.insert(reference.to_owned(), tip.to_owned()) {
-            Some(previous) if previous != tip => {
-                return Err("one branch ref resolved to two different archive roots".into());
-            }
-            _ => {}
-        }
-    }
-    Ok(roots.into_iter().collect())
-}
-
-/// Prefer an exact captured commit before walking unrelated delivery histories.
-/// This only orders witnesses: callers still ask Git to validate ancestry, even
-/// for identical strings, so malformed or missing objects remain refusals.
-pub(crate) fn delivery_targets_prefer_exact<'a>(
-    object_id: &'a str,
-    delivery_targets: &'a [String],
-) -> impl Iterator<Item = &'a String> {
-    delivery_targets
-        .iter()
-        .filter(move |target| target.as_str() == object_id)
-        .chain(
-            delivery_targets
-                .iter()
-                .filter(move |target| target.as_str() != object_id),
-        )
-}
-
-/// An exact bundled root needs no additional current-delivery ancestry proof.
-/// The caller still verifies the archive payload and advertised bundle roots.
-fn recovery_root_is_available(
-    reference: &str,
-    object_id: &str,
-    bundled_roots: &std::collections::BTreeSet<(String, String)>,
-    check_delivery: impl FnOnce() -> Result<bool, String>,
-) -> Result<bool, String> {
-    if bundled_roots.contains(&(reference.to_owned(), object_id.to_owned())) {
-        Ok(true)
-    } else {
-        check_delivery()
-    }
-}
-
-fn root_available_from_delivery(
-    repository: &GitRepo,
-    object_id: &str,
-    delivery_targets: &[String],
-) -> Result<bool, String> {
-    for target in delivery_targets_prefer_exact(object_id, delivery_targets) {
-        match repository.is_ancestor_checked(object_id, target) {
-            Ok(true) => return Ok(true),
-            Ok(false) => {}
-            Err(error) => {
-                return Err(format!(
-                    "cannot check recovery root {object_id} against delivery target {target}: {error}"
-                ));
-            }
-        }
-    }
-    Ok(false)
-}
-
-fn recovery_root_proofs_for_plan_parts(
-    repository: &GitRepo,
-    head: &str,
-    branch_ref: &str,
-    branch_tip: Option<&str>,
-    checkout_branch: (Option<&str>, Option<&str>),
-    delivery_targets: &[String],
-    ancestry_memo: &PlanAncestryMemo,
-) -> Result<Vec<RecoveryRootProof>, String> {
-    let (checkout_branch_ref, checkout_branch_tip) = checkout_branch;
-    recovery_root_identities_for_plan_parts(
-        head,
-        branch_ref,
-        branch_tip,
-        checkout_branch_ref,
-        checkout_branch_tip,
-    )?
-    .into_iter()
-    .map(|(ref_name, object_id)| {
-        Ok(RecoveryRootProof {
-            available_from_delivery: root_available_from_delivery_during_plan(
-                repository,
-                &object_id,
-                delivery_targets,
-                ancestry_memo,
-            )?,
-            ref_name,
-            object_id,
-        })
-    })
-    .collect()
-}
-
-fn root_available_from_delivery_during_plan(
-    repository: &GitRepo,
-    object_id: &str,
-    delivery_targets: &[String],
-    ancestry_memo: &PlanAncestryMemo,
-) -> Result<bool, String> {
-    for target in delivery_targets_prefer_exact(object_id, delivery_targets) {
-        match ancestry_memo.check(repository, object_id, target) {
-            Ok(true) => return Ok(true),
-            Ok(false) => {}
-            Err(error) => {
-                return Err(format!(
-                    "cannot check recovery root {object_id} against delivery target {target}: {error}"
-                ));
-            }
-        }
-    }
-    Ok(false)
-}
-
-fn validate_root_proof_identities(
-    proofs: &[RecoveryRootProof],
-    identities: &[(String, String)],
-) -> Result<(), String> {
-    if proofs.len() != identities.len()
-        || proofs
-            .iter()
-            .zip(identities)
-            .any(|(proof, (reference, object_id))| {
-                proof.ref_name != reference.as_str()
-                    || proof.object_id != object_id.as_str()
-                    || !valid_git_object_id(&proof.object_id)
-            })
-    {
-        return Err("schema v5 recovery root proof does not match its branch identities".into());
-    }
-    Ok(())
-}
-
-fn validate_root_proof_delivery_availability(
-    repository: &GitRepo,
-    delivery_targets: &[String],
-    proofs: &[RecoveryRootProof],
-) -> Result<(), String> {
-    for proof in proofs {
-        let available =
-            root_available_from_delivery(repository, &proof.object_id, delivery_targets)?;
-        if available != proof.available_from_delivery {
-            return Err(format!(
-                "schema v5 recovery root {} has an incorrect delivery-availability proof",
-                proof.ref_name
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn validate_available_root_proofs_from_delivery(
-    repository: &GitRepo,
-    delivery_targets: &[String],
-    proofs: &[RecoveryRootProof],
-) -> Result<(), String> {
-    for proof in proofs.iter().filter(|proof| proof.available_from_delivery) {
-        if !root_available_from_delivery(repository, &proof.object_id, delivery_targets)? {
-            return Err(format!(
-                "schema v5 recovery root {} is marked available but is not held by its recorded delivery targets",
-                proof.ref_name
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn validate_delivery_prerequisites_remain_current(
-    repository: &GitRepo,
-    captured_targets: &[String],
-    current_targets: &[String],
-) -> Result<(), String> {
-    for prerequisite in captured_targets {
-        let mut retained = false;
-        let mut error_detail = None;
-        for target in delivery_targets_prefer_exact(prerequisite, current_targets) {
-            match repository.is_ancestor_checked(prerequisite, target) {
-                Ok(true) => {
-                    retained = true;
-                    break;
-                }
-                Ok(false) => {}
-                Err(error) => error_detail = Some(error.to_string()),
-            }
-        }
-        if !retained {
-            return Err(match error_detail {
-                Some(error) => format!(
-                    "captured archive prerequisite {prerequisite} could not be verified against current delivery targets: {error}"
-                ),
-                None => format!(
-                    "captured archive prerequisite {prerequisite} is no longer retained by current delivery history"
-                ),
-            });
-        }
-    }
-    Ok(())
-}
-
-fn recovery_root_proofs_sha256(proofs: &[RecoveryRootProof]) -> Result<String, String> {
-    let bytes = serde_json::to_vec(proofs)
-        .map_err(|error| format!("cannot encode recovery root proof: {error}"))?;
-    Ok(sha256_hex(&bytes))
-}
-
-fn delivery_targets_sha256(targets: &[String]) -> Result<String, String> {
-    let bytes = serde_json::to_vec(targets)
-        .map_err(|error| format!("cannot encode delivery roots: {error}"))?;
-    Ok(sha256_hex(&bytes))
-}
-
-fn is_retirement_archive_schema(schema_version: u32) -> bool {
-    matches!(
-        schema_version,
-        RETIREMENT_RECOVERY_ARCHIVE_SCHEMA_VERSION
-            | PINNED_RETIREMENT_RECOVERY_ARCHIVE_SCHEMA_VERSION
-    )
-}
-
-fn pinned_retirement_archive_name(
-    session_id: i64,
-    head: &str,
-    retirement_digest: &str,
-) -> Result<String, String> {
-    if session_id <= 0 || !valid_git_object_id(head) || !valid_sha256(retirement_digest) {
-        return Err("cannot name a schema v6 archive from an invalid identity".into());
-    }
-    Ok(format!(
-        "{session_id}-{}-retirement-v6-{retirement_digest}",
-        &head[..12]
-    ))
-}
-
-fn recovery_archive_prerequisite_refs(
-    session_id: i64,
-    retirement_digest: &str,
-    delivery_targets: &[String],
-) -> Result<Vec<RecoveryArchivePrerequisiteRef>, String> {
-    if session_id <= 0 || !valid_sha256(retirement_digest) {
-        return Err(
-            "cannot name archive prerequisite refs from an invalid retirement identity".into(),
-        );
-    }
-    let target_digest = delivery_targets_sha256(delivery_targets)?;
-    let object_ids = delivery_targets
-        .iter()
-        .map(String::as_str)
-        .collect::<std::collections::BTreeSet<_>>();
-    if object_ids.is_empty() {
-        return Err("retirement archive has no delivery prerequisites to pin".into());
-    }
-    if object_ids.len() > MAX_RECOVERY_ARCHIVE_PREREQUISITE_REFS {
-        return Err(format!(
-            "delivery snapshot has {} distinct prerequisites; the supported limit is {}",
-            object_ids.len(),
-            MAX_RECOVERY_ARCHIVE_PREREQUISITE_REFS
-        ));
-    }
-    if object_ids
-        .iter()
-        .any(|object_id| !valid_git_object_id(object_id))
-    {
-        return Err("delivery snapshot contains an invalid prerequisite object id".into());
-    }
-    Ok(object_ids
-        .into_iter()
-        .enumerate()
-        .map(|(index, object_id)| RecoveryArchivePrerequisiteRef {
-            ref_name: format!(
-                "refs/aethyme/recovery-prerequisites/v1/{session_id}/{retirement_digest}/{target_digest}/{index}"
-            ),
-            object_id: object_id.to_owned(),
-        })
-        .collect())
-}
-
-fn recovery_bundle_roots(plan: &CleanupResolvePlan) -> Vec<(String, String)> {
-    if is_retirement_archive_schema(plan.recovery_archive_schema_version) {
-        return plan
-            .recovery_root_proofs
-            .iter()
-            .filter(|proof| !proof.available_from_delivery)
-            .map(|proof| (proof.ref_name.clone(), proof.object_id.clone()))
-            .collect();
-    }
-    if plan.unlanded_commits.is_empty() {
-        Vec::new()
-    } else {
-        vec![("HEAD".to_owned(), plan.head.clone())]
-    }
-}
-
-fn recovery_bundle_refs(plan: &CleanupResolvePlan) -> Vec<String> {
-    recovery_bundle_roots(plan)
-        .into_iter()
-        .filter_map(|(name, _)| (name != "HEAD").then_some(name))
-        .collect()
-}
-
-fn recovery_bundle_roots_from_manifest(
-    manifest: &StoredManifest,
-) -> Result<Vec<(String, String)>, String> {
-    if is_retirement_archive_schema(manifest.schema_version) {
-        let proofs = manifest
-            .recovery_root_proofs
-            .as_ref()
-            .ok_or_else(|| "retirement archive is missing its recovery root proofs".to_owned())?;
-        let digest = recovery_root_proofs_sha256(proofs)?;
-        if Some(digest.as_str()) != manifest.recovery_root_proofs_sha256.as_deref() {
-            return Err(
-                "recovery roots or their delivery availability changed in the manifest".into(),
-            );
-        }
-        return Ok(proofs
-            .iter()
-            .filter(|proof| !proof.available_from_delivery)
-            .map(|proof| (proof.ref_name.clone(), proof.object_id.clone()))
-            .collect());
-    }
-    if manifest.unlanded_commits.is_empty() {
-        Ok(Vec::new())
-    } else {
-        Ok(vec![("HEAD".to_owned(), manifest.head.clone())])
-    }
 }
 
 fn checked_archived_file_bytes(files: &[ArchivedFile]) -> Option<u64> {
