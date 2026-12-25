@@ -28,8 +28,10 @@
 use std::path::Path;
 use std::time::Duration;
 
+mod materialize;
+
 use crate::jj_workspace_lock::{Patience, acquire};
-use crate::vcs::{run_jj, run_jj_in_canonical_checkout, run_jj_in_canonical_checkout_within};
+use crate::vcs::{run_jj_in_canonical_checkout, run_jj_in_canonical_checkout_within};
 
 /// Registering edits only JJ's view; one that takes this long is stuck.
 const REGISTER_LIMIT: Duration = Duration::from_secs(120);
@@ -70,7 +72,7 @@ pub(crate) fn add(
     } else {
         crate::jj_workspace_link::link(repository_root, workspace, revision)
     }
-    .and_then(|()| write_files(workspace, revision));
+    .and_then(|()| materialize::write_files(workspace, revision));
     if written.is_err() {
         // Nothing but JJ wrote there: give the reserved place back, so a
         // failed start leaves no registration behind.
@@ -118,33 +120,6 @@ fn register(
     }
     args.extend(["--colocate", destination, "--revision", revision]);
     run_jj_in_canonical_checkout(repository_root, &args).map(|_| true)
-}
-
-/// Check out the whole tree. Until this returns, Git sees every file as
-/// deleted there; on failure the caller rolls the checkout back.
-fn write_files(workspace: &Path, revision: &str) -> Result<(), String> {
-    let _span = crate::phase_telemetry::span("jj_workspace_materialize");
-    run_jj(workspace, &["sparse", "reset"])?;
-    let parent = run_jj(
-        workspace,
-        &[
-            "--ignore-working-copy",
-            "log",
-            "-r",
-            "@-",
-            "--no-graph",
-            "-T",
-            "commit_id",
-        ],
-    )?;
-    if parent.trim() == revision {
-        Ok(())
-    } else {
-        Err(format!(
-            "the new JJ workspace is on {}, not on its base {revision}",
-            parent.trim()
-        ))
-    }
 }
 
 /// Undo a registration that has no Git worktree yet, so the destination is
