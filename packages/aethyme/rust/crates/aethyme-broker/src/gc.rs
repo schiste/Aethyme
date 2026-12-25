@@ -34,6 +34,7 @@ pub(crate) mod due_check;
 mod journal;
 #[cfg(test)]
 mod journal_drift_tests;
+mod lock;
 pub(crate) mod metrics_trim;
 pub(crate) mod pass_pacing;
 mod resume_backoff;
@@ -51,6 +52,18 @@ use journal::{
     archive_gc_journal_bytes, ensure_gc_journal_archive_directory,
     gc_journal_archive_budget_admits, gc_journal_archive_directory_scan_has_budget,
     gc_state_directory_identity, sync_gc_state_directory,
+};
+#[cfg(test)]
+pub(crate) use lock::GcLockWaiterNotice;
+use lock::wait_out_foreground_gc_lock_waiter;
+#[cfg(test)]
+use lock::{
+    GC_LOCK_FILE_WRITE_GRACE, GC_LOCK_WAITER_NOTICE_MAX_AGE, GC_LOCK_WAITERS_DIR,
+    gc_lock_waiters_dir,
+};
+pub(crate) use lock::{
+    GC_LOCK_FOREGROUND_WAIT, GcLock, PostCloseCleanupWake, foreground_gc_lock_waiter,
+    this_process_holds_gc_lock,
 };
 
 /// How deep below a worktree root a build directory is looked for. Deep enough
@@ -3609,290 +3622,6 @@ fn trim_reviewed_metrics_log(
             GcFileStep::Skipped { reason }
         }
     }
-}
-
-pub(crate) struct GcLock {
-    path: PathBuf,
-}
-
-/// How many [`GcLock`]s this process holds right now.
-static GC_LOCKS_HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Whether this process holds a GC lock, so a wait it starts now would keep
-/// every foreground GC-lock waiter waiting too.
-pub(crate) fn this_process_holds_gc_lock() -> bool {
-    GC_LOCKS_HELD.load(std::sync::atomic::Ordering::SeqCst) > 0
-}
-
-/// What waking post-close checkout cleanup did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PostCloseCleanupWake {
-    /// The cleanup generation is queued (or nothing was owed).
-    Queued,
-    /// Another process (usually the background worker) holds the GC lock;
-    /// the request stays in the outbox and the holder's reconcile queues it.
-    DeferredToHolder { pid: String },
-}
-
-impl GcLock {
-    pub(crate) fn acquire(main_root: &Path) -> Result<Self, BrokerOpError> {
-        let path = main_root.join(".aethyme/gc.lock");
-        for _ in 0..2 {
-            match create_gc_lock_file(&path) {
-                Ok(()) => {
-                    GC_LOCKS_HELD.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    return Ok(Self { path });
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let owner = std::fs::read_to_string(&path).unwrap_or_default();
-                    let pid = owner.trim().parse::<i64>().ok();
-                    if pid.is_some_and(crate::broker::pid_alive) {
-                        return Err(BrokerOpError::GcLocked {
-                            pid: owner.trim().to_owned(),
-                        });
-                    }
-                    // A lock file without a PID that was just created belongs
-                    // to a holder still writing it (an older binary creates
-                    // the file before writing the PID): it is held, not stale.
-                    if pid.is_none() && gc_lock_file_is_young(&path) {
-                        return Err(BrokerOpError::GcLocked {
-                            pid: "unknown".into(),
-                        });
-                    }
-                    std::fs::remove_file(&path).map_err(|source| crate::BrokerError::Io {
-                        path: path.clone(),
-                        source,
-                    })?;
-                }
-                Err(source) => {
-                    return Err(crate::BrokerError::Io {
-                        path: path.clone(),
-                        source,
-                    }
-                    .into());
-                }
-            }
-        }
-        Err(BrokerOpError::GcLocked {
-            pid: "unknown".into(),
-        })
-    }
-}
-
-/// A lock file younger than this without a readable PID is being written.
-const GC_LOCK_FILE_WRITE_GRACE: Duration = Duration::from_secs(5);
-
-fn gc_lock_file_is_young(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .ok()
-        .and_then(|metadata| metadata.modified().ok())
-        .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age < GC_LOCK_FILE_WRITE_GRACE)
-}
-
-/// Create the GC lock file with this process's PID already in it, so no
-/// reader ever sees it empty: the PID is written to a private file that is
-/// then hard-linked into place (failing when the lock exists). Where hard
-/// links are unavailable it falls back to create-then-write.
-fn create_gc_lock_file(path: &Path) -> std::io::Result<()> {
-    let pid = std::process::id();
-    let write_pid = |file: &mut std::fs::File| -> std::io::Result<()> {
-        writeln!(file, "{pid}")?;
-        file.sync_all()
-    };
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos());
-    let temporary = path.with_file_name(format!(".gc.lock.{pid}.{nanos}"));
-    let staged = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .and_then(|mut file| write_pid(&mut file));
-    if staged.is_ok() {
-        let linked = std::fs::hard_link(&temporary, path);
-        // Best effort: the staged name is private to this attempt.
-        std::fs::remove_file(&temporary).ok();
-        match linked {
-            Ok(()) => return Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Err(error),
-            // No hard links here: fall back below.
-            Err(_) => {}
-        }
-    } else {
-        std::fs::remove_file(&temporary).ok();
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(path)?;
-    write_pid(&mut file)
-}
-
-impl GcLock {
-    /// [`Self::acquire`], waiting up to `wait` while another live process
-    /// holds the lock. While it waits it keeps a [`GcLockWaiterNotice`], so
-    /// the background worker yields instead of taking the lock again.
-    pub(crate) fn acquire_waiting(main_root: &Path, wait: Duration) -> Result<Self, BrokerOpError> {
-        let waiting_since = Instant::now();
-        let mut notice = None;
-        loop {
-            match Self::acquire(main_root) {
-                Err(BrokerOpError::GcLocked { .. }) if waiting_since.elapsed() < wait => {
-                    if notice.is_none() {
-                        notice = GcLockWaiterNotice::announce(main_root);
-                    }
-                    std::thread::sleep(GC_LOCK_WAIT_POLL);
-                }
-                result => return result,
-            }
-        }
-    }
-}
-
-impl Drop for GcLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-        GC_LOCKS_HELD.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-/// How often a foreground command waiting for the GC lock tries again.
-const GC_LOCK_WAIT_POLL: Duration = Duration::from_millis(250);
-
-/// How long a foreground command that needs the GC lock (`broker start` at
-/// the checkout limit, `gc apply`) waits for a holder before it refuses. It
-/// covers one background removal pass; while it waits the worker does not
-/// take the lock again.
-pub(crate) const GC_LOCK_FOREGROUND_WAIT: Duration = Duration::from_secs(30);
-
-/// Directory, under `.aethyme/run`, where a foreground command waiting for
-/// the GC lock keeps one empty file named after its PID for as long as it
-/// waits.
-const GC_LOCK_WAITERS_DIR: &str = "gc-lock-waiters";
-
-/// A waiter notice older than this is stale: no foreground command waits
-/// for the GC lock longer than 30 seconds, so a file this old was left by a
-/// waiter that was killed, and its PID may since belong to another process.
-const GC_LOCK_WAITER_NOTICE_MAX_AGE: Duration = Duration::from_secs(90);
-
-/// `.aethyme/run/gc-lock-waiters`, created when `create` and missing; `None`
-/// when it is missing, or it or a parent is not a real directory.
-fn gc_lock_waiters_dir(main_root: &Path, create: bool) -> Option<PathBuf> {
-    let directory = real_broker_run_dir(main_root)
-        .ok()?
-        .join(GC_LOCK_WAITERS_DIR);
-    match std::fs::symlink_metadata(&directory) {
-        Ok(metadata) if metadata.file_type().is_dir() => Some(directory),
-        Ok(_) => None,
-        Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {
-            match std::fs::create_dir(&directory) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(_) => return None,
-            }
-            std::fs::symlink_metadata(&directory)
-                .ok()
-                .filter(|metadata| metadata.file_type().is_dir())
-                .map(|_| directory)
-        }
-        Err(_) => None,
-    }
-}
-
-/// A foreground command's announcement that it is waiting for the GC lock.
-/// The background worker reads it before each removal pass and yields
-/// instead of taking the lock again. Removed when dropped.
-pub(crate) struct GcLockWaiterNotice {
-    path: PathBuf,
-}
-
-impl GcLockWaiterNotice {
-    /// Best effort: a waiter that cannot write the file still waits, it
-    /// just is not yielded to.
-    pub(crate) fn announce(main_root: &Path) -> Option<Self> {
-        let directory = gc_lock_waiters_dir(main_root, true)?;
-        let path = directory.join(std::process::id().to_string());
-        // A file this PID left in an earlier life is replaced, never written
-        // through: `create_new` refuses a symlink planted at the name.
-        if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_file()) {
-            std::fs::remove_file(&path).ok()?;
-        }
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .ok()?;
-        Some(Self { path })
-    }
-}
-
-impl Drop for GcLockWaiterNotice {
-    fn drop(&mut self) {
-        // Best effort: a file left behind expires after
-        // `GC_LOCK_WAITER_NOTICE_MAX_AGE` and is then cleared by the worker.
-        std::fs::remove_file(&self.path).ok();
-    }
-}
-
-/// Wait, up to `limit`, while a foreground command waits for the GC lock, so
-/// it can take the lock before the worker's next pass. Returns the time
-/// waited, also recorded under the telemetry `phase` when it yielded.
-fn wait_out_foreground_gc_lock_waiter(
-    main_root: &Path,
-    limit: Duration,
-    phase: &'static str,
-) -> Duration {
-    let started = Instant::now();
-    let mut yielded = false;
-    while started.elapsed() < limit && foreground_gc_lock_waiter(main_root).is_some() {
-        yielded = true;
-        std::thread::sleep(GC_LOCK_WAIT_POLL.min(limit.saturating_sub(started.elapsed())));
-    }
-    if !yielded {
-        return Duration::ZERO;
-    }
-    let waited = started.elapsed();
-    crate::phase_telemetry::add(phase, waited);
-    waited
-}
-
-/// The PID of a live process, other than this one, waiting for the GC lock.
-/// Only an empty regular file named after a PID counts; one whose process is
-/// gone, or older than `GC_LOCK_WAITER_NOTICE_MAX_AGE`, is a stale notice
-/// and is removed. Anything else in the directory is left alone.
-pub(crate) fn foreground_gc_lock_waiter(main_root: &Path) -> Option<i64> {
-    let directory = gc_lock_waiters_dir(main_root, false)?;
-    let own = i64::from(std::process::id());
-    let mut live = None;
-    for entry in std::fs::read_dir(&directory).ok()?.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<i64>().ok())
-            .filter(|pid| *pid > 0)
-        else {
-            continue;
-        };
-        let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
-            continue;
-        };
-        if !metadata.file_type().is_file() || metadata.len() != 0 || pid == own {
-            continue;
-        }
-        let fresh = metadata
-            .modified()
-            .ok()
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age <= GC_LOCK_WAITER_NOTICE_MAX_AGE);
-        if fresh && crate::broker::pid_alive(pid) {
-            live.get_or_insert(pid);
-        } else {
-            // A stale notice: its waiter died or was killed mid-wait.
-            std::fs::remove_file(entry.path()).ok();
-        }
-    }
-    live
 }
 
 const ARTIFACT_SWEEP_WORKER_LOCK_RELPATH: &str = ".aethyme/run/gc-artifact-worker.lock";
