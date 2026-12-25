@@ -59,40 +59,84 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod aliases;
+mod creation;
+mod finishing;
+mod markers;
+mod names;
+mod policy;
+mod pressure;
+mod private_dirs;
+mod unavailable;
+mod usage;
+
+pub(crate) use aliases::alias_bases;
+#[cfg(test)]
+use aliases::alias_name;
+use aliases::make_alias;
+#[cfg(test)]
+use aliases::prune_dangling_aliases;
+use finishing::runs_inside;
+use markers::write_marker;
+use names::is_alias_name;
+pub(crate) use names::is_run_name;
+pub(crate) use policy::remember_enabled;
+pub(crate) use policy::remembered_enabled;
+pub(crate) use pressure::pressured;
+pub(crate) use pressure::pressured_counts;
+pub(crate) use pressure::take_retirement_wanted;
+use private_dirs::private_directory;
+pub(crate) use private_dirs::remove_alias;
+use private_dirs::uid;
+
 /// The variables pointed at the run directory.
 pub(crate) const TEMP_VARIABLES: [&str; 3] = ["TMPDIR", "TMP", "TEMP"];
+
 /// Names the run directory a command was given, so a command it starts
 /// inherits the run instead of nesting one.
 pub(crate) const COMMAND_TEMP_ENV: &str = "AETHYME_COMMAND_TEMP_DIR";
+
 /// Live and finished runs, inside the session scratch directory.
 pub(crate) const LIVE_CONTAINER: &str = "tmp";
+
 /// Finished-run markers, inside the session scratch directory.
 pub(crate) const DONE_CONTAINER: &str = "tmp-done";
+
 /// The longest temp path handed to a command: 40 of the 104 bytes a macOS
 /// socket path may hold stay free for the names tools add under it.
 pub(crate) const TMPDIR_PATH_MAX: usize = 64;
+
 /// The preferred alias base: short and the same on every Unix host.
 const ALIAS_ROOT: &str = "/tmp";
+
 /// Alias names are this many lowercase hex digits.
 const ALIAS_NAME_LEN: usize = 6;
+
 /// Dangling alias links examined per new alias, at most.
 const ALIAS_PRUNE_SCAN_MAX: usize = 128;
+
 /// Attempts at a fresh name when one is taken.
 const CREATE_ATTEMPTS: u32 = 8;
+
 /// Longest accepted run name.
 const RUN_NAME_MAX: usize = 48;
+
 /// Largest marker read back.
 pub(crate) const MARKER_MAX_BYTES: usize = 4096;
+
 /// Finished runs of one session at or above which the retirement run is
 /// requested instead of waiting for its periodic pass.
 pub(crate) const RETIREMENT_REQUEST_RUNS: usize = 16;
+
 /// Bytes of finished runs of one session at or above which the retirement
 /// run is requested.
 pub(crate) const RETIREMENT_REQUEST_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// How long finishing a run may spend measuring it.
 const FINISH_MEASURE_BUDGET: Duration = Duration::from_millis(100);
 
 static RUN_NONCE: AtomicU64 = AtomicU64::new(0);
+
 /// A run finished in this process past a threshold: the next broker step
 /// that can, requests the retirement run.
 static RETIREMENT_WANTED: AtomicBool = AtomicBool::new(false);
@@ -116,130 +160,6 @@ impl Default for CommandTempPolicy {
     }
 }
 
-impl CommandTempPolicy {
-    /// The repository's policy, under the usual configuration trust rule.
-    /// An unreadable or invalid file keeps the default (counted).
-    pub(crate) fn load(main_root: &Path) -> Self {
-        let _span = crate::phase_telemetry::span("command_temp_policy");
-        let loaded = crate::merge::repository_config_checked(main_root)
-            .map_err(|error| error.to_string())
-            .and_then(|config| match config {
-                Some((text, _)) => Self::from_config_text(&text),
-                None => Ok(Self::default()),
-            });
-        loaded.unwrap_or_else(|_| {
-            crate::phase_telemetry::add("command_temp_policy_invalid", Duration::ZERO);
-            Self::default()
-        })
-    }
-
-    fn from_config_text(text: &str) -> Result<Self, String> {
-        let value = text
-            .parse::<toml::Value>()
-            .map_err(|error| format!(".aethyme/config.toml is invalid: {error}"))?;
-        let Some(section) = value.get("command_temp") else {
-            return Ok(Self::default());
-        };
-        section
-            .clone()
-            .try_into()
-            .map_err(|error| format!("[command_temp] is invalid: {error}"))
-    }
-}
-
-/// Remember whether `session_id`'s repository wants command temp
-/// directories, for commands this process spawns.
-pub(crate) fn remember_enabled(session_id: i64, enabled: bool) {
-    ENABLED_FOR_COMMANDS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(session_id, enabled);
-}
-
-/// Whether this process resolved the policy for `session_id` and it is on.
-pub(crate) fn remembered_enabled(session_id: i64) -> bool {
-    ENABLED_FOR_COMMANDS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&session_id)
-        .copied()
-        .unwrap_or(false)
-}
-
-/// Whether `name` is a run directory name the broker writes:
-/// `r<hex>-<hex>-<hex>`.
-pub(crate) fn is_run_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix('r') else {
-        return false;
-    };
-    let parts = rest.split('-').collect::<Vec<_>>();
-    name.len() <= RUN_NAME_MAX
-        && parts.len() == 3
-        && parts.iter().all(|part| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        })
-}
-
-/// Whether `name` is an alias link name the broker writes.
-fn is_alias_name(name: &str) -> bool {
-    name.len() == ALIAS_NAME_LEN
-        && name
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// Whether a run finished past a threshold since the last call.
-pub(crate) fn take_retirement_wanted() -> bool {
-    RETIREMENT_WANTED.swap(false, Ordering::AcqRel)
-}
-
-/// Whether `headroom` (free bytes and inodes on the scratch's volume) is
-/// below what a gate needs to start, by the classifier the storage sweeps
-/// use. Unknown headroom is not pressure.
-pub(crate) fn pressured(headroom: Option<crate::disk_headroom::DiskHeadroom>) -> bool {
-    pressured_counts(
-        headroom.map(|headroom| headroom.bytes),
-        headroom.and_then(|headroom| headroom.inodes),
-    )
-}
-
-/// [`pressured`] from counts already read (a gate's own reading).
-pub(crate) fn pressured_counts(bytes: Option<u64>, inodes: Option<u64>) -> bool {
-    crate::disk_headroom::sweep_urgency_with_inodes(
-        bytes,
-        crate::disk_headroom::DEFAULT_GATE_HEADROOM_BYTES,
-        inodes,
-        crate::disk_headroom::MIN_GATE_HEADROOM_INODES,
-    ) == crate::disk_headroom::SweepUrgency::Pressured
-}
-
-fn uid() -> u32 {
-    // SAFETY: `geteuid` has no preconditions.
-    unsafe { libc::geteuid() }
-}
-
-/// Create `path` as a private directory when absent, then require it to be
-/// a real directory (not a link) owned by this user and closed to others.
-/// A refusal is its cause ([`crate::checkout_trash::errno_cause`], or
-/// `not_private`). Two commands creating it at once both succeed: the one
-/// that loses the `mkdir` sees `EEXIST` and checks the winner's directory.
-fn private_directory(path: &Path) -> Result<(), &'static str> {
-    match std::fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(crate::checkout_trash::errno_cause(&error)),
-    }
-    let metadata = std::fs::symlink_metadata(path)
-        .map_err(|error| crate::checkout_trash::errno_cause(&error))?;
-    if !metadata.is_dir() || metadata.uid() != uid() || metadata.mode() & 0o077 != 0 {
-        return Err("not_private");
-    }
-    Ok(())
-}
-
 /// What the broker writes about a finished, non-empty run, beside it in the
 /// done container: the run's identity, its alias, and what finishing
 /// measured.
@@ -252,26 +172,6 @@ pub(crate) struct FinishedMarker {
     /// Bytes measured at finish (a lower bound when not `complete`).
     pub(crate) bytes: u64,
     pub(crate) complete: bool,
-}
-
-impl FinishedMarker {
-    /// Whether this run alone is past the request threshold.
-    pub(crate) fn large(&self) -> bool {
-        !self.complete || self.bytes >= RETIREMENT_REQUEST_BYTES
-    }
-}
-
-/// Remove `alias` when it is still a symbolic link whose target is exactly
-/// `run`; anything else at that path is left alone.
-pub(crate) fn remove_alias(alias: &Path, run: &Path) -> bool {
-    let still_ours = std::fs::symlink_metadata(alias)
-        .is_ok_and(|metadata| metadata.file_type().is_symlink())
-        && std::fs::read_link(alias).is_ok_and(|target| target == run);
-    let removed = still_ours && std::fs::remove_file(alias).is_ok();
-    if removed {
-        crate::phase_telemetry::add("command_temp_alias_removed", Duration::ZERO);
-    }
-    removed
 }
 
 /// Why a command keeps the inherited temp folder.
@@ -295,51 +195,6 @@ pub(crate) struct CreateFailure {
     pub(crate) cause: &'static str,
 }
 
-impl CreateFailure {
-    fn io(step: &'static str, error: &std::io::Error) -> Self {
-        Self {
-            step,
-            cause: crate::checkout_trash::errno_cause(error),
-        }
-    }
-
-    pub(crate) fn key(self) -> String {
-        format!("{}.{}", self.step, self.cause)
-    }
-}
-
-impl Unavailable {
-    fn counter(&self) -> &'static str {
-        match self {
-            Self::Inherited => "command_temp_inherited",
-            Self::PathTooLong => "command_temp_path_too_long",
-            Self::Failed(_) => "command_temp_create_failed",
-        }
-    }
-
-    /// Count it, with the cause of a failure.
-    fn record(&self) {
-        crate::phase_telemetry::add(self.counter(), Duration::ZERO);
-        if let Self::Failed(failure) = self {
-            crate::phase_telemetry::add_keyed(
-                "command_temp_create_failures",
-                &failure.key(),
-                Duration::ZERO,
-            );
-        }
-    }
-}
-
-/// The alias bases, in order: `/tmp`, then the inherited temp folder.
-pub(crate) fn alias_bases() -> Vec<PathBuf> {
-    let mut bases = vec![PathBuf::from(ALIAS_ROOT)];
-    let inherited = std::env::temp_dir();
-    if inherited != bases[0] {
-        bases.push(inherited);
-    }
-    bases
-}
-
 /// One command's temp directory. Dropping it finishes the run.
 #[derive(Debug)]
 pub(crate) struct CommandTemp {
@@ -350,285 +205,9 @@ pub(crate) struct CommandTemp {
     alias: Option<PathBuf>,
 }
 
-impl CommandTemp {
-    /// A fresh run directory under the session scratch `scratch`, or `None`
-    /// (counted) when the command keeps the inherited temp folder.
-    pub(crate) fn create(scratch: &Path) -> Option<Self> {
-        let inherited = runs_inside(
-            scratch,
-            std::env::var_os(COMMAND_TEMP_ENV).as_deref(),
-            std::env::var_os("TMPDIR").as_deref(),
-        );
-        Self::create_in(scratch, &alias_bases(), inherited)
-            .inspect_err(Unavailable::record)
-            .ok()
-    }
-
-    /// [`Self::create`] with the alias bases and the inheritance named.
-    pub(crate) fn create_in(
-        scratch: &Path,
-        alias_bases: &[PathBuf],
-        inherited: bool,
-    ) -> Result<Self, Unavailable> {
-        let _span = crate::phase_telemetry::span("command_temp_create");
-        if inherited {
-            return Err(Unavailable::Inherited);
-        }
-        let live = scratch.join(LIVE_CONTAINER);
-        private_directory(&live).map_err(|cause| {
-            Unavailable::Failed(CreateFailure {
-                step: "live_container",
-                cause,
-            })
-        })?;
-        let pid = std::process::id();
-        let created_ms = u64::try_from(crate::clock::epoch_ms().max(0)).unwrap_or(0);
-        let mut made = None;
-        for _ in 0..CREATE_ATTEMPTS {
-            let nonce = RUN_NONCE.fetch_add(1, Ordering::Relaxed);
-            let name = format!("r{created_ms:x}-{pid:x}-{nonce:x}");
-            match std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(live.join(&name))
-            {
-                Ok(()) => {
-                    made = Some(name);
-                    break;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => {
-                    return Err(Unavailable::Failed(CreateFailure::io("run_dir", &error)));
-                }
-            }
-        }
-        let name = made.ok_or(Unavailable::Failed(CreateFailure {
-            step: "run_dir",
-            cause: "no_name",
-        }))?;
-        let run = live.join(&name);
-        let metadata = std::fs::symlink_metadata(&run)
-            .map_err(|error| Unavailable::Failed(CreateFailure::io("inspect", &error)))?;
-        let mut temp = Self {
-            scratch: scratch.to_path_buf(),
-            name,
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            alias: None,
-        };
-        if run.as_os_str().len() > TMPDIR_PATH_MAX {
-            // On failure `temp` is dropped, which removes the empty run.
-            temp.alias = Some(make_alias(alias_bases, &run)?);
-            crate::phase_telemetry::add("command_temp_alias_created", Duration::ZERO);
-        }
-        crate::phase_telemetry::add("command_temp_created", Duration::ZERO);
-        Ok(temp)
-    }
-
-    /// The run directory itself.
-    pub(crate) fn run_dir(&self) -> PathBuf {
-        self.scratch.join(LIVE_CONTAINER).join(&self.name)
-    }
-
-    /// The path the command's temp variables name: the alias when the run
-    /// directory's own path is too long for sockets.
-    pub(crate) fn tmpdir(&self) -> PathBuf {
-        self.alias.clone().unwrap_or_else(|| self.run_dir())
-    }
-
-    /// The variables to set on the command.
-    pub(crate) fn environment(&self) -> Vec<(String, String)> {
-        let tmpdir = self.tmpdir().to_string_lossy().into_owned();
-        TEMP_VARIABLES
-            .iter()
-            .chain(std::iter::once(&COMMAND_TEMP_ENV))
-            .map(|key| ((*key).to_owned(), tmpdir.clone()))
-            .collect()
-    }
-
-    /// Set the variables on `command`.
-    pub(crate) fn apply(&self, command: &mut std::process::Command) {
-        for (key, value) in self.environment() {
-            command.env(key, value);
-        }
-    }
-
-    /// End the run. Only the directory this guard created (same device and
-    /// inode) is considered: when it is empty it goes with one `rmdir`, its
-    /// alias too; otherwise it stays, alias included, and a marker in the
-    /// done container hands it to the retirement run.
-    fn finish(&mut self) {
-        let _span = crate::phase_telemetry::span("command_temp_finish");
-        let run = self.run_dir();
-        let same = std::fs::symlink_metadata(&run).is_ok_and(|metadata| {
-            metadata.is_dir() && (metadata.dev(), metadata.ino()) == (self.device, self.inode)
-        });
-        if !same {
-            crate::phase_telemetry::add("command_temp_kept_changed", Duration::ZERO);
-            return;
-        }
-        // `rmdir` removes only an empty directory: nothing is unlinked.
-        if std::fs::remove_dir(&run).is_ok() {
-            if let Some(alias) = self.alias.take() {
-                remove_alias(&alias, &run);
-            }
-            crate::phase_telemetry::add("command_temp_removed_empty", Duration::ZERO);
-            return;
-        }
-        let (bytes, complete) =
-            crate::session_scratch::measure(&run, Instant::now() + FINISH_MEASURE_BUDGET);
-        let marker = FinishedMarker {
-            device: self.device,
-            inode: self.inode,
-            alias: self.alias.take(),
-            bytes,
-            complete,
-        };
-        match write_marker(&self.scratch, &self.name, &marker) {
-            Ok(()) => {
-                crate::phase_telemetry::add("command_temp_finished", Duration::ZERO);
-                // After the marker, never before: the retirement pass clears
-                // a signal before it lists the done container.
-                match crate::session_scratch::signal_finished_run(&self.scratch) {
-                    Some(true) => {
-                        crate::phase_telemetry::add("command_temp_finish_signaled", Duration::ZERO);
-                    }
-                    Some(false) => crate::phase_telemetry::add(
-                        "command_temp_finish_signal_failed",
-                        Duration::ZERO,
-                    ),
-                    None => {}
-                }
-                if marker.large() {
-                    RETIREMENT_WANTED.store(true, Ordering::Release);
-                }
-            }
-            // Left unmarked: the session's own retirement removes it.
-            Err(_) => crate::phase_telemetry::add("command_temp_finish_failed", Duration::ZERO),
-        }
-    }
-}
-
 impl Drop for CommandTemp {
     fn drop(&mut self) {
         self.finish();
-    }
-}
-
-/// Write `marker` as `<scratch>/tmp-done/<name>`, a new regular file in a
-/// private directory, never over an existing entry.
-fn write_marker(scratch: &Path, name: &str, marker: &FinishedMarker) -> Result<(), String> {
-    let done = scratch.join(DONE_CONTAINER);
-    private_directory(&done).map_err(|cause| format!("the done container: {cause}"))?;
-    let text = serde_json::to_vec(marker).map_err(|error| error.to_string())?;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(done.join(name))
-        .map_err(|error| error.to_string())?;
-    std::io::Write::write_all(&mut file, &text).map_err(|error| error.to_string())
-}
-
-/// Whether this process runs inside a run of the session scratch
-/// `scratch`: it was given a command temp directory (`marker`), it is still
-/// its `TMPDIR`, and it resolves into this scratch's live container. A run
-/// of another session, or a stale marker, does not count.
-fn runs_inside(
-    scratch: &Path,
-    marker: Option<&std::ffi::OsStr>,
-    tmpdir: Option<&std::ffi::OsStr>,
-) -> bool {
-    let (Some(marker), Some(tmpdir)) = (marker, tmpdir) else {
-        return false;
-    };
-    if marker != tmpdir {
-        return false;
-    }
-    let live = std::fs::canonicalize(scratch.join(LIVE_CONTAINER));
-    let run = std::fs::canonicalize(tmpdir);
-    matches!((live, run), (Ok(live), Ok(run)) if run.parent() == Some(live.as_path()))
-}
-
-/// A fresh alias name: six hex digits, spread by process so concurrent
-/// brokers rarely collide (a collision is retried).
-fn alias_name() -> String {
-    let nonce = RUN_NONCE.fetch_add(1, Ordering::Relaxed);
-    let pid = u64::from(std::process::id());
-    let ms = u64::try_from(crate::clock::epoch_ms().max(0)).unwrap_or(0);
-    let mixed = pid
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        .wrapping_add(ms.wrapping_mul(0xBF58_476D_1CE4_E5B9))
-        .wrapping_add(nonce.wrapping_mul(0x94D0_49BB_1331_11EB));
-    format!("{:06x}", (mixed >> 40) & 0x00ff_ffff)
-}
-
-/// A short link to `run` in `<base>/ae<uid>/` for the first base whose
-/// private directory is usable and whose actual alias path fits
-/// [`TMPDIR_PATH_MAX`], pruning dangling links of the broker's naming first.
-fn make_alias(bases: &[PathBuf], run: &Path) -> Result<PathBuf, Unavailable> {
-    let mut too_long = false;
-    // Why the last usable base failed, for the count.
-    let mut cause = "no_base";
-    for base in bases {
-        let container = base.join(format!("ae{}", uid()));
-        let name = alias_name();
-        if container.join(&name).as_os_str().len() > TMPDIR_PATH_MAX {
-            too_long = true;
-            continue;
-        }
-        if let Err(refused) = private_directory(&container) {
-            crate::phase_telemetry::add("command_temp_alias_base_refused", Duration::ZERO);
-            cause = refused;
-            continue;
-        }
-        prune_dangling_aliases(&container);
-        let mut name = name;
-        cause = "no_name";
-        for _ in 0..CREATE_ATTEMPTS {
-            let alias = container.join(&name);
-            match std::os::unix::fs::symlink(run, &alias) {
-                Ok(()) => return Ok(alias),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    name = alias_name();
-                }
-                Err(error) => {
-                    cause = crate::checkout_trash::errno_cause(&error);
-                    break;
-                }
-            }
-        }
-    }
-    Err(if too_long {
-        Unavailable::PathTooLong
-    } else {
-        Unavailable::Failed(CreateFailure {
-            step: "alias",
-            cause,
-        })
-    })
-}
-
-/// Remove links of the broker's naming in the private alias container whose
-/// target no longer exists (their run was retired, or ended in a broker that
-/// was killed). Never a directory or a regular file, never a link that still
-/// resolves.
-fn prune_dangling_aliases(container: &Path) {
-    let Ok(listing) = std::fs::read_dir(container) else {
-        return;
-    };
-    for entry in listing.flatten().take(ALIAS_PRUNE_SCAN_MAX) {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let path = entry.path();
-        let dangling = is_alias_name(&name)
-            && entry.file_type().is_ok_and(|kind| kind.is_symlink())
-            && std::fs::metadata(&path)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-        if dangling && std::fs::remove_file(&path).is_ok() {
-            crate::phase_telemetry::add("command_temp_alias_pruned", Duration::ZERO);
-        }
     }
 }
 

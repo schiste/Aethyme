@@ -5,6 +5,14 @@
 //! lowercase `github.com/owner/repo` key while the operator's spelling remains
 //! available for `GH_REPO` and audit output.
 
+mod api_endpoint;
+mod repository_checks;
+
+use api_endpoint::gh_api_endpoint;
+use repository_checks::api_repository_components;
+use repository_checks::reject_alternate_repository_flags;
+use repository_checks::validate_repository;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GithubApiTargetEvidence {
@@ -97,145 +105,6 @@ pub fn resolve_github_target(
             GithubApiTargetEvidence::MatchedExplicitRepository
         },
     })
-}
-
-fn validate_repository(value: &str) -> Result<(), GithubTargetError> {
-    let mut parts = value.split('/');
-    let owner = parts.next().unwrap_or_default();
-    let name = parts.next().unwrap_or_default();
-    let valid_component = |part: &str| {
-        !part.is_empty()
-            && part
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
-    };
-    if !valid_component(owner) || !valid_component(name) || parts.next().is_some() {
-        return Err(GithubTargetError::InvalidRepository {
-            value: value.into(),
-        });
-    }
-    Ok(())
-}
-
-fn reject_alternate_repository_flags(args: &[String]) -> Result<(), GithubTargetError> {
-    if args.iter().any(|arg| {
-        matches!(arg.as_str(), "-R" | "--repo" | "--hostname")
-            || arg.starts_with("--repo=")
-            || arg.starts_with("--hostname=")
-            || arg.starts_with("-R=")
-            || arg
-                .strip_prefix("-R")
-                .is_some_and(|value| !value.is_empty())
-    }) {
-        return Err(GithubTargetError::AlternateRepositoryFlag);
-    }
-    Ok(())
-}
-
-fn gh_api_endpoint(args: &[String]) -> Result<Option<&str>, GithubTargetError> {
-    if args.first().map(String::as_str) != Some("api") {
-        return Ok(None);
-    }
-    let mut index = 1;
-    while index < args.len() {
-        let argument = args[index].as_str();
-        if argument == "--" {
-            return Ok(args.get(index + 1).map(String::as_str));
-        }
-        if !argument.starts_with('-') || argument == "-" {
-            return Ok(Some(argument));
-        }
-        let option = argument.split('=').next().unwrap_or(argument);
-        if api_option_takes_value(option) {
-            if argument.contains('=') || short_option_has_attached_value(argument) {
-                index += 1;
-            } else {
-                index += 2;
-            }
-            continue;
-        }
-        if api_option_is_flag(option) {
-            index += 1;
-            continue;
-        }
-        return Err(GithubTargetError::UnsupportedApiOption {
-            option: option.into(),
-        });
-    }
-    Ok(None)
-}
-
-fn api_option_takes_value(option: &str) -> bool {
-    matches!(
-        option,
-        "--cache"
-            | "--field"
-            | "--header"
-            | "--input"
-            | "--jq"
-            | "--method"
-            | "--preview"
-            | "--raw-field"
-            | "--template"
-            | "-F"
-            | "-H"
-            | "-X"
-            | "-f"
-            | "-p"
-            | "-q"
-            | "-t"
-    )
-}
-
-fn short_option_has_attached_value(argument: &str) -> bool {
-    ["-F", "-H", "-X", "-f", "-p", "-q", "-t"]
-        .iter()
-        .any(|option| argument.starts_with(option) && argument.len() > option.len())
-}
-
-fn api_option_is_flag(option: &str) -> bool {
-    matches!(
-        option,
-        "--allow-escape-sequences"
-            | "--help"
-            | "--include"
-            | "--paginate"
-            | "--silent"
-            | "--slurp"
-            | "--verbose"
-            | "-i"
-    )
-}
-
-fn api_repository_components(endpoint: &str) -> Result<Option<(&str, &str)>, GithubTargetError> {
-    let path = endpoint
-        .split_once("//")
-        .map(|(_, authority_and_path)| {
-            authority_and_path
-                .split_once('/')
-                .map(|(_, path)| path)
-                .unwrap_or_default()
-        })
-        .unwrap_or(endpoint)
-        .trim_start_matches('/');
-    let path = path.split(['?', '#']).next().unwrap_or(path);
-    let segments: Vec<&str> = path.split('/').collect();
-    let Some(repos_index) = segments
-        .iter()
-        .position(|segment| segment.eq_ignore_ascii_case("repos"))
-    else {
-        return Ok(None);
-    };
-    let Some(owner) = segments.get(repos_index + 1).copied() else {
-        return Err(GithubTargetError::IncompleteApiRepositoryEndpoint);
-    };
-    let Some(repo) = segments.get(repos_index + 2).copied() else {
-        return Err(GithubTargetError::IncompleteApiRepositoryEndpoint);
-    };
-    if owner.is_empty() || repo.is_empty() {
-        return Err(GithubTargetError::IncompleteApiRepositoryEndpoint);
-    }
-    Ok(Some((owner, repo)))
 }
 
 #[cfg(test)]
