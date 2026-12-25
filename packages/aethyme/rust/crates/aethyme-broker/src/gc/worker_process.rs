@@ -26,16 +26,16 @@ pub(crate) use host_deleter_slot::{
 pub(crate) use host_worker_slot::{
     HostWorkerSlot, host_artifact_worker_is_running_in, try_host_artifact_worker_slot,
 };
-#[cfg(test)]
-pub(crate) use io_priority::git_child_wants_ordinary_io;
 pub(crate) use io_priority::{
-    raise_trash_deleter_priority, set_trash_deleter_io_yield, trash_deleter_io_switch,
+    git_child_wants_ordinary_io, raise_trash_deleter_priority, set_trash_deleter_io_yield,
+    trash_deleter_io_switch,
 };
 pub(crate) use pacing_hooks::{
     current_io_policy, install_unattended_deletion_pacing, set_storage_migration_io,
 };
 pub(crate) use priority::{
-    lower_artifact_worker_priority, raise_retirement_lane_priority, raise_scheduled_sweep_priority,
+    lower_artifact_worker_priority, raise_git_child_before_exec, raise_retirement_lane_priority,
+    raise_scheduled_sweep_priority,
 };
 pub(super) use run_directory::{ARTIFACT_SWEEP_WORKER_LOCK_RELPATH, real_broker_run_dir};
 use run_directory::{artifact_sweep_worker_lock_path, worker_path_error};

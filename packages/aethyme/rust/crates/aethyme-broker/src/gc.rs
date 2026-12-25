@@ -207,18 +207,16 @@ use worker_process::{
     ARTIFACT_SWEEP_WORKER_LOCK_RELPATH, artifact_sweep_worker_lock_file, newer_installed_pair,
 };
 #[cfg(test)]
-pub(crate) use worker_process::{
-    HARD_RETRY_BETWEEN_SLICES, acquire_artifact_sweep_worker_lock, git_child_wants_ordinary_io,
-};
+pub(crate) use worker_process::{HARD_RETRY_BETWEEN_SLICES, acquire_artifact_sweep_worker_lock};
 pub(crate) use worker_process::{
     HostDeleterSlot, HostWorkerSlot, artifact_worker_runtime_is_aligned,
-    background_process_is_suppressed, current_io_policy, host_artifact_worker_is_running_in,
-    install_unattended_deletion_pacing, lower_artifact_worker_priority,
-    measurement_host_lock_directory, raise_retirement_lane_priority,
-    raise_scheduled_sweep_priority, raise_trash_deleter_priority, set_storage_migration_io,
-    set_trash_deleter_io_yield, take_artifact_sweep_worker_lock_after_handoff,
-    trash_deleter_io_switch, try_artifact_sweep_worker_lock, try_host_artifact_worker_slot,
-    wait_for_host_deleter_slot,
+    background_process_is_suppressed, current_io_policy, git_child_wants_ordinary_io,
+    host_artifact_worker_is_running_in, install_unattended_deletion_pacing,
+    lower_artifact_worker_priority, measurement_host_lock_directory, raise_git_child_before_exec,
+    raise_retirement_lane_priority, raise_scheduled_sweep_priority, raise_trash_deleter_priority,
+    set_storage_migration_io, set_trash_deleter_io_yield,
+    take_artifact_sweep_worker_lock_after_handoff, trash_deleter_io_switch,
+    try_artifact_sweep_worker_lock, try_host_artifact_worker_slot, wait_for_host_deleter_slot,
 };
 use worker_process::{
     artifact_worker_binaries, artifact_worker_process_is_suppressed,
