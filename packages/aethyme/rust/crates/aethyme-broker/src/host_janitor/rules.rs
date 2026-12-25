@@ -9,20 +9,45 @@
 //! (the [`crate::storage_ledger::evict`] pattern) and deletes it without
 //! following links; single files are unlinked in place, which is atomic.
 
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use serde::{Deserialize, Serialize};
+mod ages;
+mod entry_removal;
+mod entry_rules;
+mod listing_rules;
+mod names;
+mod task_outputs;
+mod tree_walk;
+
+pub use ages::days_ago;
+pub use ages::hours_ago;
+use ages::mtime_ms;
+pub use entry_removal::remove;
+pub use entry_removal::sweep_aside;
+pub use entry_rules::second_level;
+pub use entry_rules::whole_entries;
+pub use listing_rules::child_directories;
+pub use listing_rules::old_files_per_child;
+pub use listing_rules::shallow_recency;
+pub use task_outputs::link_free_below;
+pub use task_outputs::task_outputs;
+pub use tree_walk::cache_excluded;
+pub use tree_walk::walk;
 
 /// Prefix of an entry renamed aside for removal (swept on the next pass
 /// when a deadline interrupted its deletion).
 pub const ASIDE_PREFIX: &str = ".aethyme-janitor-evicting-";
+
 /// Directory entries one rule's walk may visit, at most.
 pub const WALK_ENTRY_LIMIT: u64 = 2_000_000;
+
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
 const HOUR_MS: u64 = 60 * 60 * 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -37,22 +62,6 @@ pub enum RuleId {
     TaskOutput,
     RustToolchain,
     NodeImage,
-}
-
-impl RuleId {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::AgentScratch => "agent_scratch",
-            Self::DerivedData => "derived_data",
-            Self::UserCaches => "user_caches",
-            Self::CargoRegistryCache => "cargo_registry_cache",
-            Self::CargoRegistrySrc => "cargo_registry_src",
-            Self::CargoGitCheckouts => "cargo_git_checkouts",
-            Self::TaskOutput => "task_output",
-            Self::RustToolchain => "rust_toolchain",
-            Self::NodeImage => "node_image",
-        }
-    }
 }
 
 /// How a candidate goes.
@@ -88,17 +97,6 @@ pub struct CandidateView {
     pub files: u64,
 }
 
-impl Candidate {
-    pub fn view(&self) -> CandidateView {
-        CandidateView {
-            rule: self.rule,
-            path: self.path.clone(),
-            bytes: self.bytes,
-            files: self.files,
-        }
-    }
-}
-
 /// Something a rule looked at and kept, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Skip {
@@ -116,51 +114,11 @@ pub struct Discovery {
     pub deadline_hit: bool,
 }
 
-impl Discovery {
-    pub fn skip(&mut self, rule: RuleId, path: &Path, reason: impl Into<String>) {
-        self.skipped.push(Skip {
-            rule,
-            path: path.to_path_buf(),
-            reason: reason.into(),
-        });
-    }
-}
-
-pub fn days_ago(now_ms: u64, days: u64) -> u64 {
-    now_ms.saturating_sub(days.saturating_mul(DAY_MS))
-}
-
-pub fn hours_ago(now_ms: u64, hours: u64) -> u64 {
-    now_ms.saturating_sub(hours.saturating_mul(HOUR_MS))
-}
-
-fn mtime_ms(metadata: &fs::Metadata) -> u64 {
-    crate::storage_ledger::mtime_ms(metadata)
-}
-
-/// Names under `~/Library/Caches` the janitor never touches: Apple's own
-/// caches (left to macOS) and Aethyme's host cache (owned by the storage
-/// ledger, which budgets it).
-pub fn cache_excluded(name: &str) -> bool {
-    name.starts_with("com.apple.")
-        || matches!(name, "CloudKit" | "FamilyCircle")
-        || name.eq_ignore_ascii_case("aethyme")
-}
-
 /// Why a walk stopped without an answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WalkStop {
     Deadline,
     EntryLimit,
-}
-
-impl WalkStop {
-    pub fn reason(self) -> &'static str {
-        match self {
-            Self::Deadline => "pass_budget_exhausted",
-            Self::EntryLimit => "walk_entry_limit",
-        }
-    }
 }
 
 /// What a walk of one tree found.
@@ -175,422 +133,6 @@ pub struct Walked {
     pub newest_ms: u64,
     /// A name `protect` flagged was found (the walk stops descending there).
     pub protected: Option<String>,
-}
-
-/// Walk `root` without following links or crossing devices, until
-/// `deadline` or `limit` entries. `protect(name)` names an entry that marks
-/// the whole tree as someone else's: the walk records it and stops.
-pub fn walk(
-    root: &Path,
-    cutoff_ms: u64,
-    deadline: Instant,
-    limit: u64,
-    protect: &dyn Fn(&str) -> Option<String>,
-) -> Result<Walked, WalkStop> {
-    let mut walked = Walked::default();
-    let Ok(top) = fs::symlink_metadata(root) else {
-        return Ok(walked);
-    };
-    let device = top.dev();
-    walked.newest_ms = mtime_ms(&top);
-    if !top.is_dir() {
-        if top.is_file() {
-            walked.total_files = 1;
-            walked.total_bytes = top.len();
-            if walked.newest_ms < cutoff_ms {
-                walked.old_files.push(root.to_path_buf());
-                walked.old_bytes = top.len();
-            }
-        }
-        return Ok(walked);
-    }
-    let mut stack = vec![root.to_path_buf()];
-    let mut visited = 0_u64;
-    while let Some(directory) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&directory) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            visited += 1;
-            if visited > limit {
-                return Err(WalkStop::EntryLimit);
-            }
-            if visited.is_multiple_of(256) && Instant::now() >= deadline {
-                return Err(WalkStop::Deadline);
-            }
-            let name = entry.file_name();
-            if let Some(reason) = name.to_str().and_then(protect) {
-                walked.protected = Some(reason);
-                return Ok(walked);
-            }
-            let path = entry.path();
-            let Ok(metadata) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            let modified = mtime_ms(&metadata);
-            walked.newest_ms = walked.newest_ms.max(modified);
-            if metadata.dev() != device {
-                continue;
-            }
-            if metadata.is_dir() {
-                stack.push(path);
-            } else if metadata.is_file() {
-                walked.total_files += 1;
-                walked.total_bytes = walked.total_bytes.saturating_add(metadata.len());
-                if modified < cutoff_ms {
-                    walked.old_bytes = walked.old_bytes.saturating_add(metadata.len());
-                    walked.old_files.push(path);
-                }
-            }
-            // A symbolic link (or socket, FIFO) is neither followed nor
-            // proposed: only regular files go one by one.
-        }
-    }
-    if Instant::now() >= deadline {
-        return Err(WalkStop::Deadline);
-    }
-    Ok(walked)
-}
-
-fn no_protection(_: &str) -> Option<String> {
-    None
-}
-
-/// The real directories directly inside `root`, sorted, skipping links and
-/// the janitor's own aside entries.
-pub fn child_directories(root: &Path) -> Vec<(String, PathBuf)> {
-    let mut children: Vec<(String, PathBuf)> = fs::read_dir(root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            let path = entry.path();
-            let metadata = fs::symlink_metadata(&path).ok()?;
-            (metadata.is_dir() && !name.starts_with(ASIDE_PREFIX)).then_some((name, path))
-        })
-        .collect();
-    children.sort();
-    children
-}
-
-/// Old files under each child of `root` (one candidate per child holding
-/// any): `~/Library/Caches/*` and `~/.cargo/registry/cache/*`.
-pub fn old_files_per_child(
-    rule: RuleId,
-    root: &Path,
-    cutoff_ms: u64,
-    deadline: Instant,
-    excluded: &dyn Fn(&str, &Path) -> Option<&'static str>,
-    out: &mut Discovery,
-) {
-    for (name, path) in child_directories(root) {
-        if let Some(reason) = excluded(&name, &path) {
-            out.skip(rule, &path, reason);
-            continue;
-        }
-        match walk(&path, cutoff_ms, deadline, WALK_ENTRY_LIMIT, &no_protection) {
-            Ok(walked) if !walked.old_files.is_empty() => out.candidates.push(Candidate {
-                rule,
-                root: root.to_path_buf(),
-                path,
-                bytes: walked.old_bytes,
-                files: walked.old_files.len() as u64,
-                cutoff_ms,
-                removal: Removal::Files(walked.old_files),
-            }),
-            Ok(_) => {}
-            Err(stop) => {
-                out.deadline_hit |= stop == WalkStop::Deadline;
-                out.skip(rule, &path, stop.reason());
-                if stop == WalkStop::Deadline {
-                    return;
-                }
-            }
-        }
-    }
-}
-
-/// The newest change among an entry and its direct children (bounded): the
-/// recency of a directory whose contents are rewritten as a unit (an Xcode
-/// project's DerivedData, an extracted crate, a git checkout revision).
-pub fn shallow_recency(path: &Path) -> Option<u64> {
-    let mut newest = mtime_ms(&fs::symlink_metadata(path).ok()?);
-    for entry in fs::read_dir(path)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .take(1000)
-    {
-        if let Ok(metadata) = fs::symlink_metadata(entry.path()) {
-            newest = newest.max(mtime_ms(&metadata));
-        }
-    }
-    Some(newest)
-}
-
-/// Whole directories directly inside each of `parents` whose shallow
-/// recency is before the cutoff, sized with a bounded walk.
-pub fn whole_entries(
-    rule: RuleId,
-    root: &Path,
-    parents: &[PathBuf],
-    cutoff_ms: u64,
-    deadline: Instant,
-    out: &mut Discovery,
-) {
-    for parent in parents {
-        for (_, path) in child_directories(parent) {
-            if Instant::now() >= deadline {
-                out.deadline_hit = true;
-                out.skip(rule, &path, WalkStop::Deadline.reason());
-                return;
-            }
-            let Some(recency) = shallow_recency(&path) else {
-                continue;
-            };
-            if recency >= cutoff_ms {
-                continue;
-            }
-            match walk(&path, u64::MAX, deadline, WALK_ENTRY_LIMIT, &no_protection) {
-                Ok(walked) => out.candidates.push(Candidate {
-                    rule,
-                    root: root.to_path_buf(),
-                    path,
-                    bytes: walked.total_bytes,
-                    files: walked.total_files,
-                    cutoff_ms,
-                    removal: Removal::Entry,
-                }),
-                Err(stop) => {
-                    out.deadline_hit |= stop == WalkStop::Deadline;
-                    out.skip(rule, &path, stop.reason());
-                }
-            }
-        }
-    }
-}
-
-/// Registries under a cargo directory (`registry/src/<index>`,
-/// `git/checkouts/<repository>`).
-pub fn second_level(root: &Path) -> Vec<PathBuf> {
-    child_directories(root)
-        .into_iter()
-        .map(|(_, path)| path)
-        .collect()
-}
-
-/// Claude Code background-task output files: exactly
-/// `<agent temp>/<project>/<session>/tasks/<file>`, never inside the
-/// scratchpads (`s/`), never inside an Aethyme-owned directory. The agent
-/// temp root and every project, session and `tasks` directory on the way
-/// must be trusted (`distrust` names why one is not, `missing` included).
-pub fn task_outputs(
-    agent_temp: &Path,
-    cutoff_ms: u64,
-    deadline: Instant,
-    aethyme_owned: &dyn Fn(&str) -> bool,
-    distrust: &dyn Fn(&Path) -> Option<&'static str>,
-    out: &mut Discovery,
-) {
-    let rule = RuleId::TaskOutput;
-    match distrust(agent_temp) {
-        None => {}
-        Some("missing") => return,
-        Some(reason) => {
-            out.skip(rule, agent_temp, format!("untrusted_directory ({reason})"));
-            return;
-        }
-    }
-    let mut files = Vec::new();
-    let mut bytes = 0_u64;
-    let trusted = |path: &Path, out: &mut Discovery| match distrust(path) {
-        None => true,
-        Some("missing") => false,
-        Some(reason) => {
-            out.skip(rule, path, format!("untrusted_directory ({reason})"));
-            false
-        }
-    };
-    for (project_name, project) in child_directories(agent_temp) {
-        if project_name == "s" || aethyme_owned(&project_name) || !trusted(&project, out) {
-            continue;
-        }
-        for (session_name, session) in child_directories(&project) {
-            if aethyme_owned(&session_name) || !trusted(&session, out) {
-                continue;
-            }
-            let tasks = session.join("tasks");
-            if !trusted(&tasks, out) {
-                continue;
-            }
-            if Instant::now() >= deadline {
-                out.deadline_hit = true;
-                out.skip(rule, &tasks, WalkStop::Deadline.reason());
-                break;
-            }
-            for entry in fs::read_dir(&tasks).into_iter().flatten().flatten() {
-                let path = entry.path();
-                let Ok(metadata) = fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                if metadata.is_file() && mtime_ms(&metadata) < cutoff_ms {
-                    bytes = bytes.saturating_add(metadata.len());
-                    files.push(path);
-                }
-            }
-        }
-    }
-    if !files.is_empty() {
-        out.candidates.push(Candidate {
-            rule,
-            root: agent_temp.to_path_buf(),
-            path: agent_temp.to_path_buf(),
-            bytes,
-            files: files.len() as u64,
-            cutoff_ms,
-            removal: Removal::Files(files),
-        });
-    }
-}
-
-/// Whether `path` lies under `root` through plain directories only (the
-/// root itself is trusted: it is an exact configured path).
-pub fn link_free_below(root: &Path, path: &Path) -> bool {
-    let Ok(relative) = path.strip_prefix(root) else {
-        return false;
-    };
-    let Some(relative) = relative.to_str() else {
-        return false;
-    };
-    crate::storage_ledger::evict::link_free(root, relative)
-}
-
-/// What removing one candidate did.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Removed {
-    pub files: u64,
-    pub bytes: u64,
-    /// Files or entries kept at removal because they changed, moved or
-    /// turned into something else after discovery.
-    pub refused: u64,
-    /// The deadline stopped the removal (an aside remainder is swept later).
-    pub interrupted: bool,
-}
-
-/// Remove `candidate`. `recheck` re-judges a whole entry just before it is
-/// renamed aside (`Some(reason)` keeps it).
-pub fn remove(
-    candidate: &Candidate,
-    recheck: &dyn Fn(&Candidate) -> Option<String>,
-    beat: &mut dyn FnMut(),
-    deadline: Instant,
-) -> Result<Removed, String> {
-    let _span = crate::phase_telemetry::span("host_janitor_remove");
-    let mut removed = Removed::default();
-    match &candidate.removal {
-        Removal::Files(files) => {
-            let mut parents = BTreeSet::new();
-            for (index, file) in files.iter().enumerate() {
-                if index % 256 == 0 {
-                    beat();
-                    if Instant::now() >= deadline {
-                        removed.interrupted = true;
-                        break;
-                    }
-                }
-                // Re-read just before unlinking: still a plain, old, regular
-                // file reached through plain directories.
-                let current = match fs::symlink_metadata(file) {
-                    Ok(metadata) => metadata,
-                    Err(_) => continue,
-                };
-                if !current.is_file()
-                    || mtime_ms(&current) >= candidate.cutoff_ms
-                    || !link_free_below(&candidate.root, file)
-                {
-                    removed.refused += 1;
-                    continue;
-                }
-                match fs::remove_file(file) {
-                    Ok(()) => {
-                        removed.files += 1;
-                        removed.bytes = removed
-                            .bytes
-                            .saturating_add(crate::storage_ledger::allocated(&current));
-                        if let Some(parent) = file.parent() {
-                            parents.insert(parent.to_path_buf());
-                        }
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => removed.refused += 1,
-                }
-            }
-            // Directories the deletions emptied, deepest first, never the
-            // candidate itself or anything above it.
-            let mut parents: Vec<PathBuf> = parents.into_iter().collect();
-            parents.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
-            for parent in parents {
-                let mut current = parent;
-                while current.starts_with(&candidate.path) && current != candidate.path {
-                    if fs::remove_dir(&current).is_err() {
-                        break;
-                    }
-                    match current.parent() {
-                        Some(parent) => current = parent.to_path_buf(),
-                        None => break,
-                    }
-                }
-            }
-        }
-        Removal::Entry => {
-            if !link_free_below(&candidate.root, &candidate.path) {
-                removed.refused += 1;
-                crate::phase_telemetry::add("host_janitor_refused_at_removal", Default::default());
-                return Ok(removed);
-            }
-            if let Some(_reason) = recheck(candidate) {
-                removed.refused += 1;
-                crate::phase_telemetry::add("host_janitor_refused_at_removal", Default::default());
-                return Ok(removed);
-            }
-            let parent = candidate
-                .path
-                .parent()
-                .ok_or_else(|| "a candidate has no parent".to_string())?;
-            let aside = parent.join(format!(
-                "{ASIDE_PREFIX}{}-{}",
-                std::process::id(),
-                crate::storage_ledger::now_ms()
-            ));
-            fs::rename(&candidate.path, &aside)
-                .map_err(|error| format!("rename aside {}: {error}", candidate.path.display()))?;
-            let (done, bytes) =
-                crate::storage_ledger::evict::delete_tree_measured(&aside, beat, Some(deadline))
-                    .map_err(|error| format!("delete {}: {error}", aside.display()))?;
-            removed.files = candidate.files;
-            removed.bytes = bytes;
-            removed.interrupted = !done;
-        }
-    }
-    Ok(removed)
-}
-
-/// Delete what an interrupted pass left renamed aside in `parent`.
-pub fn sweep_aside(parent: &Path, beat: &mut dyn FnMut(), deadline: Instant) {
-    for (name, path) in fs::read_dir(parent)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))
-    {
-        if name.starts_with(ASIDE_PREFIX) {
-            crate::warn_unrecorded(
-                "remove an interrupted host janitor eviction",
-                crate::storage_ledger::evict::delete_tree(&path, beat, Some(deadline)),
-            );
-        }
-    }
 }
 
 #[cfg(test)]
