@@ -8,6 +8,7 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, OsString};
 use std::fs::File;
@@ -20,139 +21,69 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+#[path = "preparation_rotation_debt/identity.rs"]
+mod identity;
+#[path = "preparation_rotation_debt/identity_checks.rs"]
+mod identity_checks;
+#[path = "preparation_rotation_debt/renumbered_volume.rs"]
+mod renumbered_volume;
+#[path = "preparation_rotation_debt/root_capture.rs"]
+mod root_capture;
+#[path = "preparation_rotation_debt/root_initialize.rs"]
+mod root_initialize;
+#[path = "preparation_rotation_debt/root_lock.rs"]
+mod root_lock;
+#[path = "preparation_rotation_debt/root_marker_codec.rs"]
+mod root_marker_codec;
+#[path = "preparation_rotation_debt/root_types.rs"]
+mod root_types;
+#[path = "preparation_rotation_debt/volume_refusal.rs"]
+mod volume_refusal;
+#[path = "preparation_rotation_debt/volume_scope.rs"]
+mod volume_scope;
+
+pub(crate) use identity::DirectoryIdentity;
+use renumbered_volume::{RenumberedVolume, VolumeProof};
+pub(crate) use root_capture::{
+    capture_preparation_cache_root, ensure_preparation_cache_root_child,
+    recheck_preparation_cache_root,
+};
+pub(crate) use root_initialize::initialize_preparation_cache_root;
+use root_lock::{
+    acquire_preparation_root_lock, ensure_cache_root_path_identity, file_identity,
+    open_or_create_preparation_root_lock,
+};
+use root_marker_codec::{
+    decode_directory_identity, decode_preparation_cache_root_marker,
+    preparation_cache_child_component, random_nonce,
+};
+use root_types::PreparationCacheRootMarker;
+pub(crate) use root_types::{
+    InitializedPreparationCacheRoot, PreparationCacheRootCapture, PreparationCacheRootCaptureState,
+};
+use volume_refusal::{debt_volume_refusal, debt_volume_refusal_condition};
+use volume_scope::RenumberedVolumeScope;
 
 const SCHEMA: &str = "aethyme.preparation-cache-rotation-debt";
+
 const VERSION: u8 = 1;
+
 const MAX_RECORD_BYTES: u64 = 8 * 1024;
+
 const MAX_ROOT_IDENTITY_BYTES: usize = 512;
+
 const RECORD_PREFIX: &str = ".aethyme-preparation-rotation-";
+
 const SCRATCH_SUFFIX: &str = ".scratch";
+
 const FRESH_STAGE_PREFIX: &str = ".aethyme-preparation-stage-";
+
 const FRESH_STAGE_SCHEMA: &str = "aethyme.preparation-cache-fresh-stage";
+
 const FRESH_STAGE_VERSION: u8 = 1;
+
 const DIRECTORY_FLAGS: libc::c_int =
     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct DirectoryIdentity {
-    device: u64,
-    inode: u64,
-    filesystem_id: String,
-}
-
-impl DirectoryIdentity {
-    pub(crate) fn capture(path: &Path) -> io::Result<Self> {
-        let directory = open_directory(path)?;
-        identity_for_directory(&directory)
-    }
-
-    pub(crate) fn encode(&self) -> io::Result<Vec<u8>> {
-        serde_json::to_vec(self).map_err(|error| {
-            invalid_record(&format!("could not encode cache-root identity: {error}"))
-        })
-    }
-
-    fn validate(&self) -> io::Result<()> {
-        if !is_hex(&self.filesystem_id, 2, 128) || !self.filesystem_id.len().is_multiple_of(2) {
-            return Err(invalid_record("filesystem identity is malformed"));
-        }
-        Ok(())
-    }
-
-    /// Same inode on the same filesystem (see [`Self::same_filesystem`]).
-    fn same_directory(&self, other: &Self) -> bool {
-        self.inode == other.inode && self.same_filesystem(other)
-    }
-
-    /// Equal device number and filesystem ID, or two filesystem keys a
-    /// rotation recovery in progress on this thread proved to name the live
-    /// volume (see [`RenumberedVolume`]). Outside such a recovery this is the
-    /// exact comparison.
-    pub(crate) fn same_filesystem(&self, other: &Self) -> bool {
-        (self.device == other.device && self.filesystem_id == other.filesystem_id)
-            || VOLUME_PROOF.with(|proof| {
-                proof
-                    .borrow()
-                    .renumbered
-                    .as_ref()
-                    .is_some_and(|volume| volume.equates(self, other))
-            })
-    }
-
-    fn filesystem_key(&self) -> (u64, &str) {
-        (self.device, &self.filesystem_id)
-    }
-
-    /// Device number and filesystem ID both come from the mount, and macOS
-    /// renumbers a volume when it reconnects, so a saved identity can only
-    /// keep naming a directory through its inode.
-    fn same_inode(&self, other: &Self) -> bool {
-        self.inode == other.inode
-    }
-}
-
-/// Filesystem keys (device number and filesystem ID) that one recovery pass
-/// proved name the same volume as the cache root shows now. macOS gives an
-/// external volume a new device number (and so a new filesystem ID) when it
-/// returns in another disk slot; every debt payload, in-cache witness, stage
-/// intent, stage proof and tree witness saved before that names an old key,
-/// and the exact comparison refused all of them forever.
-///
-/// The proof is made once per recovery call (`prove_renumbered_debt_volume`)
-/// and held only for that call through [`RenumberedVolumeScope`]. Every key
-/// in it is bound to the live volume UUID: the key the debt saved, proven by
-/// a recorded UUID or the root marker, and any key recorded for this cache
-/// root under that same UUID by an earlier re-proven recovery (so a second
-/// renumber before the debt completes is proven too). It equates these keys
-/// with each other and with the live key, and nothing else: inode numbers
-/// still have to match and any other key still differs. Linux and every other
-/// target never establish one, because they have no stable volume
-/// identifier; their comparison stays exact.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RenumberedVolume {
-    saved_keys: Vec<(u64, String)>,
-    live_key: (u64, String),
-}
-
-impl RenumberedVolume {
-    fn new(saved: &DirectoryIdentity, live: &DirectoryIdentity) -> Self {
-        Self {
-            saved_keys: vec![(saved.device, saved.filesystem_id.clone())],
-            live_key: (live.device, live.filesystem_id.clone()),
-        }
-    }
-
-    /// Add a key recorded under the live volume UUID.
-    fn with_key(mut self, key: (u64, String)) -> Self {
-        if key != self.live_key && !self.saved_keys.contains(&key) {
-            self.saved_keys.push(key);
-        }
-        self
-    }
-
-    fn proves(&self, key: (u64, &str)) -> bool {
-        (self.live_key.0, self.live_key.1.as_str()) == key
-            || self
-                .saved_keys
-                .iter()
-                .any(|(device, filesystem_id)| (*device, filesystem_id.as_str()) == key)
-    }
-
-    fn equates(&self, left: &DirectoryIdentity, right: &DirectoryIdentity) -> bool {
-        self.proves(left.filesystem_key()) && self.proves(right.filesystem_key())
-    }
-}
-
-/// What one recovery call established about renumbered records: the proven
-/// volume, or the condition a proof that was attempted but not required
-/// failed on, so a record that does need it is refused with that condition.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct VolumeProof {
-    renumbered: Option<RenumberedVolume>,
-    unproven: Option<&'static str>,
-}
 
 thread_local! {
     /// The proof of the recovery call running on this thread, if any.
@@ -162,266 +93,17 @@ thread_local! {
         std::cell::RefCell::new(VolumeProof::default());
 }
 
-/// Holds a [`VolumeProof`] for one recovery call and restores the previous
-/// one when dropped, including on early return or panic, so scopes nest.
-struct RenumberedVolumeScope(Option<VolumeProof>);
-
-impl RenumberedVolumeScope {
-    fn enter(proof: VolumeProof) -> Self {
-        Self(Some(VOLUME_PROOF.with(|current| current.replace(proof))))
-    }
-}
-
-impl Drop for RenumberedVolumeScope {
-    fn drop(&mut self) {
-        if let Some(previous) = self.0.take() {
-            VOLUME_PROOF.with(|current| *current.borrow_mut() = previous);
-        }
-    }
-}
-
-/// A refusal to re-prove renumbered rotation records. Carried inside the
-/// `io::Error` so that the recovery entry point counts it exactly once, under
-/// its condition, and diagnostic reads elsewhere never count anything.
-#[derive(Debug)]
-struct DebtVolumeRefusal {
-    condition: &'static str,
-    message: String,
-}
-
-impl std::fmt::Display for DebtVolumeRefusal {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for DebtVolumeRefusal {}
-
-fn debt_volume_refusal(condition: &'static str, message: String) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        DebtVolumeRefusal { condition, message },
-    )
-}
-
-/// The refusal condition carried by `error`, if it is a debt re-proof refusal.
-fn debt_volume_refusal_condition(error: &io::Error) -> Option<&'static str> {
-    error
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<DebtVolumeRefusal>())
-        .map(|refusal| refusal.condition)
-}
-
 const PREPARATION_ROOT_MARKER: &str = ".aethyme-preparation-cache-root-v2";
+
 const PREPARATION_ROOT_LOCK: &str = ".aethyme-preparation-cache-root.lock";
+
 const PREPARATION_ROOT_MARKER_SCHEMA: &str = "aethyme.preparation-cache-root";
+
 const PREPARATION_ROOT_MARKER_VERSION: u8 = 2;
+
 const PREPARATION_ROOT_LOCK_WAIT: Duration = Duration::from_secs(5);
+
 const PREPARATION_ROOT_MAX_ENTRIES: usize = 4;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct PreparationCacheRootMarker {
-    schema: String,
-    version: u8,
-    root_path: PathBuf,
-    root_identity: DirectoryIdentity,
-    coordinator_db_path: PathBuf,
-    nonce: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PreparationCacheRootCaptureState {
-    Uninitialized,
-    Marked {
-        coordinator_db_path: PathBuf,
-        nonce: String,
-        cache_root_identity: Option<Vec<u8>>,
-    },
-}
-
-#[derive(Debug)]
-pub(crate) struct PreparationCacheRootCapture {
-    pub(crate) directory: File,
-    pub(crate) identity: Vec<u8>,
-    pub(crate) state: PreparationCacheRootCaptureState,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct InitializedPreparationCacheRoot {
-    pub(crate) nonce: String,
-    pub(crate) root_identity: Vec<u8>,
-    pub(crate) cache_root_identity: Vec<u8>,
-    pub(crate) coordinator_db_path: PathBuf,
-}
-
-/// Capture an existing, canonical directory without creating or repairing any
-/// state. A missing marker is represented as Uninitialized; callers may
-/// promote it only from an explicit writable open while holding the repository
-/// preparation-cache lease.
-pub(crate) fn capture_preparation_cache_root(
-    path: &Path,
-) -> io::Result<PreparationCacheRootCapture> {
-    if !path.is_absolute()
-        || path.parent().is_none()
-        || path.to_str().is_none()
-        || path.as_os_str().as_bytes().len() > 4096
-    {
-        return Err(invalid_record(
-            "preparation-cache override must be a bounded absolute UTF-8 directory path",
-        ));
-    }
-    let canonical = std::fs::canonicalize(path)?;
-    if canonical != path {
-        return Err(invalid_record(
-            "preparation-cache override must already be canonical",
-        ));
-    }
-    let deadline = Instant::now() + PREPARATION_ROOT_LOCK_WAIT;
-    let directory = open_real_directory_chain(path, deadline)?;
-    let identity = identity_for_directory(&directory)?;
-    ensure_cache_root_path_identity(path, &directory, &identity, deadline)?;
-    let identity_bytes = identity.encode()?;
-    let state = read_preparation_cache_root_state(path, &directory, &identity, deadline)?;
-    ensure_cache_root_path_identity(path, &directory, &identity, deadline)?;
-    Ok(PreparationCacheRootCapture {
-        directory,
-        identity: identity_bytes,
-        state,
-    })
-}
-
-/// Re-read ownership and namespace state through the already pinned root.
-/// Every call checks the path binding before and after reading current state;
-/// neither marker contents nor successful validation are cached across mutations.
-pub(crate) fn recheck_preparation_cache_root(
-    path: &Path,
-    pinned_directory: &File,
-    expected_root_identity: &[u8],
-) -> io::Result<PreparationCacheRootCaptureState> {
-    let identity = decode_directory_identity(expected_root_identity)?;
-    let deadline = Instant::now() + PREPARATION_ROOT_LOCK_WAIT;
-    ensure_cache_root_path_identity(path, pinned_directory, &identity, deadline)?;
-    let state = read_preparation_cache_root_state(path, pinned_directory, &identity, deadline)?;
-    ensure_cache_root_path_identity(path, pinned_directory, &identity, deadline)?;
-    Ok(state)
-}
-
-fn read_preparation_cache_root_state(
-    path: &Path,
-    directory: &File,
-    identity: &DirectoryIdentity,
-    deadline: Instant,
-) -> io::Result<PreparationCacheRootCaptureState> {
-    let lock_name = component(PREPARATION_ROOT_LOCK)?;
-    let lock = read_component(directory.as_raw_fd(), &lock_name)?;
-    if lock.as_ref().is_some_and(|lock| !lock.bytes.is_empty()) {
-        return Err(invalid_record("preparation-cache root lock is not empty"));
-    }
-
-    let marker_name = component(PREPARATION_ROOT_MARKER)?;
-    let marker_read = read_component(directory.as_raw_fd(), &marker_name)?;
-    let state = match marker_read {
-        None => {
-            let mut allowed = Vec::new();
-            if lock.is_some() {
-                allowed.push(PREPARATION_ROOT_LOCK.as_bytes());
-            }
-            if !preparation_root_contains_only_names(directory, &allowed, deadline)? {
-                return Err(invalid_record(
-                    "uninitialized preparation-cache root contains unowned entries",
-                ));
-            }
-            PreparationCacheRootCaptureState::Uninitialized
-        }
-        Some(marker) => {
-            let parsed = decode_preparation_cache_root_marker(&marker.bytes, path, identity)?;
-            if lock.is_none() {
-                return Err(invalid_record(
-                    "initialized preparation-cache root has no stable lock file",
-                ));
-            }
-            let child_name = preparation_cache_child_component(&parsed.nonce)?;
-            let child_identity = directory_identity_at(directory.as_raw_fd(), &child_name)?
-                .map(|child| child.encode())
-                .transpose()?;
-            let mut allowed = vec![
-                PREPARATION_ROOT_LOCK.as_bytes(),
-                PREPARATION_ROOT_MARKER.as_bytes(),
-            ];
-            if child_identity.is_some() {
-                allowed.push(child_name.to_bytes());
-            }
-            allowed.push(b".DS_Store");
-            if !preparation_root_contains_only_names(directory, &allowed, deadline)? {
-                return Err(invalid_record(
-                    "initialized preparation-cache root contains unknown entries",
-                ));
-            }
-            PreparationCacheRootCaptureState::Marked {
-                coordinator_db_path: parsed.coordinator_db_path,
-                nonce: parsed.nonce,
-                cache_root_identity: child_identity,
-            }
-        }
-    };
-    Ok(state)
-}
-
-/// Create or open one private cache-root child beneath a pinned, owner-bound
-/// worktree placement directory. Existing entries are opened without following
-/// symlinks; their cache-root marker is validated by the caller before use.
-pub(crate) fn ensure_preparation_cache_root_child(
-    parent_path: &Path,
-    child_name: &str,
-    expected_parent_identity: &[u8],
-) -> io::Result<()> {
-    let expected_parent = decode_directory_identity(expected_parent_identity)?;
-    let deadline = Instant::now() + PREPARATION_ROOT_LOCK_WAIT;
-    let parent = open_real_directory_chain(parent_path, deadline)?;
-    let parent_identity = identity_for_directory(&parent)?;
-    if !parent_identity.same_directory(&expected_parent) {
-        return Err(invalid_record(
-            "worktree placement root changed before cache-root creation",
-        ));
-    }
-    let child_name = component(child_name)?;
-    let child = match open_directory_at(parent.as_raw_fd(), &child_name) {
-        Ok(child) => child,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // SAFETY: parent is pinned and child_name is a validated single
-            // component. mkdirat cannot follow or replace another entry.
-            let created = if unsafe {
-                libc::mkdirat(
-                    parent.as_raw_fd(),
-                    child_name.as_ptr(),
-                    0o700 as libc::mode_t,
-                )
-            } == 0
-            {
-                true
-            } else {
-                let error = io::Error::last_os_error();
-                if error.kind() != io::ErrorKind::AlreadyExists {
-                    return Err(error);
-                }
-                false
-            };
-            if created {
-                normalize_created_directory_mode(
-                    parent.as_raw_fd(),
-                    &child_name,
-                    0o700 as libc::mode_t,
-                )?;
-                parent.sync_all()?;
-            }
-            open_directory_at(parent.as_raw_fd(), &child_name)?
-        }
-        Err(error) => return Err(error),
-    };
-    identity_for_directory(&child)?;
-    ensure_cache_root_path_identity(parent_path, &parent, &expected_parent, deadline)
-}
 
 /// Preserve the former standalone check for the path-walk regression baseline.
 #[cfg(test)]
@@ -433,379 +115,6 @@ pub(crate) fn validate_preparation_cache_root_handle(
     let expected_identity = decode_directory_identity(expected_root_identity)?;
     let deadline = Instant::now() + PREPARATION_ROOT_LOCK_WAIT;
     ensure_cache_root_path_identity(path, pinned_directory, &expected_identity, deadline)
-}
-
-pub(crate) fn initialize_preparation_cache_root(
-    path: &Path,
-    expected_root_identity: &[u8],
-    pinned_directory: &File,
-    coordinator_db_path: &Path,
-    journal_has_rows_under_root: impl Fn() -> io::Result<bool>,
-) -> io::Result<InitializedPreparationCacheRoot> {
-    let deadline = Instant::now() + PREPARATION_ROOT_LOCK_WAIT;
-    let expected_identity = decode_directory_identity(expected_root_identity)?;
-    let pinned_identity = identity_for_directory(pinned_directory)?;
-    if !pinned_identity.same_directory(&expected_identity) {
-        return Err(invalid_record(
-            "pinned preparation-cache root identity changed before initialization",
-        ));
-    }
-    validate_coordinator_db_path(coordinator_db_path)?;
-    ensure_cache_root_path_identity(path, pinned_directory, &expected_identity, deadline)?;
-    let lock_name = component(PREPARATION_ROOT_LOCK)?;
-    let lock = open_or_create_preparation_root_lock(pinned_directory, &lock_name)?;
-    acquire_preparation_root_lock(&lock, deadline)?;
-    ensure_component_identity(
-        pinned_directory.as_raw_fd(),
-        &lock_name,
-        file_identity(&lock)?,
-    )?;
-    ensure_cache_root_path_identity(path, pinned_directory, &expected_identity, deadline)?;
-
-    let marker_name = component(PREPARATION_ROOT_MARKER)?;
-    let (marker, marker_before) = match read_component(pinned_directory.as_raw_fd(), &marker_name)?
-    {
-        Some(read) => {
-            let marker =
-                decode_preparation_cache_root_marker(&read.bytes, path, &expected_identity)?;
-            if marker.coordinator_db_path != coordinator_db_path {
-                return Err(invalid_record(
-                    "preparation-cache root is bound to a different host-resource database path",
-                ));
-            }
-            (marker, read)
-        }
-        None => {
-            if !preparation_root_contains_only_names(
-                pinned_directory,
-                &[PREPARATION_ROOT_LOCK.as_bytes()],
-                deadline,
-            )? {
-                return Err(invalid_record(
-                    "uninitialized preparation-cache root contains unowned entries",
-                ));
-            }
-            if journal_has_rows_under_root()? {
-                return Err(invalid_record(
-                    "uninitialized preparation-cache root has prior rotation journal state",
-                ));
-            }
-            ensure_cache_root_path_identity(path, pinned_directory, &expected_identity, deadline)?;
-            let marker = PreparationCacheRootMarker {
-                schema: PREPARATION_ROOT_MARKER_SCHEMA.to_owned(),
-                version: PREPARATION_ROOT_MARKER_VERSION,
-                root_path: path.to_path_buf(),
-                root_identity: expected_identity.clone(),
-                coordinator_db_path: coordinator_db_path.to_path_buf(),
-                nonce: random_nonce()?,
-            };
-            let bytes = serde_json::to_vec(&marker)
-                .map_err(|error| invalid_record(&format!("cannot encode root marker: {error}")))?;
-            if bytes.len() > MAX_RECORD_BYTES as usize {
-                return Err(invalid_record("preparation-cache root marker is too large"));
-            }
-            let mut file = create_regular_exclusive(pinned_directory.as_raw_fd(), &marker_name)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            pinned_directory.sync_all()?;
-            let read = read_component(pinned_directory.as_raw_fd(), &marker_name)?
-                .ok_or_else(|| invalid_record("preparation-cache root marker disappeared"))?;
-            if read.bytes != bytes {
-                return Err(invalid_record(
-                    "preparation-cache root marker changed after publication",
-                ));
-            }
-            (marker, read)
-        }
-    };
-
-    let child_name = preparation_cache_child_component(&marker.nonce)?;
-    let child = match directory_identity_at(pinned_directory.as_raw_fd(), &child_name)? {
-        Some(identity) => {
-            let directory = open_directory_at(pinned_directory.as_raw_fd(), &child_name)?;
-            let actual = identity_for_directory(&directory)?;
-            if !actual.same_directory(&identity) {
-                return Err(invalid_record(
-                    "preparation-cache namespace changed while opening",
-                ));
-            }
-            (directory, actual)
-        }
-        None => {
-            if journal_has_rows_under_root()? {
-                return Err(invalid_record(
-                    "preparation-cache namespace is absent while rotation journal state remains",
-                ));
-            }
-            let current_marker = read_component(pinned_directory.as_raw_fd(), &marker_name)?
-                .ok_or_else(|| invalid_record("preparation-cache root marker disappeared"))?;
-            if current_marker.identity != marker_before.identity
-                || current_marker.bytes != marker_before.bytes
-            {
-                return Err(invalid_record(
-                    "preparation-cache root marker changed before namespace creation",
-                ));
-            }
-            if !preparation_root_contains_only_names(
-                pinned_directory,
-                &[
-                    PREPARATION_ROOT_LOCK.as_bytes(),
-                    PREPARATION_ROOT_MARKER.as_bytes(),
-                    b".DS_Store",
-                ],
-                deadline,
-            )? {
-                return Err(invalid_record(
-                    "preparation-cache root contains unknown entries before namespace creation",
-                ));
-            }
-            ensure_cache_root_path_identity(path, pinned_directory, &expected_identity, deadline)?;
-            // SAFETY: pinned_directory is a live directory descriptor and
-            // child_name is a NUL-terminated single component.
-            if unsafe {
-                libc::mkdirat(
-                    pinned_directory.as_raw_fd(),
-                    child_name.as_ptr(),
-                    0o700 as libc::mode_t,
-                )
-            } != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            normalize_created_directory_mode(
-                pinned_directory.as_raw_fd(),
-                &child_name,
-                0o700 as libc::mode_t,
-            )?;
-            pinned_directory.sync_all()?;
-            let directory = open_directory_at(pinned_directory.as_raw_fd(), &child_name)?;
-            let identity = identity_for_directory(&directory)?;
-            (directory, identity)
-        }
-    };
-    let child_identity = child.1.encode()?;
-    if !preparation_root_contains_only_names(
-        pinned_directory,
-        &[
-            PREPARATION_ROOT_LOCK.as_bytes(),
-            PREPARATION_ROOT_MARKER.as_bytes(),
-            child_name.to_bytes(),
-            b".DS_Store",
-        ],
-        deadline,
-    )? {
-        return Err(invalid_record(
-            "initialized preparation-cache root contains unknown entries",
-        ));
-    }
-    let marker_after = read_component(pinned_directory.as_raw_fd(), &marker_name)?
-        .ok_or_else(|| invalid_record("preparation-cache root marker disappeared"))?;
-    let validated_after =
-        decode_preparation_cache_root_marker(&marker_after.bytes, path, &expected_identity)?;
-    if validated_after != marker || marker_before.identity != marker_after.identity {
-        return Err(invalid_record(
-            "preparation-cache root marker changed during initialization",
-        ));
-    }
-    ensure_cache_root_path_identity(path, pinned_directory, &expected_identity, deadline)?;
-    Ok(InitializedPreparationCacheRoot {
-        nonce: marker.nonce,
-        root_identity: expected_identity.encode()?,
-        cache_root_identity: child_identity,
-        coordinator_db_path: marker.coordinator_db_path,
-    })
-}
-
-fn validate_coordinator_db_path(path: &Path) -> io::Result<()> {
-    if !path.is_absolute()
-        || path.parent().is_none()
-        || path.file_name().is_none()
-        || path.to_str().is_none()
-        || path.as_os_str().as_bytes().len() > 4096
-        || path.components().any(|component| {
-            matches!(
-                component,
-                std::path::Component::CurDir | std::path::Component::ParentDir
-            )
-        })
-    {
-        return Err(invalid_record(
-            "captured host-resource database path is not canonical and bounded",
-        ));
-    }
-    Ok(())
-}
-
-fn decode_directory_identity(bytes: &[u8]) -> io::Result<DirectoryIdentity> {
-    if bytes.is_empty() || bytes.len() > MAX_ROOT_IDENTITY_BYTES {
-        return Err(invalid_record(
-            "captured preparation-cache root identity is invalid",
-        ));
-    }
-    let identity: DirectoryIdentity = serde_json::from_slice(bytes).map_err(|error| {
-        invalid_record(&format!("captured root identity is malformed: {error}"))
-    })?;
-    identity.validate()?;
-    if identity.encode()? != bytes {
-        return Err(invalid_record(
-            "captured preparation-cache root identity is not canonical",
-        ));
-    }
-    Ok(identity)
-}
-
-fn decode_preparation_cache_root_marker(
-    bytes: &[u8],
-    expected_path: &Path,
-    expected_identity: &DirectoryIdentity,
-) -> io::Result<PreparationCacheRootMarker> {
-    if bytes.is_empty() || bytes.len() > MAX_RECORD_BYTES as usize {
-        return Err(invalid_record(
-            "preparation-cache root marker has invalid size",
-        ));
-    }
-    let marker: PreparationCacheRootMarker = serde_json::from_slice(bytes).map_err(|error| {
-        invalid_record(&format!(
-            "preparation-cache root marker is malformed: {error}"
-        ))
-    })?;
-    if marker.schema != PREPARATION_ROOT_MARKER_SCHEMA
-        || marker.version != PREPARATION_ROOT_MARKER_VERSION
-        || marker.root_path != expected_path
-        // The marker was read through this directory's own handle and names
-        // this path, so its inode is what shows it was written here rather
-        // than copied in. Live identities are still compared exactly elsewhere.
-        || !marker.root_identity.same_inode(expected_identity)
-        || !is_hex(&marker.nonce, 64, 64)
-        || serde_json::to_vec(&marker)
-            .map_err(|error| invalid_record(&format!("cannot validate root marker: {error}")))?
-            != bytes
-    {
-        return Err(invalid_record(
-            "preparation-cache root marker does not match its pinned directory",
-        ));
-    }
-    Ok(marker)
-}
-
-fn preparation_cache_child_component(nonce: &str) -> io::Result<CString> {
-    if !is_hex(nonce, 64, 64) {
-        return Err(invalid_record("preparation-cache root nonce is malformed"));
-    }
-    component(&format!(".aethyme-preparation-cache-{nonce}"))
-}
-
-fn random_nonce() -> io::Result<String> {
-    let mut bytes = [0_u8; 32];
-    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(encode_hex(&bytes))
-}
-
-fn file_identity(file: &File) -> io::Result<FileIdentity> {
-    let metadata = file.metadata()?;
-    if !is_private_owned_file(&metadata) || metadata.len() != 0 {
-        return Err(invalid_record(
-            "preparation-cache root lock must be a private empty regular file",
-        ));
-    }
-    Ok(FileIdentity {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-    })
-}
-
-fn open_or_create_preparation_root_lock(directory: &File, name: &CStr) -> io::Result<File> {
-    // SAFETY: `directory` owns an open directory descriptor and `name` is a
-    // NUL-terminated component. O_NOFOLLOW prevents opening a symlink, and
-    // O_EXCL makes the create attempt fail rather than replace an existing file.
-    let fd = unsafe {
-        libc::openat(
-            directory.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDWR
-                | libc::O_CREAT
-                | libc::O_EXCL
-                | libc::O_NOFOLLOW
-                | libc::O_CLOEXEC
-                | libc::O_NONBLOCK,
-            0o600 as libc::mode_t as libc::c_uint,
-        )
-    };
-    let (fd, created) = if fd >= 0 {
-        (fd, true)
-    } else {
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::AlreadyExists {
-            return Err(error);
-        }
-        // SAFETY: `directory` owns an open directory descriptor and `name` is a
-        // NUL-terminated component. O_NOFOLLOW rejects a symlink replacement.
-        let fd = unsafe {
-            libc::openat(
-                directory.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        (fd, false)
-    };
-    // SAFETY: fd is the fresh descriptor returned by successful openat above.
-    let lock = unsafe { File::from_raw_fd(fd) };
-    if created {
-        normalize_created_file_mode(&lock, 0o600 as libc::mode_t)?;
-    }
-    let identity = file_identity(&lock)?;
-    ensure_component_identity(directory.as_raw_fd(), name, identity)?;
-    if created {
-        lock.sync_all()?;
-        directory.sync_all()?;
-    }
-    Ok(lock)
-}
-
-fn acquire_preparation_root_lock(lock: &File, deadline: Instant) -> io::Result<()> {
-    loop {
-        // SAFETY: flock operates on a live descriptor and does not dereference
-        // memory owned by this crate.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(());
-        }
-        let error = io::Error::last_os_error();
-        let lock_busy = error
-            .raw_os_error()
-            .is_some_and(|code| code == libc::EWOULDBLOCK || code == libc::EAGAIN);
-        if !lock_busy || Instant::now() >= deadline {
-            return Err(error);
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn ensure_cache_root_path_identity(
-    path: &Path,
-    pinned_directory: &File,
-    expected_identity: &DirectoryIdentity,
-    deadline: Instant,
-) -> io::Result<()> {
-    if std::fs::canonicalize(path)? != path {
-        return Err(invalid_record(
-            "preparation-cache root path is no longer canonical",
-        ));
-    }
-    let path_directory = open_real_directory_chain(path, deadline)?;
-    let pinned_identity = identity_for_directory(pinned_directory)?;
-    let current_identity = identity_for_directory(&path_directory)?;
-    if !pinned_identity.same_directory(expected_identity)
-        || !current_identity.same_directory(expected_identity)
-    {
-        return Err(invalid_record(
-            "preparation-cache root path was replaced during initialization",
-        ));
-    }
-    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1335,40 +644,56 @@ pub(crate) fn recover_with_journal(
 /// The journal row's saved root identity is re-proven through the volume UUID
 /// recorded for exactly that identity.
 pub(crate) const ROOT_REPROOF_VOLUME_UUID: &str = "volume_uuid";
+
 /// The journal row predates volume bindings; it is re-proven through the
 /// random nonce of the parent root marker that names this cache root.
 pub(crate) const ROOT_REPROOF_LEGACY_MARKER: &str = "legacy_root_marker_nonce";
+
 /// Prefix of the stop reason when neither rule proves the same root.
 pub(crate) const ROOT_REPROOF_REFUSED: &str = "root_volume_reproof_refused";
 
 // Conditions a renumber re-proof can fail on. Each one is reported verbatim
 // in the stop reason and counted under its own telemetry name.
 const LIVE_VOLUME_UNKNOWN: &str = "the live volume UUID is unknown";
+
 const ROOT_INODE_DIFFERS: &str = "the cache root inode differs";
+
 const ROOT_VOLUME_DIFFERS: &str =
     "the volume UUID recorded for this root differs from the live volume";
+
 const NO_ROOT_MARKER: &str = "no parent root marker names this cache root";
+
 const MARKER_OTHER_COORDINATOR: &str = "the parent root marker names another coordinator database";
+
 const MARKER_OTHER_SLOT: &str = "the parent root marker and the journal row were saved under different disk slots or filesystems";
+
 const MARKER_SPLIT_FILESYSTEM: &str =
     "the parent directory and the cache root are on different filesystems";
+
 const DEBT_VOLUME_DIFFERS: &str =
     "the volume UUID recorded for this debt differs from the live volume";
+
 const UNPROVEN_RECORD: &str =
     "no recorded volume UUID or root marker proves that its saved device names this volume";
+
 const BINDING_UNREADABLE: &str = "the recorded debt volume binding could not be read";
+
 const PROOF_UNRECORDED: &str =
     "the volume proof could not be recorded durably before recovery mutates anything";
+
 const SAVED_IDENTITY_MALFORMED: &str = "the saved cache-root identity is malformed";
+
 const RECORD_KEY_UNPROVEN: &str =
     "a record names a device number that no recorded volume UUID binds to this volume";
 
 /// A rotation debt pending across a device renumber is re-proven through
 /// the volume UUID recorded for that debt when it was journaled.
 pub(crate) const DEBT_REPROOF_VOLUME_UUID: &str = "volume_uuid";
+
 /// The debt predates debt bindings; it is re-proven through the volume UUID
 /// recorded for the journal root row's saved identity (`rotation_root_volume`).
 pub(crate) const DEBT_REPROOF_ROOT_BINDING: &str = "root_volume_binding";
+
 /// Prefix of the stop reason when no rule proves a renumbered debt.
 pub(crate) const DEBT_REPROOF_REFUSED: &str = "debt_volume_reproof_refused";
 
@@ -5288,6 +4613,76 @@ fn invalid_record(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_owned())
 }
 
+/// Test support: the identity `live` had under another disk slot.
+#[cfg(test)]
+fn renumbered_for_test(live: &DirectoryIdentity) -> DirectoryIdentity {
+    let filesystem_id = if live.filesystem_id == "00000000ffffffff" {
+        "11111111eeeeeeee"
+    } else {
+        "00000000ffffffff"
+    };
+    DirectoryIdentity {
+        device: live.device.wrapping_add(4),
+        inode: live.inode,
+        filesystem_id: filesystem_id.into(),
+    }
+}
+
+/// Test support: journal a debt for `repository` whose every identity was
+/// saved under another disk slot, with no in-cache record yet (a crash right
+/// after journaling, then a remount). With `bind_live_volume`, the debt's
+/// volume UUID is recorded as the live one where the platform reports one.
+/// Returns whether the live volume UUID is known.
+#[cfg(test)]
+pub(crate) fn publish_renumbered_journal_debt_for_test(
+    resource_db: &Path,
+    cache_root: &Path,
+    repository: &str,
+    bind_live_volume: bool,
+) -> bool {
+    let store = cache_root.join(repository);
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(store.join("old-cache"), b"interrupted before a remount").unwrap();
+    let live_root = DirectoryIdentity::capture(cache_root).unwrap();
+    let saved_root = renumbered_for_test(&live_root);
+    let debt = RotationDebt::new(
+        repository,
+        &new_transaction_id(),
+        saved_root.clone(),
+        renumbered_for_test(&DirectoryIdentity::capture(&store).unwrap()),
+    )
+    .unwrap();
+    let payload = encode(&debt).unwrap();
+    let saved_bytes = saved_root.encode().unwrap();
+    super::rotation_journal::publish(resource_db, cache_root, &saved_bytes, repository, &payload)
+        .unwrap();
+    let live_volume =
+        crate::volume_identity::volume_identity(cache_root, live_root.device, live_root.inode)
+            .uuid();
+    if let (true, Some(uuid)) = (bind_live_volume, live_volume) {
+        assert!(
+            super::rotation_journal::bind_debt_volume(
+                resource_db,
+                cache_root,
+                repository,
+                &payload,
+                &saved_bytes,
+                uuid,
+                super::rotation_journal::ROOT_VOLUME_OBSERVED,
+            )
+            .unwrap()
+        );
+    }
+    live_volume.is_some()
+}
+
+/// Test support: the volume UUID the cache root reports, if any.
+#[cfg(test)]
+pub(crate) fn volume_uuid_for_test(cache_root: &Path) -> Option<[u8; 16]> {
+    let identity = DirectoryIdentity::capture(cache_root).ok()?;
+    crate::volume_identity::volume_identity(cache_root, identity.device, identity.inode).uuid()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -8368,74 +7763,4 @@ mod debt_volume_reproof_tests {
         assert_eq!(proof.unwrap(), VolumeProof::default());
         assert!(!counters.contains_key("preparation_rotation_debt_volume_reproved"));
     }
-}
-
-/// Test support: the identity `live` had under another disk slot.
-#[cfg(test)]
-fn renumbered_for_test(live: &DirectoryIdentity) -> DirectoryIdentity {
-    let filesystem_id = if live.filesystem_id == "00000000ffffffff" {
-        "11111111eeeeeeee"
-    } else {
-        "00000000ffffffff"
-    };
-    DirectoryIdentity {
-        device: live.device.wrapping_add(4),
-        inode: live.inode,
-        filesystem_id: filesystem_id.into(),
-    }
-}
-
-/// Test support: journal a debt for `repository` whose every identity was
-/// saved under another disk slot, with no in-cache record yet (a crash right
-/// after journaling, then a remount). With `bind_live_volume`, the debt's
-/// volume UUID is recorded as the live one where the platform reports one.
-/// Returns whether the live volume UUID is known.
-#[cfg(test)]
-pub(crate) fn publish_renumbered_journal_debt_for_test(
-    resource_db: &Path,
-    cache_root: &Path,
-    repository: &str,
-    bind_live_volume: bool,
-) -> bool {
-    let store = cache_root.join(repository);
-    std::fs::create_dir_all(&store).unwrap();
-    std::fs::write(store.join("old-cache"), b"interrupted before a remount").unwrap();
-    let live_root = DirectoryIdentity::capture(cache_root).unwrap();
-    let saved_root = renumbered_for_test(&live_root);
-    let debt = RotationDebt::new(
-        repository,
-        &new_transaction_id(),
-        saved_root.clone(),
-        renumbered_for_test(&DirectoryIdentity::capture(&store).unwrap()),
-    )
-    .unwrap();
-    let payload = encode(&debt).unwrap();
-    let saved_bytes = saved_root.encode().unwrap();
-    super::rotation_journal::publish(resource_db, cache_root, &saved_bytes, repository, &payload)
-        .unwrap();
-    let live_volume =
-        crate::volume_identity::volume_identity(cache_root, live_root.device, live_root.inode)
-            .uuid();
-    if let (true, Some(uuid)) = (bind_live_volume, live_volume) {
-        assert!(
-            super::rotation_journal::bind_debt_volume(
-                resource_db,
-                cache_root,
-                repository,
-                &payload,
-                &saved_bytes,
-                uuid,
-                super::rotation_journal::ROOT_VOLUME_OBSERVED,
-            )
-            .unwrap()
-        );
-    }
-    live_volume.is_some()
-}
-
-/// Test support: the volume UUID the cache root reports, if any.
-#[cfg(test)]
-pub(crate) fn volume_uuid_for_test(cache_root: &Path) -> Option<[u8; 16]> {
-    let identity = DirectoryIdentity::capture(cache_root).ok()?;
-    crate::volume_identity::volume_identity(cache_root, identity.device, identity.inode).uuid()
 }
