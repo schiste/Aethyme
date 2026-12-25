@@ -12,53 +12,45 @@
 //! is busy, and a crashed submit leaves a record whose PID is dead -- reported
 //! as `alive: false` -- rather than a row some migration has to understand.
 
+use crate::clock::epoch_ms;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+mod in_flight;
+mod labels;
+mod phases;
+mod records;
+mod timings;
+mod waiting;
 
-use crate::clock::epoch_ms;
+pub(crate) use in_flight::in_flight_for_sessions;
+pub use in_flight::in_flight_submits;
+#[cfg(test)]
+use in_flight::in_flight_with;
+#[cfg(test)]
+use in_flight::scoped_records;
+pub(crate) use labels::describe_position;
+pub(crate) use labels::duration_label;
+use labels::truncate;
+use records::in_flight_records;
+use records::read_records;
+use records::submits_dir;
+use timings::add_phase_duration;
+pub(crate) use timings::take_phase_timings;
+use waiting::heartbeat_loop;
+use waiting::persist;
 
 thread_local! {
     static COMPLETED_PHASE_TIMINGS: std::cell::RefCell<Option<std::collections::BTreeMap<String, u64>>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) fn take_phase_timings() -> Option<std::collections::BTreeMap<String, u64>> {
-    COMPLETED_PHASE_TIMINGS.with(|timings| timings.borrow_mut().take())
-}
-
 /// Learning whether a submission has anything left to verify, before the
 /// lease audit.
 pub(crate) const PHASE_CONTENT_CHECK: &str = "checking for content to verify";
-
-fn phase_key(phase: &str) -> &'static str {
-    match phase {
-        "starting" => "starting",
-        PHASE_CONTENT_CHECK => "content_check",
-        "auditing lease ownership" => "ownership",
-        "planning the submission" => "planning",
-        "simulating the merge" => "merge_simulation",
-        PHASE_WAITING_FOR_SLOT => "verification_slot_wait",
-        PHASE_VERIFYING => "verification_setup",
-        "checking graph and selecting gates" => "graph_and_gate_selection",
-        "executing gates" => "gate_execution",
-        "recording the verdict" => "verdict",
-        _ => "other",
-    }
-}
-
-fn add_phase_duration(
-    timings: &mut std::collections::BTreeMap<String, u64>,
-    phase: &str,
-    elapsed: Duration,
-) {
-    let duration = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
-    let total = timings.entry(phase_key(phase).to_string()).or_default();
-    *total = total.saturating_add(duration);
-}
 
 /// No progress for this long marks a running submit as possibly stalled.
 ///
@@ -71,12 +63,9 @@ pub const SUBMIT_STALL_AFTER: Duration = Duration::from_secs(5 * 60);
 
 /// The phase a submit holds the verification slot in.
 pub(crate) const PHASE_VERIFYING: &str = "verifying the merged tree";
+
 /// The phase a submit waits for the verification slot in.
 pub(crate) const PHASE_WAITING_FOR_SLOT: &str = "waiting for a verification slot";
-
-fn submits_dir(main_root: &Path) -> PathBuf {
-    main_root.join(".aethyme/run/submits")
-}
 
 /// What one running submit last said about itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,196 +118,6 @@ pub struct InFlightSubmit {
     pub position: Option<WaitPosition>,
 }
 
-/// Every submit record in this repository, oldest first, with liveness,
-/// stall and queue position derived at `now_ms`.
-pub fn in_flight_submits(main_root: &Path, now_ms: i64) -> Vec<InFlightSubmit> {
-    in_flight_with(main_root, now_ms, crate::broker::pid_alive)
-}
-
-/// Routine status reads only the records of its live-session inventory.
-/// Historical files remain available to the full observer and queue-position
-/// code; this projection never deletes records or authorizes process cleanup.
-pub(crate) fn in_flight_for_sessions(
-    main_root: &Path,
-    now_ms: i64,
-    sessions: impl IntoIterator<Item = i64>,
-) -> Vec<InFlightSubmit> {
-    let sessions = sessions
-        .into_iter()
-        .filter(|id| *id > 0)
-        .collect::<std::collections::BTreeSet<_>>();
-    let records = scoped_records(&sessions, |id| {
-        use std::io::Read as _;
-        let path = submits_dir(main_root).join(format!("session-{id}.json"));
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
-        let file = options.open(path).ok()?;
-        let metadata = file.metadata().ok()?;
-        const LIMIT: u64 = 64 * 1024;
-        if !metadata.is_file() || metadata.len() > LIMIT {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
-        if bytes.len() as u64 > LIMIT {
-            return None;
-        }
-        serde_json::from_slice(&bytes).ok()
-    });
-    in_flight_records(records, now_ms, crate::broker::pid_alive)
-}
-
-fn scoped_records(
-    sessions: &std::collections::BTreeSet<i64>,
-    mut read: impl FnMut(i64) -> Option<SubmitProgressRecord>,
-) -> Vec<SubmitProgressRecord> {
-    sessions
-        .iter()
-        .filter_map(|id| read(*id).filter(|record| record.session_id == *id))
-        .collect()
-}
-
-fn in_flight_with(
-    main_root: &Path,
-    now_ms: i64,
-    alive: impl Fn(i64) -> bool,
-) -> Vec<InFlightSubmit> {
-    in_flight_records(read_records(main_root), now_ms, alive)
-}
-
-fn in_flight_records(
-    records: Vec<SubmitProgressRecord>,
-    now_ms: i64,
-    alive: impl Fn(i64) -> bool,
-) -> Vec<InFlightSubmit> {
-    let mut records = records
-        .into_iter()
-        .map(|record| {
-            let live = alive(record.pid);
-            (record, live)
-        })
-        .collect::<Vec<_>>();
-    records.sort_by_key(|(record, _)| (record.started_at_ms, record.session_id));
-    let positions = slot_positions(&records, now_ms);
-    let stall_after_ms = SUBMIT_STALL_AFTER.as_millis() as i64;
-    records
-        .iter()
-        .map(|(record, live)| {
-            let last_progress_age_ms = now_ms.saturating_sub(record.last_progress_at_ms);
-            InFlightSubmit {
-                session_id: record.session_id,
-                pid: record.pid,
-                phase: record.phase.clone(),
-                elapsed_ms: now_ms.saturating_sub(record.started_at_ms),
-                phase_elapsed_ms: now_ms.saturating_sub(record.phase_started_at_ms),
-                last_progress: record.last_progress.clone(),
-                last_progress_age_ms,
-                alive: *live,
-                possibly_stalled: !*live || last_progress_age_ms >= stall_after_ms,
-                stall_after_ms,
-                position: positions
-                    .iter()
-                    .find(|(session, _)| *session == record.session_id)
-                    .map(|(_, position)| position.clone()),
-            }
-        })
-        .collect()
-}
-
-/// Positions of the live submits waiting for a slot, oldest wait first.
-fn slot_positions(
-    records: &[(SubmitProgressRecord, bool)],
-    now_ms: i64,
-) -> Vec<(i64, WaitPosition)> {
-    let live = records.iter().filter(|(_, live)| *live).map(|(r, _)| r);
-    let holders = live
-        .clone()
-        .filter(|record| record.phase == PHASE_VERIFYING)
-        .map(|record| SlotHolder {
-            session_id: record.session_id,
-            held_for_ms: now_ms.saturating_sub(record.phase_started_at_ms),
-            last_progress: record.last_progress.clone(),
-        })
-        .collect::<Vec<_>>();
-    let mut waiting = live
-        .filter(|record| record.phase == PHASE_WAITING_FOR_SLOT)
-        .collect::<Vec<_>>();
-    waiting.sort_by_key(|record| (record.phase_started_at_ms, record.session_id));
-    let count = waiting.len();
-    waiting
-        .into_iter()
-        .enumerate()
-        .map(|(index, record)| {
-            (
-                record.session_id,
-                WaitPosition {
-                    position: index + 1,
-                    waiting: count,
-                    holders: holders.clone(),
-                },
-            )
-        })
-        .collect()
-}
-
-fn read_records(main_root: &Path) -> Vec<SubmitProgressRecord> {
-    let Ok(entries) = std::fs::read_dir(submits_dir(main_root)) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|entry| std::fs::read(entry.path()).ok())
-        .filter_map(|bytes| serde_json::from_slice(&bytes).ok())
-        .collect()
-}
-
-/// `2m05s`, `45s`.
-pub(crate) fn duration_label(ms: i64) -> String {
-    let seconds = ms.max(0) / 1000;
-    if seconds >= 60 {
-        format!("{}m{:02}s", seconds / 60, seconds % 60)
-    } else {
-        format!("{seconds}s")
-    }
-}
-
-/// One line saying where a waiting submit stands, for stderr and status.
-pub(crate) fn describe_position(position: &WaitPosition) -> String {
-    let mut line = format!(
-        "position {} of {} waiting",
-        position.position, position.waiting
-    );
-    if !position.holders.is_empty() {
-        let holders = position
-            .holders
-            .iter()
-            .map(|holder| {
-                let mut text = format!(
-                    "session {} (verifying for {}",
-                    holder.session_id,
-                    duration_label(holder.held_for_ms)
-                );
-                if !holder.last_progress.is_empty() {
-                    text.push_str(", last: ");
-                    text.push_str(&holder.last_progress);
-                }
-                text.push(')');
-                text
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        line.push_str(", slots held by ");
-        line.push_str(&holders);
-    }
-    line
-}
-
 struct Shared {
     path: PathBuf,
     record: SubmitProgressRecord,
@@ -335,110 +134,6 @@ pub(crate) struct SubmitProgress {
     shared: Arc<Mutex<Shared>>,
     stop: Option<mpsc::Sender<()>>,
     heartbeat: Option<JoinHandle<()>>,
-}
-
-impl SubmitProgress {
-    /// Start recording, with a stderr heartbeat every `interval` of silence.
-    pub(crate) fn start(main_root: &Path, session_id: i64, interval: Duration) -> Self {
-        let now = epoch_ms();
-        COMPLETED_PHASE_TIMINGS.with(|timings| *timings.borrow_mut() = None);
-        let shared = Arc::new(Mutex::new(Shared {
-            path: submits_dir(main_root).join(format!("session-{session_id}.json")),
-            record: SubmitProgressRecord {
-                session_id,
-                pid: i64::from(std::process::id()),
-                started_at_ms: now,
-                phase: "starting".into(),
-                phase_started_at_ms: now,
-                last_progress_at_ms: now,
-                last_progress: String::new(),
-            },
-            last_printed_ms: now,
-            phase_started: Instant::now(),
-            timing_phase: "starting".into(),
-            phase_timings_ms: std::collections::BTreeMap::new(),
-        }));
-        persist(&shared);
-        let (stop, stopped) = mpsc::channel::<()>();
-        let heartbeat_shared = Arc::clone(&shared);
-        let heartbeat = std::thread::Builder::new()
-            .name("submit-heartbeat".into())
-            .spawn(move || heartbeat_loop(&heartbeat_shared, &stopped, interval))
-            .ok();
-        Self {
-            shared,
-            stop: Some(stop),
-            heartbeat,
-        }
-    }
-
-    /// Enter a new phase. Counts as progress.
-    pub(crate) fn phase(&self, phase: &str) {
-        let Ok(mut shared) = self.shared.lock() else {
-            return;
-        };
-        let now = epoch_ms();
-        Self::advance_timing(&mut shared, phase);
-        shared.record.phase = phase.to_string();
-        shared.record.phase_started_at_ms = now;
-        shared.record.last_progress_at_ms = now;
-        drop(shared);
-        persist(&self.shared);
-    }
-
-    fn advance_timing(shared: &mut Shared, phase: &str) {
-        let previous_phase = shared.timing_phase.clone();
-        let elapsed = shared.phase_started.elapsed();
-        add_phase_duration(&mut shared.phase_timings_ms, &previous_phase, elapsed);
-        shared.phase_started = Instant::now();
-        shared.timing_phase = phase.to_string();
-    }
-
-    /// Split a timing phase without changing the externally visible slot state.
-    pub(crate) fn subphase(&self, phase: &str) {
-        if let Ok(mut shared) = self.shared.lock() {
-            Self::advance_timing(&mut shared, phase);
-        }
-    }
-
-    /// Something observable happened: a gate line, a wait tick.
-    pub(crate) fn progress(&self, line: &str, printed: bool) {
-        let Ok(mut shared) = self.shared.lock() else {
-            return;
-        };
-        let now = epoch_ms();
-        shared.record.last_progress_at_ms = now;
-        shared.record.last_progress = truncate(line, 160);
-        if printed {
-            shared.last_printed_ms = now;
-        }
-        drop(shared);
-        persist(&self.shared);
-    }
-
-    /// Report a wait for the verification slot: where this submit stands and
-    /// who holds the slots. Prints and records one line.
-    pub(crate) fn report_slot_wait(&self, main_root: &Path, waited: Duration) {
-        let session_id = self
-            .shared
-            .lock()
-            .map(|shared| shared.record.session_id)
-            .unwrap_or_default();
-        let position = in_flight_submits(main_root, epoch_ms())
-            .into_iter()
-            .find(|submit| submit.session_id == session_id)
-            .and_then(|submit| submit.position);
-        let mut line = format!(
-            "submit waiting for a verification slot ({})",
-            duration_label(waited.as_millis() as i64)
-        );
-        if let Some(position) = position {
-            line.push_str(": ");
-            line.push_str(&describe_position(&position));
-        }
-        eprintln!("{line}");
-        self.progress(&line, true);
-    }
 }
 
 impl Drop for SubmitProgress {
@@ -463,66 +158,6 @@ impl Drop for SubmitProgress {
             eprintln!("Warning: cannot remove submit progress record: {error}");
         }
     }
-}
-
-/// Print one line when the submit has been silent for `interval`, so a long
-/// step never looks like a hang. It does not count as progress: a stalled
-/// step keeps aging toward [`SUBMIT_STALL_AFTER`] while the heartbeat speaks.
-fn heartbeat_loop(shared: &Arc<Mutex<Shared>>, stopped: &mpsc::Receiver<()>, interval: Duration) {
-    let tick = interval
-        .min(Duration::from_secs(1))
-        .max(Duration::from_millis(10));
-    loop {
-        match stopped.recv_timeout(tick) {
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            _ => return,
-        }
-        let Ok(mut state) = shared.lock() else {
-            return;
-        };
-        let now = epoch_ms();
-        if now.saturating_sub(state.last_printed_ms) < interval.as_millis() as i64 {
-            continue;
-        }
-        state.last_printed_ms = now;
-        let record = &state.record;
-        let mut line = format!(
-            "submit still running: {} for {} (total {}",
-            record.phase,
-            duration_label(now - record.phase_started_at_ms),
-            duration_label(now - record.started_at_ms)
-        );
-        line.push_str(&format!(
-            "; last progress {} ago)",
-            duration_label(now - record.last_progress_at_ms)
-        ));
-        eprintln!("{line}");
-    }
-}
-
-fn persist(shared: &Arc<Mutex<Shared>>) {
-    let Ok(shared) = shared.lock() else {
-        return;
-    };
-    let Ok(bytes) = serde_json::to_vec(&shared.record) else {
-        return;
-    };
-    let target = shared.path.clone();
-    crate::warn_unrecorded(
-        "record submit progress",
-        crate::atomic_file::with_synced_temporary(&target, &bytes, |temporary| {
-            std::fs::rename(temporary, &target)
-        }),
-    );
-}
-
-fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut out = text.chars().take(max).collect::<String>();
-    out.push('…');
-    out
 }
 
 #[cfg(test)]
