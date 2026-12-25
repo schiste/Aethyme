@@ -2,7 +2,7 @@
 
 use super::*;
 
-struct RestoreGraphVerificationGit(pub(super) bool);
+struct RestoreGraphVerificationGit(bool);
 
 impl Drop for RestoreGraphVerificationGit {
     fn drop(&mut self) {

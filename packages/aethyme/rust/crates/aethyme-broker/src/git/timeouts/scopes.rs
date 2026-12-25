@@ -2,7 +2,7 @@
 
 use super::*;
 
-struct RestoreGitDeadline(pub(super) Option<Instant>);
+struct RestoreGitDeadline(Option<Instant>);
 
 impl Drop for RestoreGitDeadline {
     fn drop(&mut self) {
