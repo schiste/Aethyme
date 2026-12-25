@@ -34,3 +34,6 @@ def self_test():
     owner = "aethyme-broker/src/collaboration_identity_store/replay_reads.rs"
     if list(audit({owner: b"fn base32_lower(b: &[u8]) {}"})):
         raise SystemExit("Encoder in its owner's child module rejected")
+    split = "aethyme-broker/src/broker/status_helpers/repair_run.rs"
+    if not list(audit({split: b"fn tail_lines(t: &str) {}"})):
+        raise SystemExit("Duplicated tail rendering in a status helper child accepted")

@@ -25,6 +25,12 @@ pub(super) fn redacted_command(
         "--raw-field",
         "--input",
     ];
+    if provider == OperationProvider::Github
+        && let Some(mut setting) = redacted_setting(args)
+    {
+        setting.insert(0, provider_executable(provider).to_string());
+        return Ok(serde_json::to_string(&setting)?);
+    }
     // These two non-secret selectors are retained only for the exact
     // allowlisted review-thread GraphQL mutations. The body stays redacted.
     let retained_review_thread_fields = (provider == OperationProvider::Github)
@@ -82,6 +88,15 @@ pub(super) fn redacted_command(
         {
             let flag = arg.split('=').next().unwrap_or(arg);
             redacted.push(format!("{flag}=[REDACTED]"));
+        } else if provider == OperationProvider::Github
+            && let Some((flag, attached)) = short_text_flag(args, arg)
+        {
+            hide_next = attached.is_empty();
+            redacted.push(if hide_next {
+                flag.to_string()
+            } else {
+                hidden_value(flag, attached)
+            });
         } else if arg.contains("://") && arg.contains('@') {
             redacted.push("[REDACTED_URL]".into());
         } else {
