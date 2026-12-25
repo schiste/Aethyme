@@ -19,17 +19,47 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod look_counters;
+mod probe_memory;
+mod recent;
+mod status_probe;
+mod timeouts;
+mod verdict_telemetry;
+
+use look_counters::count_look;
+pub(crate) use look_counters::note_index_head_decides;
+pub(crate) use look_counters::note_look;
+pub(crate) use look_counters::note_look_avoided;
+use probe_memory::mtime_ms;
+pub(crate) use probe_memory::probed_just_before;
+use probe_memory::remember_probe;
+pub(crate) use recent::recent_mtime_walk;
+pub(crate) use recent::recent_status_activity;
+#[cfg(test)]
+pub(crate) use status_probe::changed_paths;
+pub(crate) use status_probe::status_activity;
+pub(crate) use timeouts::idle_strip_status_budget;
+pub(crate) use timeouts::remember_timeout;
+use timeouts::timed_out_before;
+pub(crate) use verdict_telemetry::note_close_verdict;
+use verdict_telemetry::note_probe_changed_verdict;
+pub(crate) use verdict_telemetry::note_recent_verdict;
+
 /// The longest the status call may take for a caller with no budget of its
 /// own (the status and cleanup readers).
 pub(crate) const STATUS_ACTIVITY_BUDGET: Duration = Duration::from_secs(2);
+
 /// The longest the idle strip's status look may take, when its checkout
 /// budget leaves room for it and for the walk that follows a timeout.
 pub(crate) const IDLE_STRIP_STATUS_BUDGET_MAX: Duration = Duration::from_secs(8);
+
 /// What the idle strip keeps back for the modification-time walk (see
 /// [`MTIME_WALK_BUDGET`]) when it sizes its status look.
 pub(crate) const IDLE_STRIP_WALK_RESERVE: Duration = MTIME_WALK_BUDGET;
+
 /// Changed paths examined at most.
 pub(crate) const STATUS_ACTIVITY_PATH_CAP: usize = 2_000;
+
 /// Status output read at most.
 const STATUS_ACTIVITY_MAX_BYTES: usize = 4 * 1024 * 1024;
 
@@ -54,114 +84,6 @@ pub(crate) struct WorktreeActivity {
     pub status: StatusActivity,
 }
 
-impl WorktreeActivity {
-    /// The newest evidence: the index, HEAD or a changed file.
-    pub(crate) fn newest_ms(&self) -> i64 {
-        self.status
-            .newest_ms
-            .map_or(self.metadata_ms, |changed| changed.max(self.metadata_ms))
-    }
-}
-
-/// Record one look: `look` names the lane and the look (a fixed set).
-pub(crate) fn note_look(look: &str, elapsed: Duration, timed_out: bool) {
-    crate::phase_telemetry::add_keyed("worktree_activity_look", look, elapsed);
-    if timed_out {
-        crate::phase_telemetry::add_keyed("worktree_activity_look_timed_out", look, elapsed);
-    }
-}
-
-/// Record a first look whose probe did not run because `reason`, a cheaper
-/// check, already kept the session.
-pub(crate) fn note_look_avoided(look: &str, reason: &str) {
-    count_look(
-        "worktree_activity_look_avoided",
-        &format!("{look}.{reason}"),
-    );
-}
-
-fn count_look(name: &'static str, look: &str) {
-    crate::phase_telemetry::add_keyed(name, look, Duration::ZERO);
-}
-
-/// Record that the Git index or HEAD alone decided a look.
-pub(crate) fn note_index_head_decides(look: &str) {
-    count_look("worktree_activity_index_head_decides", look);
-}
-
-/// Record that only the probe's newer file kept the session: told apart by
-/// whether the probe examined every changed path or stopped at its cap.
-fn note_probe_changed_verdict(look: &str, complete: bool) {
-    count_look(
-        if complete {
-            "worktree_activity_probe_changed_verdict"
-        } else {
-            "worktree_activity_capped_probe_changed_verdict"
-        },
-        look,
-    );
-}
-
-/// Record a probe whose newest file outranks the index, HEAD and `floor_ms`:
-/// an upper bound on the looks where the probe can have mattered to anything.
-fn note_probe_newest(look: &str, activity: &WorktreeActivity, floor_ms: i64) {
-    if activity
-        .status
-        .newest_ms
-        .is_some_and(|changed| changed > activity.metadata_ms.max(floor_ms))
-    {
-        count_look("worktree_activity_probe_newest", look);
-    }
-}
-
-/// Record what decided a look that asks whether a session is recent:
-/// `recent` judges a time, `session_ms` is the session's recorded activity
-/// and `other_ms` the newest evidence from elsewhere (that included).
-pub(crate) fn note_recent_verdict(
-    look: &str,
-    activity: &WorktreeActivity,
-    session_ms: i64,
-    other_ms: i64,
-    recent: impl Fn(i64) -> bool,
-) {
-    // Against the evidence every reader shares: whether a holder moved on is
-    // judged without the hook's or the merge's time, so a probe newer than
-    // the session's own activity alone can matter there.
-    note_probe_newest(look, activity, session_ms);
-    // The session's own age already decides: no evidence does.
-    if recent(0) {
-        return;
-    }
-    if recent(activity.metadata_ms) {
-        note_index_head_decides(look);
-    } else if !recent(activity.metadata_ms.max(other_ms))
-        && recent(activity.newest_ms().max(other_ms))
-    {
-        note_probe_changed_verdict(look, activity.status.complete);
-    }
-}
-
-/// Record what decided the last look, which keeps the session when the newest
-/// time differs from the `claimed` look's (asked only while HEAD is the same).
-pub(crate) fn note_close_verdict(look: &str, claimed: &WorktreeActivity, now: &WorktreeActivity) {
-    note_probe_newest(look, now, 0);
-    if now.newest_ms() == claimed.newest_ms() {
-        return;
-    }
-    if now.metadata_ms > claimed.newest_ms()
-        || (now.metadata_ms != claimed.metadata_ms
-            && now.status.newest_ms == claimed.status.newest_ms)
-    {
-        note_index_head_decides(look);
-    } else if now.status.complete && claimed.status.complete {
-        note_probe_changed_verdict(look, true);
-    } else {
-        // The two probes did not answer alike (one timed out, failed or
-        // stopped at its cap): not necessarily a change in the checkout.
-        count_look("worktree_activity_probe_answer_differs", look);
-    }
-}
-
 /// How long after a probe a Git call on the same checkout counts as right
 /// after it.
 const PROBED_JUST_BEFORE: Duration = Duration::from_secs(30);
@@ -173,189 +95,14 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-fn remember_probe(worktree: &Path, timed_out: bool) {
-    LAST_PROBE.with(|last| {
-        *last.borrow_mut() = Some((worktree.to_path_buf(), Instant::now(), timed_out));
-    });
-}
-
-/// Whether this thread probed `worktree` just before, as a telemetry key.
-pub(crate) fn probed_just_before(worktree: &Path) -> &'static str {
-    LAST_PROBE.with(|last| match last.borrow().as_ref() {
-        Some((path, ended, timed_out))
-            if path == worktree && ended.elapsed() <= PROBED_JUST_BEFORE =>
-        {
-            if *timed_out {
-                "after_timed_out_probe"
-            } else {
-                "after_probe"
-            }
-        }
-        _ => "no_probe",
-    })
-}
-
-fn mtime_ms(path: &Path) -> Option<i64> {
-    let modified = std::fs::symlink_metadata(path).ok()?.modified().ok()?;
-    let since = modified.duration_since(UNIX_EPOCH).ok()?;
-    i64::try_from(since.as_millis()).ok()
-}
-
-/// The changed paths `git status --porcelain=v1 -z` printed: modified,
-/// staged, deleted (whose parent still tells), renamed (the new name) and
-/// untracked entries.
-pub(crate) fn changed_paths(stdout: &[u8]) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    let mut fields = stdout
-        .split(|byte| *byte == 0)
-        .filter(|field| !field.is_empty());
-    while let Some(field) = fields.next() {
-        if field.len() < 4 {
-            continue;
-        }
-        let status = &field[..2];
-        // Bytes, not UTF-8: a path need not be valid UTF-8.
-        let mut path = &field[3..];
-        while let [rest @ .., b'/'] = path {
-            path = rest;
-        }
-        if !path.is_empty() {
-            paths.push(PathBuf::from(std::ffi::OsStr::from_bytes(path)));
-        }
-        // A rename or copy is followed by its source path.
-        if status.contains(&b'R') || status.contains(&b'C') {
-            fields.next();
-        }
-    }
-    paths
-}
-
-/// Read the activity evidence of `worktree` (see the module documentation),
-/// within `budget` and `cap` paths.
-pub(crate) fn status_activity(worktree: &Path, budget: Duration, cap: usize) -> StatusActivity {
-    let _span = crate::phase_telemetry::span("worktree_status_activity");
-    let started = Instant::now();
-    let mut command = crate::git::git_command();
-    command
-        .args([
-            "--no-optional-locks",
-            // A user's fsmonitor setting must not start a daemon for each of
-            // hundreds of checkouts; the answer is the same without it.
-            "-c",
-            "core.fsmonitor=false",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-        ])
-        .current_dir(worktree);
-    // A read-only child of the throttled worker runs at ordinary disk
-    // priority, like the other read-only Git children: at the throttle the
-    // idle strip's status answered in 1.3 s or not at all, against 0.06 to
-    // 0.2 s standalone on the same checkouts.
-    crate::git::prepare_git_child_io(&mut command);
-    // A checkout whose status call already ran out of time in this process
-    // gets the same answer at once: the worker's lanes ask about the same
-    // checkouts several times a run, and on the busiest repository the
-    // repeats cost 52 to 59 s of 2 s timeouts per run.
-    if timed_out_before(worktree) {
-        crate::phase_telemetry::add(
-            "worktree_status_activity_unavailable_remembered",
-            Duration::ZERO,
-        );
-        return StatusActivity {
-            timed_out: true,
-            ..StatusActivity::default()
-        };
-    }
-    #[cfg(test)]
-    if STATUS_UNAVAILABLE_FOR_TEST.with(std::cell::Cell::get) {
-        crate::phase_telemetry::add("worktree_status_activity_unavailable", started.elapsed());
-        return StatusActivity::default();
-    }
-    let output = match crate::bounded_output::output_limited(
-        &mut command,
-        budget,
-        STATUS_ACTIVITY_MAX_BYTES,
-    ) {
-        Ok(crate::bounded_output::LimitedOutput::Completed(output)) if output.status.success() => {
-            remember_probe(worktree, false);
-            output.stdout
-        }
-        Ok(crate::bounded_output::LimitedOutput::Deadline) => {
-            remember_timeout(worktree);
-            remember_probe(worktree, true);
-            crate::phase_telemetry::add("worktree_status_activity_unavailable", started.elapsed());
-            return StatusActivity {
-                timed_out: true,
-                ..StatusActivity::default()
-            };
-        }
-        _ => {
-            crate::phase_telemetry::add("worktree_status_activity_unavailable", started.elapsed());
-            return StatusActivity::default();
-        }
-    };
-    // The broker's own runtime files (its database, logs, run state, the
-    // notices it writes) are not the agent's work.
-    let paths: Vec<PathBuf> = changed_paths(&output)
-        .into_iter()
-        .filter(|path| !crate::runtime_paths::is_broker_runtime_path(&path.to_string_lossy()))
-        .collect();
-    let mut activity = StatusActivity {
-        complete: paths.len() <= cap,
-        ..StatusActivity::default()
-    };
-    for relative in paths.iter().take(cap) {
-        let path = worktree.join(relative);
-        let parent = path.parent().and_then(mtime_ms);
-        for ms in [mtime_ms(&path), parent].into_iter().flatten() {
-            activity.newest_ms = Some(activity.newest_ms.map_or(ms, |known| known.max(ms)));
-        }
-        activity.paths_examined += 1;
-    }
-    if !activity.complete {
-        crate::phase_telemetry::add("worktree_status_activity_capped", Duration::ZERO);
-    }
-    // No `add("worktree_status_activity", ..)` here: the span at the top
-    // already counts this call and times it, and an `add` on top of it counted
-    // every completed call twice (count and time).
-    activity
-}
-
 /// Checkouts whose status call ran out of time in this process. A process
 /// is one command or one worker run, so a checkout is asked again by the
 /// next one.
 static TIMED_OUT: std::sync::Mutex<Option<std::collections::BTreeSet<PathBuf>>> =
     std::sync::Mutex::new(None);
 
-fn timed_out_before(worktree: &Path) -> bool {
-    TIMED_OUT
-        .lock()
-        .ok()
-        .is_some_and(|set| set.as_ref().is_some_and(|set| set.contains(worktree)))
-}
-
-pub(crate) fn remember_timeout(worktree: &Path) {
-    if let Ok(mut set) = TIMED_OUT.lock() {
-        set.get_or_insert_with(Default::default)
-            .insert(worktree.to_path_buf());
-    }
-}
-
 /// The idle strip's one look, in [`note_look`] and its siblings.
 pub(crate) const IDLE_STRIP_LOOK: &str = "idle_strip";
-
-/// The status budget of the idle strip's look with `remaining` of the
-/// checkout's time left: [`IDLE_STRIP_STATUS_BUDGET_MAX`] while the walk's
-/// reserve still fits after it, otherwise what is left of `remaining` beyond
-/// that reserve, and never less than the shared [`STATUS_ACTIVITY_BUDGET`]
-/// (or `remaining` itself, when that is shorter).
-pub(crate) fn idle_strip_status_budget(remaining: Duration) -> Duration {
-    IDLE_STRIP_STATUS_BUDGET_MAX
-        .min(remaining.saturating_sub(IDLE_STRIP_WALK_RESERVE))
-        .max(STATUS_ACTIVITY_BUDGET.min(remaining))
-}
 
 /// What the changed-file probe concluded for the idle strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,44 +115,9 @@ pub(crate) struct StatusVerdict {
     pub timed_out: bool,
 }
 
-/// Whether the changed files show activity at or after `since`, within
-/// `budget`: see [`StatusVerdict`]. When it cannot tell (timeout, failure, or
-/// the cap reached without evidence) the caller keeps its previous behaviour.
-pub(crate) fn recent_status_activity(
-    worktree: &Path,
-    since: SystemTime,
-    budget: Duration,
-) -> StatusVerdict {
-    let since_ms = since
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|since| i64::try_from(since.as_millis()).ok())
-        .unwrap_or(0);
-    let started = Instant::now();
-    crate::phase_telemetry::add_keyed("worktree_activity_look_budget", IDLE_STRIP_LOOK, budget);
-    let activity = status_activity(worktree, budget, STATUS_ACTIVITY_PATH_CAP);
-    note_look(IDLE_STRIP_LOOK, started.elapsed(), activity.timed_out);
-    // Asked only once nothing cheaper showed activity.
-    if activity.newest_ms.is_some_and(|newest| newest >= since_ms) {
-        count_look("worktree_activity_probe_newest", IDLE_STRIP_LOOK);
-        note_probe_changed_verdict(IDLE_STRIP_LOOK, activity.complete);
-    }
-    let verdict = if activity.newest_ms.is_some_and(|newest| newest >= since_ms) {
-        Some(true)
-    } else if activity.complete {
-        Some(false)
-    } else {
-        crate::phase_telemetry::add("worktree_status_activity_fallback", Duration::ZERO);
-        None
-    };
-    StatusVerdict {
-        activity: verdict,
-        timed_out: activity.timed_out,
-    }
-}
-
 /// The longest the modification-time walk may take.
 pub(crate) const MTIME_WALK_BUDGET: Duration = Duration::from_secs(5);
+
 /// Entries the walk reads at most.
 pub(crate) const MTIME_WALK_ENTRIES: usize = 200_000;
 
@@ -424,122 +136,6 @@ thread_local! {
 pub(crate) struct DependencyRoots<'a> {
     pub candidate: &'a dyn Fn(&Path, &str) -> bool,
     pub ignored: &'a dyn Fn(&[PathBuf]) -> Vec<bool>,
-}
-
-/// When `git status` cannot finish in time: walk the checkout (every file
-/// and directory, ignored ones included, links not followed) for any
-/// modification time at or after `since`, until `deadline` or `cap`
-/// entries. Left out: `.git`, the broker's own runtime paths (the same
-/// catalogue the status probe excludes), and a directory `regenerable`
-/// accepts (the caller passes the strip catalogue's own witness check, so
-/// a tracked source directory merely named like a regenerable one is
-/// walked) and a directory `dependency_roots` accepts (a catalogued name the
-/// checkout's ignore rules hide, with no witness; its own time is still
-/// read). `Some(true)`: one found (activity); `Some(false)`: the walk
-/// finished and found none, which proves nothing else changed; `None`: it
-/// stopped at its deadline or cap (the caller keeps the session).
-pub(crate) fn recent_mtime_walk(
-    worktree: &Path,
-    since: SystemTime,
-    deadline: Instant,
-    cap: usize,
-    regenerable: &dyn Fn(&Path, &str) -> bool,
-    dependency_roots: &DependencyRoots<'_>,
-) -> Option<bool> {
-    let _span = crate::phase_telemetry::span("worktree_mtime_walk");
-    let mut read = 0_usize;
-    let mut stack = vec![worktree.to_path_buf()];
-    // Candidate dependency directories found, not yet entered: asked about
-    // together once the stack runs dry (their own time is read already).
-    let mut deferred: Vec<PathBuf> = Vec::new();
-    let newer =
-        |metadata: &std::fs::Metadata| metadata.modified().is_ok_and(|modified| modified >= since);
-    let runtime = |path: &Path, directory: bool| {
-        path.strip_prefix(worktree).is_ok_and(|relative| {
-            let relative = relative.to_string_lossy();
-            crate::runtime_paths::is_broker_runtime_path(&relative)
-                || (directory
-                    && crate::runtime_paths::is_broker_runtime_path(&format!("{relative}/")))
-        })
-    };
-    if std::fs::symlink_metadata(worktree).is_ok_and(|metadata| newer(&metadata)) {
-        crate::phase_telemetry::add("worktree_mtime_walk_found_recent", Duration::ZERO);
-        return Some(true);
-    }
-    loop {
-        let Some(directory) = stack.pop() else {
-            if deferred.is_empty() {
-                break;
-            }
-            let candidates = std::mem::take(&mut deferred);
-            let answers = (dependency_roots.ignored)(&candidates);
-            for (path, ignored) in candidates.into_iter().zip(answers) {
-                if ignored {
-                    crate::phase_telemetry::add(
-                        "worktree_mtime_walk_skipped_dependency_root",
-                        Duration::ZERO,
-                    );
-                } else {
-                    stack.push(path);
-                }
-            }
-            continue;
-        };
-        let Ok(entries) = std::fs::read_dir(&directory) else {
-            crate::phase_telemetry::add("worktree_mtime_walk_incomplete", Duration::ZERO);
-            return None;
-        };
-        for entry in entries {
-            read += 1;
-            if read > cap || Instant::now() >= deadline {
-                crate::phase_telemetry::add("worktree_mtime_walk_incomplete", Duration::ZERO);
-                return None;
-            }
-            let Ok(entry) = entry else {
-                crate::phase_telemetry::add("worktree_mtime_walk_incomplete", Duration::ZERO);
-                return None;
-            };
-            let path = entry.path();
-            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            let name = entry.file_name();
-            if name == std::ffi::OsStr::new(".git") || runtime(&path, metadata.is_dir()) {
-                continue;
-            }
-            if metadata.is_dir() && name.to_str().is_some_and(|name| regenerable(&path, name)) {
-                crate::phase_telemetry::add(
-                    "worktree_mtime_walk_skipped_regenerable",
-                    Duration::ZERO,
-                );
-                continue;
-            }
-            if newer(&metadata) {
-                crate::phase_telemetry::add("worktree_mtime_walk_found_recent", Duration::ZERO);
-                return Some(true);
-            }
-            // A dependency directory the checkout's ignore rules hide but
-            // that has no strip witness (a workspace package's
-            // `node_modules` without its manager's marker): its own time
-            // was read above (a fresh install moves it), its contents are
-            // not the agent's work, and walking them is what ran the walk
-            // out of time (100 000 entries and more per checkout). Whether
-            // the rules hide it is asked in one batch (see `deferred`).
-            if metadata.is_dir()
-                && name
-                    .to_str()
-                    .is_some_and(|name| (dependency_roots.candidate)(&path, name))
-            {
-                deferred.push(path);
-                continue;
-            }
-            if metadata.is_dir() {
-                stack.push(path);
-            }
-        }
-    }
-    crate::phase_telemetry::add("worktree_mtime_walk_complete", Duration::ZERO);
-    Some(false)
 }
 
 /// Date every file and directory under `dir` (not `.git`) to `then`, so a
