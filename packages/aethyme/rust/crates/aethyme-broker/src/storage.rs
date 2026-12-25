@@ -22,6 +22,23 @@ pub(crate) use apply_removal::storage_apply_with_context;
 pub use apply_types::{
     StorageAppliedItem, StorageApplyFailure, StorageApplyReport, StorageRecoveryArchiveGroup,
 };
+use cache_bindings::{discover_additional_worktree_cache_bindings, worktree_volume_cache_paths};
+use cache_inspection_verdict::inspect_preparation_cache_with_liveness;
+use cache_key_checks::{
+    is_lowercase_hex, is_preparation_cache_key, is_shared_package_store,
+    preparation_cache_repository_identity,
+};
+use cache_tree_removal::{
+    PACKAGE_STORE_MEASUREMENT_MAX_ENTRIES, remove_preparation_cache_tree_with_binding_and_observer,
+    remove_retired_package_store,
+};
+use candidate_apply_removal::apply_preparation_candidate_with_binding;
+#[cfg(test)]
+use candidate_apply_removal::{
+    apply_preparation_candidate_with_optional_binding,
+    apply_preparation_candidate_with_optional_binding_and_observer,
+};
+use candidate_shape_checks::{is_enrolled_primary_checkout, validate_preparation_candidate_shape};
 use context::{
     capture_storage_context_for_path, validate_storage_context,
     worktree_volume_cache_bindings_for_context,
@@ -31,6 +48,13 @@ pub use kinds::{
     StorageCandidateKind, StorageDirectoryKind, StorageFilesystemKind, StorageMarkerStatus,
     StorageSource,
 };
+use live_keys::current_preparation_keys;
+#[cfg(test)]
+use live_roots::preparation_live_root_children;
+use live_roots::{preparation_live_roots, preparation_live_roots_with_reader};
+#[cfg(test)]
+use liveness_checks::resolve_preparation_liveness_before;
+use liveness_checks::{PreparationCacheLiveness, resolve_preparation_liveness};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use observed_empty_checks::preparation_cache_is_observed_empty;
 use owner_retention_checks::OwnerSources;
@@ -51,6 +75,7 @@ pub use report_types::{
     StorageBranchEntry, StorageBranchOwnership, StorageCandidate, StorageEntry,
     StorageReconciliation, StorageRoot,
 };
+use retired_store_layout::retired_preparation_store_layout;
 use root_inspection::inspect_root;
 use root_layout::{DiskObservation, MarkerObservation, StorageRootLayout};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -81,17 +106,21 @@ mod cache_key_checks;
 mod cache_tree_removal;
 mod candidate_apply_removal;
 mod candidate_shape_checks;
+mod candidates;
 mod context;
 mod error;
+mod git_storage;
 mod kinds;
 mod live_keys;
 mod live_roots;
 mod liveness_checks;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod observed_empty_checks;
+mod owner_inspection;
 mod owner_retention_checks;
 mod plan_types;
 mod planning;
+mod primary_checkout;
 mod primary_inspection;
 mod recovery_archives;
 mod report_types;
@@ -100,36 +129,23 @@ mod root_inspection;
 mod root_layout;
 mod rotation_accounting;
 mod rotation_lap;
+mod sizes;
+mod summary;
 mod sweep_coverage_removal;
 mod sweep_lease;
 mod sweep_recovery;
 mod sweep_report;
 
-use cache_bindings::{discover_additional_worktree_cache_bindings, worktree_volume_cache_paths};
-use cache_inspection_verdict::inspect_preparation_cache_with_liveness;
-use cache_key_checks::{
-    is_lowercase_hex, is_preparation_cache_key, is_shared_package_store,
-    preparation_cache_repository_identity,
-};
-use cache_tree_removal::{
-    PACKAGE_STORE_MEASUREMENT_MAX_ENTRIES, remove_preparation_cache_tree_with_binding_and_observer,
-    remove_retired_package_store,
-};
-use candidate_apply_removal::apply_preparation_candidate_with_binding;
+use candidates::{EntryBuilder, candidates_for_root};
+use git_storage::inspect_git_storage;
 #[cfg(test)]
-use candidate_apply_removal::{
-    apply_preparation_candidate_with_optional_binding,
-    apply_preparation_candidate_with_optional_binding_and_observer,
-};
-use candidate_shape_checks::{is_enrolled_primary_checkout, validate_preparation_candidate_shape};
-use live_keys::current_preparation_keys;
+use git_storage::inspect_git_storage_until;
+use owner_inspection::inspect_owner;
+use primary_checkout::inspect_primary_checkout;
+use sizes::{observed_inodes, observed_size, warm_one_storage_size_record};
 #[cfg(test)]
-use live_roots::preparation_live_root_children;
-use live_roots::{preparation_live_roots, preparation_live_roots_with_reader};
-#[cfg(test)]
-use liveness_checks::resolve_preparation_liveness_before;
-use liveness_checks::{PreparationCacheLiveness, resolve_preparation_liveness};
-use retired_store_layout::retired_preparation_store_layout;
+use summary::sized_sum;
+use summary::summarise;
 
 pub const STORAGE_PLAN_SCHEMA_VERSION: u32 = 3;
 
@@ -688,761 +704,6 @@ fn apply_preparation_candidate_with_binding_and_observer(
         Some(binding),
         observer,
     )
-}
-
-fn inspect_primary_checkout(
-    path: &Path,
-    scan: crate::SizeScan,
-    records: &mut crate::measurement::SizeRecords,
-) -> StoragePrimaryCheckout {
-    let path = normalise(path);
-    let mut blockers = Vec::new();
-    let repo = match GitRepo::discover(&path) {
-        Ok(repo) => Some(repo),
-        Err(error) => {
-            blockers.push(format!("cannot inspect enrolled primary checkout: {error}"));
-            None
-        }
-    };
-    let repository_key = primary_repository_key(&path, repo.as_ref());
-    let mut dirty_paths = Vec::new();
-    let mut clean = false;
-    let mut usable = false;
-    let mut extras = Vec::new();
-
-    if let Some(repo) = repo.as_ref() {
-        match repo.main_root() {
-            Ok(main_root) if normalise(&main_root) == path => usable = true,
-            Ok(main_root) => blockers.push(format!(
-                "enrollment path resolves to Git main checkout {}, not {}",
-                main_root.display(),
-                path.display()
-            )),
-            Err(error) => blockers.push(format!("cannot resolve primary checkout root: {error}")),
-        }
-        match repo.dirty_paths() {
-            Ok(paths) => {
-                dirty_paths = paths;
-                clean = dirty_paths.is_empty();
-                if !clean {
-                    blockers.push(format!(
-                        "checkout has uncommitted changes; refusing the whole checkout for primary artifact cleanup; shared Git storage remains inventoried ({} path(s))",
-                        dirty_paths.len()
-                    ));
-                }
-            }
-            Err(error) => blockers.push(format!("cannot inspect checkout dirtiness: {error}")),
-        }
-        match crate::load_retention_policy(&path) {
-            Ok(policy) => extras = policy.artefact_directories,
-            Err(error) => blockers.push(format!(
-                "cannot load this checkout's retention policy; configured artifact names are ignored: {error}"
-            )),
-        }
-    }
-
-    let mut artifacts = Vec::new();
-    if usable {
-        let Some(repo) = repo.as_ref() else {
-            unreachable!("a usable primary checkout has a Git repository");
-        };
-        match std::fs::read_dir(&path) {
-            Ok(entries) => {
-                for entry in entries {
-                    let entry = match entry {
-                        Ok(entry) => entry,
-                        Err(error) => {
-                            blockers
-                                .push(format!("cannot enumerate primary checkout entry: {error}"));
-                            continue;
-                        }
-                    };
-                    let raw_path = entry.path();
-                    if !is_real_directory(&raw_path) {
-                        continue;
-                    }
-                    let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                        continue;
-                    };
-                    if !is_artefact_directory_with_extras(&name, &extras) {
-                        continue;
-                    }
-                    let path = normalise(&raw_path);
-                    let ignored = repo.path_is_ignored(&name);
-                    let tracked = match repo.is_tracked(&name) {
-                        Ok(tracked) => tracked,
-                        Err(error) => {
-                            blockers.push(format!(
-                                "cannot determine whether primary artifact {} is tracked: {error}",
-                                path.display()
-                            ));
-                            true
-                        }
-                    };
-                    // A session worktree can be proven idle because the broker
-                    // owns its lifecycle. A primary checkout has no session and
-                    // no close event, so the only honest evidence that nothing
-                    // is building is that the tree itself has stopped moving. A
-                    // running `cargo build` writes into `target/` continuously
-                    // while leaving the checkout `clean`, because `target/` is
-                    // git-ignored -- so cleanliness alone would license deleting
-                    // a build out from under itself.
-                    let busy = directory_modified_within(&path, PRIMARY_ARTIFACT_IDLE_MS);
-                    let reclaimable = clean && ignored && !tracked && !busy;
-                    let reason = if !clean {
-                        "enrolled primary checkout is dirty; the whole checkout is refused".into()
-                    } else if tracked {
-                        "directory contains tracked files and is never a candidate".into()
-                    } else if !ignored {
-                        "directory is not ignored by Git and is never a candidate".into()
-                    } else if busy {
-                        "artifact changed recently; a build may be running against it".into()
-                    } else {
-                        "regenerable Git-ignored artifact in a clean enrolled primary checkout"
-                            .into()
-                    };
-                    let estimated_bytes = observed_size(&path, scan, records);
-                    let estimated_inodes = observed_inodes(&path, records);
-                    artifacts.push(StoragePrimaryArtifact {
-                        path,
-                        name,
-                        ignored,
-                        tracked,
-                        reclaimable,
-                        estimated_bytes,
-                        estimated_inodes,
-                        reason,
-                    });
-                }
-            }
-            Err(error) => blockers.push(format!(
-                "cannot enumerate enrolled primary checkout: {error}"
-            )),
-        }
-    }
-    let git_storage = repo
-        .as_ref()
-        .filter(|_| usable)
-        .map_or_else(Vec::new, |repo| match repo.git_common_dir() {
-            Ok(common) => inspect_git_storage(&common, scan, records),
-            Err(error) => {
-                blockers.push(format!(
-                    "shared Git storage could not be inventoried: {error}"
-                ));
-                Vec::new()
-            }
-        });
-    artifacts.sort_by(|left, right| left.path.cmp(&right.path));
-    StoragePrimaryCheckout {
-        path,
-        repository_key,
-        clean,
-        dirty_paths,
-        artifacts,
-        git_storage,
-        blockers,
-    }
-}
-
-/// Report categories independently of checkout cleanliness. Never classify these
-/// trees as disposable artifacts: object reachability and conflict reuse have
-/// different lifecycles from a closed worktree.
-fn inspect_git_storage(
-    common: &Path,
-    scan: crate::SizeScan,
-    records: &mut crate::measurement::SizeRecords,
-) -> Vec<StorageGitEntry> {
-    inspect_git_storage_until(
-        common,
-        scan,
-        records,
-        Instant::now() + Duration::from_millis(250),
-    )
-}
-
-fn inspect_git_storage_until(
-    common: &Path,
-    scan: crate::SizeScan,
-    records: &mut crate::measurement::SizeRecords,
-    deadline: Instant,
-) -> Vec<StorageGitEntry> {
-    // One total budget, not a fresh allowance for each large Git directory.
-    [
-        ("objects", "objects", "Use coordinated non-pruning Git loose-object maintenance; never recursively delete objects."),
-        ("rr-cache", "conflict_reuse", "Conflict-resolution history; retain active and recent records. Worktree cleanup does not expire it."),
-        ("worktrees", "worktree_administration", "Retire through broker worktree cleanup; never remove registrations of live checkouts."),
-        ("logs", "reflogs", "Recovery history; retained. Do not expire reflogs to satisfy a storage target."),
-        ("aethyme-broker", "broker_git_state", "Broker coordination state; retained."),
-    ]
-    .into_iter()
-    .map(|(name, category, maintenance)| {
-        let path = common.join(name);
-        let metadata = std::fs::symlink_metadata(&path);
-        let missing = metadata.as_ref()
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-        let real_directory = metadata.as_ref().is_ok_and(|metadata| metadata.is_dir());
-        let record = if missing {
-            records.record_usage(&path.to_string_lossy(), 0, Some(0), now_ms());
-            records.get(&path.to_string_lossy())
-        } else if !real_directory {
-            // A symlink, wrong-kind path or failed stat is unknown, never a
-            // freshly measured zero. Neither explicit nor recorded scans follow it.
-            None
-        } else if scan.measures() {
-            crate::disk_headroom::directory_usage_bounded(&path, deadline).and_then(|usage| {
-                records.record_usage(&path.to_string_lossy(), usage.bytes, Some(usage.inodes), now_ms());
-                records.get(&path.to_string_lossy())
-            })
-        } else {
-            records.get(&path.to_string_lossy())
-        };
-        let mut blockers = Vec::new();
-        if category == "objects" && real_directory {
-            let lock_path = path.join("maintenance.lock");
-            match std::fs::symlink_metadata(&lock_path) {
-                Ok(_) => blockers.push(format!(
-                    "Git maintenance lock exists at {}; maintenance may skip without reclaiming space. Inspect its owner and use reviewed recovery; never infer success or delete it from age alone.",
-                    lock_path.display()
-                )),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-                Err(error) => blockers.push(format!("Git maintenance lock state is unknown: {error}")),
-            }
-        }
-        StorageGitEntry {
-            path,
-            category: category.into(),
-            estimated_bytes: record.map(|record| record.bytes),
-            estimated_inodes: record.and_then(|record| record.inodes),
-            measured_at_ms: record.map(|record| record.measured_at_ms),
-            blockers,
-            maintenance: maintenance.into(),
-        }
-    })
-    .collect()
-}
-
-fn primary_repository_key(path: &Path, repo: Option<&GitRepo>) -> String {
-    let Some(repo) = repo else {
-        return path.to_string_lossy().into_owned();
-    };
-    let Ok(common) = repo.git_common_dir() else {
-        return path.to_string_lossy().into_owned();
-    };
-    crate::host_state::repository_key(path, Some(&common))
-}
-
-#[derive(Debug, Default)]
-struct EntryBuilder {
-    on_disk: bool,
-    git_registered: bool,
-    ledger_claimed: bool,
-    git_marker: bool,
-    session_ids: Vec<i64>,
-    estimated_bytes: Option<u64>,
-    estimated_inodes: Option<u64>,
-}
-
-impl EntryBuilder {
-    fn finish(self, path: PathBuf) -> StorageEntry {
-        let mut missing_from = Vec::new();
-        if !self.on_disk {
-            missing_from.push(StorageSource::Disk);
-        }
-        if !self.git_registered {
-            missing_from.push(StorageSource::GitRegistration);
-        }
-        if !self.ledger_claimed {
-            missing_from.push(StorageSource::SessionLedger);
-        }
-        let kind = self.on_disk.then_some(if self.git_marker {
-            StorageDirectoryKind::Worktree
-        } else {
-            StorageDirectoryKind::StrayDirectory
-        });
-        StorageEntry {
-            path,
-            on_disk: self.on_disk,
-            git_registered: self.git_registered,
-            ledger_claimed: self.ledger_claimed,
-            missing_from,
-            kind,
-            git_marker: self.git_marker,
-            session_ids: self.session_ids,
-            estimated_bytes: self.estimated_bytes,
-            estimated_inodes: self.estimated_inodes,
-        }
-    }
-}
-
-fn candidates_for_root(
-    root: &StorageRoot,
-    orphan_worktree_roots_days: u32,
-) -> Vec<StorageCandidate> {
-    if root.filesystem_kind != StorageFilesystemKind::Directory
-        || root.marker_status != StorageMarkerStatus::Valid
-        || !root.blockers.is_empty()
-    {
-        return Vec::new();
-    }
-    let Some(repository_key) = root.repository_key.clone() else {
-        return Vec::new();
-    };
-    let Some(repository_root) = root.repository_root.clone() else {
-        return Vec::new();
-    };
-    let Some(marker_sha256) = root.marker_sha256.clone() else {
-        return Vec::new();
-    };
-    if root.owner_exists == Some(false) {
-        if root
-            .age_days
-            .is_some_and(|age| age >= orphan_worktree_roots_days)
-        {
-            return vec![StorageCandidate {
-                kind: StorageCandidateKind::OrphanRoot,
-                path: root.path.clone(),
-                root_path: root.path.clone(),
-                repository_key,
-                repository_root,
-                git_marker: false,
-                estimated_bytes: root.estimated_bytes,
-                estimated_inodes: root.estimated_inodes,
-                reason: "owning repository no longer exists".into(),
-                marker_sha256,
-            }];
-        }
-        return Vec::new();
-    }
-    if root.owner_exists != Some(true) || !root.blockers.is_empty() {
-        return Vec::new();
-    }
-    // Nothing but bookkeeping, and no session holds or keeps a worktree here:
-    // the repository's last worktree is gone, and only a host-level sweep ever
-    // looks at the root again. The grace period is the orphan one, which keeps
-    // a root out of review while a `broker start` may still be filling it; the
-    // next start rewrites the marker and build defaults if the root is gone.
-    if root.empty && root.reconciliation.entries.is_empty() {
-        if root
-            .age_days
-            .is_some_and(|age| age >= orphan_worktree_roots_days)
-        {
-            return vec![StorageCandidate {
-                kind: StorageCandidateKind::EmptyRoot,
-                path: root.path.clone(),
-                root_path: root.path.clone(),
-                repository_key,
-                repository_root,
-                git_marker: false,
-                estimated_bytes: root.estimated_bytes,
-                estimated_inodes: root.estimated_inodes,
-                reason: "no worktree remains and no session keeps one here; the root holds only broker bookkeeping, which the next `broker start` rewrites".into(),
-                marker_sha256,
-            }];
-        }
-        return Vec::new();
-    }
-    root.reconciliation
-        .entries
-        .iter()
-        .filter(|entry| entry.on_disk && !entry.git_registered && !entry.ledger_claimed)
-        .map(|entry| StorageCandidate {
-            kind: StorageCandidateKind::StrayDirectory,
-            path: entry.path.clone(),
-            root_path: root.path.clone(),
-            repository_key: repository_key.clone(),
-            repository_root: repository_root.clone(),
-            git_marker: entry.git_marker,
-            estimated_bytes: entry.estimated_bytes,
-            estimated_inodes: entry.estimated_inodes,
-            reason: if entry.git_marker {
-                "directory has .git metadata but is absent from both Git worktree registrations and the session ledger".into()
-            } else {
-                "directory is absent from both Git worktree registrations and the session ledger".into()
-            },
-            marker_sha256: marker_sha256.clone(),
-        })
-        .collect()
-}
-
-/// Observe one path through the selected sizing policy.
-///
-/// The recorded path never touches the directory contents. A full storage
-/// apply may still request a fresh walk, but the ordinary plan is deliberately
-/// assembled from the shared measurement cache so a cheap inventory cannot
-/// turn into a recursive scan of every checkout on the host.
-fn observed_size(
-    path: &Path,
-    scan: crate::SizeScan,
-    records: &mut crate::measurement::SizeRecords,
-) -> Option<u64> {
-    let key = path.to_string_lossy();
-    if scan.measures() {
-        let usage = crate::disk_headroom::directory_usage_without_following_links(path).ok()?;
-        records.record_usage(&key, usage.bytes, Some(usage.inodes), now_ms());
-        Some(usage.bytes)
-    } else {
-        records.get(&key).map(|record| record.bytes)
-    }
-}
-
-fn observed_inodes(path: &Path, records: &crate::measurement::SizeRecords) -> Option<u64> {
-    records
-        .get(&path.to_string_lossy())
-        .and_then(|record| record.inodes)
-}
-
-/// Spend one routine measurement budget on the oldest or never-measured
-/// direct storage entry. A failed or timed-out walk records nothing, leaving
-/// the corresponding estimate explicitly unknown for the next plan.
-fn warm_one_storage_size_record(
-    main_root: &Path,
-    plan: &StoragePlan,
-    policy: &crate::RetentionPolicy,
-    records: &mut crate::measurement::SizeRecords,
-) {
-    let paths = storage_size_paths(plan);
-    let Some(path) = records.next_to_measure(
-        &paths,
-        now_ms(),
-        i64::from(policy.size_record_ttl_hours).saturating_mul(3_600_000),
-    ) else {
-        return;
-    };
-    let deadline =
-        std::time::Instant::now() + std::time::Duration::from_millis(policy.routine_size_budget_ms);
-    let Some(usage) = crate::disk_headroom::directory_usage_bounded(Path::new(&path), deadline)
-    else {
-        return;
-    };
-    records.record_usage(&path, usage.bytes, Some(usage.inodes), now_ms());
-    let _ = crate::measurement::save_size_records(main_root, records);
-}
-
-fn storage_size_paths(plan: &StoragePlan) -> Vec<String> {
-    let mut paths = BTreeSet::new();
-    for root in &plan.roots {
-        for entry in &root.reconciliation.entries {
-            if entry.on_disk {
-                paths.insert(entry.path.to_string_lossy().into_owned());
-            }
-        }
-    }
-    for checkout in &plan.primary_checkouts {
-        for entry in &checkout.git_storage {
-            paths.insert(entry.path.to_string_lossy().into_owned());
-        }
-        for artifact in &checkout.artifacts {
-            paths.insert(artifact.path.to_string_lossy().into_owned());
-        }
-    }
-    for entry in &plan.preparation_entries {
-        if entry.reclaimable {
-            paths.insert(entry.path.to_string_lossy().into_owned());
-        }
-    }
-    paths.into_iter().collect()
-}
-
-fn summarise(
-    roots: &[StorageRoot],
-    candidates: &[StorageCandidate],
-    primary_checkouts: &[StoragePrimaryCheckout],
-    primary_candidates: &[StoragePrimaryCandidate],
-    preparation_entries: &[StoragePreparationEntry],
-    preparation_candidates: &[StoragePreparationCandidate],
-) -> StorageSummary {
-    let owner_present_count = roots
-        .iter()
-        .filter(|root| root.owner_exists == Some(true))
-        .count();
-    let owner_missing_count = roots
-        .iter()
-        .filter(|root| root.owner_exists == Some(false))
-        .count();
-    let on_disk_directory_count = roots.iter().map(|root| root.on_disk_directory_count).sum();
-    let estimated_bytes = sized_sum(roots.iter().map(|root| root.estimated_bytes));
-    let estimated_inodes = sized_sum(roots.iter().map(|root| root.estimated_inodes));
-    let reclaimable_bytes = sized_sum(candidates.iter().map(|candidate| candidate.estimated_bytes));
-    let reclaimable_inodes = sized_sum(
-        candidates
-            .iter()
-            .map(|candidate| candidate.estimated_inodes),
-    );
-    let primary_reclaimable_bytes = sized_sum(
-        primary_candidates
-            .iter()
-            .map(|candidate| candidate.estimated_bytes),
-    );
-    let primary_reclaimable_inodes = sized_sum(
-        primary_candidates
-            .iter()
-            .map(|candidate| candidate.estimated_inodes),
-    );
-    StorageSummary {
-        root_count: roots.len(),
-        on_disk_directory_count,
-        owner_present_count,
-        owner_missing_count,
-        orphan_root_count: candidates
-            .iter()
-            .filter(|candidate| candidate.kind == StorageCandidateKind::OrphanRoot)
-            .count(),
-        stray_directory_count: candidates
-            .iter()
-            .filter(|candidate| candidate.kind == StorageCandidateKind::StrayDirectory)
-            .count(),
-        empty_root_count: candidates
-            .iter()
-            .filter(|candidate| candidate.kind == StorageCandidateKind::EmptyRoot)
-            .count(),
-        candidate_count: candidates.len(),
-        primary_checkout_count: primary_checkouts.len(),
-        primary_artifact_count: primary_checkouts
-            .iter()
-            .map(|checkout| checkout.artifacts.len())
-            .sum(),
-        primary_candidate_count: primary_candidates.len(),
-        preparation_entry_count: preparation_entries.len(),
-        preparation_candidate_count: preparation_candidates.len(),
-        preparation_reclaimable_bytes: sized_sum(
-            preparation_candidates
-                .iter()
-                .map(|candidate| candidate.estimated_bytes),
-        ),
-        preparation_reclaimable_inodes: sized_sum(
-            preparation_candidates
-                .iter()
-                .map(|candidate| candidate.estimated_inodes),
-        ),
-        broker_branch_ref_count: roots
-            .iter()
-            .flat_map(|root| &root.session_branches)
-            .filter(|branch| branch.ownership == StorageBranchOwnership::SessionLedger)
-            .count(),
-        unclaimed_agent_branch_ref_count: roots
-            .iter()
-            .flat_map(|root| &root.session_branches)
-            .filter(|branch| branch.ownership == StorageBranchOwnership::Unknown)
-            .count(),
-        incomplete_branch_inventory_root_count: roots
-            .iter()
-            .filter(|root| {
-                root.marker_status == StorageMarkerStatus::Valid
-                    && root.owner_exists == Some(true)
-                    && !root.session_branch_inventory_complete
-            })
-            .count(),
-        estimated_bytes,
-        estimated_inodes,
-        reclaimable_bytes,
-        reclaimable_inodes,
-        primary_reclaimable_bytes,
-        primary_reclaimable_inodes,
-        sized: roots.iter().all(|root| root.sized),
-    }
-}
-
-fn sized_sum(values: impl Iterator<Item = Option<u64>>) -> Option<u64> {
-    let mut total = 0_u64;
-    for value in values {
-        total = total.saturating_add(value?);
-    }
-    Some(total)
-}
-
-fn inspect_owner(owner: &Path, host_root: &Path) -> Result<OwnerSources, String> {
-    let checkout = GitRepo::discover(owner)
-        .map_err(|error| format!("owning repository cannot be inspected: {error}"))?;
-    let discovered_main = checkout
-        .main_root()
-        .map_err(|error| format!("owning repository main root cannot be resolved: {error}"))?;
-    if normalise(&discovered_main) != normalise(owner) {
-        return Err(format!(
-            "owning repository marker points at {}, but Git resolves its main checkout to {}; no stray directory is swept",
-            owner.display(),
-            discovered_main.display()
-        ));
-    }
-    let worktrees = checkout
-        .worktree_inventory()
-        .map_err(|error| format!("Git worktree registrations cannot be inspected: {error}"))?;
-    let mut git_registered = BTreeSet::new();
-    let mut checked_out = BTreeMap::<String, Vec<PathBuf>>::new();
-    for worktree in &worktrees {
-        let path = normalise_absolute(&worktree.path, owner);
-        if is_direct_child(&path, host_root) {
-            git_registered.insert(path.clone());
-        }
-        if !worktree.prunable
-            && worktree.path.exists()
-            && let Some(branch) = worktree.branch.as_deref()
-        {
-            checked_out
-                .entry(
-                    branch
-                        .strip_prefix("refs/heads/")
-                        .unwrap_or(branch)
-                        .to_string(),
-                )
-                .or_default()
-                .push(path);
-        }
-    }
-
-    let store_path = owner.join(crate::BROKER_DB_RELPATH);
-    if !is_regular_file(&store_path) {
-        return Err(format!(
-            "session ledger is missing or is not a regular file at {}; no stray directory is swept",
-            store_path.display()
-        ));
-    }
-    let store = BrokerStore::open_snapshot_at_in_repo(owner, &store_path).map_err(|source| {
-        format!(
-            "owner-scoped session ledger and root binding cannot be inspected at {}: {source}; no root is swept",
-            store_path.display()
-        )
-    })?;
-    let worktree_root_binding = store
-        .repository_worktree_binding()
-        .map_err(|source| {
-            format!(
-                "repository worktree-root binding cannot be inspected at {}: {source}; no root is swept",
-                store_path.display()
-            )
-        })?;
-    let mut ledger_claimed = BTreeMap::<PathBuf, Vec<i64>>::new();
-    let mut all_cleaned = BTreeMap::<PathBuf, bool>::new();
-    let uncleared_sessions = store
-        .live_sessions()
-        .map_err(|error| format!("live session ledger cannot be read: {error}"))?;
-    let mut sessions = uncleared_sessions.clone();
-    sessions.extend(
-        store
-            .cleaned_sessions()
-            .map_err(|error| format!("closed session ledger cannot be read: {error}"))?,
-    );
-    let mut session_ids_by_branch = BTreeMap::<String, Vec<i64>>::new();
-    let mut uncleared_ids_by_branch = BTreeMap::<String, Vec<i64>>::new();
-    for session in &sessions {
-        let branch = session
-            .branch
-            .strip_prefix("refs/heads/")
-            .unwrap_or(&session.branch);
-        if !branch.is_empty() {
-            session_ids_by_branch
-                .entry(branch.to_string())
-                .or_default()
-                .push(session.id);
-        }
-    }
-    for session in &uncleared_sessions {
-        let branch = session
-            .branch
-            .strip_prefix("refs/heads/")
-            .unwrap_or(&session.branch);
-        if !branch.is_empty() {
-            uncleared_ids_by_branch
-                .entry(branch.to_string())
-                .or_default()
-                .push(session.id);
-        }
-    }
-    for ids in session_ids_by_branch.values_mut() {
-        ids.sort_unstable();
-        ids.dedup();
-    }
-    for ids in uncleared_ids_by_branch.values_mut() {
-        ids.sort_unstable();
-        ids.dedup();
-    }
-    for paths in checked_out.values_mut() {
-        paths.sort();
-        paths.dedup();
-    }
-    // Resolved from the repository, never from a session record: an adopted
-    // main checkout's ledger row names the default branch, and reporting it
-    // as session-owned would invite a later cleanup to review it for removal.
-    let mut shared_branches = vec![crate::merge::PromoteConfig::load(owner).branch];
-    match checkout
-        .upstream_default()
-        .and_then(|(upstream, _)| upstream.split_once('/').map(|(_, b)| b.to_string()))
-    {
-        Some(branch) => shared_branches.push(branch),
-        None => shared_branches.extend(["main".to_string(), "master".to_string()]),
-    }
-    let branch_tips = checkout.local_branch_tips();
-    let session_branch_inventory_complete = branch_tips.is_some();
-    let session_branches = branch_tips
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|(reference, head)| {
-            let name = reference.strip_prefix("refs/heads/")?;
-            let session_ids = session_ids_by_branch.remove(name).unwrap_or_default();
-            let ownership = if shared_branches.iter().any(|shared| shared == name) {
-                if session_ids.is_empty() {
-                    return None;
-                }
-                StorageBranchOwnership::Shared
-            } else if session_ids.is_empty() {
-                if !name.starts_with("agent/") {
-                    return None;
-                }
-                StorageBranchOwnership::Unknown
-            } else {
-                StorageBranchOwnership::SessionLedger
-            };
-            let uncleared_session_ids = uncleared_ids_by_branch.remove(name).unwrap_or_default();
-            let checked_out_paths = checked_out.remove(name).unwrap_or_default();
-            let retention_reason = if ownership == StorageBranchOwnership::Shared {
-                "the repository's integration or default branch; it is never session-owned or removable".into()
-            } else if !uncleared_session_ids.is_empty() {
-                "one or more sessions remain in the broker ledger; retain this branch until their lifecycle is resolved".into()
-            } else if !checked_out_paths.is_empty() {
-                "a registered Git worktree still checks out this branch; retain it while that checkout exists".into()
-            } else if ownership == StorageBranchOwnership::Unknown {
-                "the branch uses the broker agent namespace but has no ledger owner; ownership is unknown and requires review".into()
-            } else {
-                "a historical session record owns this ref, but delivery proof and cleanup eligibility must be reviewed before removal".into()
-            };
-            Some(StorageBranchEntry {
-                name: name.to_string(),
-                head,
-                session_ids,
-                uncleared_session_ids,
-                checked_out_paths,
-                ownership,
-                retention_reason,
-            })
-        })
-        .collect::<Vec<_>>();
-    let mut session_branches = session_branches;
-    session_branches.sort_by(|left, right| left.name.cmp(&right.name));
-    for session in sessions {
-        let path = normalise_absolute(Path::new(&session.worktree_path), owner);
-        if is_direct_child(&path, host_root) {
-            // One live or retained claim is enough to keep the path loud: a
-            // directory can be reused by a later session.
-            let cleaned = session.cleanup_state == crate::SessionCleanupState::Cleaned;
-            *all_cleaned.entry(path.clone()).or_insert(true) &= cleaned;
-            ledger_claimed.entry(path).or_default().push(session.id);
-        }
-    }
-    for session_ids in ledger_claimed.values_mut() {
-        session_ids.sort_unstable();
-    }
-    let retired = all_cleaned
-        .into_iter()
-        .filter_map(|(path, cleaned)| cleaned.then_some(path))
-        .collect();
-    Ok(OwnerSources {
-        git_registered,
-        ledger_claimed,
-        session_branch_inventory_complete,
-        session_branches,
-        worktree_root_binding_state: worktree_root_binding.state,
-        worktree_root_binding_path: worktree_root_binding.worktree_root,
-        retired,
-    })
 }
 
 fn apply_candidate(
