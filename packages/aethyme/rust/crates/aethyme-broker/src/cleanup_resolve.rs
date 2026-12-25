@@ -46,6 +46,10 @@ use archive_layout::RECOVERY_ARCHIVE_DIRECTORY;
 use archive_layout::STAGED_PATCH_FILE;
 use archive_layout::UNSTAGED_PATCH_FILE;
 use archive_layout::UNTRACKED_DIRECTORY;
+use deadline_checks::check_archive_deadline;
+use deadline_checks::check_archive_deadline_io;
+use deadline_checks::effective_archive_deadline;
+use deadline_checks::ensure_auto_retirement_staging_reserve;
 use digest_inputs::DigestInputV2;
 use digest_inputs::DigestInputV3;
 use digest_inputs::DigestInputV4;
@@ -54,6 +58,19 @@ pub use digest_inputs::RecoveryRootProof;
 use digest_inputs::RetirementContentIdentityInputV1;
 use digest_inputs::RetirementDigestInputV1;
 use digest_inputs::RetirementDigestInputV2;
+use digests::authorization_ignored_paths;
+use digests::sha256_hex;
+use file_reads::hash_regular_file_no_follow_until;
+use file_reads::open_regular_file_no_follow;
+use file_reads::permission_mode;
+use file_reads::read_regular_file_no_follow;
+pub(crate) use ignored_directories::ArchiveIgnoredDirectoriesScope;
+use ignored_directories::PreservedDirectoryBudget;
+use ignored_directories::preserved_ignored_directory_files;
+use ignored_inventory::ignored_inventory;
+use legacy_digests::legacy_v2_cleanup_resolve_digest;
+use legacy_digests::legacy_v3_cleanup_resolve_digest;
+use legacy_digests::legacy_v4_cleanup_resolve_digest;
 use manifest_types::IgnoredPolicyProof;
 use manifest_types::PatchRecord;
 pub(crate) use manifest_types::RecoveryArchivePrerequisiteRef;
@@ -87,6 +104,9 @@ use schema_versions::RETIREMENT_ARCHIVE_RECORD_FILE;
 use schema_versions::RETIREMENT_ARCHIVE_RECORD_SCHEMA_VERSION;
 use schema_versions::RETIREMENT_RECOVERY_ARCHIVE_SCHEMA_VERSION;
 use sha2::{Digest, Sha256};
+pub(crate) use special_node_checks::host_state_anchor;
+use special_node_checks::is_contained_relative;
+use special_node_checks::reject_unarchivable_special_nodes;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Read, Seek, Write};
@@ -94,9 +114,19 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+#[cfg(test)]
+use untracked::describe_untracked;
+use untracked::describe_untracked_until;
+use untracked::io_error;
+use untracked::now_ms;
 
 mod ancestry_memo;
 mod archive_layout;
+mod archive_root_list;
+mod archive_root_locations;
+mod archive_root_types;
+mod checked_root_checks;
 mod deadline_checks;
 mod digest_inputs;
 mod digests;
@@ -113,32 +143,7 @@ mod special_node_checks;
 mod stale_partial;
 mod untracked;
 
-use deadline_checks::check_archive_deadline;
-use deadline_checks::check_archive_deadline_io;
-use deadline_checks::effective_archive_deadline;
-use deadline_checks::ensure_auto_retirement_staging_reserve;
-use digests::authorization_ignored_paths;
-use digests::sha256_hex;
-use file_reads::hash_regular_file_no_follow_until;
-use file_reads::open_regular_file_no_follow;
-use file_reads::permission_mode;
-use file_reads::read_regular_file_no_follow;
-pub(crate) use ignored_directories::ArchiveIgnoredDirectoriesScope;
-use ignored_directories::PreservedDirectoryBudget;
-use ignored_directories::preserved_ignored_directory_files;
-use ignored_inventory::ignored_inventory;
-use legacy_digests::legacy_v2_cleanup_resolve_digest;
-use legacy_digests::legacy_v3_cleanup_resolve_digest;
-use legacy_digests::legacy_v4_cleanup_resolve_digest;
-pub(crate) use special_node_checks::host_state_anchor;
-use special_node_checks::is_contained_relative;
-use special_node_checks::reject_unarchivable_special_nodes;
-#[cfg(test)]
-#[cfg(test)]
-use untracked::describe_untracked;
-use untracked::describe_untracked_until;
-use untracked::io_error;
-use untracked::now_ms;
+pub(crate) use archive_root_types::CheckedArchiveRoot;
 
 static ARCHIVE_STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -151,295 +156,7 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
-/// One directory recovery archives may be in, and the directory above it that
-/// was there when it was resolved.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CheckedArchiveRoot {
-    pub(crate) path: PathBuf,
-    pub(crate) anchor: PathBuf,
-}
-
-impl CheckedArchiveRoot {
-    /// Whether a root that reads as not found holds nothing: each name from
-    /// it up is plainly missing, until one is a directory, the anchor at the
-    /// latest. A link that leads nowhere, an anchor that went away (its
-    /// volume with it) and anything unreadable are not.
-    pub(crate) fn plainly_absent(&self) -> bool {
-        for path in self.path.ancestors() {
-            match std::fs::symlink_metadata(path) {
-                Ok(_) => return path != self.path && path.is_dir(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return false,
-            }
-            if path == self.anchor {
-                return false;
-            }
-        }
-        false
-    }
-
-    /// The root's listing; `None` when it plainly holds nothing.
-    pub(crate) fn read(&self) -> std::io::Result<Option<std::fs::ReadDir>> {
-        match std::fs::read_dir(&self.path) {
-            Ok(listing) => Ok(Some(listing)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && self.plainly_absent() => {
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
-    }
-}
-
 impl Broker {
-    /// Where recovery archives for this repository live: host state, beside
-    /// the worktrees, so an archive outlives both the worktree and a deleted
-    /// clone. A repository under the system temp directory (a test fixture or
-    /// scratch clone) keeps them in its own `.aethyme/` instead, by the same
-    /// rule that keeps its worktrees out of durable host state.
-    pub(crate) fn recovery_archive_root(&self) -> Result<PathBuf, BrokerOpError> {
-        let key = self.worktree_root_plan()?.repository_key;
-        Ok(match self.durable_archive_state_dir() {
-            Some(base) => base.join(RECOVERY_ARCHIVE_DIRECTORY).join(key),
-            None => self
-                .main_root()
-                .join(".aethyme")
-                .join(RECOVERY_ARCHIVE_DIRECTORY),
-        })
-    }
-
-    /// The host state directory [`Self::recovery_archive_root`] sits in, when
-    /// it is not the repository's own `.aethyme/`.
-    fn durable_archive_state_dir(&self) -> Option<&PathBuf> {
-        let storage = self.storage_context();
-        storage.host_state_dir.as_ref().filter(|_| {
-            storage.host_state_dir_is_explicit
-                || !crate::host_state::path_is_ephemeral(self.main_root())
-        })
-    }
-
-    /// Where a new recovery archive goes when no pool takes it: on the
-    /// adopted storage root `storage.toml` `[placement] recovery_archives =
-    /// "storage"` names (`<root>/recovery-archives/<repository key>`), when
-    /// it qualifies; else [`Self::recovery_archive_root`]. A missing or
-    /// unqualified root falls back to host state (counted by reason), never
-    /// fails the write.
-    pub(crate) fn placed_recovery_archive_root(&self) -> Result<PathBuf, BrokerOpError> {
-        use crate::storage_ledger::placement;
-        if let Some(host_state) = self.durable_archive_state_dir()
-            && let Some(root) =
-                placement::resolve(host_state, placement::Data::RecoveryArchives).storage_root
-        {
-            let key = self.worktree_root_plan()?.repository_key;
-            // Every writer that gets this path (the operation archive lane
-            // included) may write there next: readers must know of the root
-            // first, or an unmounted root would read as holding nothing.
-            // Unrecordable, the archive stays in host state.
-            match placement::record_archive_storage_root(host_state, &root) {
-                Ok(()) => return Ok(root.join(RECOVERY_ARCHIVE_DIRECTORY).join(key)),
-                Err(error) => {
-                    crate::phase_telemetry::add(
-                        "storage_placement_fallback_unrecorded",
-                        Duration::ZERO,
-                    );
-                    crate::warn_unrecorded::<(), _>(
-                        "record the archive storage root (archives stay in host state)",
-                        Err(error),
-                    );
-                }
-            }
-        }
-        self.recovery_archive_root()
-    }
-
-    /// This repository's archive directory on each storage root that may
-    /// hold archives (see [`crate::storage_ledger::placement`]): `(archive
-    /// directory, storage root, recorded as having received archives)`.
-    /// Empty when archives stay in the repository's own `.aethyme/`.
-    fn storage_archive_roots(&self) -> Vec<(PathBuf, PathBuf, bool)> {
-        let Some(host_state) = self.durable_archive_state_dir() else {
-            return Vec::new();
-        };
-        let roots = crate::storage_ledger::placement::archive_storage_roots(host_state);
-        if roots.is_empty() {
-            return Vec::new();
-        }
-        let Ok(key) = self.worktree_root_plan().map(|plan| plan.repository_key) else {
-            return Vec::new();
-        };
-        roots
-            .into_iter()
-            .map(|(root, recorded)| {
-                (
-                    root.join(RECOVERY_ARCHIVE_DIRECTORY).join(&key),
-                    root,
-                    recorded,
-                )
-            })
-            .collect()
-    }
-
-    /// The storage-root archive directories of this repository that exist.
-    pub(crate) fn storage_recovery_archive_dirs(&self) -> Vec<PathBuf> {
-        self.storage_archive_roots()
-            .into_iter()
-            .map(|(path, _, _)| path)
-            .filter(|path| std::fs::symlink_metadata(path).is_ok())
-            .collect()
-    }
-
-    /// Where the retirement lane writes new recovery archives: on the pool's
-    /// volume, in a broker-owned, marked, private directory beside the
-    /// checkouts (`<pool>/.aethyme-recovery-archives/<repository key>`),
-    /// because the host state directory may sit on a small system volume
-    /// while the pool's volume has the room. Falls back to
-    /// [`Self::placed_recovery_archive_root`] when no pool is bound or the
-    /// directory's marker names another repository.
-    pub(crate) fn retirement_archive_root(&self) -> Result<PathBuf, BrokerOpError> {
-        match self.pool_recovery_archive_root(true) {
-            Some(root) => Ok(root),
-            None => self.placed_recovery_archive_root(),
-        }
-    }
-
-    /// The pool-side archive root (see [`Self::retirement_archive_root`]),
-    /// identified by its marker and path, never by device (a remount
-    /// renumbers devices). With `create`, the directory and its marker are
-    /// made (private, mode 0700) when absent. `None` when no pool is bound,
-    /// it does not exist, or the marker is missing (without `create`) or
-    /// names another repository.
-    pub(crate) fn pool_recovery_archive_root(&self, create: bool) -> Option<PathBuf> {
-        let pool = self
-            .require_bound_repository_worktree_root("recovery archives")
-            .ok()?;
-        if !std::fs::symlink_metadata(&pool)
-            .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
-        {
-            return None;
-        }
-        let key = self.worktree_root_plan().ok()?.repository_key;
-        let parent = pool.join(POOL_RECOVERY_ARCHIVE_DIRECTORY);
-        let marker = parent.join(POOL_RECOVERY_ARCHIVE_MARKER);
-        match std::fs::symlink_metadata(&parent) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-            Ok(_) => return None,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => {
-                std::fs::create_dir(&parent).ok()?;
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).ok()?;
-            }
-            Err(_) => return None,
-        }
-        let expected = serde_json::json!({
-            "schema": "aethyme.pool-recovery-archives/v1",
-            "repository_key": key,
-        });
-        match std::fs::read(&marker) {
-            Ok(bytes) => {
-                let found: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-                if found.get("repository_key") != expected.get("repository_key") {
-                    crate::phase_telemetry::add(
-                        "recovery_archive_pool_marker_mismatch",
-                        Duration::ZERO,
-                    );
-                    return None;
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => {
-                std::fs::write(&marker, expected.to_string()).ok()?;
-            }
-            Err(_) => return None,
-        }
-        Some(parent.join(key))
-    }
-
-    /// Every directory recovery archives of this repository may be in, the
-    /// pool-side one first (when it exists), then those on storage roots
-    /// (when they exist), then the host state one, so archives written
-    /// before a move stay readable and restorable.
-    pub(crate) fn recovery_archive_roots(&self) -> Vec<PathBuf> {
-        let mut roots = Vec::new();
-        if let Some(pool) = self.pool_recovery_archive_root(false) {
-            roots.push(pool);
-        }
-        for storage in self.storage_recovery_archive_dirs() {
-            if !roots.contains(&storage) {
-                roots.push(storage);
-            }
-        }
-        if let Ok(host) = self.recovery_archive_root()
-            && !roots.contains(&host)
-        {
-            roots.push(host);
-        }
-        roots
-    }
-
-    /// [`Self::recovery_archive_roots`] for a decision that deletes when it
-    /// finds no archive: `None` when a root an archive may be in cannot be
-    /// resolved (the pool's binding cannot be verified, its volume is not
-    /// there, its archive directory or marker cannot be read, or host state
-    /// is not there). A repository with no pool bound has only the host root,
-    /// and a pool with no archive directory yet adds none. A marker naming
-    /// another repository forbids writing, not looking: this repository's own
-    /// directory beside it is included.
-    pub(crate) fn checked_recovery_archive_roots(&self) -> Option<Vec<CheckedArchiveRoot>> {
-        use crate::store::repository_binding::RepositoryWorktreeBindingState as State;
-        let mut roots = Vec::new();
-        match self.store_ref().repository_worktree_binding().ok()?.state {
-            State::FreshUnbound | State::LegacyUnbound => {}
-            State::FreshReserved | State::RecoveryRequired => return None,
-            State::Bound => {
-                let pool = self.validate_bound_repository_worktree_root().ok()??;
-                let parent = pool.join(POOL_RECOVERY_ARCHIVE_DIRECTORY);
-                match std::fs::symlink_metadata(&parent) {
-                    Ok(metadata) if metadata.is_dir() => {
-                        let marker =
-                            std::fs::read(parent.join(POOL_RECOVERY_ARCHIVE_MARKER)).ok()?;
-                        let marker: serde_json::Value = serde_json::from_slice(&marker).ok()?;
-                        marker.get("repository_key")?.as_str()?;
-                        roots.push(CheckedArchiveRoot {
-                            path: parent.join(self.worktree_root_plan().ok()?.repository_key),
-                            anchor: parent,
-                        });
-                    }
-                    Ok(_) => return None,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return None,
-                }
-            }
-        }
-        // A storage root that received archives and cannot be reached now
-        // (unmounted) may hold some: nothing can be judged absent.
-        for (path, anchor, recorded) in self.storage_archive_roots() {
-            let reachable = std::fs::symlink_metadata(&anchor)
-                .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
-                && crate::verification::removable_volume_unavailable_reason(&anchor).is_none();
-            if reachable {
-                if !roots.iter().any(|root| root.path == path) {
-                    roots.push(CheckedArchiveRoot { path, anchor });
-                }
-            } else if recorded {
-                crate::phase_telemetry::add(
-                    "recovery_archive_storage_root_unreachable",
-                    Duration::ZERO,
-                );
-                return None;
-            }
-        }
-        let anchor = match self.durable_archive_state_dir() {
-            Some(base) => host_state_anchor(base)?,
-            None => self.main_root(),
-        };
-        let path = self.recovery_archive_root().ok()?;
-        if !roots.iter().any(|root| root.path == path) {
-            roots.push(CheckedArchiveRoot {
-                path,
-                anchor: anchor.to_path_buf(),
-            });
-        }
-        Some(roots)
-    }
-
     /// Plan preserving one closed session's worktree before removing it.
     /// Read-only: nothing is written or removed.
     pub fn cleanup_resolve_plan(
