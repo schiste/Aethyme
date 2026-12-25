@@ -756,6 +756,13 @@ impl Broker {
             ));
         }
 
+        #[cfg(test)]
+        UNDER_OPERATION_CLAIM.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+
         // The repository lifecycle claim is taken only for the close itself,
         // at the end. Every check from here to there runs under the
         // per-session operation claim taken above; held through them, the
