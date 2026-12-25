@@ -26,6 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod bounded_reads;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod budget;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod build_listing;
