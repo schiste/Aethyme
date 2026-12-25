@@ -19,39 +19,6 @@
 //! (worktrees are counted from their directory entries only). A small
 //! summary is all a command reads ([`check::command_start`]).
 
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-pub mod archive_floor;
-pub mod artifact_age;
-mod atomic_write;
-mod budget_limits;
-mod budgets;
-pub mod check;
-mod classes;
-mod classification;
-pub mod cli;
-mod clock;
-pub mod evict;
-pub mod gate_prune;
-pub mod gone_prune;
-#[cfg(test)]
-mod gone_prune_tests;
-pub mod host_temp;
-pub mod landing;
-mod over_budget;
-mod persistence;
-pub mod placement;
-mod policies;
-mod records;
-mod report_types;
-#[cfg(test)]
-mod tests;
-
 pub(crate) use atomic_write::write_atomically;
 pub use budgets::Budgets;
 pub use classes::Class;
@@ -83,6 +50,89 @@ pub use report_types::ArchiveTelemetry;
 pub use report_types::ClassTelemetry;
 pub use report_types::PassReport;
 pub use report_types::Volume;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod allocation;
+mod archive_bound;
+pub mod archive_floor;
+mod archive_sizes;
+pub mod artifact_age;
+mod atomic_write;
+mod budget_limits;
+mod budgets;
+pub mod check;
+mod checkout_counts;
+mod classes;
+mod classification;
+pub mod cli;
+mod clock;
+mod devices;
+pub mod evict;
+pub mod gate_prune;
+pub mod gone_prune;
+#[cfg(test)]
+mod gone_prune_tests;
+pub mod host_temp;
+pub mod landing;
+mod over_budget;
+mod persistence;
+pub mod placement;
+mod policies;
+mod records;
+mod recovery_archive_usage;
+mod report_types;
+mod session_scratch_usage;
+#[cfg(test)]
+mod tests;
+mod usage_walk;
+
+#[cfg(unix)]
+pub(crate) use allocation::allocated;
+#[cfg(not(unix))]
+pub(crate) use allocation::allocated;
+pub use archive_bound::ArchiveBoundState;
+pub use archive_bound::archive_bound_state;
+pub use archive_bound::record_archive_bound_state;
+pub use archive_bound::unfinished_archive_staging;
+pub use archive_sizes::MeasuredArchiveSize;
+pub use archive_sizes::UNOWNED_SIZE_FRESH_MS;
+pub use archive_sizes::UnownedArchiveSize;
+use archive_sizes::recovery_archive_sizes_path;
+pub use checkout_counts::CHECKOUTS_DIRECTORY;
+pub use checkout_counts::CheckoutCounts;
+pub use checkout_counts::checkout_counts;
+pub use checkout_counts::record_checkout_counts;
+use checkout_counts::repository_records;
+#[cfg(unix)]
+use devices::device;
+#[cfg(not(unix))]
+use devices::device;
+#[cfg(unix)]
+pub(crate) use devices::device_of;
+#[cfg(not(unix))]
+pub(crate) use devices::device_of;
+pub use recovery_archive_usage::ArchiveLocationUsage;
+pub use recovery_archive_usage::RECOVERY_ARCHIVE_USAGE_DIRECTORY;
+pub use recovery_archive_usage::RecoveryArchiveUsage;
+pub use recovery_archive_usage::record_recovery_archive_usage;
+pub use recovery_archive_usage::recovery_archive_usage;
+pub use session_scratch_usage::COMMAND_TEMP_BACKLOG_ADVICE_BYTES;
+pub use session_scratch_usage::COMMAND_TEMP_BACKLOG_ADVICE_RUNS;
+pub use session_scratch_usage::SESSION_SCRATCH_ADVICE_BYTES;
+pub use session_scratch_usage::SESSION_SCRATCH_ADVICE_ONE_BYTES;
+pub use session_scratch_usage::SESSION_SCRATCH_DIRECTORY;
+pub use session_scratch_usage::SessionScratchUsage;
+pub use session_scratch_usage::record_session_scratch_usage;
+pub use session_scratch_usage::session_scratch_usage;
+use usage_walk::FOREIGN_CHILD;
+pub use usage_walk::Usage;
+pub(crate) use usage_walk::read_names;
+pub use usage_walk::walk_until;
 
 /// The ledger file in the host state directory.
 pub const LEDGER_FILE: &str = "storage-ledger.json";
@@ -118,556 +168,11 @@ const COUNT_LIMIT: u64 = 100_000;
 /// How often a walk refreshes the worker's heartbeat.
 pub(crate) const BEAT_EVERY: Duration = Duration::from_secs(1);
 
-/// Per-repository checkout counts the retirement lane writes after each run,
-/// one file per repository (`<host state>/storage-ledger-checkouts/<sha256 of
-/// the repository root>.json`, so two repositories never overwrite each
-/// other), shown as the `checkouts` class of `aethyme storage status`. Counts
-/// only: checkout folders are never walked for bytes; the bytes are those the
-/// deleter measured while removing stripped directories.
-pub const CHECKOUTS_DIRECTORY: &str = "storage-ledger-checkouts";
-
-/// One repository's checkout counts.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CheckoutCounts {
-    /// Checkout folders on disk the broker knows of.
-    pub folders: usize,
-    /// Of those, folders of closed or cleaned sessions no open session uses.
-    pub closed_folders: usize,
-    /// Of those, folders still holding a top-level catalogued regenerable
-    /// directory.
-    pub closed_with_regenerable: usize,
-    /// Bytes the deleter freed removing stripped directories, all runs.
-    pub bytes_freed_by_strip: u64,
-    pub last_checkouts_stripped: usize,
-    pub last_directories_stripped: usize,
-    pub observed_at_ms: i64,
-    /// Today (UTC): sessions created and checkouts retired, so throughput
-    /// against arrivals is visible.
-    #[serde(default)]
-    pub sessions_created_today: usize,
-    #[serde(default)]
-    pub checkouts_retired_today: usize,
-    /// The UTC day number those two counts belong to; `None` from a release
-    /// that did not record it (then the day of `observed_at_ms`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub today: Option<i64>,
-    /// The repository's worktree root (the directory holding its checkouts).
-    #[serde(default)]
-    pub worktree_root: String,
-    /// Open sessions' checkouts, how many of them the idle strip has
-    /// measured, the bytes of regenerable directories (dependency trees)
-    /// measured in those, and the estimate for all of them: the measured
-    /// bytes plus the mean of the measured checkouts still holding bytes for
-    /// each one not measured. Measured in small, paced slices by the idle
-    /// strip, never in one walk; checkout files Git tracks are not counted.
-    #[serde(default)]
-    pub open_checkouts: usize,
-    #[serde(default)]
-    pub sampled_checkouts: usize,
-    #[serde(default)]
-    pub measured_checkout_bytes: u64,
-    /// `None` while no open checkout has been measured (unmeasured, not zero).
-    /// Left out of the JSON when `None`, so older readers (a `u64` with a
-    /// default) read it as absent rather than failing on `null`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub estimated_checkout_bytes: Option<u64>,
-}
-
-/// One repository's recorded counts, with the repository it names.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct CheckoutCountsRecord {
-    repository: String,
-    counts: CheckoutCounts,
-}
-
-/// Read the latest atomic records on every call. Keep the directory order
-/// when collecting duplicate repository keys, even when reads finish out of
-/// order. Small ledgers avoid the thread startup cost.
-fn repository_records<T: serde::de::DeserializeOwned + Send>(directory: PathBuf) -> Vec<T> {
-    let Ok(listing) = fs::read_dir(directory) else {
-        return Vec::new();
-    };
-    let entries: Vec<_> = listing
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".json"))
-        .collect();
-    let read = |entry: &fs::DirEntry| {
-        let bytes = fs::read(entry.path()).ok()?;
-        serde_json::from_slice::<T>(&bytes).ok()
-    };
-    if entries.len() < 64 {
-        entries.iter().filter_map(read).collect()
-    } else {
-        crate::worktree_report::inspect_in_parallel(&entries, read)
-            .into_iter()
-            .flatten()
-            .collect()
-    }
-}
-
-/// The checkout counts of every repository that recorded them, by
-/// repository.
-pub fn checkout_counts(host_state: &Path) -> BTreeMap<String, CheckoutCounts> {
-    let _span = crate::phase_telemetry::span("storage_ledger_checkout_counts");
-    repository_records::<CheckoutCountsRecord>(host_state.join(CHECKOUTS_DIRECTORY))
-        .into_iter()
-        .map(|record| {
-            let mut counts = record.counts;
-            // A repository idle since yesterday still says yesterday's
-            // "today": its counts are not part of this day.
-            let day = |ms: i64| ms.div_euclid(86_400_000);
-            let recorded = counts.today.unwrap_or(day(counts.observed_at_ms));
-            if recorded != day(crate::clock::epoch_ms()) {
-                counts.sessions_created_today = 0;
-                counts.checkouts_retired_today = 0;
-            }
-            (record.repository, counts)
-        })
-        .collect()
-}
-
-/// Record `repository`'s checkout counts in its own file, written
-/// atomically: only this repository's worker writes it.
-pub fn record_checkout_counts(
-    host_state: &Path,
-    repository: &str,
-    counts: CheckoutCounts,
-) -> io::Result<()> {
-    use sha2::Digest as _;
-    let directory = host_state.join(CHECKOUTS_DIRECTORY);
-    fs::create_dir_all(&directory)?;
-    let name = format!("{:x}.json", sha2::Sha256::digest(repository.as_bytes()));
-    let bytes = serde_json::to_vec(&CheckoutCountsRecord {
-        repository: repository.to_string(),
-        counts,
-    })
-    .map_err(io::Error::other)?;
-    write_atomically(&directory.join(name), &bytes)
-}
-
-/// Per-repository session scratch usage the retirement lane writes after each
-/// run, one file per repository (`<host state>/storage-ledger-session-scratch/
-/// <sha256 of the repository root>.json`), shown as the `session_scratch`
-/// class of `aethyme storage status`. The directories live in each
-/// repository's worktree pools and are removed with their session by the
-/// checkout retirement lane, never by the storage worker.
-pub const SESSION_SCRATCH_DIRECTORY: &str = "storage-ledger-session-scratch";
-
-/// Above this much scratch in one repository, `broker status` advises.
-pub const SESSION_SCRATCH_ADVICE_BYTES: u64 = 16 * GIB;
-
-/// Above this much in one scratch directory, `broker status` advises.
-pub const SESSION_SCRATCH_ADVICE_ONE_BYTES: u64 = 8 * GIB;
-
-/// Finished command runs awaiting removal, in one repository, at or above
-/// which `broker status` advises.
-pub const COMMAND_TEMP_BACKLOG_ADVICE_RUNS: usize = 64;
-
-/// Bytes of finished command runs awaiting removal, in one repository, at
-/// or above which `broker status` advises.
-pub const COMMAND_TEMP_BACKLOG_ADVICE_BYTES: u64 = 4 * GIB;
-
-/// One repository's session scratch usage.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionScratchUsage {
-    /// Recorded scratch directories (live, or waiting to be retired).
-    pub directories: usize,
-    /// Allocated bytes measured in them (a lower bound when `partial`).
-    pub bytes: u64,
-    pub largest_bytes: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub largest_session_id: Option<i64>,
-    /// Directories the last retirement attempt kept (in use, refused).
-    pub kept: usize,
-    /// Of those, directories kept because they are not the one recorded or
-    /// could not be re-identified after a remount: no retry lifts that.
-    #[serde(default)]
-    pub refused: usize,
-    /// The measurement stopped at its budget.
-    pub partial: bool,
-    /// Bytes the deleter freed removing scratch directories, all runs.
-    pub bytes_freed_total: u64,
-    pub observed_at_ms: i64,
-    /// Finished command runs ([`crate::command_temp`]) awaiting removal by
-    /// the retirement run, and the bytes their finish measured.
-    #[serde(default)]
-    pub finished_runs: usize,
-    #[serde(default)]
-    pub finished_run_bytes: u64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct SessionScratchRecord {
-    repository: String,
-    usage: SessionScratchUsage,
-}
-
-/// The session scratch usage of every repository that recorded it.
-pub fn session_scratch_usage(host_state: &Path) -> BTreeMap<String, SessionScratchUsage> {
-    let _span = crate::phase_telemetry::span("storage_ledger_session_scratch_usage");
-    repository_records::<SessionScratchRecord>(host_state.join(SESSION_SCRATCH_DIRECTORY))
-        .into_iter()
-        .map(|record| (record.repository, record.usage))
-        .collect()
-}
-
-/// Record `repository`'s session scratch usage in its own file, written
-/// atomically: only this repository's worker writes it.
-pub fn record_session_scratch_usage(
-    host_state: &Path,
-    repository: &str,
-    usage: SessionScratchUsage,
-) -> io::Result<()> {
-    use sha2::Digest as _;
-    let directory = host_state.join(SESSION_SCRATCH_DIRECTORY);
-    fs::create_dir_all(&directory)?;
-    let name = format!("{:x}.json", sha2::Sha256::digest(repository.as_bytes()));
-    let bytes = serde_json::to_vec(&SessionScratchRecord {
-        repository: repository.to_string(),
-        usage,
-    })
-    .map_err(io::Error::other)?;
-    write_atomically(&directory.join(name), &bytes)
-}
-
-/// Per-repository recovery archive usage the retirement lane writes after
-/// each run (`<host state>/storage-ledger-recovery-archives/<sha256 of the
-/// repository root>.json`): bytes and counts by location (the pool's volume,
-/// where new archives go, and host state, where older ones stay), the
-/// repository's bound and what the bound removed. Shown as
-/// `recovery_archives_by_location` by `aethyme storage status`.
-pub const RECOVERY_ARCHIVE_USAGE_DIRECTORY: &str = "storage-ledger-recovery-archives";
-
-/// Archives in one location.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArchiveLocationUsage {
-    pub archives: usize,
-    pub bytes: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub root: Option<String>,
-}
-
-/// One repository's recovery archives against its bound.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecoveryArchiveUsage {
-    /// Archives on the pool's volume (where new ones are written).
-    pub pool: ArchiveLocationUsage,
-    /// Archives in host state (written before the move; still restorable).
-    pub host_state: ArchiveLocationUsage,
-    /// Archives on adopted storage roots (`storage.toml` `[placement]`).
-    #[serde(default)]
-    pub storage: ArchiveLocationUsage,
-    /// `[cleanup] recovery_archive_bound_gib` in bytes (`0`: off).
-    pub bound_bytes: u64,
-    pub over_bound: bool,
-    /// Archives holding work that exists nowhere else, kept although the
-    /// total is over the bound.
-    pub unique_kept_over_bound: usize,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unique_kept_sessions: Vec<i64>,
-    /// Removed for size by the last pass.
-    pub evicted: usize,
-    pub evicted_bytes: u64,
-    /// Removed for size, all passes.
-    #[serde(default)]
-    pub evicted_total: usize,
-    #[serde(default)]
-    pub evicted_bytes_total: u64,
-    /// The measurement stopped at its deadline (a lower bound).
-    pub partial: bool,
-    /// Every archive found is in the total, measured by this pass or counted
-    /// with the size an earlier pass measured (so it can be true of a
-    /// `partial` pass). A record from before this field reads as not known.
-    #[serde(default)]
-    pub total_known: bool,
-    /// `total_known` is false for one reason alone: a pool seen before is
-    /// absent.
-    #[serde(default)]
-    pub only_pool_absent: bool,
-    /// Removals made some and stopped on their budget with archives past
-    /// their retention age left to try.
-    #[serde(default)]
-    pub eviction_unfinished: bool,
-    pub observed_at_ms: i64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct RecoveryArchiveUsageRecord {
-    repository: String,
-    usage: RecoveryArchiveUsage,
-}
-
-/// The recovery archive usage of every repository that recorded it.
-pub fn recovery_archive_usage(host_state: &Path) -> BTreeMap<String, RecoveryArchiveUsage> {
-    let _span = crate::phase_telemetry::span("storage_ledger_recovery_archive_usage");
-    repository_records::<RecoveryArchiveUsageRecord>(
-        host_state.join(RECOVERY_ARCHIVE_USAGE_DIRECTORY),
-    )
-    .into_iter()
-    .map(|record| (record.repository, record.usage))
-    .collect()
-}
-
-/// Record `repository`'s recovery archive usage in its own file, written
-/// atomically: only this repository's worker writes it.
-pub fn record_recovery_archive_usage(
-    host_state: &Path,
-    repository: &str,
-    usage: RecoveryArchiveUsage,
-) -> io::Result<()> {
-    use sha2::Digest as _;
-    let directory = host_state.join(RECOVERY_ARCHIVE_USAGE_DIRECTORY);
-    fs::create_dir_all(&directory)?;
-    let name = format!("{:x}.json", sha2::Sha256::digest(repository.as_bytes()));
-    let bytes = serde_json::to_vec(&RecoveryArchiveUsageRecord {
-        repository: repository.to_string(),
-        usage,
-    })
-    .map_err(io::Error::other)?;
-    write_atomically(&directory.join(name), &bytes)
-}
-
-/// One measured archive in [`ArchiveBoundState`]: a complete archive
-/// never changes, so its size, measured once, stays valid while the same
-/// archive (same path, same creation time) is there.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MeasuredArchiveSize {
-    pub created_at_ms: i64,
-    pub bytes: u64,
-}
-
-/// An archive the broker cannot vouch for, in [`ArchiveBoundState`]: its
-/// content may change, so it is walked again whenever a pass reaches it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnownedArchiveSize {
-    /// What the last completed walk found, if any: counted in the total of
-    /// a pass that could not walk it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bytes: Option<u64>,
-    /// When that walk completed; `0` once a later walk failed. Past
-    /// [`UNOWNED_SIZE_FRESH_MS`] the bytes still count, but the total is
-    /// not known.
-    #[serde(default)]
-    pub measured_at_ms: i64,
-    /// When a walk was last tried: the one tried longest ago goes first, so
-    /// one that is always too large cannot hold back the others.
-    #[serde(default)]
-    pub tried_at_ms: i64,
-}
-
-/// How long the size of an archive the broker cannot vouch for stands in for
-/// a new walk: it may have grown since.
-pub const UNOWNED_SIZE_FRESH_MS: i64 = 24 * 60 * 60 * 1_000;
-
-impl UnownedArchiveSize {
-    /// Whether the size is recent enough for a known total.
-    pub fn fresh(&self, now_ms: i64) -> bool {
-        self.bytes.is_some()
-            && now_ms >= self.measured_at_ms
-            && now_ms - self.measured_at_ms < UNOWNED_SIZE_FRESH_MS
-    }
-}
-
-fn recovery_archive_sizes_path(host_state: &Path, repository: &str) -> PathBuf {
-    use sha2::Digest as _;
-    // Beside the usage record, with an extension the usage reader skips.
-    host_state
-        .join(RECOVERY_ARCHIVE_USAGE_DIRECTORY)
-        .join(format!(
-            "{:x}.archive-sizes",
-            sha2::Sha256::digest(repository.as_bytes())
-        ))
-}
-
-/// What `repository`'s archive bound pass carries from one run to the
-/// next, so a large backlog is worked through over several runs instead of
-/// redone (or stalled on) every run. Paths are archive directories.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArchiveBoundState {
-    /// Sizes measured before. Only completed walks of archives the broker
-    /// owns are kept; a failed walk is never recorded.
-    #[serde(default)]
-    pub sizes: BTreeMap<String, MeasuredArchiveSize>,
-    /// Archives the broker could not vouch for when last listed.
-    #[serde(default)]
-    pub unowned_sizes: BTreeMap<String, UnownedArchiveSize>,
-    /// Archives whose size walk ran out of budget, with when: measured
-    /// after the others next run, with what budget is left.
-    #[serde(default)]
-    pub size_deferred_at_ms: BTreeMap<String, i64>,
-    /// Archives whose removal proof ran out of budget or failed, with
-    /// when: later runs rotate past them and retry each, first and with a
-    /// fresh budget, once its retry delay has passed.
-    #[serde(default)]
-    pub proof_deferred_at_ms: BTreeMap<String, i64>,
-    /// The last archive an interrupted listing reached; the next listing
-    /// resumes after it. `None` once a listing reaches every archive.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub listing_cursor: Option<String>,
-    /// The pool-side archive directory last seen: while it is absent (an
-    /// unmounted volume) and sizes under it are recorded, they are kept and
-    /// the total is not known.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pool_root: Option<String>,
-}
-
-/// `repository`'s [`ArchiveBoundState`] (empty when none was recorded or
-/// it cannot be read: the pass then measures from scratch).
-pub fn archive_bound_state(host_state: &Path, repository: &str) -> ArchiveBoundState {
-    fs::read(recovery_archive_sizes_path(host_state, repository))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
-}
-
-/// Archive staging directories (`.partial`) the bound passes last listed, with
-/// the size each was last measured at: being written, or left unfinished. Reads
-/// the recorded states only.
-pub fn unfinished_archive_staging(host_state: &Path) -> BTreeMap<PathBuf, Option<u64>> {
-    recovery_archive_usage(host_state)
-        .keys()
-        .flat_map(|repository| archive_bound_state(host_state, repository).unowned_sizes)
-        .map(|(path, size)| (PathBuf::from(path), size.bytes))
-        .filter(|(path, _)| {
-            path.file_name()
-                .and_then(std::ffi::OsStr::to_str)
-                .is_some_and(is_partial_archive_name)
-        })
-        .collect()
-}
-
-/// Record `repository`'s [`ArchiveBoundState`], written atomically.
-pub fn record_archive_bound_state(
-    host_state: &Path,
-    repository: &str,
-    state: &ArchiveBoundState,
-) -> io::Result<()> {
-    let path = recovery_archive_sizes_path(host_state, repository);
-    if let Some(directory) = path.parent() {
-        fs::create_dir_all(directory)?;
-    }
-    write_atomically(&path, &serde_json::to_vec(state).map_err(io::Error::other)?)
-}
-
 thread_local! {
     /// Entries visited by walks on this thread, so tests can prove a path
     /// never walks.
     pub(crate) static WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
-
-/// What a walk found.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Usage {
-    pub bytes: u64,
-    pub entries: u64,
-    pub oldest_ms: u64,
-    pub newest_ms: u64,
-}
-
-impl Usage {
-    fn add(&mut self, metadata: &fs::Metadata) {
-        self.entries += 1;
-        self.bytes += allocated(metadata);
-        let modified = mtime_ms(metadata);
-        self.newest_ms = self.newest_ms.max(modified);
-        self.oldest_ms = if self.oldest_ms == 0 {
-            modified
-        } else {
-            self.oldest_ms.min(modified)
-        };
-    }
-}
-
-#[cfg(unix)]
-pub(crate) fn allocated(metadata: &fs::Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    metadata.blocks().saturating_mul(512)
-}
-
-#[cfg(not(unix))]
-pub(crate) fn allocated(metadata: &fs::Metadata) -> u64 {
-    metadata.len()
-}
-
-#[cfg(unix)]
-pub(crate) fn device_of(path: &Path) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt;
-    fs::symlink_metadata(path)
-        .ok()
-        .map(|metadata| metadata.dev())
-}
-
-#[cfg(not(unix))]
-pub(crate) fn device_of(_path: &Path) -> Option<u64> {
-    Some(0)
-}
-
-#[cfg(unix)]
-fn device(metadata: &fs::Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    metadata.dev()
-}
-
-#[cfg(not(unix))]
-fn device(_metadata: &fs::Metadata) -> u64 {
-    0
-}
-
-/// Walk `pending` until it is empty (`true`) or `deadline` passes
-/// (`false`, with `pending` and `usage` holding where it stopped). Never
-/// follows a symbolic link and never enters another device than `root_device`.
-/// `beat` is called at least every `beat_every` ([`BEAT_EVERY`] in the
-/// worker).
-pub fn walk_until(
-    pending: &mut Vec<PathBuf>,
-    usage: &mut Usage,
-    root_device: u64,
-    deadline: Instant,
-    beat_every: Duration,
-    beat: &mut dyn FnMut(),
-) -> bool {
-    let mut last_beat = Instant::now();
-    while let Some(next) = pending.pop() {
-        WALKS.with(|walks| walks.set(walks.get() + 1));
-        if let Ok(metadata) = fs::symlink_metadata(&next)
-            && device(&metadata) == root_device
-        {
-            usage.add(&metadata);
-            if metadata.is_dir()
-                && let Ok(entries) = fs::read_dir(&next)
-            {
-                pending.extend(entries.flatten().map(|entry| entry.path()));
-            }
-        }
-        if last_beat.elapsed() >= beat_every {
-            beat();
-            last_beat = Instant::now();
-        }
-        if Instant::now() >= deadline && !pending.is_empty() {
-            return false;
-        }
-    }
-    true
-}
-
-/// Names in a directory (UTF-8 only; others are left alone and unmeasured).
-pub(crate) fn read_names(path: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(path)
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    names.sort();
-    names
-}
-
-/// Marks a name in a walk's `children_left` as a foreign entry under a
-/// recovery-archive directory: walked so its bytes count into the class
-/// total, never recorded as a child. A file name never holds a NUL.
-const FOREIGN_CHILD: &str = "\u{0}foreign\u{0}";
 
 /// The children of an evictable entry: `<group>/<name>` for two-level
 /// classes, `<name>` otherwise. A recovery-archive directory's children are
