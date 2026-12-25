@@ -17,6 +17,11 @@ pub use artefact_checks::{
 };
 use bounded_text::{bounded_open_path, bounded_process_command, bounded_reason};
 pub use candidates::{ReclaimCandidate, measured_bytes, reclaimable_bytes};
+use deadline::IN_FLIGHT_UNVERIFIED_MAX_AGE_MS;
+pub use deadline::{
+    Deadline, SIZE_CHECKPOINT_INTERVAL_MS, SIZE_REUSE_WINDOW_MS, WHOLE_ROOT_DISCOVERY_BUDGET,
+    WHOLE_ROOT_SIZING_BUDGET,
+};
 pub use decisions::{ReclaimDecision, decisions};
 use decisions::{decision_digest, decision_digest_of};
 pub use directory_sizing::{directory_bytes, directory_bytes_within};
@@ -52,6 +57,10 @@ pub use root_scan::{
     Discovery, Sizing, scan, scan_root, scan_root_within, scan_with_extra_directories,
 };
 use sha2::{Digest, Sha256};
+use size_cache::write_bookkeeping;
+pub use size_cache::{recent_sizes, record_sizes_at};
+pub use size_checkpoints::SizeCheckpoints;
+pub use size_measure::{SizingReport, measure_within_sharing};
 pub use snapshot_load::load_snapshot;
 pub(crate) use snapshot_removal::{
     SNAPSHOT_PRUNE_BUDGET, SNAPSHOT_PRUNE_MAX, prune_review_snapshots,
@@ -63,8 +72,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use walk::{Walk, read_dir};
 pub use worktree_scan::scan_worktree;
 
+mod apply_removal;
 mod artefact_checks;
 mod bounded_text;
 mod candidates;
@@ -72,6 +83,8 @@ mod deadline;
 mod decisions;
 mod directory_sizing;
 mod git_protection_checks;
+mod in_flight;
+mod in_flight_claim;
 mod lsof_output;
 mod lsof_records;
 mod open_file_listing;
@@ -88,19 +101,15 @@ mod size_measure;
 mod snapshot_load;
 mod snapshot_removal;
 mod snapshot_store;
+mod stale_marker_removal;
 mod walk;
 mod worktree_scan;
 
-use deadline::IN_FLIGHT_UNVERIFIED_MAX_AGE_MS;
-pub use deadline::{
-    Deadline, SIZE_CHECKPOINT_INTERVAL_MS, SIZE_REUSE_WINDOW_MS, WHOLE_ROOT_DISCOVERY_BUDGET,
-    WHOLE_ROOT_SIZING_BUDGET,
-};
-use size_cache::write_bookkeeping;
-pub use size_cache::{recent_sizes, record_sizes_at};
-pub use size_checkpoints::SizeCheckpoints;
-pub use size_measure::{SizingReport, measure_within_sharing};
-use walk::{Walk, read_dir};
+pub use apply_removal::apply;
+use in_flight::read_in_flight;
+pub use in_flight::{InFlightClaim, InFlightGuard, InFlightPlan, in_flight_holder_alive};
+pub use in_flight_claim::{claim_in_flight, in_flight_holder, wait_for_in_flight};
+use stale_marker_removal::remove_stale_marker;
 
 #[cfg(not(unix))]
 use lsof_output::path_from_lsof_bytes;
@@ -156,261 +165,6 @@ pub fn record_sizes(
     measured: &[(PathBuf, u64)],
 ) -> io::Result<()> {
     record_sizes_at(root, now_ms, window_ms, now_ms, measured)
-}
-
-/// The process running a whole-root plan, as its in-flight marker names it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct InFlightPlan {
-    pub pid: u32,
-    /// The process start time, which tells a reused pid from the holder.
-    #[serde(default)]
-    pub process_start: Option<u64>,
-    pub started_at_ms: i64,
-}
-
-impl InFlightPlan {
-    /// This process.
-    pub fn current(now_ms: i64) -> Self {
-        let pid = std::process::id();
-        Self {
-            pid,
-            process_start: i32::try_from(pid)
-                .ok()
-                .and_then(crate::gates::process_start_time),
-            started_at_ms: now_ms,
-        }
-    }
-}
-
-/// Whether the process a marker names is still the one that wrote it: the
-/// same pid with the same start time. Without a start time, a live pid is
-/// trusted only for [`IN_FLIGHT_UNVERIFIED_MAX_AGE_MS`]. A dead or reused pid
-/// makes the marker stale, so a plan killed mid-run never wedges the next.
-pub fn in_flight_holder_alive(holder: &InFlightPlan, now_ms: i64) -> bool {
-    match holder.process_start {
-        Some(start) => {
-            let live = i32::try_from(holder.pid)
-                .ok()
-                .and_then(crate::gates::process_start_time);
-            live == Some(start)
-        }
-        None => {
-            crate::blockers::process_alive(i64::from(holder.pid))
-                && now_ms.saturating_sub(holder.started_at_ms) < IN_FLIGHT_UNVERIFIED_MAX_AGE_MS
-        }
-    }
-}
-
-/// The outcome of claiming the whole-root plan marker.
-#[derive(Debug)]
-pub enum InFlightClaim {
-    /// This plan holds the marker until the guard drops.
-    Claimed(InFlightGuard),
-    /// Another live plan holds it.
-    HeldBy(InFlightPlan),
-}
-
-/// Removes the in-flight marker on drop, if it is still this plan's.
-#[derive(Debug)]
-pub struct InFlightGuard {
-    path: PathBuf,
-    holder: InFlightPlan,
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        // A marker left behind is harmless: it names this process, so the next
-        // plan treats it as stale once this process has exited.
-        if read_in_flight(&self.path).as_ref() == Some(&self.holder)
-            && let Err(error) = std::fs::remove_file(&self.path)
-        {
-            eprintln!("Warning: cannot remove the reclaim plan in-flight marker: {error}");
-        }
-    }
-}
-
-fn read_in_flight(path: &Path) -> Option<InFlightPlan> {
-    ensure_regular_snapshot(path).ok()?;
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
-}
-
-/// The whole-root plan marker of `root`, if one names a live process.
-pub fn in_flight_holder(
-    root: &Path,
-    alive: &dyn Fn(&InFlightPlan) -> bool,
-) -> Option<InFlightPlan> {
-    let holder = read_in_flight(&root.join(RECLAIM_IN_FLIGHT_FILENAME))?;
-    alive(&holder).then_some(holder)
-}
-
-/// Claim the marker that says a whole-root plan of `root` is running.
-///
-/// Publication is a hard link of a fully written file, so a reader never sees
-/// a half-written marker and two claimants cannot both win. A marker naming a
-/// process that is gone (or whose pid was reused, or that cannot be parsed)
-/// is stale: it is removed (see [`remove_stale_marker`]) and the claim
-/// retried once. Two plans that both find the same stale marker can at worst
-/// both measure, which costs time and never correctness -- sizes authorize
-/// nothing.
-pub fn claim_in_flight(
-    root: &Path,
-    me: InFlightPlan,
-    alive: &dyn Fn(&InFlightPlan) -> bool,
-) -> io::Result<InFlightClaim> {
-    let path = root.join(RECLAIM_IN_FLIGHT_FILENAME);
-    let bytes = serde_json::to_vec(&me).map_err(io::Error::other)?;
-    for attempt in 0..2_u8 {
-        let published = crate::atomic_file::write_synced_if_absent_named(
-            &path,
-            RECLAIM_TEMPORARY_PREFIX,
-            RECLAIM_PLAN_FILENAME_SUFFIX,
-            &bytes,
-        )?;
-        if published {
-            return Ok(InFlightClaim::Claimed(InFlightGuard { path, holder: me }));
-        }
-        let observed = std::fs::read(&path).ok();
-        let holder = observed
-            .as_deref()
-            .and_then(|observed| serde_json::from_slice::<InFlightPlan>(observed).ok());
-        if let Some(holder) = holder.filter(alive) {
-            return Ok(InFlightClaim::HeldBy(holder));
-        }
-        // Stale, unless it is not a regular file this code wrote.
-        match ensure_regular_snapshot(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        }
-        let aside = root.join(format!(
-            "{RECLAIM_STALE_MARKER_PREFIX}{}-{}-{attempt}{RECLAIM_PLAN_FILENAME_SUFFIX}",
-            me.pid,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |since| since.as_nanos())
-        ));
-        remove_stale_marker(&path, &aside, observed.as_deref())?;
-    }
-    match read_in_flight(&path) {
-        Some(holder) => Ok(InFlightClaim::HeldBy(holder)),
-        None => Err(io::Error::other(
-            "the whole-root reclaim plan marker kept changing while it was claimed",
-        )),
-    }
-}
-
-/// Remove the in-flight marker at `path` only if it still holds `judged`, the
-/// bytes that were found stale.
-///
-/// Reading and then unlinking `path` races: between the two, the stale marker
-/// can be replaced by a live plan's, and the unlink would remove that one. So
-/// the marker is first renamed to `aside`, a name only this attempt uses; a
-/// rename moves one directory entry atomically, so what lands at `aside` is
-/// exactly what is no longer at `path`. Only then are its bytes compared. If
-/// they are the stale bytes, `aside` is removed. If a live plan's marker was
-/// moved instead, it is linked back into place, unless yet another marker has
-/// appeared there meanwhile; either way no live plan's marker is ever
-/// deleted while it is published, and the worst case -- a holder whose marker
-/// lost its place -- costs only a duplicate measurement.
-fn remove_stale_marker(path: &Path, aside: &Path, judged: Option<&[u8]>) -> io::Result<()> {
-    match std::fs::rename(path, aside) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    }
-    let moved = std::fs::read(aside).ok();
-    if moved.as_deref() != judged {
-        match std::fs::hard_link(aside, path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            // Leave it aside: a bookkeeping-named file costs nothing, and
-            // deleting it would delete a live plan's marker.
-            Err(error) => return Err(error),
-        }
-    }
-    match std::fs::remove_file(aside) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-/// Wait, within `expired`, for another plan's marker to go away. Returns
-/// whether it did. `pause` is called between checks; tests inject one that
-/// changes the world instead of sleeping.
-pub fn wait_for_in_flight(
-    root: &Path,
-    alive: &dyn Fn(&InFlightPlan) -> bool,
-    expired: &mut dyn FnMut() -> bool,
-    pause: &mut dyn FnMut(),
-) -> bool {
-    loop {
-        if in_flight_holder(root, alive).is_none() {
-            return true;
-        }
-        if expired() {
-            return false;
-        }
-        pause();
-    }
-}
-
-/// Remove the reviewed candidates, re-proving containment for each.
-///
-/// Re-proving matters because a plan is reviewed as text and applied later;
-/// nothing should be deleted on the strength of a path that was only checked
-/// before that gap.
-pub fn apply(plan: &ReclaimPlan) -> ReclaimOutcome {
-    let mut outcome = ReclaimOutcome {
-        removed: Vec::new(),
-        reclaimed_bytes: 0,
-        skipped: Vec::new(),
-        not_reviewed: Vec::new(),
-    };
-    // The plan's "ignored, untracked" evidence came from Git: nothing goes on
-    // a cached verdict about that Git (`remove_tree` checks again).
-    if plan
-        .candidates
-        .iter()
-        .any(|candidate| candidate.reclaimable)
-        && let Err(error) = crate::git::ensure_fresh_git_verdict()
-    {
-        outcome.skipped.push(format!("nothing removed: {error}"));
-        return outcome;
-    }
-    for candidate in &plan.candidates {
-        if !candidate.reclaimable {
-            continue;
-        }
-        if !is_within(&plan.root, &candidate.path) {
-            outcome.skipped.push(format!(
-                "{} is outside {}",
-                candidate.path.display(),
-                plan.root.display()
-            ));
-            continue;
-        }
-        // A build directory is exactly where a removal walk gets interrupted:
-        // it is large, and a tool may still be writing into it. Retrying and
-        // then crediting what was actually freed keeps the report truthful --
-        // an all-or-nothing removal reports zero bytes for a directory it may
-        // have emptied almost completely (#165).
-        let result = crate::removal::remove_tree(&candidate.path);
-        outcome.reclaimed_bytes += result.freed_bytes;
-        if result.removed {
-            outcome.removed.push(candidate.path.clone());
-        } else if let Some(error) = result.error.as_deref() {
-            let progress = if result.is_partial() {
-                format!(" ({} byte(s) freed before it failed)", result.freed_bytes)
-            } else {
-                String::new()
-            };
-            outcome
-                .skipped
-                .push(format!("{}: {error}{progress}", candidate.path.display()));
-        }
-    }
-    outcome
 }
 
 #[cfg(test)]
