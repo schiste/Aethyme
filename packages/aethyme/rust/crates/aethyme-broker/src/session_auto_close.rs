@@ -44,9 +44,17 @@ pub(crate) use refusal_action::set_refusal_action;
 #[cfg(test)]
 pub(crate) use refusal_action::set_refusal_action_for_test;
 pub(crate) use refusal_action::take_refusal_action;
+#[cfg(test)]
 pub(crate) use restore_notice::RestoreRequired;
 pub(crate) use restore_notice::closed_checkout_notice;
 pub(crate) use restore_notice::restore_required;
+
+thread_local! {
+    /// The structured action of the last refusal built on this thread, for
+    /// the `--json` error envelope.
+    static REFUSAL_ACTION: std::cell::RefCell<Option<serde_json::Value>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// Sender of the note left for an automatically closed session.
 pub(crate) const NOTE_SENDER: &str = "automation:session-auto-close";

@@ -1,7 +1,5 @@
 //! The step and error of a failed move.
 
-use super::*;
-
 /// The step of a move that failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MoveStep {

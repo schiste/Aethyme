@@ -1,7 +1,5 @@
 //! When an earlier default-branch fetch may stand in for a new one.
 
-use super::*;
-
 /// How recent a default-branch fetch `push` reuses instead of fetching again.
 pub(super) const PUSH_FETCH_REUSE_WINDOW_MS: i64 = 60_000;
 

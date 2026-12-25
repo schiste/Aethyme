@@ -1,7 +1,5 @@
 //! The repository's policy for opening a session pull request.
 
-use super::*;
-
 /// How a newly created session pull request should be opened.
 ///
 /// The value comes from `[broker.pr] open_as` on the fetched default branch.

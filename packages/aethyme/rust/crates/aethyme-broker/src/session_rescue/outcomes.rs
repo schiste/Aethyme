@@ -1,7 +1,5 @@
 //! What a rescue decides and how it can fail.
 
-use super::*;
-
 /// A rescue ref that holds a session's head on the remote, as read back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RescuedRef {

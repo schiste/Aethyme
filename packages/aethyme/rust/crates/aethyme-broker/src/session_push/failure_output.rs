@@ -1,7 +1,5 @@
 //! The output and PATH hints of a failed push.
 
-use super::*;
-
 pub(super) const PRE_PUSH_PATH_HINT: &str = "Hint: the pre-push hook could not find a required executable. Git hooks inherit the PATH of the aethyme process; ensure it includes the hook's toolchain (interactive shell startup files are not loaded), then retry.";
 
 /// The PATH hint, when a refused push reports a missing executable. Only a

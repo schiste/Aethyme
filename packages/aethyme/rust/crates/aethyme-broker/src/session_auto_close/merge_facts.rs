@@ -1,7 +1,5 @@
 //! The merged pull requests of a session.
 
-use super::*;
-
 /// The pull requests recorded for one session, from
 /// `BrokerStore::session_pull_request_merges`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

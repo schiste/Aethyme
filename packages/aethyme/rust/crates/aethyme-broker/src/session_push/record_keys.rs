@@ -1,7 +1,5 @@
 //! The broker keys under which pushes and default-branch fetches are recorded.
 
-use super::*;
-
 /// `meta` key recording the last oid this broker pushed for one session.
 pub(crate) fn pushed_oid_key(session_id: i64) -> String {
     format!("session_push.{session_id}.oid")

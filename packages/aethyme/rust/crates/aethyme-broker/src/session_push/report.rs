@@ -1,7 +1,5 @@
 //! What a session push reports and plans.
 
-use super::*;
-
 /// Where a session's branch stands relative to its remote, from local refs.
 ///
 /// Read-only and never fetches, so it is as fresh as the last fetch or push.

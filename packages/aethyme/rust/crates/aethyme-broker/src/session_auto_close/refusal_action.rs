@@ -2,13 +2,6 @@
 
 use super::*;
 
-thread_local! {
-    /// The structured action of the last refusal built on this thread, for
-    /// the `--json` error envelope.
-    static REFUSAL_ACTION: std::cell::RefCell<Option<serde_json::Value>> =
-        const { std::cell::RefCell::new(None) };
-}
-
 /// Leave `action` as this thread's structured refusal action.
 #[cfg(test)]
 pub(crate) fn set_refusal_action_for_test(action: serde_json::Value) {
