@@ -23,169 +23,19 @@
 
 use crate::BrokerStore;
 
-/// Broker meta key holding the last unattended pass's summary.
-pub(super) const LAST_PASS_KEY: &str = "gc.unattended_pass.last";
-/// Broker meta key a closed session or a trash entry bumps (epoch ms): new
-/// work for the retirement lane that the cleanup revisions do not show.
-pub(crate) const WORK_SIGNAL_KEY: &str = "gc.unattended_pass.work_signal_ms";
-/// Environment variable carrying the admission's trigger names (comma
-/// separated) to the worker, so its metrics row says why it ran.
-pub(super) const TRIGGER_ENV: &str = "AETHYME_GC_PASS_TRIGGER";
-/// Window after a pass that removed, moved or queued something: work likely
-/// continues, so the next pass is soon.
-pub(super) const ACTED_WINDOW_MS: i64 = 30_000;
-/// Window after a pass that changed nothing and saw nothing new.
-pub(super) const IDLE_WINDOW_MS: i64 = 180_000;
+mod activity_verdict;
+mod limits;
+mod state;
+mod types;
+mod verdict;
 
-/// What can create work for the soft lanes, read in a few cheap queries.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) struct Fingerprint {
-    pub(super) revision: i64,
-    pub(super) witness_revision: i64,
-    pub(super) work_signal_ms: i64,
-    pub(super) default_tip: Option<String>,
-}
-
-/// One unattended pass, as the next admission needs it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) struct LastPass {
-    pub(super) ended_ms: i64,
-    pub(super) acted: bool,
-    pub(super) fingerprint: Fingerprint,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Verdict {
-    Run(&'static str),
-    Skip(&'static str),
-}
-
-impl Verdict {
-    /// The counter recorded for this verdict.
-    pub(super) fn counter(self) -> &'static str {
-        match self {
-            Self::Run("no_prior_pass") => "gc_pass_pacing_ran_no_prior_pass",
-            Self::Run("clock_went_back") => "gc_pass_pacing_ran_clock_went_back",
-            Self::Run("new_work") => "gc_pass_pacing_ran_new_work",
-            Self::Run(_) => "gc_pass_pacing_ran_window_elapsed",
-            Self::Skip("acted_window") => "gc_pass_pacing_skipped_acted_window",
-            Self::Skip(_) => "gc_pass_pacing_skipped_idle_window",
-        }
-    }
-}
-
-/// Whether an admission that only soft lanes asked for starts a pass now.
-pub(super) fn decide(last: Option<&LastPass>, now_ms: i64, current: &Fingerprint) -> Verdict {
-    let Some(last) = last else {
-        return Verdict::Run("no_prior_pass");
-    };
-    if now_ms < last.ended_ms {
-        return Verdict::Run("clock_went_back");
-    }
-    if last.fingerprint != *current {
-        return Verdict::Run("new_work");
-    }
-    let (window, reason) = if last.acted {
-        (ACTED_WINDOW_MS, "acted_window")
-    } else {
-        (IDLE_WINDOW_MS, "idle_window")
-    };
-    if now_ms - last.ended_ms >= window {
-        Verdict::Run("window_elapsed")
-    } else {
-        Verdict::Skip(reason)
-    }
-}
-
-/// The counter for one admission trigger.
-pub(super) fn trigger_counter(trigger: &str) -> Option<&'static str> {
-    Some(match trigger {
-        "cache_backlog" => "gc_pass_trigger_cache_backlog",
-        "checkout_cleanup" => "gc_pass_trigger_checkout_cleanup",
-        "session_retirement" => "gc_pass_trigger_session_retirement",
-        "compact" => "gc_pass_trigger_compact",
-        "capacity_pressure" => "gc_pass_trigger_capacity_pressure",
-        "steady_removal" => "gc_pass_trigger_steady_removal",
-        "measurement" => "gc_pass_trigger_measurement",
-        "retirement_timer" => "gc_pass_trigger_retirement_timer",
-        "main_checkout_sync" => "gc_pass_trigger_main_checkout_sync",
-        "recovery_request" => "gc_pass_trigger_recovery_request",
-        _ => return None,
-    })
-}
-
-/// Triggers that are explicit requests or timers with their own limit: never
-/// paced here.
-pub(super) fn is_hard_trigger(trigger: &str) -> bool {
-    !matches!(trigger, "compact" | "steady_removal" | "retirement_timer")
-}
-
-/// Whether a pass acted: it removed or moved something, deferred a deletion,
-/// changed what can create work while it ran, or left requests behind.
-pub(super) fn pass_acted(
-    start: Option<&Fingerprint>,
-    end: &Fingerprint,
-    pacing: Option<&super::UnattendedPacingSummary>,
-    requests_held: bool,
-) -> bool {
-    start != Some(end)
-        || requests_held
-        || pacing.is_some_and(|summary| {
-            summary.entries_removed > 0
-                || summary.host_slot_acquisitions > 0
-                || summary.host_slot_busy > 0
-                || summary.pressure_yields > 0
-        })
-}
-
-/// Whether the trash catch-up lane, which runs in its own process and so is
-/// invisible to the worker's pacer summary, did or left work: it removed
-/// something, or stopped on its cap with the trash still behind.
-pub(crate) fn trash_lane_left_activity(
-    unlinks: usize,
-    entries_removed: usize,
-    capped: bool,
-) -> bool {
-    unlinks > 0 || entries_removed > 0 || capped
-}
-
-pub(super) fn read_last_pass(store: &BrokerStore) -> Option<LastPass> {
-    store
-        .meta_get(LAST_PASS_KEY)
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-}
-
-pub(super) fn write_last_pass(store: &BrokerStore, last: &LastPass) {
-    crate::warn_unrecorded(
-        "record the unattended pass summary",
-        store.meta_set(
-            LAST_PASS_KEY,
-            &serde_json::to_string(last).unwrap_or_default(),
-        ),
-    );
-}
-
-/// Read the fingerprint; `None` when the store cannot answer (the caller
-/// then runs: pacing never holds work back on a guess).
-pub(super) fn read_fingerprint(
-    store: &BrokerStore,
-    default_tip: Option<String>,
-) -> Option<Fingerprint> {
-    let (revision, witness_revision) = store.cleanup_authority_revisions().ok()?;
-    let work_signal_ms = store
-        .meta_get(WORK_SIGNAL_KEY)
-        .ok()?
-        .and_then(|raw| raw.parse().ok())
-        .unwrap_or(0);
-    Some(Fingerprint {
-        revision,
-        witness_revision,
-        work_signal_ms,
-        default_tip,
-    })
-}
+pub(super) use activity_verdict::pass_acted;
+pub(crate) use activity_verdict::trash_lane_left_activity;
+pub(crate) use limits::WORK_SIGNAL_KEY;
+pub(super) use limits::{ACTED_WINDOW_MS, IDLE_WINDOW_MS, LAST_PASS_KEY, TRIGGER_ENV};
+pub(super) use state::{read_fingerprint, read_last_pass, write_last_pass};
+pub(super) use types::{Fingerprint, LastPass, Verdict};
+pub(super) use verdict::{decide, is_hard_trigger, trigger_counter};
 
 #[cfg(test)]
 mod tests {

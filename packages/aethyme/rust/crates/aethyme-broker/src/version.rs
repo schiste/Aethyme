@@ -35,7 +35,7 @@ const BROKER_CORRECTNESS_PATHS: &[&str] = &[
     "packages/aethyme/rust/crates/aethyme-broker/src/reclaim/",
     "packages/aethyme/rust/crates/aethyme-broker/src/operations",
     "packages/aethyme/rust/crates/aethyme-broker/src/gates",
-    "packages/aethyme/rust/crates/aethyme-broker/src/retention.rs",
+    "packages/aethyme/rust/crates/aethyme-broker/src/retention",
     "packages/aethyme/rust/crates/aethyme-broker/src/gc.rs",
     "packages/aethyme/rust/crates/aethyme-broker/src/gc/",
     "packages/aethyme/rust/crates/aethyme-broker/src/reclaim.rs",

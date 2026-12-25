@@ -135,7 +135,8 @@
       "paths": [
         "packages/aethyme/rust/crates/aethyme-broker/src/gc.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/gc/",
-        "packages/aethyme/rust/crates/aethyme-broker/src/gc_sweep_service.rs"
+        "packages/aethyme/rust/crates/aethyme-broker/src/gc_sweep_service.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/gc_sweep_service/"
       ]
     },
     "document_area-broker-database_5EG42VFE0Y": {
