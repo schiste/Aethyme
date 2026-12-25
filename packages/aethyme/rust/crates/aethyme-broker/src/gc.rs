@@ -1,4 +1,5 @@
-//! Pure broker garbage-collection planning.
+//! Broker garbage collection: planning, the confirmed apply, the artifact
+//! sweep and its background worker, and the GC lock they run under.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};

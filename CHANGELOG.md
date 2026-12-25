@@ -4,11 +4,25 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
-## [Unreleased]
+## [0.8.290] - 2026-12-24
+
+A repository can require approval for its environment commands. Without that setting, nothing changes.
 
 ### Added
 
-- **A repository can require your approval before its environment commands run.** Set `[environments] require_approval = true` in `.aethyme/config.toml`, then approve them with `aethyme broker advanced trust`. It is off by default, and nothing changes without it. Approval covers the command text, not the scripts it calls.
+- **A repository can require your approval before its environment commands run.** (#2668) Set `[environments] require_approval = true` in `.aethyme/config.toml`, then approve them with `aethyme broker advanced trust`. It is off by default, and nothing changes without it. Approval covers the command text, not the scripts it calls.
+
+### Documentation
+
+- **36 more draft knowledge records for this repository** (#2640), each tied to the code it describes. They cover 44.1% of its code lines, up from 34.7%. No record was approved by this change, and knowledge stays off by default in other repositories.
+
+### Internal
+
+- Large broker files were split into smaller modules without a change in behaviour (#2669, #2670, #2671, #2673, #2675, #2679, #2680).
+
+### Upgrade notes
+
+- No action is needed. An older binary ignores `require_approval` and runs environment commands without asking, so update every binary before you rely on the setting.
 
 ### Changed
 

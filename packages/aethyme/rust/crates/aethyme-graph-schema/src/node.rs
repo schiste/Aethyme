@@ -26,7 +26,8 @@ mod conversions;
 ///
 /// Variant order matches `ALL_NODE_KINDS` exactly so the bincode
 /// discriminant for `Node::X(...)` aligns with `NodeKind::X`'s
-/// discriminant. This is checked by tests/node_enum.rs.
+/// discriminant. tests/variant_order.rs pins it. A new variant goes at the
+/// very end.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Node {

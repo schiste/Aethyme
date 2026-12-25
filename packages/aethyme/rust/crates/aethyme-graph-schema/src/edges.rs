@@ -7,18 +7,12 @@
 //!
 //! ## Same forever-ordering rule as `NodeKind`
 //!
-//! See `crate::kinds` for the long-form ordering rule. Summary:
-//!
-//! 1. Group by category, in the order:
-//!    structural → behavioral → test → documentation → surface-flow.
-//! 2. Within a group, alphabetical by snake_case canonical name for
-//!    the initial set. Future additions append to the tail of their
-//!    group (intentionally breaking alphabetical order — that's the
-//!    trade-off for stable bincode discriminants).
-//! 3. New variants append to the end of their group, never insert.
-//!
-//! Tests assert that the initial set is alphabetical-within-category,
-//! and that categories appear contiguously in `ALL_EDGE_KINDS`.
+//! A new variant goes at the very end of the enum, never at the end of an
+//! earlier category; see `crate::kinds`. The initial set is grouped
+//! (structural, behavioral, test, documentation) and alphabetical within each
+//! group; surface-flow and later variants follow. Tests assert that the
+//! initial set is alphabetical and that categories are contiguous in
+//! `ALL_EDGE_KINDS`.
 
 use serde::{Deserialize, Serialize};
 

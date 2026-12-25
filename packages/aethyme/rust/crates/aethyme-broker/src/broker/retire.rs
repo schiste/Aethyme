@@ -6,30 +6,30 @@
 //! 24 hour grace. On a busy repository that removed one checkout per 45
 //! minutes against dozens created.
 //!
-//! [`Broker::retire_closed_checkout`] decides once, with hard preconditions
-//! only (a broker-owned checkout of a closed session that no open session
-//! uses, holding no lease, running no gate or operation, used by no
-//! process). A failed precondition keeps the checkout for the next run under
-//! a named counter. Then:
+//! [`Broker::retire_closed_checkout`] judges one checkout: a closed
+//! session's folder, spawned by the broker (or adopted, when `[cleanup]
+//! retire_adopted_checkouts_after_days` allows it), not superseded and owned.
+//! Two kinds of refusal keep it for a later run under a named counter:
 //!
-//! - a checkout whose commits are all on a delivery target, with no tracked
-//!   change, no untracked file and no protected ignored file, is moved into
-//!   the trash at once (its content is in Git; ignored leftovers are
-//!   catalogued regenerable output, or the plan refuses);
-//! - any other checkout gets a recovery archive first (bundle of the
-//!   unlanded commits, staged and unstaged patches, untracked files,
-//!   protected ignored files), written and read back by the existing
-//!   archive writer, which then moves the checkout into the trash. An
-//!   archive larger than [`RETIRE_ARCHIVE_MAX_BYTES`] keeps the checkout
-//!   and is shown by `broker status` by session id.
+//! - transient keeps (a live holder, an open session on the path, a lease, a
+//!   gate, an operation). Three days after the close they are overridden for
+//!   a spawned checkout, a bounded number per run;
+//! - hard stops, never overridden: a process using the folder or an unknown
+//!   process observation, a contended artifact-use lock, a foreign worktree
+//!   lock, any snapshot failure.
 //!
-//! Moving into the trash is a `renameat(2)` into the pool's private broker
-//! trash plus dropping the Git registration, only for a spawned session's
-//! checkout inside a broker-owned pool (`checkout_trash`); the host deleter
-//! later unlinks only the entries recorded here at rename time.
+//! Before anything is claimed, the checkout's state is snapshotted to
+//! `refs/aethyme/snapshots/<session-id>` ([`super::snapshot`]). Under the
+//! lifecycle claim HEAD and the working tree must still match the snapshot.
+//! No recovery archive is written, and ignored files are not kept. See
+//! `docs/architecture/checkout-lifecycle.md`.
+//!
+//! Removal moves the folder into the pool's private broker trash with
+//! `renameat(2)` and drops the Git registration (`checkout_trash`); the host
+//! deleter later unlinks the entries recorded at rename time.
 //! [`Broker::run_checkout_retirement`] is the worker lane: it walks closed
-//! sessions that still have a checkout by session-id cursor, with the open
-//! sessions' paths resolved once per run, then drains the trash.
+//! sessions that still have a checkout by session-id cursor, then drains the
+//! trash. A close also tries its own checkout inline.
 
 use super::*;
 use std::time::Instant;
@@ -629,7 +629,7 @@ pub(super) fn in_retirement_lane() -> bool {
 pub(super) struct RetirementLaneScope {
     previous: bool,
     installed_live_paths: bool,
-    /// The lane archives unknown ignored directories file by file.
+    /// In the lane an unknown ignored directory does not refuse the plan.
     _ignored_directories: crate::cleanup_resolve::ArchiveIgnoredDirectoriesScope,
 }
 
