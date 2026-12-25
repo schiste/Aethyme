@@ -1,9 +1,13 @@
 //! Owned storage for broker quick tests and library fixtures, selected before broker startup.
 
-use std::io;
-use std::path::{Path, PathBuf};
+mod broker_open;
+mod creation;
+mod owner_removal;
+mod roots;
 
-use crate::{Broker, BrokerOpError, BrokerOpenOptions};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 
 /// Keep this owner alive across every broker drop/reopen in one fixture.
 /// Storage is a sibling of the temporary repository, never an ambient host
@@ -11,63 +15,6 @@ use crate::{Broker, BrokerOpError, BrokerOpenOptions};
 pub(crate) struct TestStorage {
     _owner: tempfile::TempDir,
     root: PathBuf,
-}
-
-impl TestStorage {
-    #[cfg(test)]
-    pub(crate) fn new() -> Self {
-        Self::try_new().expect("create fixture storage owner")
-    }
-
-    pub(crate) fn try_new() -> io::Result<Self> {
-        let owner = tempfile::tempdir()?;
-        let root = match owner.path().canonicalize() {
-            Ok(root) => root,
-            Err(error) => {
-                crate::warn_unrecorded("remove incomplete fixture storage owner", owner.close());
-                return Err(error);
-            }
-        };
-        if let Err(error) = std::fs::create_dir(root.join("preparation-cache")) {
-            crate::warn_unrecorded("remove incomplete fixture storage owner", owner.close());
-            return Err(error);
-        }
-        Ok(Self {
-            _owner: owner,
-            root,
-        })
-    }
-
-    pub(crate) fn root(&self) -> &Path {
-        &self.root
-    }
-
-    pub(crate) fn host_state_dir(&self) -> PathBuf {
-        self.root.join("host-state")
-    }
-
-    pub(crate) fn close(self) -> io::Result<()> {
-        self._owner.close()
-    }
-
-    pub(crate) fn worktree_root(&self) -> PathBuf {
-        self.root.join("worktrees")
-    }
-
-    pub(crate) fn options(&self) -> BrokerOpenOptions {
-        let state = self.host_state_dir();
-        BrokerOpenOptions::default()
-            .with_host_state_dir(&state)
-            .with_host_cache_dir(self.root.join("host-cache"))
-            .with_host_operation_database(state.join("host-operations.db"))
-            .with_worktree_root(self.worktree_root())
-            .with_collaboration_state(self.root.join("collaboration"))
-            .with_preparation_cache_root(self.root.join("preparation-cache"))
-    }
-
-    pub(crate) fn open(&self, repository: &Path) -> Result<Broker, BrokerOpError> {
-        Broker::open_with_options(repository, self.options())
-    }
 }
 
 #[cfg(test)]
