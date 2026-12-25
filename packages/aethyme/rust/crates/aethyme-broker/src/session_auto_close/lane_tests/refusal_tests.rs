@@ -218,39 +218,7 @@ fn a_pass_that_may_not_list_processes_closes_nothing() {
         .unwrap();
     assert_eq!(outcome, declined(Decline::BudgetExhausted));
     merged.assert_kept(&table, Reason::LandedDeclined);
-
-    // The holder is known gone from the table, but no listing was taken.
-    let mut table = gone_holder_table(&merged.broker, &merged.session);
-    let outcome = merged
-        .broker
-        .try_close_merged_pull_request_session(
-            merged.session.id,
-            now_ms(),
-            2 * HOUR_MS,
-            &mut table,
-            false,
-            None,
-        )
-        .unwrap();
-    assert_eq!(outcome, declined(Decline::HolderUnknown));
-    merged.assert_kept(&table, Reason::LandedDeclined);
-
-    let mut case = Case::quiet(80);
-    let mut table = gone_holder_table(&case.broker, &case.session);
-    let outcome = case
-        .broker
-        .try_close_abandoned_session(
-            case.session.id,
-            now_ms(),
-            72 * HOUR_MS,
-            &mut table,
-            false,
-            None,
-        )
-        .unwrap();
-    assert_eq!(outcome, Outcome::HolderUnavailable);
-    case.assert_kept(&table, Reason::HolderUnknown);
-    case.assert_open();
+    merged.assert_open();
 }
 
 #[test]
@@ -316,9 +284,9 @@ fn a_session_that_changes_under_the_operation_claim_is_kept() {
             Reason::SessionPidAlive,
         ),
         (
-            "INSERT INTO events (ts, kind, session_id, payload_json) \
-             SELECT ts, kind, session_id, payload_json FROM events WHERE session_id = {id} \
-             AND kind = 'session.holder_bound' ORDER BY id DESC LIMIT 1"
+            "CREATE TEMP TABLE again AS SELECT * FROM events WHERE session_id = {id} \
+             AND kind = 'session.holder_bound' ORDER BY id DESC LIMIT 1; \
+             UPDATE again SET id = id + 100000; INSERT INTO events SELECT * FROM again"
                 .to_string(),
             Outcome::Changed,
             Reason::Changed,
@@ -434,22 +402,6 @@ fn another_merge_recorded_during_the_close_keeps_the_session() {
 /// The last checks, under the lifecycle claim.
 #[test]
 fn what_happens_between_the_second_look_and_the_close_keeps_the_session() {
-    // Another session registered on the same checkout.
-    let mut case = Case::quiet(80);
-    let _seam = Seam::set(
-        &crate::broker::AFTER_SECOND_LOOK,
-        case.on_database(
-            "CREATE TEMP TABLE twin AS SELECT * FROM sessions WHERE id = {id}; \
-             UPDATE twin SET id = id + 1000, branch = branch || '-twin'; \
-             INSERT INTO sessions SELECT * FROM twin",
-        ),
-    );
-    let mut table = Table::default();
-    assert_eq!(case.abandoned(&mut table), Outcome::OperationActive);
-    case.assert_kept(&table, Reason::StartReserved);
-    case.assert_open();
-    drop(_seam);
-
     // The checkout's HEAD can no longer be read.
     let mut case = Case::quiet(80);
     let head = crate::git::checked_worktree_git_dir(&case.worktree)

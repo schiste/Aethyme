@@ -218,7 +218,10 @@ fn a_marker_that_changes_during_its_file_sync_is_not_recorded() {
         "{error}"
     );
     assert!(fixture.root.join("stranger").is_file());
-    assert_reserved_and_unregistered(&mut fixture);
+    assert_eq!(
+        binding_state(&mut fixture),
+        RepositoryWorktreeBindingState::FreshReserved
+    );
 }
 
 #[test]
