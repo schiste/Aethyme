@@ -5786,6 +5786,7 @@ fn record_unattended_work_signal_in(store: &crate::BrokerStore) {
 /// [`Broker::request_checkout_retirement_run`] over a store handle.
 fn request_checkout_retirement_run_in(store: &crate::BrokerStore) {
     record_unattended_work_signal_in(store);
+    crate::gc::due_check::request_due_check(store);
     crate::warn_unrecorded(
         "request a checkout retirement run",
         store.meta_set(

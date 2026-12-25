@@ -24,6 +24,7 @@ use crate::{
 };
 
 pub(crate) mod background_priority;
+pub(crate) mod due_check;
 #[cfg(test)]
 mod journal_drift_tests;
 pub(crate) mod metrics_trim;
@@ -7997,7 +7998,7 @@ impl Broker {
             let _span = crate::phase_telemetry::span("open_gc_worker_admission");
             crate::warn_unrecorded(
                 "start artifact sweep continuation worker",
-                self.maybe_start_artifact_sweep_worker(false),
+                self.admit_worker_after_open(),
             );
         }
         Ok(resumed)
@@ -23037,6 +23038,7 @@ mod tests {
         // Model a crash after a complete operator-reviewed plan was durably
         // published, before its first apply step.
         write_journal(&journal_path, &GcJournal::from(plan)).unwrap();
+        due_check::request_due_check(broker.store_ref());
         drop(broker);
         (temporary, root, storage, journal_path)
     }

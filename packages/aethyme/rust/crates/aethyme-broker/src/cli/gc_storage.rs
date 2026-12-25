@@ -1596,6 +1596,14 @@ pub(super) fn run_gc(parsed: Parsed) -> Result<(), UsageError> {
     if action == "__continue-artifacts" {
         return run_artifact_sweep_continuation_worker(parsed);
     }
+    if action == crate::gc::due_check::DUE_CHECK_ACTION {
+        let root = parsed
+            .positional
+            .get(1)
+            .ok_or_else(|| UsageError::Message("the due check requires its repository".into()))?;
+        crate::gc::due_check::run_due_check_process(std::path::Path::new(root))?;
+        return Ok(());
+    }
     if action == crate::gc::TRASH_CATCHUP_ACTION {
         return run_trash_catchup_lane_process(parsed);
     }

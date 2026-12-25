@@ -24,6 +24,10 @@ A repository can require approval for its environment commands. Without that set
 
 - No action is needed. An older binary ignores `require_approval` and runs environment commands without asking, so update every binary before you rely on the setting.
 
+### Changed
+
+- **Ordinary commands no longer pay for the background cleanup checks.** A command used to work out, as it started, whether cleanup was due; in a repository with a long session history that was about a second each time. It now reads one timestamp. At most every 30 seconds one command starts a small background process that makes those checks and starts the cleanup worker as before. Closing a session makes the next command start a check at once. Deletion rules and `gc` commands are unchanged.
+
 ## [0.8.289] - 2026-12-24
 
 The code graph no longer invents links, a repository can hold up to 512 knowledge records, and Intel Macs no longer get a release build.

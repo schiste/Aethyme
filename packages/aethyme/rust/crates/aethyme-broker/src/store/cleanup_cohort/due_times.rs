@@ -1,4 +1,7 @@
 //! When cleanup and compaction next become due.
+//!
+//! `CROSS JOIN` keeps the requests outermost: left to choose, SQLite walked
+//! every closed and cleaned session to find the few pending requests.
 
 use super::*;
 
@@ -16,7 +19,7 @@ impl BrokerStore {
         Ok(self.conn.query_row(
             "SELECT EXISTS(
                  SELECT 1 FROM closed_checkout_cleanup_requests r
-                 JOIN sessions s ON s.id = r.session_id
+                 CROSS JOIN sessions s ON s.id = r.session_id
                  WHERE r.completed_at_ms IS NULL
                    AND r.not_before_ms > ?1 AND r.not_before_ms <= ?2
                    AND s.origin = 'spawned' AND s.cleanup_state = 'closed'
@@ -47,7 +50,7 @@ impl BrokerStore {
                          ELSE r.not_before_ms
                      END AS next_at
                      FROM closed_checkout_cleanup_requests r
-                     JOIN sessions s ON s.id = r.session_id
+                     CROSS JOIN sessions s ON s.id = r.session_id
                      WHERE r.completed_at_ms IS NULL
                        AND s.origin = 'spawned'
                        AND s.status IN ('closed', 'cleaned')
@@ -63,7 +66,7 @@ impl BrokerStore {
                          ELSE COALESCE(r.compact_retry_after_ms, r.compact_requested_at_ms)
                      END AS next_at
                      FROM closed_checkout_cleanup_requests r
-                     JOIN sessions s ON s.id = r.session_id
+                     CROSS JOIN sessions s ON s.id = r.session_id
                      WHERE ?1
                        AND r.compact_requested_at_ms IS NOT NULL
                        AND r.compact_completed_at_ms IS NULL
@@ -94,7 +97,7 @@ impl BrokerStore {
                      ELSE COALESCE(r.compact_retry_after_ms, r.compact_requested_at_ms)
                  END)
                  FROM closed_checkout_cleanup_requests r
-                 JOIN sessions s ON s.id = r.session_id
+                 CROSS JOIN sessions s ON s.id = r.session_id
                  WHERE r.compact_requested_at_ms IS NOT NULL
                    AND r.compact_completed_at_ms IS NULL
                    AND s.origin = 'spawned'
