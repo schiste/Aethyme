@@ -33,6 +33,7 @@
 //! checkout is in Git, in a verified recovery archive, or catalogued
 //! regenerable output may move it here.
 
+pub(crate) use atomic_rename::rename_noreplace;
 pub(crate) use dir_handles::fstat;
 pub(crate) use dir_handles::fstatat_nofollow;
 pub(crate) use dir_handles::open_dir_nofollow;
@@ -88,12 +89,27 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+pub(crate) use strip_failures::StripMoveFailure;
+pub(crate) use strip_move_removal::move_directory_to_trash;
+pub(crate) use strip_types::StripMoveRefusal;
+pub(crate) use strip_types::StripMoveStep;
+pub(crate) use strip_types::StrippedDirectory;
 pub(crate) use trash_dir::TrashDir;
 pub(crate) use trash_dir::is_directory;
 pub(crate) use trash_dir::new_entry_name;
+use worktree_move_removal::TrashMove;
+pub(crate) use worktree_move_removal::move_orphan_worktree_to_trash;
+pub(crate) use worktree_move_removal::move_verification_worktree_to_trash;
+pub(crate) use worktree_move_removal::move_worktree_to_trash;
+use worktree_move_steps_removal::move_worktree_to_trash_as;
 
 mod atomic_rename;
+mod backlog;
+mod deleter_pace;
 mod dir_handles;
+mod drain_pacer;
+mod drain_pacer_controls;
+mod drain_pacer_rates;
 mod empty_trash_removal;
 mod entry_name_checks;
 mod entry_state_checks;
@@ -104,6 +120,9 @@ mod lock_checks;
 mod names;
 mod open_checks;
 mod open_errors;
+mod pace_types;
+mod pressure;
+mod rate_window;
 mod rebind_checks;
 mod rebind_refusal;
 mod rebind_tally;
@@ -111,20 +130,23 @@ mod strip_failures;
 mod strip_move_removal;
 mod strip_types;
 mod trash_dir;
+mod unlink_limiter;
 mod worktree_move_removal;
 mod worktree_move_steps_removal;
 
-pub(crate) use atomic_rename::rename_noreplace;
-pub(crate) use strip_failures::StripMoveFailure;
-pub(crate) use strip_move_removal::move_directory_to_trash;
-pub(crate) use strip_types::StripMoveRefusal;
-pub(crate) use strip_types::StripMoveStep;
-pub(crate) use strip_types::StrippedDirectory;
-use worktree_move_removal::TrashMove;
-pub(crate) use worktree_move_removal::move_orphan_worktree_to_trash;
-pub(crate) use worktree_move_removal::move_verification_worktree_to_trash;
-pub(crate) use worktree_move_removal::move_worktree_to_trash;
-use worktree_move_steps_removal::move_worktree_to_trash_as;
+pub(crate) use backlog::TrashBacklog;
+pub(crate) use drain_pacer::DrainPacer;
+pub(crate) use pace_types::DeleterPace;
+pub(crate) use pace_types::DrainNeed;
+pub(crate) use pace_types::HostPressure;
+pub(crate) use pressure::host_loaded;
+pub(crate) use pressure::sample_host_pressure;
+#[cfg(test)]
+use rate_window::DELETER_MAX_RATE_DEBT;
+#[cfg(test)]
+use rate_window::DELETER_MIN_SLEEP;
+use rate_window::RateWindow;
+use unlink_limiter::UnlinkLimiter;
 
 static TRASH_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -141,422 +163,6 @@ thread_local! {
     /// [`BestEffortEnvironmentsScope`]).
     static ENVIRONMENTS_BEST_EFFORT: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
-}
-
-/// How fast the deleter may unlink.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DeleterPace {
-    /// The steady rate.
-    Steady,
-    /// The host is loaded: the floor rate.
-    Floor,
-    /// The trash is behind and the host is loaded (or at the memory warning
-    /// level): the loaded catch-up rate.
-    CatchupLoaded,
-    /// The trash is behind and the host shows no pressure: the catch-up
-    /// rate, the bounded maximum outside disk pressure.
-    Catchup,
-    /// The volume is below its headroom: as fast as the disk allows.
-    Unpaced,
-}
-
-/// Why the deleter needs the pace it runs at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DrainNeed {
-    /// The volume is below its headroom.
-    DiskPressure,
-    /// The trash is behind ([`TrashBacklog::behind`]).
-    Backlog,
-    /// Neither: the gentle steady pace.
-    Gentle,
-}
-
-impl DrainNeed {
-    pub(crate) const fn of(below_headroom: bool, behind: bool) -> Self {
-        if below_headroom {
-            Self::DiskPressure
-        } else if behind {
-            Self::Backlog
-        } else {
-            Self::Gentle
-        }
-    }
-
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::DiskPressure => "disk_pressure",
-            Self::Backlog => "backlog",
-            Self::Gentle => "gentle",
-        }
-    }
-}
-
-/// The host's pressure as the deleter reads it, from the signals the
-/// unattended pacer already samples.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct HostPressure {
-    /// One-minute load above the core count, or a pacer load or Linux I/O
-    /// pressure signal.
-    pub(crate) loaded: bool,
-    /// Memory at the warning level (or a level that could not be read).
-    pub(crate) memory_warning: bool,
-    /// Memory at the critical level.
-    pub(crate) memory_critical: bool,
-}
-
-impl DeleterPace {
-    /// The pace for a volume that is (or is not) below its headroom on a
-    /// host that is (or is not) loaded, with the trash not behind. Memory
-    /// pressure is deliberately not an input: unlinking frees page cache
-    /// rather than using memory.
-    pub(crate) const fn for_host(below_headroom: bool, loaded: bool) -> Self {
-        if below_headroom {
-            Self::Unpaced
-        } else if loaded {
-            Self::Floor
-        } else {
-            Self::Steady
-        }
-    }
-
-    /// The pace for `need` on a host under `host` pressure. Below the
-    /// headroom it is unpaced and with no backlog it is the gentle pace of
-    /// [`Self::for_host`]. Behind, it rises to the catch-up rate, held to the
-    /// loaded catch-up rate under load or at the memory warning level, and
-    /// to the floor at critical memory pressure.
-    pub(crate) const fn for_need(need: DrainNeed, host: HostPressure) -> Self {
-        match need {
-            DrainNeed::DiskPressure => Self::Unpaced,
-            DrainNeed::Gentle => Self::for_host(false, host.loaded),
-            DrainNeed::Backlog => {
-                if host.memory_critical {
-                    Self::Floor
-                } else if host.loaded || host.memory_warning {
-                    Self::CatchupLoaded
-                } else {
-                    Self::Catchup
-                }
-            }
-        }
-    }
-
-    pub(crate) const fn unlinks_per_second(self) -> Option<u32> {
-        match self {
-            Self::Steady => Some(DELETER_STEADY_UNLINKS_PER_SECOND),
-            Self::Floor => Some(DELETER_FLOOR_UNLINKS_PER_SECOND),
-            Self::CatchupLoaded => Some(DELETER_CATCHUP_LOADED_UNLINKS_PER_SECOND),
-            Self::Catchup => Some(DELETER_CATCHUP_UNLINKS_PER_SECOND),
-            Self::Unpaced => None,
-        }
-    }
-
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Steady => "steady",
-            Self::Floor => "floor",
-            Self::CatchupLoaded => "catchup_loaded",
-            Self::Catchup => "catchup",
-            Self::Unpaced => "unpaced",
-        }
-    }
-}
-
-/// The recorded entries the deleter still has to delete: how many, and when
-/// the oldest was moved in (from its name). Unconfirmed rows, entries
-/// already reported as failing and entries whose identity changed do not
-/// count.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct TrashBacklog {
-    pub(crate) entries: usize,
-    pub(crate) oldest_created_ms: Option<i64>,
-}
-
-impl TrashBacklog {
-    pub(crate) fn of(rows: &TrashRows) -> Self {
-        Self::deletable(rows, &std::collections::BTreeSet::new())
-    }
-
-    /// The backlog the deleter can work on: as [`Self::of`], also leaving
-    /// out the entries the last run passed over because a process still used
-    /// them (`in_use`, entry names). An entry held open for days must not
-    /// keep the trash behind with nothing deletable.
-    pub(crate) fn deletable(rows: &TrashRows, in_use: &std::collections::BTreeSet<String>) -> Self {
-        let mut backlog = Self::default();
-        for (name, _) in rows
-            .values()
-            .flat_map(BTreeMap::iter)
-            .filter(|(name, row)| {
-                !row.pending
-                    && row.failures < TRASH_FAILURE_REPORT_AFTER
-                    && row.identity_mismatch.is_none()
-                    && is_broker_entry_name(name)
-                    && !in_use.contains(*name)
-            })
-        {
-            backlog.entries += 1;
-            if let Some(created) = entry_created_ms(name) {
-                backlog.oldest_created_ms = Some(
-                    backlog
-                        .oldest_created_ms
-                        .map_or(created, |oldest| oldest.min(created)),
-                );
-            }
-        }
-        backlog
-    }
-
-    pub(crate) fn oldest_age_ms(&self, now_ms: i64) -> Option<i64> {
-        self.oldest_created_ms
-            .map(|created| now_ms.saturating_sub(created).max(0))
-    }
-
-    /// The trash is behind: at least [`TRASH_BACKLOG_ENTRIES`] entries, or
-    /// an entry at least [`TRASH_BACKLOG_AGE_MS`] old.
-    pub(crate) fn behind(&self, now_ms: i64) -> bool {
-        self.entries >= TRASH_BACKLOG_ENTRIES
-            || (self.entries > 0
-                && self
-                    .oldest_age_ms(now_ms)
-                    .is_some_and(|age| age >= TRASH_BACKLOG_AGE_MS))
-    }
-}
-
-/// Whether the host's one-minute load average exceeds its parallelism.
-pub(crate) fn host_loaded() -> bool {
-    let mut load = [0f64; 3];
-    // SAFETY: `load` has room for the three samples requested.
-    let samples = unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
-    let parallelism = std::thread::available_parallelism().map_or(1, usize::from) as f64;
-    samples >= 1 && load[0] > parallelism
-}
-
-/// One reading of the host's pressure: this deleter's load test plus the
-/// unattended pacer's memory, load and Linux I/O signals.
-pub(crate) fn sample_host_pressure() -> HostPressure {
-    use crate::gc::unattended_pacing::PressureSignal;
-    let sample = crate::gc::unattended_pacing::SystemPressure::new().sample();
-    HostPressure {
-        loaded: host_loaded() || sample.load_elevated == Some(true),
-        memory_warning: sample.memory_warning == Some(true),
-        memory_critical: sample.memory_elevated == Some(true),
-    }
-}
-
-/// The pace of one drain: fixed, or following the host's pressure for a
-/// need, read again every [`DELETER_PACE_RESAMPLE_EVERY`] while paced.
-pub(crate) struct DrainPacer {
-    need: Option<DrainNeed>,
-    sample: fn() -> HostPressure,
-    pace: DeleterPace,
-    /// `[cleanup] unattended_unlinks_per_second` when the repository sets
-    /// it explicitly: the ceiling of every paced mode (never of unpaced).
-    ceiling: Option<u32>,
-    /// Deleter threads sharing the rate: each paces itself at its share.
-    share: u32,
-    /// The rate the unpaced mode (below the headroom) is held to: set in a
-    /// process that raised its own disk I/O priority, where the OS throttle
-    /// no longer bounds it.
-    unpaced_cap: Option<u32>,
-    /// Stop the drain, resumably, as soon as a reading shows critical
-    /// memory pressure (the continuing catch-up lane), instead of going on
-    /// at the floor.
-    yield_on_memory_critical: bool,
-    /// The last reading showed critical memory pressure.
-    memory_critical: bool,
-}
-
-impl DrainPacer {
-    /// Always `pace`.
-    #[cfg(test)]
-    pub(crate) fn fixed(pace: DeleterPace) -> Self {
-        Self {
-            need: None,
-            sample: HostPressure::default,
-            pace,
-            ceiling: None,
-            share: 1,
-            unpaced_cap: None,
-            yield_on_memory_critical: false,
-            memory_critical: false,
-        }
-    }
-
-    /// The pace for `need`, from `sample` now and again during the drain.
-    pub(crate) fn for_need(need: DrainNeed, sample: fn() -> HostPressure) -> Self {
-        let host = sample();
-        Self {
-            need: Some(need),
-            sample,
-            pace: DeleterPace::for_need(need, host),
-            ceiling: None,
-            share: 1,
-            unpaced_cap: PRIORITY_RAISED
-                .load(Ordering::Relaxed)
-                .then_some(DELETER_CATCHUP_UNLINKS_PER_SECOND),
-            yield_on_memory_critical: false,
-            memory_critical: host.memory_critical,
-        }
-    }
-
-    /// Hold the unpaced mode to `cap` unlinks a second (and the configured
-    /// ceiling); `None` leaves it unpaced.
-    #[cfg(test)]
-    pub(crate) fn with_unpaced_cap(mut self, cap: Option<u32>) -> Self {
-        self.unpaced_cap = cap;
-        self
-    }
-
-    /// Pace one of `threads` deleter threads: its share of the rate, so the
-    /// threads together stay within it.
-    pub(crate) fn with_share(mut self, threads: u32) -> Self {
-        self.share = threads.max(1);
-        self
-    }
-
-    /// Stop at the first reading of critical memory pressure instead of
-    /// slowing to the floor.
-    pub(crate) fn yielding_on_memory_critical(mut self) -> Self {
-        self.yield_on_memory_critical = true;
-        self
-    }
-
-    /// Whether the drain must stop now for memory pressure.
-    fn must_yield(&self) -> bool {
-        self.yield_on_memory_critical && self.memory_critical
-    }
-
-    /// Hold every paced mode at or below `ceiling` unlinks a second (a
-    /// configured rate; `None` leaves the paces as they are).
-    pub(crate) fn with_ceiling(mut self, ceiling: Option<u32>) -> Self {
-        self.ceiling = ceiling.filter(|rate| *rate > 0);
-        self
-    }
-
-    pub(crate) fn pace(&self) -> DeleterPace {
-        self.pace
-    }
-
-    pub(crate) fn need(&self) -> Option<DrainNeed> {
-        self.need
-    }
-
-    pub(crate) fn ceiling(&self) -> Option<u32> {
-        self.ceiling
-    }
-
-    /// The rate the current pace allows, held to the configured ceiling;
-    /// `None` when unpaced.
-    pub(crate) fn unlinks_per_second(&self) -> Option<u32> {
-        self.pace
-            .unlinks_per_second()
-            .or(self.unpaced_cap)
-            .map(|rate| self.ceiling.map_or(rate, |ceiling| rate.min(ceiling)))
-            .map(|rate| (rate / self.share.max(1)).max(1))
-    }
-
-    fn resample(&mut self) -> DeleterPace {
-        if let Some(need) = self.need {
-            let host = (self.sample)();
-            self.memory_critical = host.memory_critical;
-            self.pace = DeleterPace::for_need(need, host);
-        }
-        self.pace
-    }
-}
-
-/// The most a limiter may fall behind its rate (a stall of the volume, a
-/// slow directory) and catch up without sleeping: the rate is a ceiling
-/// over any interval longer than this, never an average that a stall
-/// banks for a later burst.
-const DELETER_MAX_RATE_DEBT: Duration = Duration::from_millis(250);
-
-/// The least a limiter sleeps once ahead, so pacing costs no syscall per
-/// unlink.
-const DELETER_MIN_SLEEP: Duration = Duration::from_millis(5);
-
-/// The rate window of one limiter, on an explicit clock.
-#[derive(Debug, Clone, Copy)]
-struct RateWindow {
-    per_second: Option<u32>,
-    started: Instant,
-    unlinks: u64,
-}
-
-impl RateWindow {
-    fn new(per_second: Option<u32>, now: Instant) -> Self {
-        Self {
-            per_second,
-            started: now,
-            unlinks: 0,
-        }
-    }
-
-    /// Count one unlink at `now` and return how long to sleep before it.
-    /// A window more than [`DELETER_MAX_RATE_DEBT`] behind its rate moves
-    /// its start forward, so what a stall left undone is never issued in
-    /// one burst.
-    fn admit(&mut self, now: Instant) -> Option<Duration> {
-        self.unlinks = self.unlinks.saturating_add(1);
-        let per_second = self.per_second.filter(|rate| *rate > 0)?;
-        let due = Duration::from_secs_f64(self.unlinks as f64 / f64::from(per_second));
-        let elapsed = now.saturating_duration_since(self.started);
-        if let Some(ahead) = due.checked_sub(elapsed) {
-            return (ahead >= DELETER_MIN_SLEEP).then_some(ahead);
-        }
-        let behind = elapsed - due;
-        if let Some(forgiven) = behind.checked_sub(DELETER_MAX_RATE_DEBT) {
-            self.started += forgiven;
-        }
-        None
-    }
-}
-
-/// Holds unlinks to a rate by sleeping only when ahead of it, re-reading
-/// the drain's pace every [`DELETER_PACE_RESAMPLE_EVERY`].
-struct UnlinkLimiter<'a> {
-    pacer: &'a mut DrainPacer,
-    window: RateWindow,
-    sampled: Instant,
-    pace_changes: u64,
-}
-
-impl<'a> UnlinkLimiter<'a> {
-    fn new(pacer: &'a mut DrainPacer) -> Self {
-        let now = Instant::now();
-        Self {
-            window: RateWindow::new(pacer.unlinks_per_second(), now),
-            pacer,
-            sampled: now,
-            pace_changes: 0,
-        }
-    }
-
-    /// Start the rate window again (a new entry): time spent between
-    /// entries never buys a burst.
-    fn restart(&mut self) {
-        self.window = RateWindow::new(self.window.per_second, Instant::now());
-    }
-
-    /// Pace one unlink; `false` when the drain must stop now for memory
-    /// pressure (only a yielding pacer asks that).
-    fn before_unlink(&mut self) -> bool {
-        if self.sampled.elapsed() >= DELETER_PACE_RESAMPLE_EVERY {
-            self.sampled = Instant::now();
-            self.pacer.resample();
-            let per_second = self.pacer.unlinks_per_second();
-            if per_second != self.window.per_second {
-                self.window = RateWindow::new(per_second, Instant::now());
-                self.pace_changes = self.pace_changes.saturating_add(1);
-            }
-        }
-        if self.pacer.must_yield() {
-            return false;
-        }
-        if let Some(ahead) = self.window.admit(Instant::now()) {
-            std::thread::sleep(ahead);
-        }
-        true
-    }
 }
 
 /// The host-wide single-flight deleter lock. It is a kernel file lock, so a
