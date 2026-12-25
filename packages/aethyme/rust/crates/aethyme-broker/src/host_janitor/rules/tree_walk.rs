@@ -86,6 +86,6 @@ pub fn walk(
     Ok(walked)
 }
 
-fn no_protection(_: &str) -> Option<String> {
+pub(super) fn no_protection(_: &str) -> Option<String> {
     None
 }

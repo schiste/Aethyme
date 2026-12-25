@@ -37,6 +37,7 @@ pub use listing_rules::shallow_recency;
 pub use task_outputs::link_free_below;
 pub use task_outputs::task_outputs;
 pub use tree_walk::cache_excluded;
+use tree_walk::no_protection;
 pub use tree_walk::walk;
 
 /// Prefix of an entry renamed aside for removal (swept on the next pass

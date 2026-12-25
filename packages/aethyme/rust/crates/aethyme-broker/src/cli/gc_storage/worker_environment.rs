@@ -1,7 +1,5 @@
 //! What tells a worker it runs under a test or a build.
 
-use super::*;
-
 pub(super) const ARTIFACT_WORKER_TEST_ENVIRONMENT_KEYS: &[&str] = &[
     crate::BROKER_DB_ENV,
     "AETHYME_TEST_DB_SUFFIX",

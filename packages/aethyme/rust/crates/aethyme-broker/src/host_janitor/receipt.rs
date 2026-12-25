@@ -16,6 +16,7 @@ mod storage;
 
 pub use bounds::cap;
 pub use storage::directory;
+#[cfg(test)]
 pub use storage::path;
 pub use storage::read;
 pub use storage::write;

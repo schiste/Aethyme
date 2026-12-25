@@ -66,6 +66,7 @@ pub use plan::Plan;
 use plan::runtime_of;
 pub use plan_checks::load;
 use refreshing::refresh;
+#[cfg(target_os = "macos")]
 pub use refreshing::refresh_for_update;
 use status_report::status;
 pub use tick_checks::verify_scheduled_tick;

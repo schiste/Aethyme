@@ -1,21 +1,19 @@
 //! The time budgets of a reclaim.
 
-use super::*;
-
 /// Shortens the whole-root discovery budget to this many milliseconds.
 const RECLAIM_DISCOVERY_BUDGET_VARIABLE: &str = "AETHYME_RECLAIM_PLAN_DISCOVERY_BUDGET_MS";
 
 /// Shortens the whole-root sizing budget to this many milliseconds.
 const RECLAIM_SIZING_BUDGET_VARIABLE: &str = "AETHYME_RECLAIM_PLAN_SIZING_BUDGET_MS";
 
-fn reclaim_discovery_budget() -> std::time::Duration {
+pub(super) fn reclaim_discovery_budget() -> std::time::Duration {
     whole_root_budget(
         crate::reclaim::WHOLE_ROOT_DISCOVERY_BUDGET,
         RECLAIM_DISCOVERY_BUDGET_VARIABLE,
     )
 }
 
-fn reclaim_sizing_budget() -> std::time::Duration {
+pub(super) fn reclaim_sizing_budget() -> std::time::Duration {
     whole_root_budget(
         crate::reclaim::WHOLE_ROOT_SIZING_BUDGET,
         RECLAIM_SIZING_BUDGET_VARIABLE,

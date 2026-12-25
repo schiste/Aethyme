@@ -27,14 +27,17 @@ mod trust_checks;
 mod verdict;
 
 pub use discovery::discover;
+use owned_names::aethyme_marker;
 pub use owned_names::aethyme_owned_name;
 pub use owned_names::live_aethyme_scratch;
+#[cfg(test)]
 pub use processes::parse_lsof_cwds;
 pub use processes::process_cwds;
 pub use processes::process_paths;
 #[cfg(test)]
 use protection_checks::canonical;
 pub use protection_checks::protected;
+#[cfg(test)]
 pub use trust_checks::directory_distrust;
 pub use trust_checks::untrusted_directory;
 pub use trust_checks::untrusted_reason;

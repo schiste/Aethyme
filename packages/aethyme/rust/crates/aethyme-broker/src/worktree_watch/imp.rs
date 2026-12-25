@@ -44,6 +44,7 @@ mod writing;
 
 pub(crate) use claims::claim;
 use claims::claim_name;
+#[cfg(test)]
 pub(crate) use claims::claim_path;
 pub(crate) use core::Core;
 use hints::hint;
@@ -65,8 +66,10 @@ pub(crate) use review::review;
 use run_loop::Events;
 pub(crate) use run_loop::Tagged;
 pub(crate) use run_loop::run;
+#[cfg(test)]
 pub(crate) use run_loop::run_with;
 pub use service::WorktreeWatchService;
+#[cfg(test)]
 pub(crate) use startup::Started;
 pub(crate) use startup::start;
 use startup::wanted;

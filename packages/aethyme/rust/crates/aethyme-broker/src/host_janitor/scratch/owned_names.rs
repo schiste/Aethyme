@@ -29,6 +29,6 @@ pub fn live_aethyme_scratch() -> Vec<PathBuf> {
     .collect()
 }
 
-fn aethyme_marker(name: &str) -> Option<String> {
+pub(super) fn aethyme_marker(name: &str) -> Option<String> {
     aethyme_owned_name(name).then(|| format!("aethyme_owned ({name})"))
 }

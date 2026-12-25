@@ -43,6 +43,8 @@ use lane_removal::run_trash_catchup_lane_process;
 pub(super) use reclaim_action::ReclaimAction;
 pub(super) use reclaim_action::parse_reclaim_action;
 use reclaim_apply_metric::ReclaimApplyMetric;
+use reclaim_budgets::reclaim_discovery_budget;
+use reclaim_budgets::reclaim_sizing_budget;
 #[cfg(test)]
 use reclaim_budgets::shortened_budget;
 use reclaim_durations::duration_ms;

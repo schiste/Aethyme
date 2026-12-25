@@ -15,6 +15,7 @@ mod tool_path;
 
 pub use bounded_run::run_bounded;
 pub use bounded_run::run_bounded_in;
+#[cfg(test)]
 pub use notification::applescript_string;
 pub use notification::notification_text;
 pub use notification::notify;

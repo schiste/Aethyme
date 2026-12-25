@@ -1,7 +1,5 @@
 //! Help text and value formatting.
 
-use super::*;
-
 pub(super) const USAGE: &str =
     "aethyme storage janitor — tiered cleanup of regenerable host caches and
 idle agent scratch, and a cleanup turn for each recorded repository
