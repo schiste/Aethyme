@@ -1,7 +1,5 @@
 //! What turns in-process reads off.
 
-use super::*;
-
 pub(super) fn disabled_by_environment(value: Option<&str>) -> bool {
     value.is_some_and(|value| {
         !matches!(

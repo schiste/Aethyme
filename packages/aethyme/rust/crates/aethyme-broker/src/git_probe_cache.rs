@@ -60,8 +60,7 @@ use cache_file::read_cache_owned_by;
 use cache_write::write_cache;
 pub(crate) use clock::effective_uid;
 use clock::unix_ms;
-#[cfg(unix)]
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 use identity_chain::identity_chain;
 pub(crate) use identity_chain::program_key_with;
 #[cfg(unix)]

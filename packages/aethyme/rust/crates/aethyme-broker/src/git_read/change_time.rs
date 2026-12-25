@@ -1,7 +1,5 @@
 //! The change time of a file.
 
-use super::*;
-
 #[cfg(unix)]
 pub(super) fn change_time(metadata: &std::fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;

@@ -25,8 +25,10 @@ mod repository_context;
 pub(crate) use apply_removal::apply;
 #[cfg(test)]
 use apply_removal::apply_with_boot;
+pub(crate) use boot_proof::os_boot_time_ms;
+#[cfg(not(test))]
+pub(crate) use boot_proof::os_boot_unix_seconds;
 use boot_proof::read_boot_proof;
-pub(crate) use boot_proof::{os_boot_time_ms, os_boot_unix_seconds};
 use boot_time::read_os_boot_time;
 use digest::{binding_digest, hex, valid_digest};
 use evidence::collect_plan;

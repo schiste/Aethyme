@@ -74,6 +74,7 @@ mod tests;
 mod tree_search;
 
 use change_time::change_time;
+#[cfg(test)]
 use dispatch::in_process;
 pub(crate) use dispatch::{answer, preconditions};
 #[cfg(test)]

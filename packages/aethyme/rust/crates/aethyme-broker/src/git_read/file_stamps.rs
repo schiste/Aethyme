@@ -4,7 +4,7 @@ use super::*;
 
 /// Identity of a file at one moment; `None` when it does not exist.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct FileStamp(Option<(u64, Option<SystemTime>, u64, u64)>);
+pub(super) struct FileStamp(pub(super) Option<(u64, Option<SystemTime>, u64, u64)>);
 
 impl FileStamp {
     pub(super) fn of(path: &Path) -> Result<Self, Fallback> {
