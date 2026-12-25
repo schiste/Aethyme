@@ -1746,9 +1746,31 @@ mod historical_source {
             .execute("DELETE FROM local_controller_completion_roots", [])
             .unwrap();
         let required = retain_what_is_required(&mut f, &accepted);
-        for kind in ["object", "snapshot", "contribution"] {
-            assert!(required.iter().any(|(k, _)| k == kind), "{required:?}");
+        let (source_object, recipe_object): (String, String) = f
+            .store
+            .read_connection()
+            .query_row(
+                "SELECT composition_source_object,recipe_object FROM local_waves
+                 WHERE detail=?1",
+                [accepted.key.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        for (kind, reference) in [
+            ("object", source_object.as_str()),
+            ("object", recipe_object.as_str()),
+            ("snapshot", accepted.spec.baseline.as_str()),
+            ("snapshot", accepted.completion.source.as_str()),
+        ] {
+            assert!(
+                required.iter().any(|(k, r)| k == kind && r == reference),
+                "{kind} {reference} is not required: {required:?}"
+            );
         }
+        assert!(
+            required.iter().any(|(kind, _)| kind == "contribution"),
+            "{required:?}"
+        );
         for (kind, reference) in &required {
             let parameters = [accepted.key.as_str(), kind.as_str(), reference.as_str()];
             f.store
