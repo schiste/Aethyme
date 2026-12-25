@@ -4,12 +4,38 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
-## [Unreleased]
+## [0.8.291] - 2026-12-25
+
+Commands start faster, knowledge publishes in a fraction of the time, and the macOS tests run on machines that are available.
 
 ### Changed
 
-- **Ordinary commands no longer pay for the background cleanup checks.** A command used to work out, as it started, whether cleanup was due; in a repository with a long session history that was about a second each time. It now reads one timestamp. At most every 30 seconds one command starts a small background process that makes those checks and starts the cleanup worker as before. Closing a session makes the next command start a check at once. Deletion rules and `gc` commands are unchanged.
+- **Ordinary commands no longer pay for the background cleanup checks.** (#2686) A command used to work out, as it started, whether cleanup was due; in a repository with a long session history that was about a second each time. It now reads one timestamp. At most every 30 seconds one command starts a small background process that makes those checks and starts the cleanup worker as before. Closing a session makes the next command start a check at once. Deletion rules and `gc` commands are unchanged.
 - **Knowledge costs less time when it is published and at session start.** (#2693) `knowledge publish` reads each quoted file once instead of once per record: a preview of 512 records from one file went from 1.7 s to 0.14 s in a Linux benchmark. A session start and a prompt also start fewer Git processes. Which records are shown has not changed.
+- **Checks for overlapping work reuse answers about idle checkouts for longer** (#2685): an unchanged checkout's answer is kept for one hour instead of ten minutes. A checkout that changed is still read again.
+
+### Fixed
+
+- **A secret passed to `gh secret set` with `-b` is no longer written to the broker's local operation journal** (#2692). Only `--body` was hidden before. For `gh secret set` and `gh variable set`, the journal now keeps the name, the target and the flag names only.
+- **The guards on the default branch and on other live sessions' branches also recognise `heads/<branch>`** (#2692). A push or deletion written that way was not seen as touching the branch.
+
+### Documentation
+
+- 14 outdated statements in the guides and knowledge notes were corrected, and the guide to setting up knowledge in a repository now asks for an independent check that tries to disprove each note (#2683).
+
+### Internal
+
+- Large broker files were split into smaller modules without a change in behaviour (#2672, #2676, #2678, #2687, #2689, #2690, #2691, #2695, #2698), with review and guidance rules following them (#2682, #2694).
+
+### Release process
+
+- The macOS tests of a release run on Intel Macs, which GitHub has available, in four parts instead of two (#2681). They cover macOS behaviour on x86_64; the suite runs on Apple Silicon in the nightly, and the released archive is still run on a real Apple Silicon Mac before it is published.
+- The CI test parts were rebalanced: the slowest took 231 s in the first run, against 237 to 314 s in four earlier ones (#2684).
+
+### Upgrade notes
+
+- If you ever ran `aethyme broker advanced gh -- secret set` with the value after `-b`, replace that secret: entries already in the local journal are not rewritten.
+- The trial variable `AETHYME_KNOWLEDGE_WARM_SCOPE` no longer has an effect.
 
 ## [0.8.290] - 2026-12-24
 

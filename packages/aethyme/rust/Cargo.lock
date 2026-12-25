@@ -19,7 +19,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aethyme-broker"
-version = "0.8.290"
+version = "0.8.291"
 dependencies = [
  "aethyme-config",
  "aethyme-contracts",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "aethyme-cli"
-version = "0.8.290"
+version = "0.8.291"
 dependencies = [
  "aethyme-broker",
  "aethyme-engine-core",
@@ -76,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "aethyme-config"
-version = "0.8.290"
+version = "0.8.291"
 dependencies = [
  "noyalib",
  "serde",
@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "aethyme-contract-check"
-version = "0.8.290"
+version = "0.8.291"
 dependencies = [
  "regex",
  "serde_json",
@@ -95,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "aethyme-contracts"
-version = "0.8.290"
+version = "0.8.291"
 dependencies = [
  "data-encoding",
  "serde",
@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "aethyme-engine"
-version = "0.8.290"
+version = "0.8.291"
 dependencies = [
  "aethyme-engine-core",
  "aethyme-graph-indexer",
@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "aethyme-engine-core"
-version = "0.8.290"
+version = "0.8.291"
 dependencies = [
  "aethyme-graph-indexer",
  "aethyme-graph-schema",
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "aethyme-enhance"
-version = "0.8.290"
+version = "0.8.291"
 dependencies = [
  "aethyme-config",
  "libc",
@@ -158,7 +158,7 @@ dependencies = [
 
 [[package]]
 name = "aethyme-graph-indexer"
-version = "0.8.290"
+version = "0.8.291"
 dependencies = [
  "aethyme-graph-schema",
  "aethyme-graph-storage",
@@ -185,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "aethyme-graph-schema"
-version = "0.8.290"
+version = "0.8.291"
 dependencies = [
  "bincode",
  "blake3",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "aethyme-graph-storage"
-version = "0.8.290"
+version = "0.8.291"
 dependencies = [
  "aethyme-config",
  "aethyme-contracts",
@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "aethyme-producers"
-version = "0.8.290"
+version = "0.8.291"
 dependencies = [
  "aethyme-graph-schema",
  "aethyme-graph-storage",
@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "aethyme-quality"
-version = "0.8.290"
+version = "0.8.291"
 dependencies = [
  "libc",
  "regex",
