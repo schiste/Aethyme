@@ -41,183 +41,36 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// The broker's trash directory inside one worktree pool. Pool scanners skip
-/// names that start with a dot (`is_worktree_root_infrastructure`).
-pub(crate) const TRASH_DIR: &str = ".aethyme-checkout-trash";
-/// Marker file proving the trash directory is the broker's.
-const TRASH_MARKER: &str = ".aethyme-trash-marker";
-const TRASH_MARKER_CONTENT: &str = "aethyme checkout trash v1\n";
-/// After this many failed deletions an entry is reported by name and tried
-/// after every other entry, so it never wedges the queue.
-pub(crate) const TRASH_FAILURE_REPORT_AFTER: u32 = 3;
-/// The deleter's steady rate.
-pub(crate) const DELETER_STEADY_UNLINKS_PER_SECOND: u32 = 2_000;
-/// The rate the deleter never goes below, however loaded the host.
-pub(crate) const DELETER_FLOOR_UNLINKS_PER_SECOND: u32 = 200;
-/// The catch-up rate while the trash is behind on a host with no pressure:
-/// the deleter's bounded maximum outside disk pressure. A dependency tree of
-/// about 100,000 entries goes in about 12 s.
-pub(crate) const DELETER_CATCHUP_UNLINKS_PER_SECOND: u32 = 8_000;
-/// The catch-up rate while the trash is behind on a loaded host (load above
-/// the core count, Linux I/O pressure) or at the memory warning level.
-pub(crate) const DELETER_CATCHUP_LOADED_UNLINKS_PER_SECOND: u32 = 4_000;
-/// Recorded entries at or above which the trash is behind.
-pub(crate) const TRASH_BACKLOG_ENTRIES: usize = 16;
-/// Age of the oldest recorded entry at or above which the trash is behind.
-pub(crate) const TRASH_BACKLOG_AGE_MS: i64 = 24 * 3_600_000;
-/// The longest one continuing catch-up lane (the detached worker's, after
-/// its other lanes) drains the trash.
-pub(crate) const TRASH_CATCHUP_MAX: Duration = Duration::from_secs(20 * 60);
-/// How often a catching-up drain reads the host's pressure again.
-const DELETER_PACE_RESAMPLE_EVERY: Duration = Duration::from_secs(2);
-/// Unlinks between checks that an entry being deleted is still in the trash.
-const TRASH_LOCATION_CHECK_EVERY: u32 = 256;
-/// File name of the host-wide single-flight lock.
-pub(crate) const DELETER_LOCK_FILE: &str = "checkout-trash-deleter.lock";
+mod environment_removal;
+mod identity_checks;
+mod limits;
+mod lock_checks;
+
+pub(crate) use environment_removal::BestEffortEnvironmentsScope;
+use environment_removal::destroy_environments;
+pub(crate) use identity_checks::IdentityMismatch;
+pub(crate) use identity_checks::TrashRow;
+use identity_checks::creator_gone;
+pub(crate) use identity_checks::identity_mismatch;
+pub(crate) use identity_checks::this_process_identity;
+pub(crate) use limits::DELETER_CATCHUP_LOADED_UNLINKS_PER_SECOND;
+pub(crate) use limits::DELETER_CATCHUP_UNLINKS_PER_SECOND;
+pub(crate) use limits::DELETER_FLOOR_UNLINKS_PER_SECOND;
+pub(crate) use limits::DELETER_LOCK_FILE;
+use limits::DELETER_PACE_RESAMPLE_EVERY;
+pub(crate) use limits::DELETER_STEADY_UNLINKS_PER_SECOND;
+pub(crate) use limits::STALE_PENDING_AFTER_MS;
+pub(crate) use limits::TRASH_BACKLOG_AGE_MS;
+pub(crate) use limits::TRASH_BACKLOG_ENTRIES;
+pub(crate) use limits::TRASH_CATCHUP_MAX;
+pub(crate) use limits::TRASH_DIR;
+pub(crate) use limits::TRASH_FAILURE_REPORT_AFTER;
+use limits::TRASH_LOCATION_CHECK_EVERY;
+use limits::TRASH_MARKER;
+use limits::TRASH_MARKER_CONTENT;
+pub(crate) use lock_checks::foreign_worktree_lock;
 
 static TRASH_NONCE: AtomicU64 = AtomicU64::new(0);
-
-/// What the broker recorded about one trash entry when it moved a checkout
-/// in: the directory's identity, its session, and failed deletions so far.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct TrashRow {
-    pub(crate) device: u64,
-    pub(crate) inode: u64,
-    pub(crate) session_id: i64,
-    #[serde(default)]
-    pub(crate) failures: u32,
-    /// Written before the rename (with the source directory's identity,
-    /// which a same-volume rename keeps) and cleared when the mover confirms
-    /// it. The deleter never deletes a pending row's entry while its creator
-    /// may still run: only once the creator is proven gone and the entry
-    /// still matches the recorded identity is it confirmed.
-    #[serde(default)]
-    pub(crate) pending: bool,
-    /// The process that wrote the row, and when it started (epoch ms; 0 when
-    /// unknown, which never confirms a pending row on its own).
-    #[serde(default)]
-    pub(crate) creator_pid: i64,
-    #[serde(default)]
-    pub(crate) creator_started_ms: i64,
-    /// The entry is a regenerable directory stripped out of a checkout that
-    /// is still in place, not the checkout itself: it never proves the
-    /// session's checkout gone (`checkout_proven_trashed`), and its bytes
-    /// count as freed by strip.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) stripped: bool,
-    /// The entry is a session scratch directory
-    /// ([`crate::session_scratch`]), moved in from the pool's scratch
-    /// container. Always recorded with `stripped` set too (it is not the
-    /// checkout); its bytes are counted as scratch, not as strip.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) scratch: bool,
-    /// The entry is a submit verification worktree
-    /// ([`move_verification_worktree_to_trash`]). Always recorded with
-    /// `stripped` set too (it is not the session's checkout); its bytes are
-    /// counted as neither strip nor scratch.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) verification: bool,
-    /// Set while a confirmed entry is present but no longer has the
-    /// recorded identity (and why), by the deleter's look or the sweep's
-    /// reconcile; cleared once it matches again, or when a remount rebind
-    /// ([`rebind_rows`]) records the device it is on now. Also set on a
-    /// pending row whose creator is gone and whose entry has the recorded
-    /// inode on another device but cannot be rebound: kept, not dropped.
-    /// Such an entry is never deleted and is not part of the deletable
-    /// backlog ([`TrashBacklog::deletable`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) identity_mismatch: Option<IdentityMismatch>,
-    /// The checkout was moved in although the environments bound to it
-    /// could not be destroyed (a retirement past its deadline): they are
-    /// reaped later by `Lifecycle::sweep_orphans`, which destroys every
-    /// environment whose `worktree_root` no longer exists.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) environments_pending: bool,
-}
-
-/// Why a trash entry that exists no longer has the identity the broker
-/// recorded for it.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum IdentityMismatch {
-    /// The recorded inode number on another device: typically the volume
-    /// was mounted again and given a new device number.
-    DeviceChanged,
-    /// Another inode.
-    InodeChanged,
-    /// Not a real directory (a file or a symbolic link).
-    NotADirectory,
-}
-
-impl IdentityMismatch {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::DeviceChanged => "device_changed",
-            Self::InodeChanged => "inode_changed",
-            Self::NotADirectory => "not_a_directory",
-        }
-    }
-}
-
-/// How the entry `stat` (looked up without following a link) differs from
-/// what `row` recorded; `None` when it is the recorded directory.
-pub(crate) fn identity_mismatch(stat: &libc::stat, row: &TrashRow) -> Option<IdentityMismatch> {
-    #[allow(clippy::unnecessary_cast)]
-    let (device, inode) = (stat.st_dev as u64, stat.st_ino as u64);
-    if !is_directory(stat) {
-        Some(IdentityMismatch::NotADirectory)
-    } else if (device, inode) == (row.device, row.inode) {
-        None
-    } else if inode == row.inode {
-        Some(IdentityMismatch::DeviceChanged)
-    } else {
-        Some(IdentityMismatch::InodeChanged)
-    }
-}
-
-/// This process's id and start time (epoch ms, whole seconds; 0 when
-/// unknown).
-///
-/// The start is read for this process alone
-/// ([`crate::session_holder::own_start_epoch_ms`]): a sandboxed command is
-/// refused the whole-table listing (`KERN_PROC_ALL` and `ps`), and a table's
-/// start text only parses in the C locale's words, so reading it through a
-/// snapshot recorded 0 for most moves, rows only a day-old reconcile could
-/// confirm. The snapshot stays the fallback. Either way the number is the one
-/// [`crate::session_holder::ProcessTable::start_epoch_ms`] reads for this
-/// process later, which is what proves it gone.
-pub(crate) fn this_process_identity() -> (i64, i64) {
-    let pid = i64::from(std::process::id());
-    let started = match crate::session_holder::own_start_epoch_ms() {
-        Some(started) => {
-            crate::phase_telemetry::add("trash_creator_start_direct", Duration::ZERO);
-            started
-        }
-        None => match crate::session_holder::ProcessTable::snapshot()
-            .and_then(|table| table.start_epoch_ms(pid))
-        {
-            Some(started) => {
-                crate::phase_telemetry::add("trash_creator_start_from_table", Duration::ZERO);
-                started
-            }
-            None => {
-                crate::phase_telemetry::add("trash_creator_start_unknown", Duration::ZERO);
-                0
-            }
-        },
-    };
-    (pid, started)
-}
-
-/// Whether the creator recorded in `row` is proven gone: `table` lists no
-/// process with its pid, or the one listed provably started at another
-/// time. An unknown start time, a listed start that cannot be read, or no
-/// table proves nothing.
-fn creator_gone(row: &TrashRow, table: Option<&crate::session_holder::ProcessTable>) -> bool {
-    table.is_some_and(|table| table.proves_gone(row.creator_pid, row.creator_started_ms))
-}
 
 #[cfg(test)]
 thread_local! {
@@ -232,48 +85,6 @@ thread_local! {
     /// [`BestEffortEnvironmentsScope`]).
     static ENVIRONMENTS_BEST_EFFORT: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
-}
-
-/// Until dropped, a move into the trash goes ahead when the environments
-/// bound to the checkout cannot be destroyed, and marks its row
-/// `environments_pending`; the orphan sweep reaps them once the checkout's
-/// path is gone.
-pub(crate) struct BestEffortEnvironmentsScope(bool);
-
-impl BestEffortEnvironmentsScope {
-    pub(crate) fn enter() -> Self {
-        Self(ENVIRONMENTS_BEST_EFFORT.with(|cell| cell.replace(true)))
-    }
-}
-
-impl Drop for BestEffortEnvironmentsScope {
-    fn drop(&mut self) {
-        ENVIRONMENTS_BEST_EFFORT.with(|cell| cell.set(self.0));
-    }
-}
-
-/// The reason a checkout's worktree lock is somebody else's protection
-/// (anything but the broker's own lock), `None` when the lock is the
-/// broker's, absent, or the checkout has no registration to read it from.
-pub(crate) fn foreign_worktree_lock(
-    repo: &crate::git::GitRepo,
-    common_dir: &Path,
-    worktree: &Path,
-) -> Option<String> {
-    let admin = registration_of(repo, common_dir, worktree).ok()?;
-    match std::fs::read_to_string(admin.join("locked")) {
-        Ok(reason) if reason.trim() == crate::git::BROKER_WORKTREE_LOCK_REASON => None,
-        Ok(reason) => Some(reason.trim().to_owned()),
-        Err(_) => None,
-    }
-}
-
-fn destroy_environments(worktree: &Path) -> Result<(), String> {
-    #[cfg(test)]
-    if FAIL_ENVIRONMENT_DESTROY.with(std::cell::Cell::get) {
-        return Err("simulated environment destruction failure".into());
-    }
-    crate::environments::lifecycle::destroy_for_worktree(worktree).map(|_| ())
 }
 
 /// Recorded trash entries: trash directory path, then entry name.
@@ -585,10 +396,6 @@ fn remove_trash_if_empty(trash: &TrashDir) {
         }
     }
 }
-
-/// After this long, a pending row whose creator's start time was unreadable
-/// is reported: nothing confirms it on its own.
-pub(crate) const STALE_PENDING_AFTER_MS: i64 = 24 * 3_600_000;
 
 /// When the entry `name` was created (its leading epoch milliseconds).
 pub(crate) fn entry_created_ms(name: &str) -> Option<i64> {
@@ -1867,6 +1674,7 @@ impl DrainPacer {
 /// over any interval longer than this, never an average that a stall
 /// banks for a later burst.
 const DELETER_MAX_RATE_DEBT: Duration = Duration::from_millis(250);
+
 /// The least a limiter sleeps once ahead, so pacing costs no syscall per
 /// unlink.
 const DELETER_MIN_SLEEP: Duration = Duration::from_millis(5);
