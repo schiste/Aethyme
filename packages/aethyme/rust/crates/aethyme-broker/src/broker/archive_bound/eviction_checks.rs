@@ -1,7 +1,5 @@
 //! Which archives are proven removable, and in what order.
 
-use super::*;
-
 /// Whether an archive can never be shown landed, whatever Git holds: it
 /// carries uncommitted content (or is an older format that does not say)
 /// or records no root. Refused without a Git check.

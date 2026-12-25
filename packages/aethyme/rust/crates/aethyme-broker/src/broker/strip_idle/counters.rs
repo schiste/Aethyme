@@ -1,7 +1,5 @@
 //! The counter names of an idle strip.
 
-use super::*;
-
 /// The telemetry kind of a candidate.
 pub(super) fn kind_label(candidate: &super::super::strip::StripCandidate) -> &'static str {
     use super::super::strip::StripKind;

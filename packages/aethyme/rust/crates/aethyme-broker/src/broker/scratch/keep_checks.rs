@@ -1,7 +1,5 @@
 //! Which keeps are refusals, and their counters.
 
-use super::*;
-
 /// The phase counter of one keep, by reason.
 pub(super) fn kept_counter(code: &str) -> &'static str {
     match code {

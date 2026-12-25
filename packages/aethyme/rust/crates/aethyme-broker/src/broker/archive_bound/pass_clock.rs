@@ -1,5 +1,6 @@
 //! The clock a bound pass reads.
 
+#[cfg(test)]
 use super::*;
 
 pub(super) fn pass_now_ms() -> i64 {

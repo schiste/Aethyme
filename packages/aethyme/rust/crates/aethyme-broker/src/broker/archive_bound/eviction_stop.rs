@@ -1,5 +1,6 @@
 //! The hook that stops a pass part way through its removals.
 
+#[cfg(test)]
 use super::*;
 
 #[cfg(test)]
