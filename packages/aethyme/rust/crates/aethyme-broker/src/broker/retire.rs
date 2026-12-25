@@ -32,522 +32,129 @@
 //! trash. A close also tries its own checkout inline.
 
 use super::*;
+pub(crate) use adopted::AdoptedRetirementReport;
+pub(super) use adopted_scope::{AdoptedIdentity, AdoptedMoveScope, adopted_move_admitted};
+use archive_lookup::ArchiveLookup;
+pub(crate) use lane::{
+    RETIRE_LANE_IDLE_ADVICE_AT, RetirementLaneRecord, retirement_lane_lock_path,
+};
 use std::time::Instant;
 
-/// Meta key: when the retirement lane is next due (epoch ms). Absent means
-/// due, so a repository's existing leftovers are judged on the first run.
-pub(crate) const CHECKOUT_RETIREMENT_DUE_KEY: &str = "checkout_retirement.due_at_ms";
-/// Meta key: the last session id the backlog sweep judged.
-const CHECKOUT_RETIREMENT_CURSOR_KEY: &str = "checkout_retirement.cursor";
-/// Meta key: the last cleaned session id the leftover-folder lap judged.
-const CHECKOUT_RETIREMENT_CLEANED_CURSOR_KEY: &str = "checkout_retirement.cleaned_cursor";
-/// Meta key: the trash entries this repository recorded when it moved a
-/// checkout in (JSON: trash directory, then entry name, then device, inode,
-/// session, failed deletions and whether the rename is still unconfirmed).
-/// The deleter deletes nothing else. Every change is a compare-and-set.
-pub(crate) const CHECKOUT_RETIREMENT_TRASH_ROWS_KEY: &str = "checkout_retirement.trash_rows";
-/// Meta key: progress of the last runs, for `broker status` (JSON).
-pub(crate) const CHECKOUT_RETIREMENT_PROGRESS_KEY: &str = "checkout_retirement.progress";
-/// Meta key: sessions whose recovery archive would exceed the cap (JSON
-/// array of session ids).
-pub(crate) const CHECKOUT_RETIREMENT_TOO_LARGE_KEY: &str = "checkout_retirement.archive_too_large";
-/// Meta key: sessions kept because a merge, rebase, cherry-pick, revert or
-/// bisect is in progress or the index holds unmerged entries (JSON array).
-pub(crate) const CHECKOUT_RETIREMENT_IN_PROGRESS_KEY: &str =
-    "checkout_retirement.operation_in_progress";
-/// Meta key: remembered keeps (JSON: session id to key, reason, time and
-/// attempts), so a kept checkout is not re-planned every lap.
-pub(crate) const CHECKOUT_RETIREMENT_KEEPS_KEY: &str = "checkout_retirement.keeps";
-/// The decision a remembered keep was made by. A keep records a verdict of
-/// the retirement decision as it stood: one recorded by an older decision is
-/// discarded on read and the checkout is judged afresh. A record without this
-/// field (version 0) predates phase 2b: it was written by 0.8.217 (phase 2)
-/// or by the pre-phase-2 chain of plan, archive and orphan proofs. Raise this
-/// when the decision changes what a reason means.
-pub(crate) const KEEP_DECISION_VERSION: u32 = 2;
-/// Meta key: when a retirement judgement or park pass last stood down
-/// because this process is sandboxed (epoch ms), shown by `broker status`
-/// until a pass that is not sandboxed runs.
-pub(crate) const CHECKOUT_RETIREMENT_SANDBOXED_KEY: &str = "checkout_retirement.sandboxed_at_ms";
-/// Meta key: when a lap that was not sandboxed last ran (epoch ms), written
-/// at most every [`UNSANDBOXED_LAP_RECORD_GAP_MS`]; `broker status` judges
-/// how stale the sandboxed stand-down is by it.
-pub(crate) const CHECKOUT_RETIREMENT_UNSANDBOXED_LAP_KEY: &str =
-    "checkout_retirement.unsandboxed_lap_ms";
-const UNSANDBOXED_LAP_RECORD_GAP_MS: i64 = 10 * 60 * 1_000;
-/// Meta key: sessions whose checkout the broker confirmed moved into the
-/// trash (JSON array), kept after the entry is deleted until the session is
-/// recorded as cleaned: the tombstone that lets a lost cleaned record be
-/// reconciled.
-pub(crate) const CHECKOUT_RETIREMENT_TRASHED_SESSIONS_KEY: &str =
-    "checkout_retirement.trashed_sessions";
-/// The sessions recorded in [`CHECKOUT_RETIREMENT_TRASHED_SESSIONS_KEY`]:
-/// their checkout was moved into the trash. `None` when the record cannot be
-/// read or parsed.
-pub(crate) fn retirement_trashed_session_ids_in(
-    store: &crate::BrokerStore,
-) -> Option<std::collections::BTreeSet<i64>> {
-    match store
-        .meta_get(CHECKOUT_RETIREMENT_TRASHED_SESSIONS_KEY)
-        .ok()?
-    {
-        None => Some(std::collections::BTreeSet::new()),
-        Some(value) => serde_json::from_str(&value).ok(),
-    }
-}
-/// Meta key: the last pin `prune_retired_pins` checked (its cursor).
-const CHECKOUT_RETIREMENT_PIN_CURSOR_KEY: &str = "checkout_retirement.pin_cursor";
-/// Pins checked for containment per run, at most.
-#[cfg(not(test))]
-const RETIRED_PIN_CHECKS_PER_RUN: usize = 64;
+mod adopted;
+mod adopted_scope;
+mod archive_lookup;
+mod catchup_limits;
+mod catchup_types;
+mod drain_budget;
+mod drain_options;
+mod lane;
+mod lane_days;
+mod meta_keys;
+mod pass_limits;
+mod pass_shares;
+mod schedule_limits;
+
+use catchup_limits::DELETER_LOCK_POLL;
+use catchup_limits::DELETER_LOCK_WAIT;
+use catchup_limits::TRASH_CATCHUP_BUSY_MAX;
+use catchup_limits::TRASH_CATCHUP_FOREGROUND_GAP;
+use catchup_limits::TRASH_CATCHUP_GAP;
+use catchup_limits::TRASH_CATCHUP_LANE_LOCK_WAIT;
+use catchup_limits::TRASH_CATCHUP_LANE_RETRY;
+pub(crate) use catchup_limits::TRASH_CATCHUP_LOCK_FILE;
+pub(crate) use catchup_limits::TRASH_CATCHUP_MAX_LAPS;
+use catchup_limits::TRASH_CATCHUP_OWN_RECHECK;
+pub(crate) use catchup_limits::TRASH_CATCHUP_SLICE;
+pub(crate) use catchup_limits::TRASH_CATCHUP_WAITER_FILE;
+use catchup_limits::TRASH_CATCHUP_WAITER_FRESH;
+use catchup_limits::trash_catchup_busy_gap;
+pub(crate) use catchup_types::CatchupLaneState;
+pub(crate) use catchup_types::StaleTrashReconcile;
+pub(crate) use catchup_types::TrashCatchupBounds;
+pub(crate) use catchup_types::TrashCatchupEnd;
+pub(crate) use catchup_types::TrashCatchupReport;
+use drain_budget::next_trash_growing_runs;
+use drain_budget::retirement_sweep_deadline;
+use drain_budget::trash_drain_deadline;
+use drain_options::DrainOptions;
+use drain_options::trash_row_devices;
+pub(crate) use meta_keys::ARCHIVED_SESSIONS_KEY;
+use meta_keys::CHECKOUT_LANE_LOCK_REAPED_AT_KEY;
+use meta_keys::CHECKOUT_RETIREMENT_CLEANED_CURSOR_KEY;
+use meta_keys::CHECKOUT_RETIREMENT_CURSOR_KEY;
+pub(crate) use meta_keys::CHECKOUT_RETIREMENT_DUE_KEY;
+pub(crate) use meta_keys::CHECKOUT_RETIREMENT_IN_PROGRESS_KEY;
+pub(crate) use meta_keys::CHECKOUT_RETIREMENT_KEEPS_KEY;
+use meta_keys::CHECKOUT_RETIREMENT_PIN_CURSOR_KEY;
+use meta_keys::CHECKOUT_RETIREMENT_PINS_PRUNED_AT_KEY;
+pub(crate) use meta_keys::CHECKOUT_RETIREMENT_PROGRESS_KEY;
+pub(crate) use meta_keys::CHECKOUT_RETIREMENT_SANDBOXED_KEY;
+pub(crate) use meta_keys::CHECKOUT_RETIREMENT_SUPERSEDED_KEY;
+pub(crate) use meta_keys::CHECKOUT_RETIREMENT_TOO_LARGE_KEY;
+pub(crate) use meta_keys::CHECKOUT_RETIREMENT_TRASH_ROWS_KEY;
+pub(crate) use meta_keys::CHECKOUT_RETIREMENT_TRASHED_SESSIONS_KEY;
+pub(crate) use meta_keys::CHECKOUT_RETIREMENT_UNSANDBOXED_LAP_KEY;
+pub(crate) use meta_keys::KEEP_DECISION_VERSION;
+use meta_keys::UNSANDBOXED_LAP_RECORD_GAP_MS;
+pub(crate) use meta_keys::retirement_trashed_session_ids_in;
+use pass_limits::LANE_LOCK_REAP_MAX_ATTEMPTS;
+use pass_limits::LANE_LOCK_REAP_MIN_AGE;
+pub(crate) use pass_limits::RETIRE_ARCHIVE_MAX_BYTES;
+use pass_limits::RETIRE_LAP_BACKLOG_AT;
 #[cfg(test)]
-const RETIRED_PIN_CHECKS_PER_RUN: usize = 2;
-/// Commits named by one checkout's HEAD reflog, per-worktree refs and
-/// bisect state that are checked for pinning, at most; more keeps it.
-const RETIRE_PIN_CANDIDATES_MAX: usize = 2_000;
-/// The largest recovery archive retirement writes on its own.
-pub(crate) const RETIRE_ARCHIVE_MAX_BYTES: u64 = 512 * 1024 * 1024;
-/// Closed sessions read per page.
-const RETIRE_PAGE: usize = 64;
-/// Meta key: sessions whose checkout was retired through a recovery
-/// archive (written before snapshots; nothing is added any more), with that archive (JSON: session id to its path); see
-/// `Broker::lookup_recovery_archive`.
-pub(crate) const ARCHIVED_SESSIONS_KEY: &str = "checkout_retirement.archived_sessions";
-/// Meta key: closed or cleaned sessions last kept as superseded at their
-/// path, with the row that superseded them (JSON: session id to that id).
-pub(crate) const CHECKOUT_RETIREMENT_SUPERSEDED_KEY: &str = "checkout_retirement.superseded";
-/// Remembered superseded sessions at most; the lowest ids go first.
-const RETIRE_SUPERSEDED_MAX: usize = 16_384;
-/// The longest a retirement run spends expiring retired-commit pins.
-const RETIRE_PIN_PRUNE_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
-/// Expiring retired-commit pins runs at most this often (ms).
-const RETIRE_PIN_PRUNE_INTERVAL_MS: i64 = 30 * 60 * 1_000;
-/// When pins were last expired (epoch ms).
-const CHECKOUT_RETIREMENT_PINS_PRUNED_AT_KEY: &str = "checkout_retirement.pins_pruned_at_ms";
-/// Reaping idle per-repository lane lock files runs at most this often (ms).
-const LANE_LOCK_REAP_INTERVAL_MS: i64 = 60 * 60 * 1_000;
-/// When idle lane lock files were last reaped (epoch ms).
-const CHECKOUT_LANE_LOCK_REAPED_AT_KEY: &str = "checkout_retirement.lane_locks_reaped_at_ms";
-/// A lane lock file is reaped once unused this long (the 24 h litter rule).
-const LANE_LOCK_REAP_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
-/// Old lane lock files one reap pass opens at most.
-const LANE_LOCK_REAP_MAX_ATTEMPTS: usize = 500;
-/// Closed checkouts on disk at or above which the closed lap gets
-/// [`RETIRE_LAP_BACKLOG_MIN_SHARE`] instead of [`RETIRE_LAP_MIN_SHARE`].
-const RETIRE_LAP_BACKLOG_AT: usize = 50;
-/// Room for one inspection with its whole allowance and the steps around it
-/// (45 s before the 60 s allowance: 0.8.143's three cut inspections each had
-/// the whole lap and still ran out).
-const RETIRE_LAP_BACKLOG_MIN_SHARE: std::time::Duration = std::time::Duration::from_secs(75);
-
-/// Whether reaping idle lane lock files is due: never done, or done at least
-/// [`LANE_LOCK_REAP_INTERVAL_MS`] ago (a clock that went back counts as due).
-fn lane_lock_reap_due(last_ms: Option<i64>, now_ms: i64) -> bool {
-    last_ms.is_none_or(|last| now_ms < last || now_ms - last >= LANE_LOCK_REAP_INTERVAL_MS)
-}
-
-/// Whether expiring retired-commit pins is due: never done, or done at least
-/// [`RETIRE_PIN_PRUNE_INTERVAL_MS`] ago (a clock that went back counts as
-/// due).
-fn retire_pin_prune_due(last_ms: Option<i64>, now_ms: i64) -> bool {
-    last_ms.is_none_or(|last| now_ms < last || now_ms - last >= RETIRE_PIN_PRUNE_INTERVAL_MS)
-}
-
-/// The closed lap's floor: larger while many closed checkouts wait (still
-/// bounded by the lane's deadline).
-fn closed_lap_floor(closed_folders: usize) -> std::time::Duration {
-    if closed_folders >= RETIRE_LAP_BACKLOG_AT {
-        RETIRE_LAP_BACKLOG_MIN_SHARE
-    } else {
-        RETIRE_LAP_MIN_SHARE
-    }
-}
-/// The least time a retirement run gives the strip pass, the closed lap
-/// and the cleaned lap, whatever the phases before them used (bounded by
-/// the lane's own deadline).
-const RETIRE_STRIP_MIN_SHARE: std::time::Duration = std::time::Duration::from_secs(20);
-const RETIRE_LAP_MIN_SHARE: std::time::Duration = std::time::Duration::from_secs(20);
-const RETIRE_CLEANED_LAP_MIN_SHARE: std::time::Duration = std::time::Duration::from_secs(10);
-/// The least time a retirement run gives the park step.
-const RETIRE_PARK_MIN_SHARE: std::time::Duration = std::time::Duration::from_secs(10);
-const RETIRE_IDLE_STRIP_MIN_SHARE: std::time::Duration = std::time::Duration::from_secs(15);
-/// The idle strip's floor while at least [`RETIRE_IDLE_STRIP_BACKLOG_AT`]
-/// idle open sessions wait: the pass drains them within a day instead of
-/// examining a handful per run (it still yields the disk to foreground work).
-const RETIRE_IDLE_STRIP_BACKLOG_MIN_SHARE: std::time::Duration = std::time::Duration::from_secs(45);
-const RETIRE_IDLE_STRIP_BACKLOG_AT: usize = 40;
-/// Whether the run leaves work for a soon rerun. Laps the live lane process
-/// owns are not this run's work: it never judged them, so their
-/// incompleteness says nothing about whether another worker run is due. The
-/// lane process advances them, and a closed session or trash entry still
-/// requests a run at once.
-fn retirement_run_busy(report: &CheckoutRetirementReport) -> bool {
-    let laps_pending = report.closed_stop != "not_reached_lane_process"
-        && (!report.lap_complete || !report.cleaned_lap_complete);
-    laps_pending || retirement_run_has_other_work(report)
-}
-
-/// [`retirement_run_busy`] as it was before lane ownership was excluded.
-fn retirement_run_busy_ignoring_lane_ownership(report: &CheckoutRetirementReport) -> bool {
-    !report.lap_complete || !report.cleaned_lap_complete || retirement_run_has_other_work(report)
-}
-
-fn retirement_run_has_other_work(report: &CheckoutRetirementReport) -> bool {
-    report.trash.entries_pending > 0
-        || report.strip.more_remaining
-        || report.idle_strip.strip.more_remaining
-        || report.park.more_remaining
-        || report.scratch.more_remaining
-}
-
-/// Next run when nothing is left to do.
-const RETIRE_IDLE_RECHECK_MS: i64 = 10 * 60 * 1_000;
-/// Next run while a lap or the trash is unfinished.
-const RETIRE_BUSY_RECHECK_MS: i64 = 60 * 1_000;
-/// Runs in a row without shrinking before `broker status` says so.
-pub(crate) const RETIRE_STALLED_RUNS: u32 = 3;
-/// Runs in a row in which the trash grew before `broker status` says so.
-pub(crate) const TRASH_GROWING_RUNS_ADVICE_AT: u32 = 3;
-/// The least time the recovery-archive bound gets in a retirement run, even
-/// when the phases before it used the lane (it runs before the drain).
-const RETIRE_ARCHIVE_BOUND_RESERVE: std::time::Duration = std::time::Duration::from_secs(20);
-/// The recovery-archive bound runs at most this often (ms) while its last
-/// pass found the archives within the bound: on the busiest repository it
-/// used 105 s and 339 s of two runs (listing 2,390 archives on a contended
-/// disk) to find them at a third of the bound, with the laps not reached.
-const RETIRE_ARCHIVE_BOUND_INTERVAL_MS: i64 = 30 * 60 * 1_000;
-
-/// Whether the recovery-archive bound is due this run: none is recorded, or the last pass found the archives
-/// over the bound, does not know their total (an archive it neither measured
-/// nor had a usable earlier size of, or a failed listing; an absent pool
-/// alone waits), removed some and left aged-out archives to remove when its budget ended, is at least
-/// [`RETIRE_ARCHIVE_BOUND_INTERVAL_MS`] old, or the clock went back. A
-/// `partial` pass that knows the total waits like a complete one: its
-/// listing's cursor resumes at the interval.
-fn archive_bound_due(last: Option<super::archive_bound::LastArchiveBound>, now_ms: i64) -> bool {
-    last.is_none_or(|last| {
-        last.over_bound
-            || !(last.total_known || last.only_pool_absent)
-            || last.eviction_unfinished
-            || now_ms < last.observed_at_ms
-            || now_ms - last.observed_at_ms >= RETIRE_ARCHIVE_BOUND_INTERVAL_MS
-    })
-}
-
-/// How long the open sessions' paths may take to resolve, from the start
-/// of a lane of `window`: all of it but the closed lap's floor, and never
-/// less than a third. A resolution that runs out keeps nothing, so a fixed
-/// third threw away 80 s and 63 s of resolution on the busiest repository
-/// (683 open checkouts, 60 s allowed) and left the closed lap unreached.
-fn open_paths_allowance(
-    window: std::time::Duration,
-    closed_floor: std::time::Duration,
-) -> std::time::Duration {
-    window.saturating_sub(closed_floor).max(window / 3)
-}
-
-/// Whether the closed lap runs before the strip passes: while at least
-/// [`RETIRE_LAP_BACKLOG_AT`] closed checkouts wait. Retiring a closed
-/// checkout removes its regenerable directories with it, and on the busiest
-/// repository 7 of 334 closed checkouts still had any to strip, while the
-/// strip passes used 38 s of the window before the lap.
-fn closed_lap_first(closed_folders: usize) -> bool {
-    closed_folders >= RETIRE_LAP_BACKLOG_AT
-}
-/// How long a retirement drain waits for the host-wide deleter lock: a
-/// little more than one catch-up slice ([`TRASH_CATCHUP_SLICE`]), which
-/// releases it between slices.
-const DELETER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(35);
-/// How often that wait tries the lock again: well under the catch-up
-/// lane's gap between slices.
-const DELETER_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(100);
-/// One catch-up slice: the deleter lock is held this long at most, then
-/// released for [`TRASH_CATCHUP_GAP`] so another drain can take it.
-pub(crate) const TRASH_CATCHUP_SLICE: std::time::Duration = std::time::Duration::from_secs(30);
-/// The gap between catch-up slices.
-const TRASH_CATCHUP_GAP: std::time::Duration = std::time::Duration::from_secs(1);
-/// The longest wait between slice attempts while another deleter keeps the
-/// host deleter lock.
-const TRASH_CATCHUP_BUSY_GAP_MAX: std::time::Duration = std::time::Duration::from_secs(16);
-
-/// The wait after the `streak`-th consecutive slice attempt that found the
-/// deleter lock held: 1, 2, 4, 8, then 16 seconds. On Mockup the flat one
-/// second made 20,435 attempts in a week, each re-reading the trash rows and
-/// the backlog, while the holder deleted for tens of minutes.
-fn trash_catchup_busy_gap(streak: u32) -> std::time::Duration {
-    let doublings = streak.saturating_sub(1).min(5);
-    (TRASH_CATCHUP_GAP * 2u32.pow(doublings)).min(TRASH_CATCHUP_BUSY_GAP_MAX)
-}
-
-/// The gap between catch-up slices while foreground work (a dependency
-/// install, a gate) writes to a volume the trash is on: the lane keeps
-/// reclaiming, but leaves the disk to the work an agent waits on.
-const TRASH_CATCHUP_FOREGROUND_GAP: std::time::Duration = std::time::Duration::from_secs(5);
-/// How long the catch-up lane keeps retrying a deleter lock held elsewhere
-/// before it ends.
-const TRASH_CATCHUP_BUSY_MAX: std::time::Duration = std::time::Duration::from_secs(120);
-/// How long a starting lane retries the lane lock, so a retirement run's
-/// momentary probe of it never turns a lane away.
-const TRASH_CATCHUP_LANE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
-/// Back-to-back laps one worker (or one `gc trash drain`) runs at most,
-/// each up to `checkout_trash::TRASH_CATCHUP_MAX`.
-pub(crate) const TRASH_CATCHUP_MAX_LAPS: usize = 3;
-/// How often a worker's lane retries a host lane held by another
-/// repository's lane.
-const TRASH_CATCHUP_LANE_RETRY: std::time::Duration = std::time::Duration::from_secs(45);
-/// File beside the lane lock in which a waiting lane names its repository.
-pub(crate) const TRASH_CATCHUP_WAITER_FILE: &str = "checkout-trash-catchup.waiting";
-/// A waiter note older than this is ignored (a waiter refreshes it at
-/// every retry).
-const TRASH_CATCHUP_WAITER_FRESH: std::time::Duration = std::time::Duration::from_secs(120);
-/// How long apart a lane that could not take the host lane probes it twice
-/// before concluding its own repository's live lane holds it.
-const TRASH_CATCHUP_OWN_RECHECK: std::time::Duration = std::time::Duration::from_millis(200);
-/// File name of the host-wide lock that keeps a second catch-up lane out.
-pub(crate) const TRASH_CATCHUP_LOCK_FILE: &str = "checkout-trash-catchup.lock";
-
-/// How long, and how many laps, catch-up runs back to back.
-/// What one pass over the stale, unconfirmable trash rows did: rows whose
-/// mover's start time was unreadable, so no process table can prove it gone.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct StaleTrashReconcile {
-    /// Rows confirmed (pending flipped) by this pass.
-    pub(crate) confirmed: usize,
-    /// Rows dropped: no entry by that name in a trash that is present.
-    pub(crate) dropped_missing: usize,
-    /// Kept: not a day old yet.
-    pub(crate) too_young: usize,
-    /// Kept: something else (another inode, a file, a link) has the name.
-    pub(crate) identity_changed: usize,
-    /// Kept: the session is open, or another open session uses its path.
-    pub(crate) session_in_use: usize,
-    /// Kept: the trash could not be read as recorded (absent, unmarked,
-    /// another device, an unmounted volume).
-    pub(crate) trash_unavailable: usize,
-    /// Confirmed rows dropped: no entry by that name in a trash that is
-    /// present, private, marked and on the recorded device.
-    pub(crate) confirmed_dropped_missing: usize,
-    /// Rows (confirmed or pending) rebound to the device their trash is on
-    /// now after a remount ([`crate::checkout_trash::rebind_rows`]).
-    pub(crate) rebound: usize,
-    /// Rows recording another device than their verified trash's current
-    /// one that failed their own proof (each cause is counted as
-    /// `checkout_trash_rebind_refused_<cause>`).
-    pub(crate) rebind_refused: usize,
-    /// Trash directories whose proven rows recorded more than one old
-    /// device (several remounts since they were written): an observation;
-    /// each row was rebound on its own proof.
-    pub(crate) rebind_proven_old_devices_mixed: usize,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct TrashCatchupBounds {
-    /// Wall time for all laps together.
-    pub(crate) total: std::time::Duration,
-    /// Wall time for one lap.
-    pub(crate) lap_max: std::time::Duration,
-    pub(crate) max_laps: usize,
-    /// Keep draining while any entry is deletable (the operator's command),
-    /// not only while the trash is behind.
-    pub(crate) until_empty: bool,
-    /// When the host lane is held by another repository's lane, try again
-    /// this often within `total` (the worker), instead of ending.
-    pub(crate) lane_retry: Option<std::time::Duration>,
-}
-
-impl TrashCatchupBounds {
-    /// The worker's lane process: up to [`TRASH_CATCHUP_MAX_LAPS`] laps of
-    /// `checkout_trash::TRASH_CATCHUP_MAX`, until no entry is deletable
-    /// (the worker starts it whenever the trash holds entries, so all of
-    /// its trash deletion runs unthrottled), waiting for another
-    /// repository's lane every [`TRASH_CATCHUP_LANE_RETRY`].
-    pub(crate) fn worker() -> Self {
-        let lap_max = crate::checkout_trash::TRASH_CATCHUP_MAX;
-        Self {
-            total: lap_max * TRASH_CATCHUP_MAX_LAPS as u32,
-            lap_max,
-            max_laps: TRASH_CATCHUP_MAX_LAPS,
-            until_empty: true,
-            lane_retry: Some(TRASH_CATCHUP_LANE_RETRY),
-        }
-    }
-}
-
-/// Whose catch-up lane holds the host lane lock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CatchupLaneState {
-    Free,
-    ThisRepository,
-    OtherRepository,
-}
-
-/// Why a continuing catch-up lane ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TrashCatchupEnd {
-    /// The trash is no longer behind (or empty).
-    CaughtUp,
-    /// The lane's wall-clock cap was reached.
-    Cap,
-    /// Critical memory pressure.
-    Pressure,
-    /// A slice removed nothing although it had time (entries in use or
-    /// failing, or an incomplete open-file observation).
-    NoProgress,
-    /// The deleter lock stayed held elsewhere.
-    DeleterBusy,
-    /// Another catch-up lane runs on this host, or the host state directory
-    /// is unavailable.
-    LaneBusy,
-}
-
-impl TrashCatchupEnd {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::CaughtUp => "caught_up",
-            Self::Cap => "cap",
-            Self::Pressure => "pressure",
-            Self::NoProgress => "no_progress",
-            Self::DeleterBusy => "deleter_busy",
-            Self::LaneBusy => "lane_busy",
-        }
-    }
-}
-
-/// What one continuing catch-up lane did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TrashCatchupReport {
-    pub(crate) end: TrashCatchupEnd,
-    pub(crate) slices: u32,
-    pub(crate) entries_removed: usize,
-    pub(crate) unlinks: usize,
-    pub(crate) bytes: u64,
-    /// Rows rebound after a remount, and rows refused a rebind, over the
-    /// lap's slices ([`crate::checkout_trash::RebindTally`]).
-    pub(crate) rebind: crate::checkout_trash::RebindTally,
-    /// Time spent inside drains (the rest is gaps and lock waits).
-    pub(crate) drain_time: std::time::Duration,
-    pub(crate) elapsed: std::time::Duration,
-    /// Slices that found the deleter lock held elsewhere.
-    pub(crate) busy_retries: u32,
-    /// When the first slice started (`None`: none did).
-    pub(crate) first_slice_at: Option<Instant>,
-    /// The lap found the host lane held by another repository's lane.
-    /// The lap found the host lane held by this repository's own lane
-    /// (any other holder, whatever its holder line says, is waited for).
-    pub(crate) lane_held_by_own_repository: bool,
-}
-
-impl TrashCatchupReport {
-    fn new() -> Self {
-        Self {
-            end: TrashCatchupEnd::CaughtUp,
-            slices: 0,
-            entries_removed: 0,
-            unlinks: 0,
-            bytes: 0,
-            rebind: crate::checkout_trash::RebindTally::default(),
-            drain_time: std::time::Duration::ZERO,
-            elapsed: std::time::Duration::ZERO,
-            busy_retries: 0,
-            first_slice_at: None,
-            lane_held_by_own_repository: false,
-        }
-    }
-}
-
-/// The volumes (device numbers) the trash rows' entries are on, each once.
-fn trash_row_devices(rows: &crate::checkout_trash::TrashRows) -> Vec<u64> {
-    let mut devices: Vec<u64> = rows
-        .values()
-        .flat_map(|entries| entries.values().map(|row| row.device))
-        .collect();
-    devices.sort_unstable();
-    devices.dedup();
-    devices
-}
-
-/// How one trash drain takes the deleter lock and paces itself.
-#[derive(Clone, Copy)]
-struct DrainOptions {
-    /// How long to wait for the host-wide deleter lock.
-    lock_wait: std::time::Duration,
-    /// Stop at the first reading of critical memory pressure (the
-    /// continuing catch-up lane) instead of slowing to the floor.
-    yield_on_memory_critical: bool,
-    /// The host-pressure reading.
-    sample: fn() -> crate::checkout_trash::HostPressure,
-    /// Deleter threads, each over its own entries and at its share of the
-    /// rate (1: the sequential drain).
-    threads: u32,
-}
-
-impl Default for DrainOptions {
-    fn default() -> Self {
-        Self {
-            lock_wait: std::time::Duration::ZERO,
-            yield_on_memory_critical: false,
-            sample: crate::checkout_trash::sample_host_pressure,
-            threads: 1,
-        }
-    }
-}
-
-/// The share of a retirement run's window kept for the trash drain, as
-/// `(numerator, denominator)`: a third normally, half while the trash is
-/// behind ([`crate::checkout_trash::TrashBacklog::behind`]). The phases
-/// before the drain share the rest (each keeps its own floor), so the drain
-/// never runs on whatever they left, and they never get less than half.
-const fn trash_drain_share(behind: bool) -> (u32, u32) {
-    if behind { (1, 2) } else { (1, 3) }
-}
-
-/// When the phases before the drain must end: the window less the drain's
-/// share.
-fn retirement_sweep_deadline(
-    started: Instant,
-    window: std::time::Duration,
-    behind: bool,
-) -> Instant {
-    let (numerator, denominator) = trash_drain_share(behind);
-    started + window - window * numerator / denominator
-}
-
-/// The drain's deadline: the lane's own, or its full share from `now` when
-/// the phases before it ran past their deadline (a phase's floor may), so
-/// the drain always gets its budget and never more than that past the lane.
-fn trash_drain_deadline(
-    deadline: Instant,
-    now: Instant,
-    window: std::time::Duration,
-    behind: bool,
-) -> Instant {
-    let (numerator, denominator) = trash_drain_share(behind);
-    deadline.max(now + window * numerator / denominator)
-}
-
-/// Runs in a row in which the trash grew: one more when `pending` is above
-/// `previous_pending`, reset when it fell, kept when unchanged.
-fn next_trash_growing_runs(previous_runs: u32, previous_pending: usize, pending: usize) -> u32 {
-    match pending.cmp(&previous_pending) {
-        std::cmp::Ordering::Greater => previous_runs.saturating_add(1),
-        std::cmp::Ordering::Less => 0,
-        std::cmp::Ordering::Equal => previous_runs,
-    }
-}
+use pass_limits::RETIRE_LAP_BACKLOG_MIN_SHARE;
+use pass_limits::RETIRE_PAGE;
+use pass_limits::RETIRE_PIN_CANDIDATES_MAX;
+use pass_limits::RETIRE_PIN_PRUNE_BUDGET;
+#[cfg(test)]
+use pass_limits::RETIRE_PIN_PRUNE_INTERVAL_MS;
+use pass_limits::RETIRE_SUPERSEDED_MAX;
+#[cfg(not(test))]
+use pass_limits::RETIRED_PIN_CHECKS_PER_RUN;
+#[cfg(test)]
+use pass_limits::RETIRED_PIN_CHECKS_PER_RUN;
+use pass_limits::closed_lap_floor;
+use pass_limits::lane_lock_reap_due;
+use pass_limits::retire_pin_prune_due;
+use pass_shares::RETIRE_CLEANED_LAP_MIN_SHARE;
+use pass_shares::RETIRE_IDLE_STRIP_BACKLOG_AT;
+use pass_shares::RETIRE_IDLE_STRIP_BACKLOG_MIN_SHARE;
+use pass_shares::RETIRE_IDLE_STRIP_MIN_SHARE;
+use pass_shares::RETIRE_LAP_MIN_SHARE;
+use pass_shares::RETIRE_PARK_MIN_SHARE;
+use pass_shares::RETIRE_STRIP_MIN_SHARE;
+use pass_shares::retirement_run_busy;
+use pass_shares::retirement_run_busy_ignoring_lane_ownership;
+#[cfg(test)]
+use pass_shares::retirement_run_has_other_work;
+#[cfg(test)]
+use schedule_limits::RETIRE_ARCHIVE_BOUND_INTERVAL_MS;
+use schedule_limits::RETIRE_ARCHIVE_BOUND_RESERVE;
+use schedule_limits::RETIRE_BUSY_RECHECK_MS;
+use schedule_limits::RETIRE_IDLE_RECHECK_MS;
+pub(crate) use schedule_limits::RETIRE_STALLED_RUNS;
+pub(crate) use schedule_limits::TRASH_GROWING_RUNS_ADVICE_AT;
+use schedule_limits::archive_bound_due;
+use schedule_limits::closed_lap_first;
+use schedule_limits::open_paths_allowance;
 
 /// A remembered keep is judged again after this long, by attempt: 1 h, then
 /// 6 h, then every 24 h. A changed HEAD or index is judged at once.
 const RETIRE_KEEP_BACKOFF_MS: [i64; 3] = [3_600_000, 6 * 3_600_000, 24 * 3_600_000];
+
 /// A checkout refused only because another process held the JJ workspace lock
 /// is judged again after this long, however often it happened: the lock is
 /// held for seconds, and the escalating back-off above left such a checkout
 /// waiting up to a day.
 const WORKSPACE_LOCK_BUSY_BACKOFF_MS: i64 = 5 * 60 * 1_000;
+
 /// Remembered keeps at most; the oldest go first.
 const RETIRE_KEEPS_MAX: usize = 4_096;
+
 /// The longest one process-use observation may take: the run's single one,
 /// or the fresh one a caller outside the lane takes before a rename.
 const RETIRE_PROCESS_USE_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// How long the one retry of a run's open-file observation may let `lsof`
 /// run, after the first ran out of its 10 s.
 const RETIRE_PROCESS_USE_RETRY_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -578,9 +185,11 @@ pub(crate) fn process_use_failure(
 
 /// Keep details are cut to this many bytes.
 const RETIRE_KEEP_DETAIL_MAX: usize = 400;
+
 /// Inline retirement after an automatic close runs only with at least this
 /// much of the caller's deadline left, and uses at most this much.
 const RETIRE_INLINE_MIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+
 const RETIRE_INLINE_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[cfg(test)]
@@ -884,6 +493,7 @@ impl Drop for FinishRetirementScope {
 /// Meta key: why `finish` left a session's checkout in the pool (JSON:
 /// session id to [`FinishKeep`]), read by the retirement lane.
 pub(crate) const FINISH_KEEPS_KEY: &str = "checkout_retirement.finish_keeps";
+
 /// Recorded finish keeps at most; the lowest ids go first.
 const FINISH_KEEPS_MAX: usize = 16_384;
 
@@ -1169,6 +779,7 @@ pub(crate) struct RetireRun {
 /// The least lap time left for a lane slice to start a judgement.
 #[cfg(not(test))]
 const RETIRE_INSPECTION_MIN_LEFT: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[cfg(test)]
 const RETIRE_INSPECTION_MIN_LEFT: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -5692,18 +5303,6 @@ impl Broker {
         }
     }
 }
-
-mod adopted;
-mod adopted_scope;
-mod archive_lookup;
-mod lane;
-mod lane_days;
-pub(crate) use adopted::AdoptedRetirementReport;
-pub(super) use adopted_scope::{AdoptedIdentity, AdoptedMoveScope, adopted_move_admitted};
-use archive_lookup::ArchiveLookup;
-pub(crate) use lane::{
-    RETIRE_LANE_IDLE_ADVICE_AT, RetirementLaneRecord, retirement_lane_lock_path,
-};
 
 /// Whether `slot` lies under `temporary` (the system temporary directory's
 /// slot fallback), comparing resolved paths where they resolve.
