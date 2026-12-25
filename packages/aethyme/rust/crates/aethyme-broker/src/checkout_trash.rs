@@ -33,6 +33,15 @@
 //! checkout is in Git, in a verified recovery archive, or catalogued
 //! regenerable output may move it here.
 
+pub(crate) use dir_handles::fstat;
+pub(crate) use dir_handles::fstatat_nofollow;
+pub(crate) use dir_handles::open_dir_nofollow;
+pub(crate) use dir_handles::openat_dir_nofollow;
+use empty_trash_removal::remove_trash_if_empty;
+pub(crate) use entry_state_checks::TrashEntryState;
+pub(crate) use entry_state_checks::entry_created_ms;
+pub(crate) use entry_state_checks::stale_unconfirmable;
+pub(crate) use entry_state_checks::trash_entry_state;
 pub(crate) use environment_removal::BestEffortEnvironmentsScope;
 use environment_removal::destroy_environments;
 pub(crate) use identity_checks::IdentityMismatch;
@@ -56,35 +65,6 @@ use limits::TRASH_LOCATION_CHECK_EVERY;
 use limits::TRASH_MARKER;
 use limits::TRASH_MARKER_CONTENT;
 pub(crate) use lock_checks::foreign_worktree_lock;
-use std::collections::BTreeMap;
-use std::ffi::CString;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
-
-mod dir_handles;
-mod empty_trash_removal;
-mod entry_state_checks;
-mod environment_removal;
-mod identity_checks;
-mod limits;
-mod lock_checks;
-mod names;
-mod open_checks;
-mod open_errors;
-mod trash_dir;
-
-pub(crate) use dir_handles::fstat;
-pub(crate) use dir_handles::fstatat_nofollow;
-pub(crate) use dir_handles::open_dir_nofollow;
-pub(crate) use dir_handles::openat_dir_nofollow;
-use empty_trash_removal::remove_trash_if_empty;
-pub(crate) use entry_state_checks::TrashEntryState;
-pub(crate) use entry_state_checks::entry_created_ms;
-pub(crate) use entry_state_checks::stale_unconfirmable;
-pub(crate) use entry_state_checks::trash_entry_state;
 pub(crate) use names::TrashRows;
 pub(crate) use names::TrashedCheckout;
 pub(crate) use names::c_name;
@@ -94,9 +74,40 @@ pub(crate) use open_checks::open_trash;
 pub(crate) use open_checks::open_trash_classified;
 pub(crate) use open_errors::TrashOpenError;
 pub(crate) use open_errors::errno_cause;
+use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 pub(crate) use trash_dir::TrashDir;
 pub(crate) use trash_dir::is_directory;
 pub(crate) use trash_dir::new_entry_name;
+
+mod dir_handles;
+mod empty_trash_removal;
+mod entry_name_checks;
+mod entry_state_checks;
+mod environment_removal;
+mod identity_checks;
+mod limits;
+mod lock_checks;
+mod names;
+mod open_checks;
+mod open_errors;
+mod rebind_checks;
+mod rebind_refusal;
+mod rebind_tally;
+mod trash_dir;
+
+pub(crate) use entry_name_checks::is_broker_entry_name;
+pub(crate) use entry_name_checks::is_broker_entry_name_for;
+pub(crate) use entry_name_checks::registration_of;
+pub(crate) use rebind_checks::apply_rebind;
+pub(crate) use rebind_checks::rebind_rows;
+pub(crate) use rebind_refusal::RebindRefusal;
+pub(crate) use rebind_tally::RebindTally;
 
 static TRASH_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -113,348 +124,6 @@ thread_local! {
     /// [`BestEffortEnvironmentsScope`]).
     static ENVIRONMENTS_BEST_EFFORT: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
-}
-
-/// Why a trash row recorded on another device than its trash's current one
-/// was not rebound to it ([`rebind_rows`]). Each names a counter
-/// (`checkout_trash_rebind_refused_<cause>`) and never a path or an id.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum RebindRefusal {
-    /// The trash is not a real directory, not owned by this user, open to
-    /// group or others, or without the broker's marker.
-    TrashUnverified,
-    /// The entry name is not a broker entry name for the row's session.
-    NameNotForSession,
-    /// No entry by that name.
-    EntryMissing,
-    /// The entry could not be looked at.
-    EntryUnreadable,
-    /// The entry is not a real directory.
-    NotADirectory,
-    /// The entry is on another device than the trash (a mount point).
-    EntryOnOtherDevice,
-    /// The entry has another inode than recorded: another directory.
-    InodeChanged,
-}
-
-impl RebindRefusal {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::TrashUnverified => "trash_unverified",
-            Self::NameNotForSession => "name_not_for_session",
-            Self::EntryMissing => "entry_missing",
-            Self::EntryUnreadable => "entry_unreadable",
-            Self::NotADirectory => "not_a_directory",
-            Self::EntryOnOtherDevice => "entry_on_other_device",
-            Self::InodeChanged => "inode_changed",
-        }
-    }
-
-    const fn counter(self) -> &'static str {
-        match self {
-            Self::TrashUnverified => "checkout_trash_rebind_refused_trash_unverified",
-            Self::NameNotForSession => "checkout_trash_rebind_refused_name_not_for_session",
-            Self::EntryMissing => "checkout_trash_rebind_refused_entry_missing",
-            Self::EntryUnreadable => "checkout_trash_rebind_refused_entry_unreadable",
-            Self::NotADirectory => "checkout_trash_rebind_refused_not_a_directory",
-            Self::EntryOnOtherDevice => "checkout_trash_rebind_refused_entry_on_other_device",
-            Self::InodeChanged => "checkout_trash_rebind_refused_inode_changed",
-        }
-    }
-}
-
-/// What rebinding found over a set of trash rows: rows rebound, rows
-/// refused by cause (one per row), and trash looks whose proven rows
-/// recorded more than one old device (an observation: several remounts
-/// since the rows were written; each such row was still rebound on its own
-/// proof).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct RebindTally {
-    pub(crate) rebound: usize,
-    pub(crate) refused: BTreeMap<&'static str, usize>,
-    pub(crate) proven_old_devices_mixed: usize,
-}
-
-impl RebindTally {
-    pub(crate) fn refused_total(&self) -> usize {
-        self.refused.values().sum()
-    }
-
-    /// Count one row refused (`checkout_trash_rebind_refused_<cause>`).
-    pub(crate) fn refuse(&mut self, cause: RebindRefusal) {
-        *self.refused.entry(cause.as_str()).or_default() += 1;
-        crate::phase_telemetry::add(cause.counter(), Duration::ZERO);
-    }
-
-    pub(crate) fn merge(&mut self, other: &Self) {
-        self.rebound += other.rebound;
-        self.proven_old_devices_mixed += other.proven_old_devices_mixed;
-        for (cause, count) in &other.refused {
-            *self.refused.entry(cause).or_default() += count;
-        }
-    }
-}
-
-/// Rebind decisions for the rows `rows` of the trash `trash_dir` after a
-/// remount: each `(entry name, device it is on now)`. A remount gives every
-/// directory on the volume a new device number and keeps inode numbers, so
-/// a row whose entry is found again on the trash's current device, with its
-/// recorded inode and under the name the broker made for its session, is
-/// the same directory: only its recorded device is stale.
-///
-/// Each row stands on its own proof: the trash, opened by name under its
-/// pool without following a link, is the broker's (a real directory owned
-/// by this user, closed to group and others, holding the broker's marker);
-/// the row records another device than the trash's current one (a row on
-/// the current device is never a remount: another inode there is another
-/// directory); its entry is a real directory on the trash's current device
-/// with the recorded inode; and the entry name is a broker entry name whose
-/// session field is the row's session. The name is generated once per move
-/// (milliseconds, session, mover pid, nonce) and never reused, so no other
-/// row's state is needed: a row refused for good never blocks the others,
-/// and rows written before several remounts are each rebound.
-///
-/// Nothing is concluded, and nothing counted, when the directory is not
-/// named as the trash, no pool or trash can be opened by that path (an
-/// unmounted volume, a link), or no row records another device than the
-/// trash's: the trash's ownership, mode and marker are checked only once
-/// some row needs a rebind. Refusals are counted per row into `tally`
-/// (rebinds are counted by the caller once written). Read-only; the trash
-/// is never created.
-pub(crate) fn rebind_rows(
-    trash_dir: &Path,
-    rows: &BTreeMap<String, TrashRow>,
-    tally: &mut RebindTally,
-) -> Vec<(String, u64)> {
-    if trash_dir.file_name().and_then(|name| name.to_str()) != Some(TRASH_DIR) {
-        return Vec::new();
-    }
-    let Some(pool) = trash_dir.parent() else {
-        return Vec::new();
-    };
-    let Ok(pool_fd) = open_dir_nofollow(pool) else {
-        return Vec::new();
-    };
-    let Ok(trash) = openat_dir_nofollow(pool_fd.as_raw_fd(), TRASH_DIR) else {
-        return Vec::new();
-    };
-    let Ok(stat) = fstat(trash.as_raw_fd()) else {
-        return Vec::new();
-    };
-    #[allow(clippy::unnecessary_cast)]
-    let current_device = stat.st_dev as u64;
-    let applying = rows
-        .iter()
-        .filter(|(_, row)| row.device != current_device)
-        .collect::<Vec<_>>();
-    if applying.is_empty() {
-        return Vec::new();
-    }
-    let _span = crate::phase_telemetry::span("checkout_trash_rebind");
-    // SAFETY: `geteuid` has no preconditions.
-    let uid = unsafe { libc::geteuid() };
-    if !is_directory(&stat)
-        || stat.st_uid != uid
-        || stat.st_mode & 0o077 != 0
-        || !holds_broker_marker(trash.as_raw_fd())
-    {
-        for _ in &applying {
-            tally.refuse(RebindRefusal::TrashUnverified);
-        }
-        return Vec::new();
-    }
-    let mut decided = Vec::new();
-    let mut old_devices = std::collections::BTreeSet::new();
-    for (name, row) in applying {
-        match rebind_proof(trash.as_raw_fd(), current_device, name, row) {
-            Ok(device) => {
-                old_devices.insert(row.device);
-                decided.push((name.clone(), device));
-            }
-            Err(cause) => tally.refuse(cause),
-        }
-    }
-    if old_devices.len() > 1 {
-        tally.proven_old_devices_mixed += 1;
-        crate::phase_telemetry::add(
-            "checkout_trash_rebind_proven_old_devices_mixed",
-            Duration::ZERO,
-        );
-    }
-    decided
-}
-
-/// The per-row proof of [`rebind_rows`] in the verified trash `trash_fd`
-/// on `current_device`: the device to rebind `row` (recorded as `name`) to.
-fn rebind_proof(
-    trash_fd: RawFd,
-    current_device: u64,
-    name: &str,
-    row: &TrashRow,
-) -> Result<u64, RebindRefusal> {
-    if !is_broker_entry_name_for(name, row.session_id) {
-        return Err(RebindRefusal::NameNotForSession);
-    }
-    let stat = fstatat_nofollow(trash_fd, name).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            RebindRefusal::EntryMissing
-        } else {
-            RebindRefusal::EntryUnreadable
-        }
-    })?;
-    if !is_directory(&stat) {
-        return Err(RebindRefusal::NotADirectory);
-    }
-    #[allow(clippy::unnecessary_cast)]
-    let (device, inode) = (stat.st_dev as u64, stat.st_ino as u64);
-    if device != current_device {
-        return Err(RebindRefusal::EntryOnOtherDevice);
-    }
-    if inode != row.inode {
-        return Err(RebindRefusal::InodeChanged);
-    }
-    Ok(device)
-}
-
-/// Whether the trash open as `trash_fd` holds the broker's marker: a
-/// regular file (opened without following a link or blocking on a FIFO)
-/// with the broker's content.
-fn holds_broker_marker(trash_fd: RawFd) -> bool {
-    let Ok(marker) = c_name(TRASH_MARKER) else {
-        return false;
-    };
-    // SAFETY: `marker` is NUL-terminated and `trash_fd` is open.
-    let Ok(fd) = checked(unsafe {
-        libc::openat(
-            trash_fd,
-            marker.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    }) else {
-        return false;
-    };
-    // SAFETY: `fd` was just opened and is owned here.
-    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let regular =
-        fstat(file.as_raw_fd()).is_ok_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFREG);
-    let mut content = String::new();
-    regular
-        && std::io::Read::read_to_string(&mut file, &mut content).is_ok()
-        && content == TRASH_MARKER_CONTENT
-}
-
-/// Rebind the stored row `name` of one trash's `entries` from `read` (the
-/// row [`rebind_rows`] proved) to `device` (the device that proof was taken
-/// against), inside the caller's compare-and-set: only when the stored row
-/// is still exactly `read`. Only the device changes and the identity mark
-/// is cleared; a pending row stays pending. True when rebound.
-pub(crate) fn apply_rebind(
-    entries: &mut BTreeMap<String, TrashRow>,
-    name: &str,
-    read: &TrashRow,
-    device: u64,
-) -> bool {
-    match entries.get_mut(name) {
-        Some(stored) if stored == read => {
-            stored.device = device;
-            stored.identity_mismatch = None;
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Whether `name` is a broker entry name ([`is_broker_entry_name`]) whose
-/// session field is `session_id`.
-pub(crate) fn is_broker_entry_name_for(name: &str, session_id: i64) -> bool {
-    is_broker_entry_name(name)
-        && name
-            .split('-')
-            .nth(1)
-            .and_then(|session| session.parse::<i64>().ok())
-            == Some(session_id)
-}
-
-/// Whether `name` has the shape of an entry the broker names:
-/// `<13-digit ms>-<session>-<pid>-<nonce>`, all decimal.
-pub(crate) fn is_broker_entry_name(name: &str) -> bool {
-    let parts = name.split('-').collect::<Vec<_>>();
-    parts.len() == 4
-        && parts[0].len() == 13
-        && parts
-            .iter()
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-}
-
-/// The registration (worktree admin directory) of `worktree`, looked up from
-/// the repository side: Git must list the checkout, exactly one directory
-/// directly under `<common>/worktrees/` must have a `gitdir` naming
-/// `<worktree>/.git`, and the checkout's own `.git` file must point at that
-/// same directory. Any mismatch is an error.
-pub(crate) fn registration_of(
-    repo: &crate::git::GitRepo,
-    common_dir: &Path,
-    worktree: &Path,
-) -> Result<PathBuf, String> {
-    let canonical_worktree = worktree
-        .canonicalize()
-        .map_err(|error| format!("cannot resolve {}: {error}", worktree.display()))?;
-    let listed = repo
-        .worktree_inventory_for_run()
-        .map_err(|error| format!("cannot list worktrees: {error}"))?
-        .iter()
-        .any(|entry| entry.path.canonicalize().ok().as_ref() == Some(&canonical_worktree));
-    if !listed {
-        return Err("Git does not list this checkout as a worktree".into());
-    }
-    let expected_dot_git = canonical_worktree.join(".git");
-    let registrations = common_dir
-        .join("worktrees")
-        .canonicalize()
-        .map_err(|error| format!("cannot resolve the worktree registrations: {error}"))?;
-    let mut found = Vec::new();
-    for entry in std::fs::read_dir(&registrations)
-        .map_err(|error| format!("cannot read the worktree registrations: {error}"))?
-        .filter_map(Result::ok)
-    {
-        let admin = entry.path();
-        let Ok(metadata) = std::fs::symlink_metadata(&admin) else {
-            continue;
-        };
-        if !metadata.is_dir() {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(admin.join("gitdir")) else {
-            continue;
-        };
-        let named = admin.join(text.trim());
-        if named.canonicalize().ok().as_ref() == Some(&expected_dot_git) {
-            found.push(admin);
-        }
-    }
-    let [admin] = found.as_slice() else {
-        return Err(format!("{} registrations name this checkout", found.len()));
-    };
-    let pointed = std::fs::read_to_string(&expected_dot_git)
-        .ok()
-        .and_then(|text| {
-            text.lines()
-                .next()
-                .and_then(|line| line.strip_prefix("gitdir:"))
-                .map(|target| PathBuf::from(target.trim()))
-        })
-        .map(|target| {
-            if target.is_absolute() {
-                target
-            } else {
-                canonical_worktree.join(target)
-            }
-        })
-        .and_then(|target| target.canonicalize().ok());
-    if pointed.as_ref() != admin.canonicalize().ok().as_ref() {
-        return Err("the checkout's .git file names another registration".into());
-    }
-    Ok(admin.clone())
 }
 
 /// `rename` that refuses to replace an existing destination:
