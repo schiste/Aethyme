@@ -1,7 +1,5 @@
 //! A process's command line from `KERN_PROCARGS2`.
 
-use super::*;
-
 /// The command line of `pid` from `KERN_PROCARGS2`, its argument words
 /// joined by single spaces as `ProcessTable::parse` reads `ps` output.
 pub(in super::super) fn args(pid: i64) -> Option<String> {
