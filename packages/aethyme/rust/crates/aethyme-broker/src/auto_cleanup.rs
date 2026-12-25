@@ -31,8 +31,37 @@ use crate::{Broker, BrokerOpError, GitRepo};
 use built_in_rules::BUILD_MANIFESTS;
 pub use built_in_rules::BUILT_IN_REGENERABLE;
 use built_in_rules::GLOB_PROBES;
+pub(crate) use cohort_accessors::ClosedArtifactCheckoutCohortResolution;
+#[cfg(test)]
+use cohort_identity_checks::cohort_identity_still_holds;
+#[cfg(test)]
+use cohort_scan_limits::AFTER_REMOVAL_COHORT_HOOK;
+#[cfg(test)]
+use cohort_scan_limits::COHORT_SCAN_LIMITS;
+#[cfg(test)]
+use cohort_scan_limits::GIT_REMOVAL_FAILS_PART_WAY;
+#[cfg(test)]
+pub(crate) use cohort_scan_limits::LAP_LANDED_PROOF_EXHAUSTS_BUDGET;
+#[cfg(test)]
+use cohort_scan_limits::PUT_OFF_CURSOR_RACE;
+#[cfg(test)]
+use cohort_scan_limits::RETIREMENT_EXHAUSTS_ITS_SHARE;
+#[cfg(test)]
+use cohort_scan_limits::SELECTION_EXHAUSTS_ITS_SHARE;
+use cohort_scan_limits::cleanup_cohort_page_cap;
+use cohort_scan_limits::cleanup_cohort_scan_page_size;
+pub(crate) use cohort_types::AutoCleanupCandidate;
+use cohort_types::AutoCleanupCheckoutGroup;
+pub(crate) use cohort_types::ClosedArtifactCheckoutCohort;
+pub(crate) use cohort_types::ClosedArtifactCheckoutCohortUnavailableReason;
+use cohort_types::ClosedArtifactSessionSnapshot;
 pub(crate) use containment_checks::containment;
 use counting_scan::CountingRecordScan;
+use cursors::AutoCleanupCursor;
+pub(crate) use cursors::AutoCleanupProgressMarker;
+use cursors::SessionRetirementCursor;
+use cursors::decode_auto_cleanup_cursor;
+use cursors::decode_session_retirement_cursor;
 pub(crate) use disposable_prefixes::disposable_ignored_directory_prefixes;
 #[cfg(test)]
 use empty_directory_checks::EMPTY_IGNORED_DIRECTORY_DEPTH_LIMIT;
@@ -45,6 +74,9 @@ use generated_file_checks::unmodified_generated_artifact;
 use generated_layout_checks::hypothesis_database;
 use generated_layout_checks::playwright_html_report;
 use generated_layout_checks::playwright_output_directory;
+use historical_instance_checks::AutoCleanupGroupInspection;
+use historical_instance_checks::AutoCleanupGroupScan;
+use historical_instance_checks::proves_removed_historical_instance;
 pub(crate) use idle_strip_config::IDLE_STRIP_CONFIG_KEY;
 pub(crate) use idle_strip_config::idle_strip_after_ms;
 pub(crate) use idle_strip_config::parse_idle_strip_after_hours;
@@ -63,6 +95,9 @@ pub(crate) use interrupted_removal_checks::interrupted_removal_deletions;
 use interrupted_removal_checks::interrupted_removal_in;
 pub(crate) use interrupted_removal_checks::unclean_reason_resuming_interrupted_removal;
 pub(crate) use interrupted_removal_checks::uncommitted_reason;
+#[cfg(test)]
+use lap_order::auto_cleanup_lap_range;
+use lap_order::checkout_group_cursor_session_id;
 use live_overlap_checks::first_live_worktree_overlap;
 pub(crate) use live_overlap_checks::live_worktree_overlap;
 use live_overlap_checks::now_ms;
@@ -121,6 +156,31 @@ use protected_name_checks::PROTECTED_NAME_REASON;
 use protected_name_checks::protected_ignored_path;
 use protected_name_checks::regenerable_dir;
 pub(crate) use protected_name_checks::regenerable_file_config_line;
+use registration_checks::registration_head;
+use registration_checks::registration_names_checkout;
+use registration_checks::resolve_branch_ref_in_common;
+use reproof_lanes::ClosedCohortPurpose;
+pub(crate) use reproof_lanes::OWNERSHIP_REPROOF_DEVICE_RENUMBER;
+pub(crate) use reproof_lanes::OWNERSHIP_REPROOF_VOLUME_UUID;
+pub(crate) use reproof_lanes::OwnershipReproofLane;
+use reproof_verdict::CHECKOUT_DIRECTORY_MISSING;
+use reproof_verdict::OWNERSHIP_ADOPTED_ONLY;
+#[cfg(test)]
+use reproof_verdict::OWNERSHIP_REPROOF_REFUSAL_COUNTERS;
+use reproof_verdict::OWNERSHIP_WITNESS_LEGACY;
+use reproof_verdict::OWNERSHIP_WITNESS_NEVER_RECORDED;
+#[cfg(test)]
+use reproof_verdict::REGISTRATION_REFUSAL;
+#[cfg(test)]
+use reproof_verdict::REPROOF_HEAD_MOVED;
+use reproof_verdict::REPROOF_NOTHING_TO_REPROVE;
+pub(crate) use reproof_verdict::REPROOF_ORPHAN_LEGACY_PROOF;
+pub(crate) use reproof_verdict::RenumberReproofEvidence;
+pub(crate) use reproof_verdict::ReproofFailure;
+pub(crate) use reproof_verdict::ownership_reproof_decision;
+pub(crate) use reproof_verdict::ownership_reproof_refusal_counter;
+#[cfg(test)]
+pub(crate) use reproof_verdict::renumber_reproof_refusal;
 use retirement_limits::LANDED_BUDGET_BACKOFF_BASE_MS;
 use retirement_limits::LANDED_BUDGET_BACKOFF_KEY;
 use retirement_limits::LANDED_BUDGET_BACKOFF_MAX_ENTRIES;
@@ -175,6 +235,9 @@ pub(crate) use venv_marker_effective::venv_markers_gained;
 pub(crate) use venv_marker_effective::venv_markers_record;
 
 mod built_in_rules;
+mod capacity_slice;
+mod check_timings;
+mod checkout_outcomes;
 mod cohort_accessors;
 mod cohort_aliases;
 mod cohort_for_removal;
@@ -193,6 +256,7 @@ mod cursors;
 mod disposable_prefixes;
 mod empty_directory_checks;
 mod fast_judging;
+mod gate_check_counts;
 mod generated_file_checks;
 mod generated_layout_checks;
 mod historical_instance_checks;
@@ -201,10 +265,13 @@ mod ignored_blocker_checks;
 mod ignored_classification_verdict;
 mod ignored_status_checks;
 mod interrupted_removal_checks;
+mod kept_reason_codes;
+mod lane_telemetry;
 mod lap_order;
 mod live_overlap_checks;
 mod live_path_resolution;
 mod live_paths;
+mod memo_hits;
 mod operation_config;
 mod ownership_reproof_checks;
 mod pass_limits;
@@ -216,79 +283,56 @@ mod proof_git_run;
 mod proof_git_seam;
 mod protected_name_checks;
 mod registration_checks;
+mod report;
+mod report_absorb;
+mod report_records;
 mod reproof_counters;
 mod reproof_lanes;
 mod reproof_verdict;
 mod retirement_limits;
+mod retirement_records;
+mod retirement_summary;
+mod retirement_views;
 mod selection_limits;
 mod stash_list_memo;
 mod status_records;
+mod summary_fields;
 mod tagged_cache_checks;
 mod unclean_checks;
 mod uncommitted_verdict;
 mod venv_marker_config;
 mod venv_marker_effective;
 
-pub(crate) use cohort_accessors::ClosedArtifactCheckoutCohortResolution;
-#[cfg(test)]
-use cohort_identity_checks::cohort_identity_still_holds;
-#[cfg(test)]
-use cohort_scan_limits::AFTER_REMOVAL_COHORT_HOOK;
-#[cfg(test)]
-use cohort_scan_limits::COHORT_SCAN_LIMITS;
-#[cfg(test)]
-use cohort_scan_limits::GIT_REMOVAL_FAILS_PART_WAY;
-#[cfg(test)]
-pub(crate) use cohort_scan_limits::LAP_LANDED_PROOF_EXHAUSTS_BUDGET;
-#[cfg(test)]
-use cohort_scan_limits::PUT_OFF_CURSOR_RACE;
-#[cfg(test)]
-use cohort_scan_limits::RETIREMENT_EXHAUSTS_ITS_SHARE;
-#[cfg(test)]
-use cohort_scan_limits::SELECTION_EXHAUSTS_ITS_SHARE;
-use cohort_scan_limits::cleanup_cohort_page_cap;
-use cohort_scan_limits::cleanup_cohort_scan_page_size;
-pub(crate) use cohort_types::AutoCleanupCandidate;
-use cohort_types::AutoCleanupCheckoutGroup;
-pub(crate) use cohort_types::ClosedArtifactCheckoutCohort;
-pub(crate) use cohort_types::ClosedArtifactCheckoutCohortUnavailableReason;
-use cohort_types::ClosedArtifactSessionSnapshot;
-use cursors::AutoCleanupCursor;
-pub(crate) use cursors::AutoCleanupProgressMarker;
-use cursors::SessionRetirementCursor;
-use cursors::decode_auto_cleanup_cursor;
-use cursors::decode_session_retirement_cursor;
-use historical_instance_checks::AutoCleanupGroupInspection;
-use historical_instance_checks::AutoCleanupGroupScan;
-use historical_instance_checks::proves_removed_historical_instance;
-#[cfg(test)]
-use lap_order::auto_cleanup_lap_range;
-use lap_order::checkout_group_cursor_session_id;
-use registration_checks::registration_head;
-use registration_checks::registration_names_checkout;
-use registration_checks::resolve_branch_ref_in_common;
-use reproof_lanes::ClosedCohortPurpose;
-pub(crate) use reproof_lanes::OWNERSHIP_REPROOF_DEVICE_RENUMBER;
-pub(crate) use reproof_lanes::OWNERSHIP_REPROOF_VOLUME_UUID;
-pub(crate) use reproof_lanes::OwnershipReproofLane;
-use reproof_verdict::CHECKOUT_DIRECTORY_MISSING;
-use reproof_verdict::OWNERSHIP_ADOPTED_ONLY;
-#[cfg(test)]
-use reproof_verdict::OWNERSHIP_REPROOF_REFUSAL_COUNTERS;
-use reproof_verdict::OWNERSHIP_WITNESS_LEGACY;
-use reproof_verdict::OWNERSHIP_WITNESS_NEVER_RECORDED;
-#[cfg(test)]
-use reproof_verdict::REGISTRATION_REFUSAL;
-#[cfg(test)]
-use reproof_verdict::REPROOF_HEAD_MOVED;
-use reproof_verdict::REPROOF_NOTHING_TO_REPROVE;
-pub(crate) use reproof_verdict::REPROOF_ORPHAN_LEGACY_PROOF;
-pub(crate) use reproof_verdict::RenumberReproofEvidence;
-pub(crate) use reproof_verdict::ReproofFailure;
-pub(crate) use reproof_verdict::ownership_reproof_decision;
-pub(crate) use reproof_verdict::ownership_reproof_refusal_counter;
-#[cfg(test)]
-pub(crate) use reproof_verdict::renumber_reproof_refusal;
+pub(crate) use capacity_slice::CAPACITY_REMOVAL_SLICE_KEY;
+pub use capacity_slice::CapacityRemovalSlice;
+pub use check_timings::AutoCleanupCheckTimings;
+pub use check_timings::CheckTiming;
+pub use checkout_outcomes::AutoKeptCheckout;
+pub use checkout_outcomes::AutoRemovedCheckout;
+use checkout_outcomes::outermost_blockers;
+pub use gate_check_counts::AutoCleanupGateChecks;
+pub(crate) use gate_check_counts::GATE_RUNNING_OWN_SESSION;
+pub(crate) use gate_check_counts::GATE_RUNNING_PATH;
+pub(crate) use gate_check_counts::GATE_RUNNING_UNKNOWN_OWNER;
+pub(crate) use gate_check_counts::gate_keep_kind;
+pub use kept_reason_codes::kept_reason_code;
+use lane_telemetry::duration_ms;
+use lane_telemetry::record_lane_telemetry;
+pub use memo_hits::AutoCleanupMemoHits;
+pub use report::AutoCleanupLanes;
+pub use report::AutoCleanupReport;
+pub use report::InventoryWait;
+use report::deadline_expired_at;
+pub(crate) use retirement_records::likely_landed_order;
+use retirement_records::merged_pull_request_lane;
+pub use retirement_summary::SessionRetirementDeferredReason;
+use retirement_summary::SessionRetirementSummary;
+pub use retirement_views::AbandonmentRetirementView;
+pub(crate) use retirement_views::CapacityRemovalLapPosition;
+pub use retirement_views::LandedSessionRetirementView;
+pub use retirement_views::SessionRetirementCursorPosition;
+use summary_fields::is_zero_count;
+use summary_fields::is_zero_ms;
 
 const AUTO_RECONCILE_MAX_CHECKOUTS_PER_PASS: usize = 16;
 
@@ -598,1371 +642,6 @@ impl GateWitnessSnapshot {
         }
         unknown.map(|evidence| format!("{GATE_RUNNING_UNKNOWN_OWNER}: {evidence}"))
     }
-}
-
-/// One checkout auto-cleanup removed, with its proof.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AutoRemovedCheckout {
-    pub worktree: String,
-    pub sessions: Vec<i64>,
-    pub branch: Option<String>,
-    pub head: String,
-    /// The remote ref the commits were proved against.
-    pub contained_in: String,
-    /// The upstream commit that contains the head: the ref tip for an
-    /// ancestry proof, the landing commit for a content or patch proof.
-    pub containing_commit: String,
-    /// `ancestry`, `content`, `patch equivalence` or `no net change`.
-    pub proof: String,
-    /// Bytes the last recorded measurement held for the worktree, when one
-    /// exists. Removal does not walk the tree to count them.
-    pub bytes: Option<u64>,
-    /// Tracked paths already missing when this removal began: an earlier
-    /// removal stopped part-way and this one finished it. Every missing file
-    /// is in the contained HEAD, so nothing was lost. Absent (0) for an
-    /// ordinary removal.
-    #[serde(default, skip_serializing_if = "is_zero_count")]
-    pub resumed_interrupted_removal: usize,
-    /// The ownership re-proof this removal used because the saved spawn
-    /// witness no longer matched exactly: `device_renumber` for a schema-2
-    /// witness whose mounts macOS renumbered. Absent for an exact match.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ownership_reproof: Option<String>,
-}
-
-/// `blockers` without a path inside another listed directory: Git lists a
-/// directory holding only files ignored by a pattern, and each of them. Only
-/// for reports: a remembered keep's fingerprint needs every listed path.
-fn outermost_blockers(blockers: &[String]) -> Vec<&str> {
-    blockers
-        .iter()
-        .map(String::as_str)
-        .filter(|path| {
-            !blockers.iter().any(|listed| {
-                listed.ends_with('/') && listed != path && path.starts_with(listed.as_str())
-            })
-        })
-        .collect()
-}
-
-fn serialize_outermost_blockers<S: serde::Serializer>(
-    blockers: &[String],
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serde::Serialize::serialize(&outermost_blockers(blockers), serializer)
-}
-
-/// One candidate auto-cleanup kept, and why.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AutoKeptCheckout {
-    pub worktree: String,
-    pub sessions: Vec<i64>,
-    pub reason: String,
-    /// Machine-readable form of `reason` ([`kept_reason_code`]): stable
-    /// across wording changes, so tools can count keeps by cause.
-    #[serde(default)]
-    pub code: String,
-    /// Ignored paths, relative to the checkout, that keep it (code
-    /// `ignored_content`). Each is a root Git listed as ignored that no
-    /// built-in witness or `[cleanup] regenerable` glob recognises.
-    /// Serialized without a path inside a listed directory.
-    #[serde(
-        default,
-        skip_serializing_if = "Vec::is_empty",
-        serialize_with = "serialize_outermost_blockers"
-    )]
-    pub ignored_blockers: Vec<String>,
-    /// Set to `device_renumber` when the device-renumber ownership re-proof
-    /// was tried for this checkout and refused (code
-    /// `ownership_reproof_refused`); the reason names the failed condition.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ownership_reproof: Option<String>,
-    /// With code `gate_running`: which gate witness kept the checkout,
-    /// `own_session` (a gate of one of the checkout's own sessions),
-    /// `path` (a gate whose recorded checkout is this one, inside it or
-    /// contains it) or `unknown_owner` (a gate whose checkout no record
-    /// positively identifies). Absent for other codes and for keeps written
-    /// before the gate check was narrowed to the checkout.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gate_keep: Option<String>,
-}
-
-/// Keep-reason prefixes of the gate check. Each contains the
-/// `a gate may be running` needle, so all three keep code `gate_running`.
-pub(crate) const GATE_RUNNING_OWN_SESSION: &str = "a gate may be running (own session)";
-
-pub(crate) const GATE_RUNNING_PATH: &str = "a gate may be running (this checkout's path)";
-
-pub(crate) const GATE_RUNNING_UNKNOWN_OWNER: &str = "a gate may be running (owner unknown)";
-
-/// The `gate_keep` value of a `gate_running` keep reason, if it says which
-/// witness kept the checkout.
-pub(crate) fn gate_keep_kind(reason: &str) -> Option<&'static str> {
-    [
-        (GATE_RUNNING_OWN_SESSION, "own_session"),
-        (GATE_RUNNING_PATH, "path"),
-        (GATE_RUNNING_UNKNOWN_OWNER, "unknown_owner"),
-    ]
-    .into_iter()
-    .find(|(needle, _)| reason.contains(needle))
-    .map(|(_, kind)| kind)
-}
-
-/// What the gate check of automatic checkout removal saw, summed over the
-/// checks of a pass (or of a capacity slice's passes).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AutoCleanupGateChecks {
-    /// Candidate checkouts the gate check judged.
-    pub checks: usize,
-    /// Repository-wide reads of the gate pidfiles and owner locks. Selection
-    /// reads them once per pass; revalidation reads them fresh for each
-    /// checkout immediately before removing it.
-    pub scans: usize,
-    /// Running-gate witnesses seen, summed over the checks.
-    pub gates_seen: usize,
-    /// Of those, witnesses attributed to the judged checkout: one of its own
-    /// sessions' gates, or a gate whose recorded checkout overlaps it.
-    pub attributed_here: usize,
-    /// Witnesses positively identified as running in another checkout; they
-    /// no longer keep the judged one.
-    pub attributed_elsewhere: usize,
-    /// Witnesses whose checkout no record identifies (an older binary's
-    /// record, an unreadable or malformed one); each still keeps the checkout.
-    pub unknown_owner: usize,
-    /// Checks whose strict per-session inventory of the checkout's own
-    /// sessions came back unknown (the run directory changed during the
-    /// read, or a record could not be verified); each keeps the checkout.
-    #[serde(default)]
-    pub inventory_unknown: usize,
-    /// Time the gate checks took, including the reads.
-    pub elapsed_ms: u64,
-}
-
-impl AutoCleanupGateChecks {
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-
-    pub(crate) fn absorb(&mut self, other: &Self) {
-        self.checks = self.checks.saturating_add(other.checks);
-        self.scans = self.scans.saturating_add(other.scans);
-        self.gates_seen = self.gates_seen.saturating_add(other.gates_seen);
-        self.attributed_here = self.attributed_here.saturating_add(other.attributed_here);
-        self.attributed_elsewhere = self
-            .attributed_elsewhere
-            .saturating_add(other.attributed_elsewhere);
-        self.unknown_owner = self.unknown_owner.saturating_add(other.unknown_owner);
-        self.inventory_unknown = self
-            .inventory_unknown
-            .saturating_add(other.inventory_unknown);
-        self.elapsed_ms = self.elapsed_ms.saturating_add(other.elapsed_ms);
-    }
-}
-
-/// How many checks of one kind ran and how long they took together.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct CheckTiming {
-    pub count: u64,
-    pub ms: u64,
-}
-
-impl CheckTiming {
-    pub fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-
-    fn absorb(&mut self, other: &Self) {
-        self.count = self.count.saturating_add(other.count);
-        self.ms = self.ms.saturating_add(other.ms);
-    }
-}
-
-/// Where judging closed checkouts spent its time, per check kind: the
-/// database-only keep and the remembered-keep check (both free of Git), the
-/// group inspection (Git discovery, spawn witness, ownership), the remote
-/// default branch tip, and each proof of the verdict. Selection and
-/// revalidation are summed.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AutoCleanupCheckTimings {
-    #[serde(default, skip_serializing_if = "CheckTiming::is_empty")]
-    pub database: CheckTiming,
-    #[serde(default, skip_serializing_if = "CheckTiming::is_empty")]
-    pub memo: CheckTiming,
-    #[serde(default, skip_serializing_if = "CheckTiming::is_empty")]
-    pub inspect: CheckTiming,
-    #[serde(default, skip_serializing_if = "CheckTiming::is_empty")]
-    pub upstream: CheckTiming,
-    #[serde(default, skip_serializing_if = "CheckTiming::is_empty")]
-    pub sessions: CheckTiming,
-    #[serde(default, skip_serializing_if = "CheckTiming::is_empty")]
-    pub cohort: CheckTiming,
-    #[serde(default, skip_serializing_if = "CheckTiming::is_empty")]
-    pub ownership: CheckTiming,
-    #[serde(default, skip_serializing_if = "CheckTiming::is_empty")]
-    pub live_paths: CheckTiming,
-    #[serde(default, skip_serializing_if = "CheckTiming::is_empty")]
-    pub leases: CheckTiming,
-    #[serde(default, skip_serializing_if = "CheckTiming::is_empty")]
-    pub gates: CheckTiming,
-    #[serde(default, skip_serializing_if = "CheckTiming::is_empty")]
-    pub status: CheckTiming,
-    #[serde(default, skip_serializing_if = "CheckTiming::is_empty")]
-    pub ignored: CheckTiming,
-    #[serde(default, skip_serializing_if = "CheckTiming::is_empty")]
-    pub containment: CheckTiming,
-    #[serde(default, skip_serializing_if = "CheckTiming::is_empty")]
-    pub blocker_listing: CheckTiming,
-}
-
-impl AutoCleanupCheckTimings {
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-
-    pub(crate) fn absorb(&mut self, other: &Self) {
-        self.database.absorb(&other.database);
-        self.memo.absorb(&other.memo);
-        self.inspect.absorb(&other.inspect);
-        self.upstream.absorb(&other.upstream);
-        self.sessions.absorb(&other.sessions);
-        self.cohort.absorb(&other.cohort);
-        self.ownership.absorb(&other.ownership);
-        self.live_paths.absorb(&other.live_paths);
-        self.leases.absorb(&other.leases);
-        self.gates.absorb(&other.gates);
-        self.status.absorb(&other.status);
-        self.ignored.absorb(&other.ignored);
-        self.containment.absorb(&other.containment);
-        self.blocker_listing.absorb(&other.blocker_listing);
-    }
-}
-
-/// Kept checkouts the keep memo decided without judging them again, per
-/// keep code.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AutoCleanupMemoHits {
-    #[serde(default, skip_serializing_if = "is_zero_count")]
-    pub ignored_content: usize,
-    #[serde(default, skip_serializing_if = "is_zero_count")]
-    pub uncommitted_changes: usize,
-    #[serde(default, skip_serializing_if = "is_zero_count")]
-    pub unmarked_tracked_deletions: usize,
-    #[serde(default, skip_serializing_if = "is_zero_count")]
-    pub not_contained: usize,
-}
-
-impl AutoCleanupMemoHits {
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-
-    fn count(&mut self, code: &str) {
-        let (field, phase) = match code {
-            fast_judging::MEMO_UNCOMMITTED => (
-                &mut self.uncommitted_changes,
-                "auto_cleanup_memo_hit_uncommitted_changes",
-            ),
-            fast_judging::MEMO_UNMARKED_DELETIONS => (
-                &mut self.unmarked_tracked_deletions,
-                "auto_cleanup_memo_hit_unmarked_tracked_deletions",
-            ),
-            fast_judging::MEMO_NOT_CONTAINED => (
-                &mut self.not_contained,
-                "auto_cleanup_memo_hit_not_contained",
-            ),
-            _ => (
-                &mut self.ignored_content,
-                "auto_cleanup_memo_hit_ignored_content",
-            ),
-        };
-        *field = field.saturating_add(1);
-        crate::phase_telemetry::add(phase, Duration::ZERO);
-    }
-
-    pub(crate) fn absorb(&mut self, other: &Self) {
-        self.ignored_content = self.ignored_content.saturating_add(other.ignored_content);
-        self.uncommitted_changes = self
-            .uncommitted_changes
-            .saturating_add(other.uncommitted_changes);
-        self.unmarked_tracked_deletions = self
-            .unmarked_tracked_deletions
-            .saturating_add(other.unmarked_tracked_deletions);
-        self.not_contained = self.not_contained.saturating_add(other.not_contained);
-    }
-}
-
-/// Classify a keep reason into a stable code. The reasons are written by the
-/// proofs above; an unrecognised one is `other`, never a removal.
-pub fn kept_reason_code(reason: &str) -> &'static str {
-    let reason = reason
-        .strip_prefix("changed before removal: ")
-        .unwrap_or(reason);
-    const CODES: &[(&str, &str)] = &[
-        // Ownership causes first: their reasons quote failed conditions such
-        // as "the session is not closed" that later needles would misfile.
-        (
-            "device renumber re-proof refused",
-            "ownership_reproof_refused",
-        ),
-        (
-            OWNERSHIP_WITNESS_NEVER_RECORDED,
-            "ownership_witness_missing",
-        ),
-        (OWNERSHIP_WITNESS_LEGACY, "ownership_witness_legacy"),
-        (OWNERSHIP_ADOPTED_ONLY, "ownership_adopted_only"),
-        (CHECKOUT_DIRECTORY_MISSING, "checkout_missing"),
-        (
-            "closed checkout cohort or ownership witness changed: cohort unavailable",
-            "cohort_unavailable",
-        ),
-        (
-            "ignored content requires explicit cleanup",
-            "ignored_content",
-        ),
-        ("ignored-path classification", "ignored_content_unverified"),
-        (
-            "deleted with no recorded removal attempt",
-            "unmarked_tracked_deletions",
-        ),
-        (
-            "strict cleanup removes only pristine checkouts",
-            "strict_tracked_deletions",
-        ),
-        ("uncommitted or untracked path", "uncommitted_changes"),
-        ("is in progress", "operation_in_progress"),
-        ("a stash was made", "stash"),
-        ("closed-worktree grace period", "in_grace"),
-        ("is still open", "session_open"),
-        ("is open in this worktree", "session_open"),
-        ("is not closed", "session_open"),
-        (
-            "not contained in the remote default branch",
-            "not_contained",
-        ),
-        ("landing search hit its candidate cap", "not_contained"),
-        ("containment could not be proved", "containment_unproven"),
-        ("no fetched remote default branch", "no_remote_default"),
-        ("pinned by [cleanup] keep", "pinned"),
-        ("still holds", "lease_held"),
-        ("lease liveness", "lease_held"),
-        ("a gate may be running", "gate_running"),
-        ("artifact producer", "artifact_use"),
-        ("artifact-use", "artifact_use"),
-        ("open file", "process_use"),
-        ("spawn-time", "ownership_unproven"),
-        ("broker-owned worktree", "ownership_unproven"),
-        ("no recorded owner", "ownership_unproven"),
-        ("primary checkout", "primary_checkout"),
-        ("cleanup policy", "policy_changed"),
-        ("could not be resolved", "inventory_unresolved"),
-        ("removal failed", "removal_failed"),
-    ];
-    CODES
-        .iter()
-        .find(|(needle, _)| reason.contains(needle))
-        .map_or("other", |(_, code)| code)
-}
-
-/// Time and work each lane of one automatic maintenance pass received.
-/// Removal frees checkout capacity and retirement only prepares it, so the
-/// removal lane always keeps its own share of the pass (and the larger one
-/// once registered checkouts reach three quarters of `max_checkouts`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AutoCleanupLanes {
-    /// Registered linked checkouts were at or above three quarters of
-    /// `[worktrees] max_checkouts` when the pass started.
-    pub capacity_pressure: bool,
-    /// Budget the session-retirement lane was given; 0 when unbounded.
-    pub retirement_budget_ms: u64,
-    pub retirement_elapsed_ms: u64,
-    /// Budget left for closed-checkout removal; 0 when unbounded.
-    pub removal_budget_ms: u64,
-    /// Time the removal lane spent selecting, before revalidation and removal.
-    pub removal_elapsed_ms: u64,
-    /// Closed checkouts the removal lane judged in this pass.
-    pub removal_examined: usize,
-    /// Of those, kept checkouts skipped because the remembered keep verdict
-    /// still matched their HEAD and ignored leftovers.
-    pub removal_memo_skips: usize,
-    /// Checkouts selection handed to revalidation and removal.
-    #[serde(default)]
-    pub removal_selected: usize,
-    /// Part of the removal budget selection may not use, kept for the
-    /// apply step's path verification and its first removal; 0 when
-    /// unbounded.
-    #[serde(default)]
-    pub removal_apply_reserve_ms: u64,
-    /// Time selection spent obtaining its inventory: finishing the checkout
-    /// path index, reading a page of closed-checkout groups and resolving
-    /// open sessions' paths.
-    #[serde(default)]
-    pub removal_scan_ms: u64,
-    /// Selection judged nothing because no complete checkout inventory was
-    /// available before its deadline (the path index was still mid-lap, or
-    /// the deadline passed while reading it).
-    #[serde(default)]
-    pub removal_inventory_unavailable: bool,
-    /// Closed-checkout groups selection judged ahead of its oldest-first lap
-    /// because a session's pull request is recorded merged or its checkout
-    /// cleanup request is due. Included in `removal_examined`.
-    #[serde(default)]
-    pub removal_priority_examined: usize,
-    /// Of the checkouts selection handed on, those it judged ahead of the
-    /// lap (`removal_priority_examined`), so a removal can be credited to
-    /// the priority lane or to the lap.
-    #[serde(default, skip_serializing_if = "is_zero_count")]
-    pub removal_priority_selected: usize,
-    /// Priority candidates the priority memo skipped in this pass: judged
-    /// within the re-judge interval with the same merged state, or kept for
-    /// a reason only a state change lifts (adopted-only or unproven
-    /// ownership, a legacy or missing spawn witness, a missing checkout
-    /// directory, ignored leftovers) with that state unchanged.
-    #[serde(default, skip_serializing_if = "is_zero_count")]
-    pub removal_priority_memo_skips: usize,
-    /// Time the capacity-pressure probe took before selection's inventory.
-    #[serde(default)]
-    pub removal_probe_ms: u64,
-    /// With `removal_inventory_unavailable`: what the inventory was waiting
-    /// on when the deadline passed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub removal_inventory_wait: Option<InventoryWait>,
-    /// What the gate check saw in selection and revalidation.
-    #[serde(default, skip_serializing_if = "AutoCleanupGateChecks::is_empty")]
-    pub removal_gate_checks: AutoCleanupGateChecks,
-    /// Lap groups kept from the database alone, before any Git process or
-    /// worktree walk: a session inside the closed-worktree grace
-    /// (`in_grace`), or an open session using the checkout
-    /// (`session_open`). Not in `removal_examined`.
-    #[serde(default, skip_serializing_if = "is_zero_count")]
-    pub removal_db_in_grace: usize,
-    #[serde(default, skip_serializing_if = "is_zero_count")]
-    pub removal_db_session_open: usize,
-    /// Priority candidates left out of the priority lane for the same
-    /// database reasons; the lap reports them when it reaches them, and a
-    /// candidate whose grace ends becomes due through its cleanup request.
-    #[serde(default, skip_serializing_if = "is_zero_count")]
-    pub removal_priority_db_skips: usize,
-    /// Of `removal_memo_skips`, how many per keep code.
-    #[serde(default, skip_serializing_if = "AutoCleanupMemoHits::is_empty")]
-    pub removal_memo_hits: AutoCleanupMemoHits,
-    /// Count and time of each check kind, selection and revalidation summed.
-    #[serde(default, skip_serializing_if = "AutoCleanupCheckTimings::is_empty")]
-    pub removal_check_timings: AutoCleanupCheckTimings,
-}
-
-/// What selection's checkout inventory was waiting on when it ran out of time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InventoryWait {
-    /// The capacity-pressure probe used the deadline before the scan began.
-    CapacityProbe,
-    /// The checkout path index was mid-lap (its progress is kept and resumed).
-    CohortIndex,
-    /// Reading the page of closed-checkout groups.
-    GroupPage,
-    /// Resolving open sessions' checkout paths.
-    LivePaths,
-}
-
-impl InventoryWait {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::CapacityProbe => "capacity_probe",
-            Self::CohortIndex => "cohort_index",
-            Self::GroupPage => "group_page",
-            Self::LivePaths => "live_paths",
-        }
-    }
-}
-
-/// Whether `deadline` had already passed at `instant`.
-fn deadline_expired_at(deadline: Option<Instant>, instant: Instant) -> bool {
-    deadline.is_some_and(|end| instant >= end)
-}
-
-/// What one auto-cleanup pass did.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AutoCleanupReport {
-    /// Whether automatic checkout removal is enabled. Session retirement is
-    /// governed separately by the retention policy.
-    pub enabled: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config_error: Option<String>,
-    pub evaluated_at_ms: i64,
-    pub removed: Vec<AutoRemovedCheckout>,
-    pub kept: Vec<AutoKeptCheckout>,
-    /// Candidates, or one incomplete cleanup or retirement pass, left for
-    /// later because its cursor or time budget did not allow completion (#460).
-    pub deferred: usize,
-    /// Open sessions this pass retired after the configured abandonment
-    /// window and current holder-liveness checks allowed closure.
-    #[serde(default, skip_serializing_if = "is_zero_count")]
-    pub sessions_retired: usize,
-    /// Why an otherwise due session-retirement pass did not finish.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub retirement_deferred_reasons: Vec<SessionRetirementDeferredReason>,
-    /// Open sessions idle past `session_landed_after_hours` that the landed
-    /// lane judged in this report.
-    #[serde(default, skip_serializing_if = "is_zero_count")]
-    pub landed_sessions_examined: usize,
-    /// Of those, the sessions it closed because their work is on the fetched
-    /// default branch, their worktree is clean and no process holds them.
-    #[serde(default, skip_serializing_if = "is_zero_count")]
-    pub landed_sessions_closed: usize,
-    /// Sessions the landed lane kept, counted per machine-readable reason
-    /// (`LandedSessionDecline::code`). A session the abandonment window
-    /// closed afterwards is not counted here.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub landed_sessions_declined: std::collections::BTreeMap<String, usize>,
-    /// Where the open-session retirement cursor stood when the report was
-    /// written: successive passes resume after it instead of restarting.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retirement_cursor: Option<SessionRetirementCursorPosition>,
-    /// Milliseconds the landed lane spent judging sessions.
-    #[serde(default, skip_serializing_if = "is_zero_ms")]
-    pub landed_retirement_elapsed_ms: u64,
-    /// Of `landed_sessions_examined`, the spawned sessions with every pull
-    /// request merged that the shorter `session_merged_after_hours` window
-    /// judged, and of `landed_sessions_closed`, the ones it closed.
-    #[serde(default, skip_serializing_if = "is_zero_count")]
-    pub merged_pull_request_sessions_examined: usize,
-    #[serde(default, skip_serializing_if = "is_zero_count")]
-    pub merged_pull_request_sessions_closed: usize,
-    /// Sessions this report closed, per lane reason
-    /// (`merged_pull_request_landed`, `landed`, `abandoned`).
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub sessions_closed_by_reason: std::collections::BTreeMap<String, usize>,
-    /// Sessions past the abandonment window that the oldest-first lap asked
-    /// that window first, closed or not.
-    #[serde(default, skip_serializing_if = "is_zero_count")]
-    pub abandonment_sessions_examined: usize,
-    /// Of those, the sessions the abandonment window closed.
-    #[serde(default, skip_serializing_if = "is_zero_count")]
-    pub abandonment_sessions_closed: usize,
-    /// Of those, the sessions it kept, per `AbandonmentKeepReason` code.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub abandonment_sessions_kept: std::collections::BTreeMap<String, usize>,
-    /// Where the retirement cursor stood when the first pass of this report
-    /// began, so a reader can tell whether the lap moved
-    /// (`retirement_cursor` is where it ended).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retirement_cursor_start: Option<SessionRetirementCursorPosition>,
-    /// Sessions this report closed, per holder evidence (`gone`,
-    /// `moved_on`, `lease_expired`, `unbound`).
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub sessions_closed_by_holder_evidence: std::collections::BTreeMap<String, usize>,
-    /// Closed sessions whose missing checkout the lane judged, finished
-    /// (recorded as cleaned) and kept per reason, in this report.
-    #[serde(default, skip_serializing_if = "is_zero_count")]
-    pub missing_checkout_examined: usize,
-    #[serde(default, skip_serializing_if = "is_zero_count")]
-    pub missing_checkout_finished: usize,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub missing_checkout_kept: std::collections::BTreeMap<String, usize>,
-    /// When the retirement counts above were evaluated, when they were
-    /// carried from an earlier report.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retirement_evaluated_at_ms: Option<i64>,
-    /// How the pass divided its budget between retirement and removal.
-    /// Absent from reports written by the retirement-only worker.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lanes: Option<AutoCleanupLanes>,
-    /// Ignored paths that keep closed checkouts, across every checkout the
-    /// removal lane remembers keeping for ignored leftovers, most common
-    /// first, each with the config line that would release it.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub blocked_by_ignored: Vec<BlockedByIgnored>,
-    /// The background worker's last capacity removal slice, read from its
-    /// own meta key when the report is shown (`gc plan`, `status`); never
-    /// stored inside the report, so no later pass overwrites it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capacity_removal: Option<CapacityRemovalSlice>,
-}
-
-/// Meta key of the background worker's last capacity removal slice.
-pub(crate) const CAPACITY_REMOVAL_SLICE_KEY: &str = "auto_cleanup.capacity_removal";
-
-/// What the background worker's last capacity removal slice did, kept under
-/// its own meta key so the worker's later lanes cannot overwrite it. It says
-/// why a slice removed nothing: no inventory yet, time ran out mid-lap, or
-/// every examined checkout was kept, counted per keep code, with the ignored
-/// directories that keep the most checkouts and the line that would release
-/// each.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct CapacityRemovalSlice {
-    pub evaluated_at_ms: i64,
-    /// What ran the slice: `pressure` (registered checkouts at three
-    /// quarters of `[worktrees] max_checkouts`, the capacity limits) or
-    /// `steady` (no pressure: checkouts whose work landed are removed at the
-    /// steady background rate, so the count follows merges). Empty in a
-    /// record written before the steady trigger existed.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub trigger: String,
-    /// Checkouts the priority lane (merged pull request, due cleanup
-    /// request) judged ahead of the oldest-first lap, and of those removed.
-    /// The two lanes take turns, priority first, so the lap gets every
-    /// other judgment of a pass.
-    #[serde(default)]
-    pub priority_examined: usize,
-    #[serde(default)]
-    pub priority_removed: usize,
-    /// Checkouts the oldest-first lap judged, and of those removed.
-    #[serde(default)]
-    pub lap_examined: usize,
-    #[serde(default)]
-    pub lap_removed: usize,
-    /// With trigger `steady`: the idle streak that set this slice's retry.
-    /// It is `empty_laps` when the slice ended the lap (or moved nothing)
-    /// with nothing removed, and 0 while the lap is unfinished and moving,
-    /// because such a slice is due again a minute later whatever the
-    /// streak.
-    #[serde(default)]
-    pub idle_streak: u32,
-    /// With trigger `steady`: consecutive steady slices that reached the end
-    /// of the closed-checkout lap (or moved nothing) without removing
-    /// anything; each doubles the wait before the next (5, 10, 20, then 30
-    /// minutes). A slice that removed nothing with the lap unfinished, or
-    /// that pressure kept from running any pass
-    /// (`pressure_before_selection`), leaves it unchanged; a removal resets
-    /// it to 0.
-    #[serde(default)]
-    pub empty_laps: u32,
-    /// Lap groups kept from the database alone (`lanes.removal_db_in_grace`
-    /// and `lanes.removal_db_session_open`), and priority candidates left
-    /// out of the priority lane for the same reasons, summed over the
-    /// passes. None of them cost a Git process.
-    #[serde(default)]
-    pub db_in_grace: usize,
-    #[serde(default)]
-    pub db_session_open: usize,
-    #[serde(default)]
-    pub priority_db_skips: usize,
-    /// Of `memo_skips`, how many per keep code.
-    #[serde(default, skip_serializing_if = "AutoCleanupMemoHits::is_empty")]
-    pub memo_hits: AutoCleanupMemoHits,
-    /// Count and time of each check kind over the slice's passes
-    /// (`lanes.removal_check_timings`, summed).
-    #[serde(default, skip_serializing_if = "AutoCleanupCheckTimings::is_empty")]
-    pub check_timings: AutoCleanupCheckTimings,
-    /// Groups judged (`examined` plus the database keeps) per minute of
-    /// selection time (`selection_ms`); 0 when nothing was judged.
-    #[serde(default)]
-    pub groups_judged_per_min: u64,
-    /// Whether the worker run took this slice right after its previous one
-    /// because that one stopped with the lap unfinished and nothing
-    /// blocking (`run_slices` counts the run's slices).
-    #[serde(default)]
-    pub continued: bool,
-    /// Whether the slice's passes reached the end of the closed-checkout lap
-    /// (the cursor has no group left after it in a complete index).
-    #[serde(default)]
-    pub lap_completed: bool,
-    /// Priority candidates the priority memo skipped, summed over the
-    /// slice's passes (`lanes.removal_priority_memo_skips`).
-    #[serde(default)]
-    pub priority_memo_skips: usize,
-    /// Examined checkouts kept from a remembered keep verdict (ignored
-    /// content, uncommitted changes, unmarked tracked deletions, commits not
-    /// contained) without judging them again, summed over the passes.
-    #[serde(default)]
-    pub memo_skips: usize,
-    /// `removed`; `lock_busy` (another maintenance pass held the GC lock);
-    /// `inventory_unavailable` (no complete checkout inventory before the
-    /// deadline); `lap_unfinished` (time ran out before the closed-checkout
-    /// lap reached its end); `out_of_time_before_selection` (the budget ran
-    /// out before one removal pass started, see `budget_consumed_by`; retried
-    /// after one minute); `pressure_before_selection` (pressure kept the
-    /// slice from running any pass, see `pressure_seen`: memory pressure
-    /// that stopped it retries after ten minutes; load only when the slice
-    /// reached the pre-pass check with at least the minimum slice left and
-    /// the bounded load wait left too little for a pass (stop `budget`),
-    /// retrying after one minute; neither counts as an idle lap. A slice
-    /// whose budget went on counting or other pre-selection work, or whose
-    /// pass failed, stays `out_of_time_before_selection` whatever load it
-    /// saw); `nothing_removable` (the lap ended and every examined
-    /// checkout was kept or deferred).
-    pub outcome: String,
-    pub removed: usize,
-    pub examined: usize,
-    pub selected: usize,
-    pub kept: usize,
-    pub deferred: usize,
-    /// Kept checkouts per machine-readable keep code (`kept[].code`).
-    pub kept_by_code: std::collections::BTreeMap<String, usize>,
-    /// Ignored paths keeping the most closed checkouts, with the
-    /// `[cleanup] regenerable` line that would release a directory.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub blocked_by_ignored: Vec<BlockedByIgnored>,
-    /// Whether the checkout path index was complete when the slice ended.
-    pub index_complete: bool,
-    /// Closed-checkout groups after the planner cursor in the current lap.
-    pub lap_remaining: usize,
-    pub cursor_after_session_id: i64,
-    pub cursor_high_water_session_id: i64,
-    /// Removal passes the slice ran (one removal each at most).
-    pub passes: usize,
-    pub budget_ms: u64,
-    /// Selection's inventory time (`lanes.removal_scan_ms`), summed.
-    pub scan_ms: u64,
-    /// Selection time including the inventory, summed.
-    pub selection_ms: u64,
-    /// Revalidation and removal time, summed.
-    pub apply_ms: u64,
-    /// Unattended pacer wait between removals.
-    pub paced_ms: u64,
-    pub elapsed_ms: u64,
-    /// When the next slice with the same trigger may run; absent when a
-    /// pressure slice removed something and the next one may run at once.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_after_ms: Option<i64>,
-    /// Time the slice spent counting registered checkouts.
-    #[serde(default)]
-    pub count_ms: u64,
-    /// Time from the slice start to its first removal pass (or to giving up).
-    #[serde(default)]
-    pub pre_selection_ms: u64,
-    /// With outcome `out_of_time_before_selection`: what used the budget,
-    /// `checkout_count` or `pre_selection`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub budget_consumed_by: Option<String>,
-    /// Time the removal passes' capacity-pressure probes took, summed.
-    #[serde(default)]
-    pub probe_ms: u64,
-    /// What the removal passes' gate checks saw, summed
-    /// (`lanes.removal_gate_checks`).
-    #[serde(default, skip_serializing_if = "AutoCleanupGateChecks::is_empty")]
-    pub gate_checks: AutoCleanupGateChecks,
-    /// With outcome `inventory_unavailable`: what the inventory was waiting
-    /// on (`capacity_probe`, `cohort_index`, `group_page`, `live_paths`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub waiting_on: Option<String>,
-    /// The checkout path index lap's position when the slice ended: the last
-    /// session id indexed and the session id the lap runs to (done of total).
-    #[serde(default)]
-    pub index_after_session_id: i64,
-    #[serde(default)]
-    pub index_high_water_session_id: i64,
-    /// Why the slice stopped: `cap` (made its allowance of removals),
-    /// `budget` (too little time left for another pass), `memory_backoff`
-    /// (critical memory pressure outlasted the pacer's pause budget, before a pass or
-    /// while paying for a removal; ten-minute retry), `load_throttled`
-    /// (load stayed elevated through a pre-pass check's bounded wait, so
-    /// the slice made one removal and stopped; the next slice runs at the
-    /// normal cadence but no sooner than `throttle_gap_ms`; load is never a
-    /// back-off), `memory_warning_throttled` (memory pressure stayed at the
-    /// warning level through the bounded wait: one removal, then at least
-    /// two minutes, a hard retry; only critical pressure is
-    /// `memory_backoff`), `slice_deadline` (the slice
-    /// ended mid pacer wait; `pacer_unpaid_ms` is owed before the next
-    /// slice), `yielded_to_foreground` (a foreground command waited for the
-    /// GC lock), `nothing_selected` (a pass selected nothing and moved
-    /// neither the lap nor the priority lane on), `lap_complete` (steady: a
-    /// pass that selected nothing reached the end of the lap),
-    /// `kept_only_limit` (its passes that removed nothing ran out),
-    /// `lock_busy`, `failed` or `removal_failures` (Git failed to remove
-    /// two checkouts after it had started deleting). Records written by
-    /// older binaries may say `pacer_backoff` (memory or load pressure
-    /// outlasted the pacer's pause budget).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stop_reason: Option<String>,
-    /// The slice's removal allowance; kept checkouts cost none of it.
-    #[serde(default)]
-    pub removal_cap: usize,
-    /// Passes that removed nothing (the selected checkout was kept or
-    /// deferred at the last step).
-    #[serde(default)]
-    pub kept_only_passes: usize,
-    /// Checkouts Git failed to remove after it had started deleting; the
-    /// slice stops after two.
-    #[serde(default)]
-    pub removal_failures: usize,
-    /// Selection and revalidation budget of one pass.
-    #[serde(default)]
-    pub pass_budget_ms: u64,
-    /// Time the passes held the GC lock, summed.
-    #[serde(default)]
-    pub lock_held_ms: u64,
-    /// Time spent on a pass that found the GC lock held.
-    #[serde(default)]
-    pub lock_wait_ms: u64,
-    /// Time the slice waited for the host-wide single-deleter slot right
-    /// before its removals (each wait bounded).
-    #[serde(default)]
-    pub host_slot_wait_ms: u64,
-    /// Time the slice held the host deleter slot: each removal and the
-    /// pacer charge that paid for it, nothing else.
-    #[serde(default)]
-    pub host_slot_held_ms: u64,
-    /// Of `host_slot_held_ms`, the time not spent in the rate limiter's
-    /// sleep: Git deleting and the bookkeeping around it.
-    #[serde(default)]
-    pub host_slot_deleting_ms: u64,
-    /// Times in this slice the host deleter slot stayed with another
-    /// repository's worker through a bounded wait (a removal put off, or a
-    /// charge that went on without it after handing it over).
-    #[serde(default)]
-    pub host_slot_busy: u64,
-    /// Time the slice waited for a host-wide judging permit before it
-    /// counted and judged.
-    #[serde(default)]
-    pub judge_permit_wait_ms: u64,
-    /// Time the slice kept the GC lock free between passes beyond the pacer
-    /// wait: a short fixed gap (long enough for a waiting command's poll)
-    /// after a pass that removed nothing, and at least as long as the last
-    /// pass held the lock after one that removed a checkout.
-    #[serde(default)]
-    pub lock_yield_ms: u64,
-    /// Time Git spent removing checkouts, the only time credited against
-    /// the pacer.
-    #[serde(default)]
-    pub git_removal_ms: u64,
-    /// Time spent in the pressure checks before passes (memory waits and
-    /// bounded load waits).
-    #[serde(default)]
-    pub pressure_wait_ms: u64,
-    /// Time the pacer paused for memory pressure during the slice, pre-pass
-    /// checks and removal charges together.
-    #[serde(default)]
-    pub memory_wait_ms: u64,
-    /// Time the pacer waited for elevated load (or Linux I/O pressure)
-    /// during the slice, each wait bounded, pre-pass checks and removal
-    /// charges together.
-    #[serde(default)]
-    pub load_wait_ms: u64,
-    /// Which pressure the slice saw: `memory`, `load` or `memory_and_load`;
-    /// absent when it saw none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pressure_seen: Option<String>,
-    /// A pre-pass check found load still elevated after its bounded wait,
-    /// so the slice ran throttled (one removal at most).
-    #[serde(default)]
-    pub throttled: bool,
-    /// How much the load throttle lengthened the wait before the next
-    /// slice: with stop `load_throttled` under trigger `pressure`, the
-    /// 30-second gap (instead of running again at once); 0 otherwise,
-    /// including under `steady`, whose minute already exceeds it.
-    #[serde(default)]
-    pub throttle_gap_ms: u64,
-    /// This slice's number in its worker run (1 for the run's first slice).
-    #[serde(default)]
-    pub run_slices: usize,
-    /// Checkouts the worker run's slices removed so far, this one included.
-    #[serde(default)]
-    pub run_removed: usize,
-    /// Wall time of the worker run so far, from when it took the host's
-    /// deleter slot to the end of this slice.
-    #[serde(default)]
-    pub run_elapsed_ms: u64,
-    /// Time the worker run's slices so far spent with Git deleting
-    /// checkouts (`git_removal_ms`, summed).
-    #[serde(default)]
-    pub run_deleting_ms: u64,
-    /// Time the worker run's slices so far spent waiting: pacer charges,
-    /// pressure checks and GC lock gaps and waits (`paced_ms`,
-    /// `pressure_wait_ms`, `lock_yield_ms` and `lock_wait_ms`, summed).
-    #[serde(default)]
-    pub run_waiting_ms: u64,
-    /// `run_deleting_ms` and `run_waiting_ms` as whole percent of
-    /// `run_elapsed_ms`: the worker run's duty cycle.
-    #[serde(default)]
-    pub run_deleting_pct: u64,
-    #[serde(default)]
-    pub run_waiting_pct: u64,
-    /// Entries Git's own removal time paid for at the configured rate.
-    #[serde(default)]
-    pub pacer_credited_entries: u64,
-    /// Entries the pacer slept for after the removals.
-    #[serde(default)]
-    pub pacer_charged_entries: u64,
-    /// Pacer wait the slice deadline left unpaid; the next slice waits it.
-    #[serde(default)]
-    pub pacer_unpaid_ms: u64,
-    /// Cache lane time this worker run keeps from capacity slices (0 when
-    /// the cache lane is not due).
-    #[serde(default)]
-    pub cache_lane_reserved_ms: u64,
-    /// The wait chosen before the next slice with the same trigger; absent
-    /// when the next one may run at once.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_in_ms: Option<i64>,
-}
-
-impl CapacityRemovalSlice {
-    /// Count `report`'s kept checkouts by code and carry its ignored-path
-    /// blockers; the caller fills the outcome, position and timings.
-    pub(crate) fn from_report(report: Option<&AutoCleanupReport>) -> Self {
-        let Some(report) = report else {
-            return Self::default();
-        };
-        let mut kept_by_code = std::collections::BTreeMap::<String, usize>::new();
-        for kept in &report.kept {
-            let code = if kept.code.is_empty() {
-                kept_reason_code(&kept.reason).to_string()
-            } else {
-                kept.code.clone()
-            };
-            *kept_by_code.entry(code).or_default() += 1;
-        }
-        Self {
-            removed: report.removed.len(),
-            kept: report.kept.len(),
-            deferred: report.deferred,
-            kept_by_code,
-            blocked_by_ignored: report.blocked_by_ignored.clone(),
-            ..Self::default()
-        }
-    }
-}
-
-/// Where the closed-checkout planner stands, for the capacity slice: whether
-/// the path index is complete, the groups left in the current lap, and the
-/// planner cursor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CapacityRemovalLapPosition {
-    pub index_complete: bool,
-    pub lap_remaining: usize,
-    pub after_session_id: i64,
-    pub high_water_session_id: i64,
-    /// How far the checkout path index lap has got, as the last session id
-    /// it indexed and the session id it runs to.
-    pub index_after_session_id: i64,
-    pub index_high_water_session_id: i64,
-}
-
-/// The retirement cursor as reported: the last session judged in the current
-/// lap and the highest open session id the lap covers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct SessionRetirementCursorPosition {
-    pub after_session_id: i64,
-    pub high_water_session_id: i64,
-}
-
-/// The landed-session retirement counts `broker status` shows, taken from the
-/// last automatic-maintenance report. Present only once the landed lane has
-/// judged at least one session.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct LandedSessionRetirementView {
-    pub evaluated_at_ms: i64,
-    pub examined: usize,
-    pub closed: usize,
-    /// Of `examined` and `closed`, the sessions judged in the merged-pull-
-    /// request window (`session_merged_after_hours`).
-    #[serde(skip_serializing_if = "is_zero_count")]
-    pub merged_pull_request_examined: usize,
-    #[serde(skip_serializing_if = "is_zero_count")]
-    pub merged_pull_request_closed: usize,
-    /// Sessions closed per lane reason (`merged_pull_request_landed`,
-    /// `landed`, `abandoned`).
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub closed_by_reason: std::collections::BTreeMap<String, usize>,
-    /// Sessions past the abandonment window asked that window first.
-    #[serde(skip_serializing_if = "is_zero_count")]
-    pub abandonment_examined: usize,
-    /// What the abandonment window did with them: closed, and kept per
-    /// reason.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub abandonment: Option<AbandonmentRetirementView>,
-    /// Sessions closed per holder evidence (`gone`, `moved_on`,
-    /// `lease_expired`, `unbound`).
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub closed_by_holder_evidence: std::collections::BTreeMap<String, usize>,
-    /// Kept sessions per reason; the reasons are `LandedSessionDecline` codes.
-    pub declined: std::collections::BTreeMap<String, usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<SessionRetirementCursorPosition>,
-    /// Where the cursor stood when the reported passes began; equal to
-    /// `cursor` when the lap did not move.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cursor_start: Option<SessionRetirementCursorPosition>,
-}
-
-/// What the abandonment window (`session_abandoned_after_hours`) did with the
-/// sessions past it: how many it judged and closed, and why it kept the rest.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct AbandonmentRetirementView {
-    pub examined: usize,
-    pub closed: usize,
-    /// Kept sessions per `AbandonmentKeepReason` code (`lease_held`,
-    /// `holder_alive_current`, `open_files_in_checkout`, ...).
-    pub kept: std::collections::BTreeMap<String, usize>,
-}
-
-impl AutoCleanupReport {
-    /// Give every kept checkout its machine-readable code.
-    pub(crate) fn assign_kept_codes(&mut self) {
-        for kept in &mut self.kept {
-            if kept.code.is_empty() {
-                kept.code = kept_reason_code(&kept.reason).to_string();
-            }
-            if kept.code == "ownership_reproof_refused" && kept.ownership_reproof.is_none() {
-                kept.ownership_reproof = Some(OWNERSHIP_REPROOF_DEVICE_RENUMBER.to_string());
-            }
-            if kept.code == "gate_running" && kept.gate_keep.is_none() {
-                kept.gate_keep = gate_keep_kind(&kept.reason).map(str::to_string);
-            }
-        }
-    }
-
-    /// Fold one retirement summary's landed-lane counts into this report.
-    fn absorb_landed_retirement(&mut self, retirement: &SessionRetirementSummary) {
-        self.landed_sessions_examined = self
-            .landed_sessions_examined
-            .saturating_add(retirement.landed_examined);
-        self.landed_sessions_closed = self
-            .landed_sessions_closed
-            .saturating_add(retirement.landed_closed);
-        for (reason, count) in &retirement.landed_declined {
-            let entry = self
-                .landed_sessions_declined
-                .entry((*reason).to_string())
-                .or_default();
-            *entry = entry.saturating_add(*count);
-        }
-        if retirement.cursor.is_some() {
-            self.retirement_cursor = retirement.cursor;
-        }
-        self.landed_retirement_elapsed_ms = self
-            .landed_retirement_elapsed_ms
-            .saturating_add(retirement.landed_elapsed_ms);
-        self.merged_pull_request_sessions_examined = self
-            .merged_pull_request_sessions_examined
-            .saturating_add(retirement.merged_examined);
-        self.merged_pull_request_sessions_closed = self
-            .merged_pull_request_sessions_closed
-            .saturating_add(retirement.merged_closed);
-        self.abandonment_sessions_examined = self
-            .abandonment_sessions_examined
-            .saturating_add(retirement.abandonment_examined);
-        self.abandonment_sessions_closed = self
-            .abandonment_sessions_closed
-            .saturating_add(retirement.abandonment_closed);
-        for (reason, count) in &retirement.abandonment_kept {
-            let entry = self
-                .abandonment_sessions_kept
-                .entry((*reason).to_string())
-                .or_default();
-            *entry = entry.saturating_add(*count);
-        }
-        if self.retirement_cursor_start.is_none() {
-            self.retirement_cursor_start = retirement.cursor_start;
-        }
-        for (evidence, count) in &retirement.closed_by_holder_evidence {
-            let entry = self
-                .sessions_closed_by_holder_evidence
-                .entry((*evidence).to_string())
-                .or_default();
-            *entry = entry.saturating_add(*count);
-        }
-        for (reason, count) in &retirement.closed_by_reason {
-            let entry = self
-                .sessions_closed_by_reason
-                .entry((*reason).to_string())
-                .or_default();
-            *entry = entry.saturating_add(*count);
-        }
-    }
-
-    /// Fold a later report's landed-lane counts into this aggregate, as the
-    /// background retirement worker does across its passes.
-    pub(crate) fn absorb_landed_report(&mut self, later: &AutoCleanupReport) {
-        self.landed_sessions_examined = self
-            .landed_sessions_examined
-            .saturating_add(later.landed_sessions_examined);
-        self.landed_sessions_closed = self
-            .landed_sessions_closed
-            .saturating_add(later.landed_sessions_closed);
-        for (reason, count) in &later.landed_sessions_declined {
-            let entry = self
-                .landed_sessions_declined
-                .entry(reason.clone())
-                .or_default();
-            *entry = entry.saturating_add(*count);
-        }
-        if later.retirement_cursor.is_some() {
-            self.retirement_cursor = later.retirement_cursor;
-        }
-        self.landed_retirement_elapsed_ms = self
-            .landed_retirement_elapsed_ms
-            .saturating_add(later.landed_retirement_elapsed_ms);
-        self.merged_pull_request_sessions_examined = self
-            .merged_pull_request_sessions_examined
-            .saturating_add(later.merged_pull_request_sessions_examined);
-        self.merged_pull_request_sessions_closed = self
-            .merged_pull_request_sessions_closed
-            .saturating_add(later.merged_pull_request_sessions_closed);
-        self.abandonment_sessions_examined = self
-            .abandonment_sessions_examined
-            .saturating_add(later.abandonment_sessions_examined);
-        self.abandonment_sessions_closed = self
-            .abandonment_sessions_closed
-            .saturating_add(later.abandonment_sessions_closed);
-        for (reason, count) in &later.abandonment_sessions_kept {
-            let entry = self
-                .abandonment_sessions_kept
-                .entry(reason.clone())
-                .or_default();
-            *entry = entry.saturating_add(*count);
-        }
-        if self.retirement_cursor_start.is_none() {
-            self.retirement_cursor_start = later.retirement_cursor_start;
-        }
-        self.missing_checkout_examined = self
-            .missing_checkout_examined
-            .saturating_add(later.missing_checkout_examined);
-        self.missing_checkout_finished = self
-            .missing_checkout_finished
-            .saturating_add(later.missing_checkout_finished);
-        for (code, count) in &later.missing_checkout_kept {
-            let entry = self.missing_checkout_kept.entry(code.clone()).or_default();
-            *entry = entry.saturating_add(*count);
-        }
-        for (evidence, count) in &later.sessions_closed_by_holder_evidence {
-            let entry = self
-                .sessions_closed_by_holder_evidence
-                .entry(evidence.clone())
-                .or_default();
-            *entry = entry.saturating_add(*count);
-        }
-        for (reason, count) in &later.sessions_closed_by_reason {
-            let entry = self
-                .sessions_closed_by_reason
-                .entry(reason.clone())
-                .or_default();
-            *entry = entry.saturating_add(*count);
-        }
-    }
-
-    /// Carry the retirement counts of `previous` into a report whose own
-    /// retirement lane judged nothing (a broker open's sliver, `gc plan`'s
-    /// zero-budget pass), so `status` keeps showing what the worker did.
-    fn carry_retirement_counts(&mut self, previous: &AutoCleanupReport) {
-        self.landed_sessions_examined = previous.landed_sessions_examined;
-        self.landed_sessions_closed = previous.landed_sessions_closed;
-        self.landed_sessions_declined = previous.landed_sessions_declined.clone();
-        self.landed_retirement_elapsed_ms = previous.landed_retirement_elapsed_ms;
-        self.merged_pull_request_sessions_examined = previous.merged_pull_request_sessions_examined;
-        self.merged_pull_request_sessions_closed = previous.merged_pull_request_sessions_closed;
-        self.sessions_closed_by_reason = previous.sessions_closed_by_reason.clone();
-        self.abandonment_sessions_examined = previous.abandonment_sessions_examined;
-        self.abandonment_sessions_closed = previous.abandonment_sessions_closed;
-        self.abandonment_sessions_kept = previous.abandonment_sessions_kept.clone();
-        self.retirement_cursor_start = previous.retirement_cursor_start;
-        self.sessions_closed_by_holder_evidence =
-            previous.sessions_closed_by_holder_evidence.clone();
-        self.retirement_evaluated_at_ms = previous
-            .retirement_evaluated_at_ms
-            .or(Some(previous.evaluated_at_ms));
-        if self.retirement_cursor.is_none() {
-            self.retirement_cursor = previous.retirement_cursor;
-        }
-    }
-
-    /// What `broker status` reports about the landed lane, if it judged any
-    /// session in this report.
-    pub fn landed_session_retirement_view(&self) -> Option<LandedSessionRetirementView> {
-        (self.landed_sessions_examined > 0
-            || self.abandonment_sessions_examined > 0
-            || !self.sessions_closed_by_reason.is_empty())
-        .then(|| LandedSessionRetirementView {
-            abandonment_examined: self.abandonment_sessions_examined,
-            abandonment: (self.abandonment_sessions_examined > 0).then(|| {
-                AbandonmentRetirementView {
-                    examined: self.abandonment_sessions_examined,
-                    closed: self.abandonment_sessions_closed,
-                    kept: self.abandonment_sessions_kept.clone(),
-                }
-            }),
-            cursor_start: self.retirement_cursor_start,
-            closed_by_holder_evidence: self.sessions_closed_by_holder_evidence.clone(),
-            evaluated_at_ms: self
-                .retirement_evaluated_at_ms
-                .unwrap_or(self.evaluated_at_ms),
-            closed_by_reason: self.sessions_closed_by_reason.clone(),
-            examined: self.landed_sessions_examined,
-            closed: self.landed_sessions_closed,
-            merged_pull_request_examined: self.merged_pull_request_sessions_examined,
-            merged_pull_request_closed: self.merged_pull_request_sessions_closed,
-            declined: self.landed_sessions_declined.clone(),
-            cursor: self.retirement_cursor,
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum SessionRetirementDeferredReason {
-    /// The abandonment window could not be established from repository policy.
-    RetentionPolicyUnavailable { message: String },
-    /// The bounded maintenance deadline elapsed before the next session was checked.
-    DeadlineExceeded { after_session_id: i64 },
-    /// The recorded task holder could not be observed completely.
-    HolderLivenessUnavailable { session_id: i64 },
-    /// The existing worktree's Git activity metadata was not readable.
-    WorktreeActivityUnavailable { session_id: i64 },
-    /// Another lifecycle operation held the nonblocking close claim.
-    LifecycleBusy { session_id: i64 },
-    /// An admitted session command still holds the task operation guard.
-    OperationGuardBusy { session_id: i64 },
-    /// A gate, artifact producer, or other process is still using this task.
-    OperationActive { session_id: i64 },
-    /// Task operation or process-use evidence could not be established.
-    OperationEvidenceUnavailable { session_id: i64 },
-    /// Artifact-use markers saved before a device renumber keep the checkout
-    /// (rule `legacy_marker_device_renumber`); `markers` counts them.
-    LegacyArtifactMarkers { session_id: i64, markers: usize },
-    /// A concurrent SQLite writer prevented the atomic abandonment transition.
-    DatabaseBusy { session_id: i64 },
-    /// A concurrent SQLite writer prevented retirement cursor progress.
-    CursorBusy,
-    /// Lease liveness evidence was unavailable or an active lease still held.
-    LeaseLivenessUnavailable { session_id: i64 },
-    /// More open sessions remain in the current fixed-high-water lap.
-    MoreSessionsRemain {
-        after_session_id: i64,
-        high_water_session_id: i64,
-    },
-}
-
-#[derive(Debug, Default)]
-struct SessionRetirementSummary {
-    retired: usize,
-    deferred: usize,
-    reasons: Vec<SessionRetirementDeferredReason>,
-    landed_examined: usize,
-    landed_closed: usize,
-    landed_declined: std::collections::BTreeMap<&'static str, usize>,
-    landed_elapsed_ms: u64,
-    /// Of `landed_examined`/`landed_closed`, the sessions judged in the
-    /// merged-pull-request window (`session_merged_after_hours`).
-    merged_examined: usize,
-    merged_closed: usize,
-    /// Sessions closed, per lane reason: `merged_pull_request_landed`,
-    /// `landed`, `abandoned`.
-    closed_by_reason: std::collections::BTreeMap<&'static str, usize>,
-    /// Sessions the oldest-first lap asked the abandonment window first.
-    abandonment_examined: usize,
-    /// Of those, the sessions it closed, and the ones it kept per
-    /// `AbandonmentKeepReason` code.
-    abandonment_closed: usize,
-    abandonment_kept: std::collections::BTreeMap<&'static str, usize>,
-    /// The cursor as this pass read it, before any lap restart.
-    cursor_start: Option<SessionRetirementCursorPosition>,
-    /// Sessions closed, per holder evidence: `gone`, `moved_on`,
-    /// `lease_expired`, `unbound`.
-    closed_by_holder_evidence: std::collections::BTreeMap<&'static str, usize>,
-    cursor: Option<SessionRetirementCursorPosition>,
-    /// Some session was passed over: no time or budget left, no process
-    /// table, or a likely-landed queue longer than one pass takes.
-    cut_short: bool,
-}
-
-impl SessionRetirementSummary {
-    /// Whether this pass ended a round over the open sessions and judged
-    /// each of them. A session put off by its own evidence (a running
-    /// command, a busy lock) was judged; one the pass had no time for was not.
-    fn ended_whole_round(&self) -> bool {
-        !self.cut_short
-            && self.cursor.is_some_and(|cursor| {
-                cursor.high_water_session_id > 0
-                    && cursor.after_session_id >= cursor.high_water_session_id
-            })
-            && !self.reasons.iter().any(|reason| {
-                matches!(
-                    reason,
-                    SessionRetirementDeferredReason::DeadlineExceeded { .. }
-                        | SessionRetirementDeferredReason::MoreSessionsRemain { .. }
-                        | SessionRetirementDeferredReason::CursorBusy
-                        | SessionRetirementDeferredReason::DatabaseBusy { .. }
-                )
-            })
-    }
-}
-
-impl Broker {
-    /// The holder evidence the close of `session_id` recorded in its latest
-    /// `session.abandoned` event.
-    fn closed_holder_evidence(&self, session_id: i64) -> &'static str {
-        let evidence = self
-            .store_ref()
-            .latest_session_abandoned_event(session_id)
-            .ok()
-            .flatten()
-            .and_then(|event| event.payload_json)
-            .and_then(|payload| serde_json::from_str::<serde_json::Value>(&payload).ok())
-            .and_then(|payload| payload["holder_evidence"].as_str().map(str::to_string));
-        match evidence.as_deref() {
-            Some("gone") => "gone",
-            Some("moved_on") => "moved_on",
-            Some("lease_expired") => "lease_expired",
-            Some("unbound") => "unbound",
-            _ => "unknown",
-        }
-    }
-}
-
-/// The order of the likely-landed queue: sessions with a merged pull
-/// request first, then the rotation after the session last judged, then id.
-pub(crate) fn likely_landed_order(
-    session_id: i64,
-    merged_pull_requests: &std::collections::BTreeSet<i64>,
-    after: i64,
-) -> (bool, bool, i64) {
-    (
-        !merged_pull_requests.contains(&session_id),
-        session_id <= after,
-        session_id,
-    )
-}
-
-/// Whether the merged-pull-request window applies to `session`: it is
-/// enabled, the broker spawned the session and the cached provider data
-/// records a merged pull request for it. The close itself proves that every
-/// recorded pull request merged and the work landed.
-fn merged_pull_request_lane(
-    session: &Session,
-    merged_pull_requests: &std::collections::BTreeSet<i64>,
-    follow_ups_on_spawned_checkouts: &std::collections::BTreeSet<i64>,
-    merged_window_ms: i64,
-) -> bool {
-    merged_window_ms > 0
-        && (session.origin == SessionOrigin::Spawned
-            || follow_ups_on_spawned_checkouts.contains(&session.id))
-        && merged_pull_requests.contains(&session.id)
-}
-
-impl SessionRetirementSummary {
-    fn record_holder_evidence(&mut self, evidence: &'static str) {
-        *self.closed_by_holder_evidence.entry(evidence).or_default() += 1;
-    }
-
-    fn record_close(&mut self, reason: &'static str) {
-        *self.closed_by_reason.entry(reason).or_default() += 1;
-        crate::phase_telemetry::add(
-            match reason {
-                crate::session_auto_close::CLOSE_REASON_MERGED_PULL_REQUEST => {
-                    "sessions_closed_merged_pull_request_landed"
-                }
-                crate::session_auto_close::CLOSE_REASON_LANDED => "sessions_closed_landed",
-                _ => "sessions_closed_abandoned",
-            },
-            Duration::ZERO,
-        );
-    }
-
-    fn record_cursor(&mut self, cursor: &SessionRetirementCursor) {
-        self.cursor = Some(SessionRetirementCursorPosition {
-            after_session_id: cursor.after_session_id,
-            high_water_session_id: cursor.high_water_session_id,
-        });
-    }
-}
-
-fn is_zero_count(count: &usize) -> bool {
-    *count == 0
-}
-
-fn is_zero_ms(ms: &u64) -> bool {
-    *ms == 0
 }
 
 /// Group all extant retained rows by canonical checkout path. This pass is
@@ -2953,47 +1632,6 @@ fn lane_deadline(
         let total = end.saturating_duration_since(started);
         started + total * numerator / denominator.max(1)
     })
-}
-
-fn duration_ms(duration: Option<Duration>) -> u64 {
-    duration.map_or(0, |duration| {
-        u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-    })
-}
-
-/// Phase-level counters for one maintenance pass (`aethyme broker advanced
-/// metrics` and `command-metrics.jsonl`).
-fn record_lane_telemetry(report: &AutoCleanupReport) {
-    let Some(lanes) = report.lanes else {
-        return;
-    };
-    let count = |name: &'static str, times: usize| {
-        for _ in 0..times.min(4096) {
-            crate::phase_telemetry::add(name, Duration::ZERO);
-        }
-    };
-    count("auto_cleanup_removal_examined", lanes.removal_examined);
-    count("auto_cleanup_removal_memo_skips", lanes.removal_memo_skips);
-    count(
-        "auto_cleanup_removal_db_kept",
-        lanes
-            .removal_db_in_grace
-            .saturating_add(lanes.removal_db_session_open),
-    );
-    count("auto_cleanup_removal_selected", lanes.removal_selected);
-    count("auto_cleanup_removed", report.removed.len());
-    count(
-        "auto_cleanup_interrupted_removals_resumed",
-        report
-            .removed
-            .iter()
-            .filter(|removed| removed.resumed_interrupted_removal > 0)
-            .count(),
-    );
-    count("auto_cleanup_kept", report.kept.len());
-    if lanes.capacity_pressure {
-        count("auto_cleanup_capacity_pressure", 1);
-    }
 }
 
 impl Broker {
@@ -6695,78 +5333,6 @@ impl Broker {
             .is_some_and(|attempt| {
                 attempt.owner_session_id == owner_session_id && attempt.head == head
             })
-    }
-
-    pub(crate) fn record_auto_cleanup_report(
-        &mut self,
-        report: &AutoCleanupReport,
-    ) -> Result<(), BrokerOpError> {
-        let mut stored = report.clone();
-        stored.assign_kept_codes();
-        // The capacity slice keeps its own key; the report only shows it.
-        stored.capacity_removal = None;
-        // A pass whose removal lane judged no checkout (a broker open's
-        // inline sliver, the retirement-only worker) must not erase the last
-        // removal verdicts: carry them so `status` and `gc plan` keep
-        // showing what holds each closed checkout.
-        let removal_judged = stored.lanes.is_some_and(|lanes| lanes.removal_examined > 0)
-            || !stored.removed.is_empty()
-            || !stored.kept.is_empty();
-        let retirement_judged = stored.landed_sessions_examined > 0
-            || stored.sessions_retired > 0
-            || stored.abandonment_sessions_examined > 0;
-        if (!removal_judged || !retirement_judged)
-            && let Some(previous) = self.last_auto_cleanup_report()
-        {
-            let previous_has_counts = previous.landed_sessions_examined > 0
-                || previous.abandonment_sessions_examined > 0
-                || !previous.sessions_closed_by_reason.is_empty();
-            if !retirement_judged && previous_has_counts {
-                stored.carry_retirement_counts(&previous);
-            }
-            if !removal_judged {
-                stored.kept = previous.kept;
-            }
-        }
-        if stored.blocked_by_ignored.is_empty() {
-            let memo = self.store().meta_get(KEEP_MEMO_KEY)?;
-            stored.blocked_by_ignored = blocked_by_ignored_from_meta(memo.as_deref());
-        }
-        let text = serde_json::to_string(&stored).unwrap_or_default();
-        self.store().meta_set(AUTO_CLEANUP_LAST_REPORT_KEY, &text)?;
-        Ok(())
-    }
-
-    /// The last auto-cleanup report, for `status` and `gc plan`, with the
-    /// background worker's last capacity removal slice attached.
-    pub fn last_auto_cleanup_report(&mut self) -> Option<AutoCleanupReport> {
-        let mut report: AutoCleanupReport = self
-            .store()
-            .meta_get(AUTO_CLEANUP_LAST_REPORT_KEY)
-            .ok()
-            .flatten()
-            .and_then(|text| serde_json::from_str(&text).ok())?;
-        report.capacity_removal = self.last_capacity_removal_slice();
-        Some(report)
-    }
-
-    /// The background worker's last capacity removal slice, from its own
-    /// meta key.
-    pub fn last_capacity_removal_slice(&mut self) -> Option<CapacityRemovalSlice> {
-        self.store()
-            .meta_get(CAPACITY_REMOVAL_SLICE_KEY)
-            .ok()
-            .flatten()
-            .and_then(|text| serde_json::from_str(&text).ok())
-    }
-
-    pub(crate) fn record_capacity_removal_slice(
-        &mut self,
-        slice: &CapacityRemovalSlice,
-    ) -> Result<(), BrokerOpError> {
-        let text = serde_json::to_string(slice).expect("serializing the slice is infallible");
-        self.store().meta_set(CAPACITY_REMOVAL_SLICE_KEY, &text)?;
-        Ok(())
     }
 
     /// Where the closed-checkout planner stands; reads only the database.
