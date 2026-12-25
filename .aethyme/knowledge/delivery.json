@@ -466,6 +466,7 @@
       "paths": [
         "packages/aethyme/rust/crates/aethyme-broker/src/broker/scratch.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/session_scratch.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/session_scratch/",
         "packages/aethyme/rust/crates/aethyme-broker/src/storage_ledger/artifact_age.rs",
         "packages/aethyme/rust/crates/aethyme-broker/src/storage_ledger/artifact_age/"
       ]
