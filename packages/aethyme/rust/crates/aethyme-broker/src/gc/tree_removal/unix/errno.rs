@@ -1,7 +1,5 @@
 //! The platform's errno.
 
-use super::*;
-
 pub(super) fn reset_errno() {
     // SAFETY: the platform errno pointer is thread-local and valid.
     unsafe { *errno_location() = 0 };

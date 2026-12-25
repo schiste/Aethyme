@@ -111,21 +111,31 @@ pub(crate) use deletion_refusal::{
 pub(crate) use explicit_limit::explicit_unlink_limit;
 #[cfg(test)]
 pub(crate) use explicit_limit::explicit_unlink_limit_in;
+use host_limits::HOST_JUDGING_LOCK_PREFIX;
 use host_limits::{
     HOST_DELETER_ACQUIRE_POLL, HOST_DELETER_HANDOFF, HOST_DELETER_MAX_HOLD, HOST_DELETER_PIN_WAIT,
     HOST_JUDGING_PERMIT_POLL, HOST_JUDGING_PERMIT_WAIT,
 };
 pub(crate) use host_limits::{HOST_DELETER_ACQUIRE_WAIT, HOST_JUDGING_PERMITS};
 pub(crate) use judging_permit::take_judging_permit;
+#[cfg(any(test, target_os = "linux"))]
+use limits::PSI_IO_SOME_AVG10_LIMIT;
+#[cfg(any(test, target_os = "linux"))]
+use limits::PSI_MEMORY_SOME_AVG10_LIMIT;
 pub(crate) use limits::{
     DEFAULT_UNATTENDED_UNLINKS_PER_SECOND, LOAD_BATCH_WAIT, LOAD_GATE_WAIT, PACING_BATCH_ENTRIES,
     UNLINK_RATE_CONFIG_KEY,
 };
 use limits::{
     LOAD_PER_CORE_LIMIT, MAX_PRESSURE_PAUSE_PER_RUN, MAX_UNATTENDED_UNLINKS_PER_SECOND,
-    PRESSURE_POLL, PSI_IO_SOME_AVG10_LIMIT, PSI_MEMORY_SOME_AVG10_LIMIT,
+    PRESSURE_POLL,
 };
-use load_parse::{load_far_above_cores, parse_loadavg, parse_psi_some_avg10};
+use load_parse::load_far_above_cores;
+#[cfg(any(test, target_os = "linux"))]
+use load_parse::parse_loadavg;
+#[cfg(any(test, target_os = "linux"))]
+use load_parse::parse_psi_some_avg10;
+#[cfg(any(test, target_os = "macos"))]
 use memory_level::memory_sample_from_level;
 #[cfg(test)]
 use memory_level::{MemoryPressureLevel, memory_pressure_level};
@@ -138,6 +148,8 @@ pub(crate) use records::{
     record_config_error, record_priority, record_requests_coalesced, set_disk_pressure,
 };
 use scope::ACTIVE;
+#[cfg(test)]
+pub(crate) use scope::pacer_installed;
 pub(crate) use scope::{UnattendedPacingScope, install, without_pacer};
 pub(crate) use slot_pin::{pin_host_deleter_slot, pin_host_deleter_slot_briefly};
 #[cfg(test)]

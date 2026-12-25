@@ -1,7 +1,5 @@
 //! What a trim did.
 
-use super::*;
-
 /// What one apply-time trim did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in super::super) enum MetricsTrim {

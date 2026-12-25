@@ -1,7 +1,5 @@
 //! The retention policy.
 
-use super::*;
-
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RetentionPolicy {

@@ -1,7 +1,5 @@
 //! What a pass drained and why it reclaimed nothing.
 
-use super::*;
-
 /// Consecutive passes that reclaimed nothing before `broker status` says so
 /// (two hours at the fixed 900 s interval).
 pub(super) const UNRECLAIMED_PASSES_ADVICE_THRESHOLD: u64 = 8;

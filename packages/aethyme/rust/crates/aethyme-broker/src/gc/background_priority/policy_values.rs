@@ -1,7 +1,5 @@
 //! The disk policy values of a trash deleter and their changes.
 
-use super::*;
-
 /// The macOS calls the trash deleter makes, as `(darwin background,
 /// io policy scope, io policy, niceness)`: leave the background band, set
 /// the process-scope disk policy to `IOPOL_IMPORTANT`, and lower CPU

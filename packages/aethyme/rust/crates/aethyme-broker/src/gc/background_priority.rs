@@ -45,8 +45,12 @@ pub use priority_types::{BackgroundPriority, DeleterPriority};
 pub(crate) use retirement_lane::{raise_for_retirement_lane, raise_for_retirement_lane_with};
 #[cfg(test)]
 pub(crate) use scheduled_sweep::is_scheduled_sweep_tick;
-pub(crate) use scheduled_sweep::{raise_for_scheduled_sweep, raise_for_scheduled_sweep_with};
-pub(crate) use trash_deleter::{raise_for_trash_deleter, raise_for_trash_deleter_with};
+pub(crate) use scheduled_sweep::raise_for_scheduled_sweep;
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) use scheduled_sweep::raise_for_scheduled_sweep_with;
+pub(crate) use trash_deleter::raise_for_trash_deleter;
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) use trash_deleter::raise_for_trash_deleter_with;
 
 /// The disk I/O policy of this process, as a label for telemetry:
 /// macOS `throttle`, `utility`, `standard`, `important`, `passive` or

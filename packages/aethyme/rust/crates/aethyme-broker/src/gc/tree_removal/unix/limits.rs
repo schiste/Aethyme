@@ -1,7 +1,5 @@
 //! Bounds of one removal.
 
-use super::*;
-
 /// How many times a directory refilled by a concurrent writer is swept
 /// again before the error is reported.
 pub(super) const TREE_REMOVAL_ATTEMPTS: usize = 3;

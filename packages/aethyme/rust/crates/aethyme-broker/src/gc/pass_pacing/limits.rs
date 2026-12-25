@@ -1,7 +1,5 @@
 //! Keys and windows of pass pacing.
 
-use super::*;
-
 /// Broker meta key holding the last unattended pass's summary.
 pub(in super::super) const LAST_PASS_KEY: &str = "gc.unattended_pass.last";
 

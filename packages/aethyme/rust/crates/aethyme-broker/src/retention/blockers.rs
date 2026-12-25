@@ -1,7 +1,5 @@
 //! What blocks or releases part of a plan.
 
-use super::*;
-
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct GcBlocker {
     pub kind: String,

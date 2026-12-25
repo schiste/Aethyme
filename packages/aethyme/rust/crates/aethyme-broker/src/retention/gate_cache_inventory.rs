@@ -1,7 +1,5 @@
 //! The gate cache inventory and declined artifacts.
 
-use super::*;
-
 /// Why one gate cache entry is or is not proposed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]

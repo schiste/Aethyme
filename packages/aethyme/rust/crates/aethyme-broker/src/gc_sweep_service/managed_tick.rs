@@ -1,7 +1,5 @@
 //! Claiming and reclaiming for a scheduled tick.
 
-use super::*;
-
 /// Kept alive for the managed tick so uninstall and control cannot remove or
 /// change the generation while the sweep is running. The installer claim is
 /// released around the broker open (which may block on the pool volume,

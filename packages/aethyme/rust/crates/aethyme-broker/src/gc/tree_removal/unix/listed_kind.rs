@@ -1,7 +1,5 @@
 //! The kind a directory listing gave an entry.
 
-use super::*;
-
 /// An entry's type as the directory listing reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in super::super) enum ListedKind {

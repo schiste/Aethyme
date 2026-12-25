@@ -27,6 +27,7 @@ mod dead_record;
 mod dead_record_removal;
 mod install;
 mod load_retry;
+#[cfg(target_os = "macos")]
 mod managed_tick;
 mod plan_build;
 mod plan_checks;
@@ -71,17 +72,20 @@ use binding_records::{
     record_binding, record_unit_template_outdated, running_is_current_selection, tick_refusing,
 };
 use bounded_receipts::{read_bounded_json, write_bounded_receipt, write_refresh_receipt};
-use claim_checks::{RECLAIM_WAIT, record_open_failure_with, reverify_claim};
+#[cfg(target_os = "macos")]
+use claim_checks::RECLAIM_WAIT;
+use claim_checks::{record_open_failure_with, reverify_claim};
 #[cfg(target_os = "macos")]
 pub(crate) use control::control;
 #[cfg(target_os = "macos")]
 pub(crate) use control_home::{control_home, uuid_for_current_repository};
-#[cfg(target_os = "macos")]
+#[cfg(any(test, target_os = "macos"))]
 use control_steps::control_with;
 use control_steps::observation_name;
-#[cfg(target_os = "macos")]
+#[cfg(any(test, target_os = "macos"))]
 use dead_record::control_dead_record;
 use dead_record::install_replacing_dead_record;
+#[cfg(target_os = "macos")]
 pub(crate) use dead_record_removal::existing_installation_for;
 #[cfg(test)]
 use dead_record_removal::existing_installation_with;
@@ -90,7 +94,7 @@ pub(crate) use install::install;
 #[cfg(test)]
 use install::install_exact_plan_files;
 use install::{matches_fresh_generation, now_unix_ms};
-#[cfg(target_os = "macos")]
+#[cfg(any(test, target_os = "macos"))]
 use load_retry::retry_unconfirmed_load_with;
 #[cfg(target_os = "macos")]
 pub(crate) use managed_tick::ManagedTick;
@@ -137,6 +141,8 @@ use scheduled_types::{
     scheduled_refresh_backoff_ms,
 };
 pub(crate) use schemas::REFRESH_COMMAND;
+use schemas::SERVICE_ENV_GENERATION;
+use schemas::SERVICE_ENV_UUID;
 #[cfg(test)]
 use schemas::SERVICE_PATH;
 use schemas::{
@@ -144,8 +150,6 @@ use schemas::{
     SERVICE_DIRECTORY, SERVICE_INTERVAL_SECONDS, STARTED_SCHEMA, TICK_BLOCKED_AFTER_MS,
     TICK_STARTED_RECEIPT, UNIT_DIRECTORY, VERSION_PROBE_BUDGET, VERSION_PROBE_BYTES,
 };
-#[cfg(target_os = "macos")]
-use schemas::{SERVICE_ENV_GENERATION, SERVICE_ENV_UUID};
 pub(crate) use service_check::ServiceCheck;
 #[cfg(target_os = "macos")]
 use service_paths::current_repository;
@@ -153,9 +157,9 @@ use service_paths::expected_directory;
 pub(crate) use service_paths::service_plan;
 #[cfg(target_os = "macos")]
 pub(crate) use status_advice::{SWEEP_RECENT_WINDOW_MS, status_service_advice, sweeping_within};
-#[cfg(target_os = "macos")]
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) use status_check::status_service_check;
-#[cfg(target_os = "macos")]
+#[cfg(any(test, target_os = "macos"))]
 use tick_advice::automatic_refresh_proof;
 use tick_advice::{blocked_tick_advice, signal_probe};
 use tick_describe::tick_unanswered;

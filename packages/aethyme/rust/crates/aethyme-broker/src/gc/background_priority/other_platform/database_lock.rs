@@ -1,7 +1,5 @@
 //! Database-lock priority where no call is qualified.
 
-use super::*;
-
 pub(in super::super) fn set_process_io_policy(_policy: libc::c_int) -> bool {
     false
 }

@@ -1,7 +1,5 @@
 //! Rows and files a plan lists.
 
-use super::*;
-
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize,
 )]

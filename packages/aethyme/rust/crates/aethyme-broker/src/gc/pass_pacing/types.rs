@@ -1,7 +1,5 @@
 //! The fingerprint, last pass and verdict.
 
-use super::*;
-
 /// What can create work for the soft lanes, read in a few cheap queries.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(in super::super) struct Fingerprint {

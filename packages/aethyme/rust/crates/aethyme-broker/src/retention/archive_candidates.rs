@@ -1,7 +1,5 @@
 //! Orphans and recovery archives a plan lists.
 
-use super::*;
-
 /// A host worktree root whose owning repository no longer exists.
 ///
 /// Worktree storage is host-scoped but ownership records are repository-local,

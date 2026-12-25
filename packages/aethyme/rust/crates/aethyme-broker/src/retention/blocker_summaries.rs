@@ -1,7 +1,5 @@
 //! Blockers summed by kind.
 
-use super::*;
-
 pub(super) fn is_zero(value: &u64) -> bool {
     *value == 0
 }

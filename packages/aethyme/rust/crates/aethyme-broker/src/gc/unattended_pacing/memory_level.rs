@@ -1,7 +1,5 @@
 //! The memory pressure level.
 
-use super::*;
-
 /// What one memory pressure reading allows unattended deletion to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]

@@ -1,7 +1,5 @@
 //! Policy constants and protected directory names.
 
-use super::*;
-
 pub const BROKER_CONFIG_RELPATH: &str = ".aethyme/broker.toml";
 
 pub const RETENTION_POLICY_SCHEMA_VERSION: u32 = 1;

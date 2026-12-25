@@ -1,7 +1,5 @@
 //! Worktrees, artifacts and gate caches a plan lists.
 
-use super::*;
-
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct GcWorktreeCandidate {
     pub session_id: i64,

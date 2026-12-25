@@ -1,7 +1,5 @@
 //! The macOS disk I/O policy calls and reading the policy.
 
-use super::*;
-
 pub(super) const IOPOL_SCOPE_PROCESS_READ: libc::c_int = 0;
 
 pub(super) const IOPOL_TYPE_DISK_READ: libc::c_int = 0;
