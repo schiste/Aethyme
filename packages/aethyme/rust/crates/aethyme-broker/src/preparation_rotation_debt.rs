@@ -8,40 +8,6 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
-use std::ffi::{CStr, CString, OsString};
-use std::fs::File;
-use std::io::{self, Read, Write};
-use std::mem::{self, MaybeUninit};
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-#[path = "preparation_rotation_debt/identity.rs"]
-mod identity;
-#[path = "preparation_rotation_debt/identity_checks.rs"]
-mod identity_checks;
-#[path = "preparation_rotation_debt/renumbered_volume.rs"]
-mod renumbered_volume;
-#[path = "preparation_rotation_debt/root_capture.rs"]
-mod root_capture;
-#[path = "preparation_rotation_debt/root_initialize.rs"]
-mod root_initialize;
-#[path = "preparation_rotation_debt/root_lock.rs"]
-mod root_lock;
-#[path = "preparation_rotation_debt/root_marker_codec.rs"]
-mod root_marker_codec;
-#[path = "preparation_rotation_debt/root_types.rs"]
-mod root_types;
-#[path = "preparation_rotation_debt/volume_refusal.rs"]
-mod volume_refusal;
-#[path = "preparation_rotation_debt/volume_scope.rs"]
-mod volume_scope;
-
 pub(crate) use identity::DirectoryIdentity;
 use renumbered_volume::{RenumberedVolume, VolumeProof};
 pub(crate) use root_capture::{
@@ -61,8 +27,77 @@ use root_types::PreparationCacheRootMarker;
 pub(crate) use root_types::{
     InitializedPreparationCacheRoot, PreparationCacheRootCapture, PreparationCacheRootCaptureState,
 };
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::ffi::{CStr, CString, OsString};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::mem::{self, MaybeUninit};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use volume_refusal::{debt_volume_refusal, debt_volume_refusal_condition};
 use volume_scope::RenumberedVolumeScope;
+
+#[path = "preparation_rotation_debt/debt_components.rs"]
+mod debt_components;
+#[path = "preparation_rotation_debt/debt_record.rs"]
+mod debt_record;
+#[path = "preparation_rotation_debt/debt_types.rs"]
+mod debt_types;
+#[path = "preparation_rotation_debt/fresh_stage_codec.rs"]
+mod fresh_stage_codec;
+#[path = "preparation_rotation_debt/fresh_stage_records.rs"]
+mod fresh_stage_records;
+#[path = "preparation_rotation_debt/identity.rs"]
+mod identity;
+#[path = "preparation_rotation_debt/identity_checks.rs"]
+mod identity_checks;
+#[path = "preparation_rotation_debt/probing.rs"]
+mod probing;
+#[path = "preparation_rotation_debt/proof_components.rs"]
+mod proof_components;
+#[path = "preparation_rotation_debt/recovery_types.rs"]
+mod recovery_types;
+#[path = "preparation_rotation_debt/recovery_verdict.rs"]
+mod recovery_verdict;
+#[path = "preparation_rotation_debt/renumbered_volume.rs"]
+mod renumbered_volume;
+#[path = "preparation_rotation_debt/retained.rs"]
+mod retained;
+#[path = "preparation_rotation_debt/root_capture.rs"]
+mod root_capture;
+#[path = "preparation_rotation_debt/root_initialize.rs"]
+mod root_initialize;
+#[path = "preparation_rotation_debt/root_lock.rs"]
+mod root_lock;
+#[path = "preparation_rotation_debt/root_marker_codec.rs"]
+mod root_marker_codec;
+#[path = "preparation_rotation_debt/root_types.rs"]
+mod root_types;
+#[path = "preparation_rotation_debt/stage_components.rs"]
+mod stage_components;
+#[path = "preparation_rotation_debt/volume_refusal.rs"]
+mod volume_refusal;
+#[path = "preparation_rotation_debt/volume_scope.rs"]
+mod volume_scope;
+
+pub(crate) use debt_types::RotationDebt;
+use debt_types::{FreshStageIntent, FreshStageProof, FreshStageSource};
+use fresh_stage_codec::{
+    decode_fresh_stage_intent, decode_fresh_stage_proof, encode_fresh_stage_intent,
+};
+use probing::open_real_directory_chain;
+pub(crate) use probing::{cache_root_absent_under_observed_parent, probe};
+pub(crate) use recovery_types::{
+    DebtInventory, DebtProbe, RecoveryError, RecoveryProgress, RecoveryStep,
+};
+use recovery_verdict::classify_recovery;
+use retained::FileIdentity;
+pub(crate) use retained::{RetainedRotationDebt, RetiredTreeWitness};
 
 const SCHEMA: &str = "aethyme.preparation-cache-rotation-debt";
 
@@ -117,342 +152,6 @@ pub(crate) fn validate_preparation_cache_root_handle(
     ensure_cache_root_path_identity(path, pinned_directory, &expected_identity, deadline)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RotationDebt {
-    schema: String,
-    version: u8,
-    repository: String,
-    transaction: String,
-    cache_root: DirectoryIdentity,
-    original_store: DirectoryIdentity,
-    retired_component: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-enum FreshStageSource {
-    CanonicalOriginal,
-    RetiredOriginal,
-    LegacyAdoption,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct FreshStageIntent {
-    schema: String,
-    version: u8,
-    debt: RotationDebt,
-    source: FreshStageSource,
-    adopted_identity: Option<DirectoryIdentity>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct FreshStageProof {
-    schema: String,
-    version: u8,
-    debt: RotationDebt,
-    source: FreshStageSource,
-    fresh_store: DirectoryIdentity,
-}
-
-impl FreshStageIntent {
-    fn new(
-        debt: &RotationDebt,
-        source: FreshStageSource,
-        adopted_identity: Option<DirectoryIdentity>,
-    ) -> Self {
-        Self {
-            schema: FRESH_STAGE_SCHEMA.to_owned(),
-            version: FRESH_STAGE_VERSION,
-            debt: debt.clone(),
-            source,
-            adopted_identity,
-        }
-    }
-
-    fn validate(&self, expected: &RotationDebt) -> io::Result<()> {
-        self.debt.validate()?;
-        let adoption_is_valid = match (&self.source, &self.adopted_identity) {
-            (FreshStageSource::LegacyAdoption, Some(identity)) => {
-                identity.validate()?;
-                if let Some(error) =
-                    unproven_record_key(identity, &self.debt.cache_root, "fresh-stage intent")
-                {
-                    return Err(error);
-                }
-                identity.same_filesystem(&self.debt.cache_root)
-            }
-            (FreshStageSource::CanonicalOriginal | FreshStageSource::RetiredOriginal, None) => true,
-            _ => false,
-        };
-        if self.schema != FRESH_STAGE_SCHEMA
-            || self.version != FRESH_STAGE_VERSION
-            || self.debt != *expected
-            || !adoption_is_valid
-        {
-            return Err(invalid_record("fresh-store stage intent is inconsistent"));
-        }
-        Ok(())
-    }
-}
-
-impl FreshStageProof {
-    fn new(intent: &FreshStageIntent, fresh_store: DirectoryIdentity) -> io::Result<Self> {
-        let proof = Self {
-            schema: FRESH_STAGE_SCHEMA.to_owned(),
-            version: FRESH_STAGE_VERSION,
-            debt: intent.debt.clone(),
-            source: intent.source.clone(),
-            fresh_store,
-        };
-        proof.validate(&intent.debt)?;
-        Ok(proof)
-    }
-
-    fn validate(&self, expected: &RotationDebt) -> io::Result<()> {
-        self.debt.validate()?;
-        self.fresh_store.validate()?;
-        if let Some(error) = unproven_record_key(
-            &self.fresh_store,
-            &self.debt.cache_root,
-            "fresh-stage proof",
-        ) {
-            return Err(error);
-        }
-        if self.schema != FRESH_STAGE_SCHEMA
-            || self.version != FRESH_STAGE_VERSION
-            || self.debt != *expected
-            || !self.fresh_store.same_filesystem(&self.debt.cache_root)
-        {
-            return Err(invalid_record("fresh-store stage proof is inconsistent"));
-        }
-        Ok(())
-    }
-
-    fn encode(&self) -> io::Result<Vec<u8>> {
-        let bytes = serde_json::to_vec(self).map_err(|error| {
-            invalid_record(&format!("could not encode fresh-store proof: {error}"))
-        })?;
-        if bytes.len() as u64 > MAX_RECORD_BYTES {
-            return Err(invalid_record("fresh-store proof exceeds its size limit"));
-        }
-        Ok(bytes)
-    }
-}
-
-impl RotationDebt {
-    pub(crate) fn new(
-        repository: &str,
-        transaction: &str,
-        cache_root: DirectoryIdentity,
-        original_store: DirectoryIdentity,
-    ) -> io::Result<Self> {
-        let debt = Self {
-            schema: SCHEMA.to_owned(),
-            version: VERSION,
-            repository: repository.to_owned(),
-            transaction: transaction.to_owned(),
-            retired_component: format!("{repository}.retired"),
-            cache_root,
-            original_store,
-        };
-        debt.validate()?;
-        Ok(debt)
-    }
-
-    pub(crate) fn retired_component(&self) -> &str {
-        &self.retired_component
-    }
-
-    fn validate(&self) -> io::Result<()> {
-        self.cache_root.validate()?;
-        self.original_store.validate()?;
-        if self.schema != SCHEMA
-            || self.version != VERSION
-            || !is_hex(&self.repository, 64, 64)
-            || !is_hex(&self.transaction, 32, 32)
-            || self.retired_component != format!("{}.retired", self.repository)
-            || !self.original_store.same_filesystem(&self.cache_root)
-        {
-            return Err(invalid_record("rotation debt identity is inconsistent"));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn from_journal_payload(
-        cache_root: &Path,
-        repository: &str,
-        bytes: &[u8],
-    ) -> io::Result<Self> {
-        let debt: Self = serde_json::from_slice(bytes).map_err(|error| {
-            invalid_record(&format!("journal rotation debt is malformed: {error}"))
-        })?;
-        debt.validate()?;
-        let root = open_cache_root(cache_root)?;
-        let identity = identity_for_directory(&root)?;
-        if let Some(error) =
-            unproven_renumbered_record(&debt.cache_root, &identity, "journal rotation debt")
-        {
-            return Err(error);
-        }
-        if debt.repository != repository
-            || !debt.cache_root.same_directory(&identity)
-            || encode(&debt)? != bytes
-        {
-            return Err(invalid_record(
-                "journal rotation debt does not match its repository or cache root",
-            ));
-        }
-        Ok(debt)
-    }
-
-    fn record_component(repository: &str) -> io::Result<CString> {
-        if !is_hex(repository, 64, 64) {
-            return Err(invalid_record("repository identity is malformed"));
-        }
-        component(&format!("{RECORD_PREFIX}{repository}.json"))
-    }
-
-    fn scratch_component(repository: &str) -> io::Result<CString> {
-        if !is_hex(repository, 64, 64) {
-            return Err(invalid_record("repository identity is malformed"));
-        }
-        component(&format!("{RECORD_PREFIX}{repository}{SCRATCH_SUFFIX}"))
-    }
-
-    fn tree_witness_component(&self) -> io::Result<CString> {
-        component(&format!(
-            "{RECORD_PREFIX}{}-{}.witness",
-            self.repository, self.transaction
-        ))
-    }
-
-    fn tree_witness_scratch_component(&self) -> io::Result<CString> {
-        component(&format!(
-            "{RECORD_PREFIX}{}-{}.witness{SCRATCH_SUFFIX}",
-            self.repository, self.transaction
-        ))
-    }
-
-    fn fresh_stage_component(repository: &str) -> io::Result<CString> {
-        if !is_hex(repository, 64, 64) {
-            return Err(invalid_record("repository identity is malformed"));
-        }
-        component(&format!("{FRESH_STAGE_PREFIX}{repository}"))
-    }
-
-    fn fresh_stage_intent_component(repository: &str) -> io::Result<CString> {
-        if !is_hex(repository, 64, 64) {
-            return Err(invalid_record("repository identity is malformed"));
-        }
-        component(&format!("{FRESH_STAGE_PREFIX}{repository}.intent"))
-    }
-
-    fn fresh_stage_intent_scratch_component(repository: &str) -> io::Result<CString> {
-        if !is_hex(repository, 64, 64) {
-            return Err(invalid_record("repository identity is malformed"));
-        }
-        component(&format!("{FRESH_STAGE_PREFIX}{repository}.intent.scratch"))
-    }
-
-    fn fresh_stage_proof_component(repository: &str) -> io::Result<CString> {
-        if !is_hex(repository, 64, 64) {
-            return Err(invalid_record("repository identity is malformed"));
-        }
-        component(&format!("{FRESH_STAGE_PREFIX}{repository}.proof"))
-    }
-
-    fn fresh_stage_proof_scratch_component(repository: &str) -> io::Result<CString> {
-        if !is_hex(repository, 64, 64) {
-            return Err(invalid_record("repository identity is malformed"));
-        }
-        component(&format!("{FRESH_STAGE_PREFIX}{repository}.proof.scratch"))
-    }
-}
-
-/// A read-only classification. It is not authority to mutate any path.
-/// Callers must hold the same per-repository preparation-cache lease from
-/// classification through each operation, recheck pinned directory and file
-/// identities immediately before mutation, and retain the debt on uncertainty.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RecoveryStep {
-    RenameOriginalStore,
-    RemoveRetiredStore,
-    CreateFreshStore,
-    ClearCompletedDebt,
-    Conflict,
-}
-
-/// Names that may contain an unfinished rotation. This is only bounded
-/// discovery; each candidate must be re-opened and validated under its
-/// repository lease before it can authorize recovery.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DebtInventory {
-    pub(crate) repositories: Vec<String>,
-    pub(crate) blocked_repositories: BTreeSet<String>,
-    pub(crate) complete: bool,
-    /// An unclassifiable control name might belong to any old legacy-retired
-    /// tree, so the caller must withhold all legacy retired cleanup this pass.
-    pub(crate) block_legacy_retired: bool,
-}
-
-impl DebtInventory {
-    fn empty() -> Self {
-        Self {
-            repositories: Vec::new(),
-            blocked_repositories: BTreeSet::new(),
-            complete: true,
-            block_legacy_retired: false,
-        }
-    }
-}
-
-/// Bounded, read-only signal used by ordinary broker open to notice a crash
-/// between publishing rotation debt and requesting the cache-only worker.
-/// `Unknown` is deliberately fail-closed: it wakes the existing recovery
-/// path but never grants mutation authority.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DebtProbe {
-    NoDebt,
-    Pending,
-    Unknown,
-}
-
-pub(crate) fn probe(cache_root: &Path, max_entries: usize, deadline: Instant) -> DebtProbe {
-    if Instant::now() >= deadline {
-        return DebtProbe::Unknown;
-    }
-    match std::fs::symlink_metadata(cache_root) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // An absent cache directory under an observed, real parent cannot
-            // contain a published witness. Missing or ambiguous ancestors can
-            // mean an unavailable mount, so they remain Unknown and keep the
-            // recovery request visible. This is a local path observation; it
-            // does not prove that the original filesystem is still mounted.
-            return match cache_root_absent_under_observed_parent(cache_root, deadline) {
-                Ok(true) => DebtProbe::NoDebt,
-                Ok(false) => DebtProbe::Unknown,
-                Err(_) => DebtProbe::Unknown,
-            };
-        }
-        Err(_) => return DebtProbe::Unknown,
-        Ok(_) => {}
-    }
-    let inventory = match inventory(cache_root, max_entries, deadline) {
-        Ok(inventory) => inventory,
-        Err(_) => return DebtProbe::Unknown,
-    };
-    if !inventory.repositories.is_empty() || !inventory.blocked_repositories.is_empty() {
-        DebtProbe::Pending
-    } else if inventory.complete && !inventory.block_legacy_retired {
-        DebtProbe::NoDebt
-    } else {
-        DebtProbe::Unknown
-    }
-}
-
 #[cfg(test)]
 thread_local! {
     static ROOT_PATH_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -461,170 +160,6 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn root_path_walk_count() -> usize {
     ROOT_PATH_WALKS.get()
-}
-
-fn open_real_directory_chain(path: &Path, deadline: Instant) -> io::Result<File> {
-    #[cfg(test)]
-    ROOT_PATH_WALKS.set(ROOT_PATH_WALKS.get() + 1);
-    let mut directory = open_directory(Path::new("/"))?;
-    let mut saw_root = false;
-    for component in path.components() {
-        if Instant::now() >= deadline {
-            return Err(deadline_error());
-        }
-        match component {
-            Component::RootDir if !saw_root => saw_root = true,
-            Component::Normal(name) if saw_root => {
-                let name = CString::new(name.as_bytes())
-                    .map_err(|_| invalid_record("cache parent path contains NUL"))?;
-                directory = open_directory_at(directory.as_raw_fd(), &name)?;
-            }
-            _ => return Err(invalid_record("cache parent path is not canonical")),
-        }
-    }
-    if !saw_root {
-        return Err(invalid_record("cache parent path is not absolute"));
-    }
-    Ok(directory)
-}
-
-/// Return true only when the cache-root entry is absent under a pinned, real
-/// parent directory. A missing or ambiguous ancestor is an error, not proof
-/// that the cache is clear; in particular, a detached or unavailable mount
-/// must keep recovery pending.
-pub(crate) fn cache_root_absent_under_observed_parent(
-    cache_root: &Path,
-    deadline: Instant,
-) -> io::Result<bool> {
-    if Instant::now() >= deadline {
-        return Err(deadline_error());
-    }
-    let parent = cache_root
-        .parent()
-        .ok_or_else(|| invalid_record("cache root has no parent directory"))?;
-    let name = cache_root
-        .file_name()
-        .ok_or_else(|| invalid_record("cache root has no final component"))?;
-    let parent = open_real_directory_chain(parent, deadline)?;
-    let name = CString::new(name.as_bytes())
-        .map_err(|_| invalid_record("cache root component contains NUL"))?;
-    Ok(!entry_exists(parent.as_raw_fd(), &name)?)
-}
-
-/// Exact progress from one repository's debt recovery. Rotation recovery does
-/// not guess bytes from paths; `bytes_reclaimed` remains zero unless a caller
-/// has an independent measured count. Entry counts come from successful
-/// unlink operations and are retained on interruption.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct RecoveryProgress {
-    pub(crate) found_debt: bool,
-    pub(crate) complete: bool,
-    pub(crate) bytes_reclaimed: u64,
-    pub(crate) entries_reclaimed: usize,
-}
-
-#[derive(Debug)]
-pub(crate) struct RecoveryError {
-    pub(crate) source: io::Error,
-    pub(crate) progress: RecoveryProgress,
-}
-
-impl std::fmt::Display for RecoveryError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.source.fmt(formatter)
-    }
-}
-
-impl std::error::Error for RecoveryError {}
-
-/// A durable debt record together with the inode of the exact sidecar file
-/// that was opened without following links.
-#[derive(Debug, Clone)]
-pub(crate) struct RetainedRotationDebt {
-    pub(crate) debt: RotationDebt,
-    marker: FileIdentity,
-}
-
-/// Exact in-tree witness that lets the pinned common deleter remove the
-/// retired store while retaining the witness until the final unlink.
-#[derive(Debug, Clone)]
-pub(crate) struct RetiredTreeWitness {
-    component: String,
-    bytes: Vec<u8>,
-    directory: DirectoryIdentity,
-}
-
-impl RetiredTreeWitness {
-    pub(crate) fn component(&self) -> io::Result<&str> {
-        Ok(&self.component)
-    }
-
-    pub(crate) fn validate_bytes(&self, actual: &[u8]) -> io::Result<()> {
-        if actual == self.bytes {
-            Ok(())
-        } else {
-            Err(invalid_record(
-                "retired cache witness does not match its debt",
-            ))
-        }
-    }
-
-    pub(crate) fn matches_pinned_identity(
-        &self,
-        device: u64,
-        inode: u64,
-        filesystem_identity: &[u8],
-    ) -> io::Result<bool> {
-        Ok(self.directory.device == device
-            && self.directory.inode == inode
-            && self.directory.filesystem_id == encode_hex(filesystem_identity))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileIdentity {
-    device: u64,
-    inode: u64,
-}
-
-/// Classify the only crash states that may be resumed automatically.
-/// Callers must obtain all three identities with no-follow opens while holding
-/// the repository's preparation-cache lease. `fresh_store_is_empty` must be
-/// established with a bounded descriptor-relative check.
-fn classify_recovery(
-    debt: &RotationDebt,
-    current_store: Option<&DirectoryIdentity>,
-    retired_store: Option<&DirectoryIdentity>,
-    fresh_store_is_empty: bool,
-) -> RecoveryStep {
-    let original_at_current =
-        current_store.is_some_and(|identity| identity.same_directory(&debt.original_store));
-    let original_at_retired =
-        retired_store.is_some_and(|identity| identity.same_directory(&debt.original_store));
-    let current_is_same_volume =
-        current_store.is_none_or(|identity| identity.same_filesystem(&debt.cache_root));
-    let retired_is_same_volume =
-        retired_store.is_none_or(|identity| identity.same_filesystem(&debt.cache_root));
-
-    if !current_is_same_volume || !retired_is_same_volume {
-        return RecoveryStep::Conflict;
-    }
-    match (
-        original_at_current,
-        original_at_retired,
-        current_store,
-        retired_store,
-    ) {
-        (true, false, Some(_), None) => RecoveryStep::RenameOriginalStore,
-        (false, true, None, Some(_)) => RecoveryStep::RemoveRetiredStore,
-        (false, false, None, None) => RecoveryStep::CreateFreshStore,
-        (false, false, Some(current), None)
-            if fresh_store_is_empty && !current.same_directory(&debt.original_store) =>
-        {
-            RecoveryStep::ClearCompletedDebt
-        }
-        _ => RecoveryStep::Conflict,
-    }
 }
 
 /// Recover one repository's rotation only after publishing or validating
@@ -2430,43 +1965,6 @@ fn read_fresh_stage_proof(root: &File, repository: &str) -> io::Result<Option<Fr
             Ok(proof)
         })
         .transpose()
-}
-
-fn decode_fresh_stage_intent(
-    file: ReadComponent,
-    debt: &RotationDebt,
-) -> io::Result<FreshStageIntent> {
-    let intent: FreshStageIntent = serde_json::from_slice(&file.bytes)
-        .map_err(|error| invalid_record(&format!("fresh-stage intent is malformed: {error}")))?;
-    intent.validate(debt)?;
-    if encode_fresh_stage_intent(&intent)? != file.bytes {
-        return Err(invalid_record("fresh-stage intent is not canonical"));
-    }
-    Ok(intent)
-}
-
-fn decode_fresh_stage_proof(
-    file: ReadComponent,
-    debt: &RotationDebt,
-) -> io::Result<FreshStageProof> {
-    let proof: FreshStageProof = serde_json::from_slice(&file.bytes)
-        .map_err(|error| invalid_record(&format!("fresh-stage proof is malformed: {error}")))?;
-    proof.validate(debt)?;
-    if proof.encode()? != file.bytes {
-        return Err(invalid_record("fresh-stage proof is not canonical"));
-    }
-    Ok(proof)
-}
-
-fn encode_fresh_stage_intent(intent: &FreshStageIntent) -> io::Result<Vec<u8>> {
-    intent.validate(&intent.debt)?;
-    let bytes = serde_json::to_vec(intent).map_err(|error| {
-        invalid_record(&format!("could not encode fresh-stage intent: {error}"))
-    })?;
-    if bytes.len() as u64 > MAX_RECORD_BYTES {
-        return Err(invalid_record("fresh-stage intent exceeds its size limit"));
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]
