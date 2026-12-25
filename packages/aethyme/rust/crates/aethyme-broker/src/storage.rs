@@ -13,564 +13,75 @@
 //! ownership evidence immediately before every removal. An unreadable or
 //! unmarked root is reported, but is never treated as disposable.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-use sha2::{Digest, Sha256};
-
 use crate::broker::{WORKTREE_ROOT_MARKER, WORKTREE_ROOT_SCHEMA_VERSION, WorktreeRootMarker};
 use crate::gc::{PinnedTreeRemoval, TreeRemoval, remove_condemned_tree_with_progress_and_guard};
 use crate::reclaim::is_artefact_directory_with_extras;
 use crate::{BrokerStore, GitRepo};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod apply_types;
+mod error;
+mod kinds;
+mod owner_retention_checks;
+mod plan_types;
+mod report_types;
+mod root_layout;
+
+pub use apply_types::{
+    StorageAppliedItem, StorageApplyFailure, StorageApplyReport, StorageRecoveryArchiveGroup,
+};
+pub use error::StorageError;
+pub use kinds::{
+    StorageCandidateKind, StorageDirectoryKind, StorageFilesystemKind, StorageMarkerStatus,
+    StorageSource,
+};
+use owner_retention_checks::OwnerSources;
+pub use plan_types::{
+    StorageGitEntry, StoragePlan, StoragePreparationCandidate, StoragePreparationEntry,
+    StoragePrimaryArtifact, StoragePrimaryCandidate, StoragePrimaryCheckout, StorageSummary,
+};
+pub use report_types::{
+    StorageBranchEntry, StorageBranchOwnership, StorageCandidate, StorageEntry,
+    StorageReconciliation, StorageRoot,
+};
+use root_layout::{DiskObservation, MarkerObservation, StorageRootLayout};
 
 pub const STORAGE_PLAN_SCHEMA_VERSION: u32 = 3;
+
 pub const STORAGE_RECONCILIATION_SCHEMA_VERSION: u32 = 1;
 
 const DAY_MS: i64 = 86_400_000;
+
 const STORAGE_ROOT_MAX_ENTRIES: usize = 4096;
+
 const WORKTREE_ROOT_MARKER_MAX_BYTES: u64 = 64 * 1024;
+
 const WORKTREE_CACHE_ROOT_DISCOVERY_BUDGET: Duration = Duration::from_secs(5);
+
 #[cfg(test)]
 const PREPARATION_SWEEP_MAX_DISCOVERY_PATHS: usize = 4096;
+
 #[cfg(test)]
 const PREPARATION_SWEEP_MAX_MARKER_BYTES: u64 = 64 * 1024;
+
 const PREPARATION_RETIRED_STORE_MAX_KEYS: usize = 4096;
+
 const PREPARATION_ROTATION_DEBT_MAX_ENTRIES: usize = 100_000;
+
 const PREPARATION_LEASE_TTL_MARGIN_SECONDS: u64 = 30;
+
 const PREPARATION_COORDINATOR_OPEN_MAX_WAIT: Duration = Duration::from_millis(25);
+
 const PREPARATION_APPLY_DEADLINE: Duration = Duration::from_secs(60 * 60);
+
 const PREPARATION_PLAN_LIVENESS_BUDGET: Duration = Duration::from_secs(15);
+
 const PREPARATION_PLAN_LIVENESS_ROOT_BUDGET: Duration = Duration::from_secs(1);
+
 const HOST_RESOURCE_MAX_TTL_SECONDS: u64 = 86_400;
-
-#[derive(Debug, thiserror::Error)]
-pub enum StorageError {
-    #[error(transparent)]
-    Git(#[from] crate::GitError),
-    #[error("cannot inspect host worktree storage at {path}: {source}")]
-    Io {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("cannot inspect the broker ledger for {repository_root}: {source}")]
-    Store {
-        repository_root: PathBuf,
-        #[source]
-        source: crate::BrokerError,
-    },
-    #[error("host worktree storage is unavailable: {reason}")]
-    Unavailable { reason: String },
-    #[error("storage confirmation must be a full SHA-256 digest")]
-    ConfirmationNotSha256,
-    #[error(
-        "the reviewed host storage plan no longer matches current state; nothing was removed; review a new plan with `aethyme broker gc storage plan` and confirm its digest"
-    )]
-    ConfirmationMismatch,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StorageFilesystemKind {
-    Directory,
-    Symlink,
-    File,
-    Other,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StorageMarkerStatus {
-    Valid,
-    Missing,
-    Invalid,
-    NotApplicable,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StorageDirectoryKind {
-    Worktree,
-    StrayDirectory,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StorageSource {
-    Disk,
-    GitRegistration,
-    SessionLedger,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StorageCandidateKind {
-    OrphanRoot,
-    StrayDirectory,
-    PrimaryArtifact,
-    PreparationEntry,
-    EmptyRoot,
-}
-
-impl StorageCandidateKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::OrphanRoot => "orphan_root",
-            Self::StrayDirectory => "stray_directory",
-            Self::PrimaryArtifact => "primary_artifact",
-            Self::PreparationEntry => "preparation_entry",
-            Self::EmptyRoot => "empty_root",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StorageEntry {
-    /// Normalised absolute path of the direct child being reconciled.
-    pub path: PathBuf,
-    pub on_disk: bool,
-    pub git_registered: bool,
-    pub ledger_claimed: bool,
-    pub missing_from: Vec<StorageSource>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub kind: Option<StorageDirectoryKind>,
-    pub git_marker: bool,
-    pub session_ids: Vec<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub estimated_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub estimated_inodes: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StorageReconciliation {
-    pub schema_version: u32,
-    pub on_disk_count: usize,
-    pub git_registered_count: usize,
-    pub ledger_claimed_count: usize,
-    /// Worktrees the session ledger records as removed on purpose: every
-    /// session naming the path finished its cleanup, and neither the disk nor
-    /// Git still has it. That is the correct end state of a finished session,
-    /// not drift, so these paths are counted here and left out of `entries`
-    /// and `ledger_claimed_count`.
-    #[serde(default)]
-    pub retired_count: usize,
-    /// The union of the three sets, less retired worktrees. `missing_from` is
-    /// empty only when all three sources agree about the path.
-    pub entries: Vec<StorageEntry>,
-}
-
-/// A local branch ref that is either named by the broker session ledger or
-/// uses the broker's `agent/` namespace without a matching ledger record.
-/// This is an inventory only: it never authorizes branch deletion.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StorageBranchEntry {
-    /// Branch name without the `refs/heads/` prefix.
-    pub name: String,
-    pub head: String,
-    /// Every session record that names this branch, including cleaned rows.
-    pub session_ids: Vec<i64>,
-    /// Session rows that have not completed cleanup and therefore still hold
-    /// the branch in the broker's ownership ledger.
-    pub uncleared_session_ids: Vec<i64>,
-    /// Registered Git worktrees that currently check out this branch.
-    pub checked_out_paths: Vec<PathBuf>,
-    pub ownership: StorageBranchOwnership,
-    /// Why this inventory keeps the ref visible and what must be reviewed
-    /// before a separate cleanup workflow could remove it.
-    pub retention_reason: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StorageBranchOwnership {
-    SessionLedger,
-    Unknown,
-    /// The repository's integration or default branch. No session owns it,
-    /// even when an old ledger row (an adopted main checkout) names it.
-    Shared,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StorageRoot {
-    /// Normalised absolute path of one direct entry beneath the host storage
-    /// container. Non-directory entries are retained in the inventory as
-    /// blockers so the host scan does not silently hide unexpected state.
-    pub path: PathBuf,
-    pub filesystem_kind: StorageFilesystemKind,
-    pub repository_key: Option<String>,
-    pub repository_root: Option<PathBuf>,
-    pub marker_status: StorageMarkerStatus,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub marker_error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub marker_sha256: Option<String>,
-    /// `None` means the marker was absent or unreadable; otherwise this is a
-    /// direct observation of whether the marker's repository checkout exists.
-    pub owner_exists: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub age_days: Option<u32>,
-    /// Count of on-disk direct child directories. A child may still be a
-    /// stray directory; the reconciliation gives the exact classification.
-    pub worktree_count: usize,
-    pub on_disk_directory_count: usize,
-    pub git_registered_count: usize,
-    pub ledger_claimed_count: usize,
-    /// See [`StorageReconciliation::retired_count`].
-    #[serde(default)]
-    pub retired_count: usize,
-    /// True when the root holds nothing but the broker's own bookkeeping --
-    /// its ownership marker, the build defaults it writes, reclaim review
-    /// snapshots -- and no worktree, stray directory or other file.
-    #[serde(default)]
-    pub empty: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub estimated_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub estimated_inodes: Option<u64>,
-    pub sized: bool,
-    pub reconciliation: StorageReconciliation,
-    /// Whether the owner checkout's local refs were read successfully. False
-    /// means an absent/unreadable owner or failed `for-each-ref`; it is never
-    /// interpreted as an empty branch inventory.
-    #[serde(default)]
-    pub session_branch_inventory_complete: bool,
-    /// Session-owned refs plus unclaimed `agent/` refs. An unclaimed ref is
-    /// reported as unknown ownership and retained for review.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub session_branches: Vec<StorageBranchEntry>,
-    pub blockers: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StorageCandidate {
-    pub kind: StorageCandidateKind,
-    /// The path that apply is authorized to remove.
-    pub path: PathBuf,
-    /// The containing repository root under the host container. For an
-    /// orphan this equals `path`; for a stray it is its owning host root.
-    pub root_path: PathBuf,
-    pub repository_key: String,
-    pub repository_root: PathBuf,
-    /// Whether the reviewed stray directory carried a `.git` entry. This is
-    /// part of the decision witness: a new Git marker may be an interrupted
-    /// worktree, so apply must require a fresh review even when the path and
-    /// broker claims are unchanged.
-    pub git_marker: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub estimated_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub estimated_inodes: Option<u64>,
-    pub reason: String,
-    /// Exact ownership-marker bytes are the root witness at apply time.
-    pub marker_sha256: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StorageSummary {
-    pub root_count: usize,
-    pub on_disk_directory_count: usize,
-    pub owner_present_count: usize,
-    pub owner_missing_count: usize,
-    pub orphan_root_count: usize,
-    pub stray_directory_count: usize,
-    #[serde(default)]
-    pub empty_root_count: usize,
-    pub candidate_count: usize,
-    pub primary_checkout_count: usize,
-    pub primary_artifact_count: usize,
-    pub primary_candidate_count: usize,
-    #[serde(default)]
-    pub preparation_entry_count: usize,
-    #[serde(default)]
-    pub preparation_candidate_count: usize,
-    #[serde(default)]
-    pub broker_branch_ref_count: usize,
-    #[serde(default)]
-    pub unclaimed_agent_branch_ref_count: usize,
-    #[serde(default)]
-    pub incomplete_branch_inventory_root_count: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preparation_reclaimable_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preparation_reclaimable_inodes: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub estimated_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub estimated_inodes: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reclaimable_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reclaimable_inodes: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub primary_reclaimable_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub primary_reclaimable_inodes: Option<u64>,
-    pub sized: bool,
-}
-
-/// One entry in the shared preparation cache.
-///
-/// The cache lives beside the host resource database, independently of where
-/// this repository places its worktrees.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StoragePreparationEntry {
-    pub path: PathBuf,
-    pub repository: String,
-    pub key: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub estimated_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub estimated_inodes: Option<u64>,
-    pub reclaimable: bool,
-    pub reason: String,
-}
-
-/// One preparation-cache entry the plan offers to remove.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StoragePreparationCandidate {
-    pub path: PathBuf,
-    pub repository: String,
-    pub key: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub estimated_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub estimated_inodes: Option<u64>,
-    pub reason: String,
-}
-
-/// One enrolled primary checkout included in the host storage inventory.
-///
-/// A dirty checkout is reported as a whole-checkout blocker. Its recognized
-/// artifacts remain visible for accounting, but none of them enters the
-/// reviewed deletion candidate set.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StoragePrimaryCheckout {
-    pub path: PathBuf,
-    pub repository_key: String,
-    pub clean: bool,
-    pub dirty_paths: Vec<String>,
-    pub artifacts: Vec<StoragePrimaryArtifact>,
-    /// Shared Git metadata is accounted even when source edits block artifact deletion.
-    /// These entries never authorize recursive deletion. Sizes are logical bytes.
-    #[serde(default)]
-    pub git_storage: Vec<StorageGitEntry>,
-    pub blockers: Vec<String>,
-}
-
-/// Non-overlapping shared Git storage categories, retained by checkout cleanup.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StorageGitEntry {
-    pub path: PathBuf,
-    pub category: String,
-    /// Unknown when measurement is deferred, inaccessible or over budget.
-    pub estimated_bytes: Option<u64>,
-    pub estimated_inodes: Option<u64>,
-    pub measured_at_ms: Option<i64>,
-    #[serde(default)]
-    pub blockers: Vec<String>,
-    pub maintenance: String,
-}
-
-/// One recognized regenerable directory beneath an enrolled primary checkout.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StoragePrimaryArtifact {
-    pub path: PathBuf,
-    pub name: String,
-    pub ignored: bool,
-    pub tracked: bool,
-    pub reclaimable: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub estimated_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub estimated_inodes: Option<u64>,
-    pub reason: String,
-}
-
-/// A primary-checkout artifact authorized by the reviewed storage plan.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StoragePrimaryCandidate {
-    pub path: PathBuf,
-    pub checkout_path: PathBuf,
-    pub repository_key: String,
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub estimated_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub estimated_inodes: Option<u64>,
-    pub reason: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StoragePlan {
-    pub schema_version: u32,
-    pub evaluated_at: i64,
-    pub storage_root: PathBuf,
-    /// The invoking repository's policy is the only policy still available
-    /// when a marker names a repository that has been deleted. Existing
-    /// owners are never modified by this command; their own repository-local
-    /// cleanup remains the policy unit.
-    pub orphan_worktree_roots_days: u32,
-    pub digest: String,
-    pub roots: Vec<StorageRoot>,
-    pub candidates: Vec<StorageCandidate>,
-    pub primary_checkouts: Vec<StoragePrimaryCheckout>,
-    pub primary_candidates: Vec<StoragePrimaryCandidate>,
-    #[serde(default)]
-    pub preparation_entries: Vec<StoragePreparationEntry>,
-    #[serde(default)]
-    pub preparation_candidates: Vec<StoragePreparationCandidate>,
-    pub summary: StorageSummary,
-    pub warnings: Vec<String>,
-    /// Recovery archive directories beside the worktree container, one per
-    /// repository (or per hand-made kit). Reporting only: host storage never
-    /// removes an archive, and these are not part of the digest.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub recovery_archives: Vec<StorageRecoveryArchiveGroup>,
-}
-
-/// The selected storage path's shape matters: a keyed container contains one
-/// root per repository, while a direct library override is itself the root
-/// whose children are sessions. Keeping this distinction through planning,
-/// attribution, and apply prevents direct-root sessions from being mistaken
-/// for repository roots.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum StorageRootLayout {
-    KeyedContainer(PathBuf),
-    DirectRoot(PathBuf),
-}
-
-impl StorageRootLayout {
-    fn path(&self) -> &Path {
-        match self {
-            Self::KeyedContainer(path) | Self::DirectRoot(path) => path,
-        }
-    }
-
-    fn is_direct(&self) -> bool {
-        matches!(self, Self::DirectRoot(_))
-    }
-
-    fn digest_tag(&self) -> Option<&'static str> {
-        match self {
-            // Keep existing keyed-container confirmations byte-for-byte
-            // compatible. Only the previously ambiguous direct layout adds a
-            // new digest field.
-            Self::KeyedContainer(_) => None,
-            Self::DirectRoot(_) => Some("direct_root"),
-        }
-    }
-}
-
-/// One directory under `recovery-archives/` and what it holds.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StorageRecoveryArchiveGroup {
-    pub path: PathBuf,
-    pub archive_count: usize,
-    /// Archives carrying a manifest `finish cleanup resolve --archive` wrote.
-    /// The rest were made outside the broker and are never proposed by
-    /// `gc plan`; only a person can decide what they are worth.
-    pub broker_archive_count: usize,
-    /// `None` until the directory has been measured.
-    pub estimated_bytes: Option<u64>,
-    /// The oldest archive's creation time (from its manifest, else the
-    /// directory's modification time).
-    pub oldest_created_at_ms: Option<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StorageAppliedItem {
-    pub kind: StorageCandidateKind,
-    pub path: PathBuf,
-    /// Logical byte accounting for removed content, not an observed increase
-    /// in filesystem free space. Shared extents, hard links and concurrent
-    /// writers can make physical reclamation differ.
-    pub reclaimed_bytes: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StorageApplyFailure {
-    pub kind: StorageCandidateKind,
-    pub path: PathBuf,
-    pub reason: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StorageApplyReport {
-    pub schema_version: u32,
-    pub digest: String,
-    pub complete: bool,
-    pub applied: Vec<StorageAppliedItem>,
-    pub failures: Vec<StorageApplyFailure>,
-    /// Logical byte accounting for removed content, not an observed increase
-    /// in filesystem free space. Shared extents, hard links and concurrent
-    /// writers can make physical reclamation differ.
-    pub reclaimed_bytes: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub recovery_action: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-struct MarkerObservation {
-    status: StorageMarkerStatus,
-    marker: Option<WorktreeRootMarker>,
-    bytes: Option<Vec<u8>>,
-    error: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-struct DiskObservation {
-    git_marker: bool,
-    estimated_bytes: Option<u64>,
-    estimated_inodes: Option<u64>,
-}
-
-#[derive(Debug, Clone)]
-struct OwnerSources {
-    git_registered: BTreeSet<PathBuf>,
-    ledger_claimed: BTreeMap<PathBuf, Vec<i64>>,
-    session_branch_inventory_complete: bool,
-    session_branches: Vec<StorageBranchEntry>,
-    worktree_root_binding_state: crate::store::repository_binding::RepositoryWorktreeBindingState,
-    worktree_root_binding_path: Option<PathBuf>,
-    /// Claimed paths whose every claiming session finished its cleanup.
-    retired: BTreeSet<PathBuf>,
-}
-
-impl OwnerSources {
-    /// Whether durable repository state makes this root ineligible for
-    /// empty-root reclamation. Unbound owners do not prove that a discovered
-    /// registered root is obsolete; interrupted reservations remain protected.
-    fn empty_root_retention_reason(&self, root: &Path) -> Option<&'static str> {
-        use crate::store::repository_binding::RepositoryWorktreeBindingState;
-
-        match self.worktree_root_binding_state {
-            RepositoryWorktreeBindingState::LegacyUnbound
-            | RepositoryWorktreeBindingState::FreshUnbound => {
-                Some("repository has no confirmed worktree-root binding")
-            }
-            RepositoryWorktreeBindingState::Bound
-            | RepositoryWorktreeBindingState::FreshReserved
-            | RepositoryWorktreeBindingState::RecoveryRequired
-                if self
-                    .worktree_root_binding_path
-                    .as_deref()
-                    .is_some_and(|bound| normalise(bound) == normalise(root)) =>
-            {
-                Some("repository binding selects or reserves this root")
-            }
-            _ => None,
-        }
-    }
-
-    /// Whether some session still holds, or means to keep, a worktree here.
-    fn has_unretired_claim(&self) -> bool {
-        self.ledger_claimed
-            .keys()
-            .any(|path| !self.retired.contains(path))
-    }
-}
 
 /// Build the host inventory for the repository containing `path_inside_repo`.
 /// This function performs no broker-store creation, migration, lease refresh,
