@@ -35,6 +35,7 @@ pub(crate) use probe_memory::probed_just_before;
 use probe_memory::remember_probe;
 pub(crate) use recent::recent_mtime_walk;
 pub(crate) use recent::recent_status_activity;
+#[cfg(test)]
 pub(crate) use status_probe::changed_paths;
 pub(crate) use status_probe::status_activity;
 pub(crate) use timeouts::idle_strip_status_budget;

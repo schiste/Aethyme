@@ -23,6 +23,7 @@ mod registration;
 mod work_state;
 
 pub use assembly::build;
+pub use assembly::build_with;
 pub(crate) use assembly::build_with_deadline;
 use inspection::inspect_checkout;
 use inspection::not_inspected_checkout;
