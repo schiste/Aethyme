@@ -626,7 +626,9 @@ fn a_reviewed_checkout_that_cannot_be_removed_stays_journaled() {
     assert!(!report.complete);
     assert!(report.sessions_cleaned.is_empty());
     assert_eq!(f.pending().remaining_worktrees.len(), 1);
-    assert!(f.worktree.join("README.md").is_file());
+    // The folder cannot leave its read-only parent. Its contents may already
+    // be gone, so the journal entry is what records the unfinished removal.
+    assert!(f.worktree.is_dir());
 }
 
 #[test]
