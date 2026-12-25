@@ -1,7 +1,5 @@
 //! Which keep verdicts may be remembered.
 
-use super::*;
-
 /// Keep codes the memo may remember besides `ignored_content`, each with the
 /// change signal that lifts it.
 pub(crate) const MEMO_UNCOMMITTED: &str = "uncommitted_changes";

@@ -1,7 +1,5 @@
 //! How long a change must settle before a verdict is remembered.
 
-use super::*;
-
 /// How long before the judgment started a fingerprinted path must have been
 /// last modified for a keep to be remembered: a path that changed while it
 /// was judged may already differ from what the judgment saw.

@@ -53,7 +53,9 @@ mod run_state;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
 pub(crate) use advice::ADVICE_ID;
+#[cfg(test)]
 pub(crate) use advice::SUMMARY_KEY;
 pub(crate) use advice::record_active;
 pub(crate) use advice::status_advice;

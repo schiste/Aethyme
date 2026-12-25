@@ -1,7 +1,5 @@
 //! Platform differences of stat fields.
 
-use super::*;
-
 #[cfg(target_os = "linux")]
 pub(super) fn intent_stat_mode(stat: &libc::stat) -> u32 {
     stat.st_mode

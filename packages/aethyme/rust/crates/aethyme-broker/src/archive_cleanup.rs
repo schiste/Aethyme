@@ -34,7 +34,9 @@ use file_identity_checks::same_file_snapshot;
 #[cfg(not(unix))]
 use file_identity_checks::same_file_snapshot;
 use intent_io::check_deadline;
+#[cfg(test)]
 pub(crate) use intent_io::read_bounded;
+#[cfg(test)]
 pub(crate) use intent_io::write_new;
 pub(crate) use intent_location::intent_directory;
 pub(crate) use intent_location::intent_path;

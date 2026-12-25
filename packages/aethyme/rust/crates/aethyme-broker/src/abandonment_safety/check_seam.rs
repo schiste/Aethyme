@@ -1,7 +1,5 @@
 //! The names of the checks and the seam that neuters one in tests.
 
-use super::*;
-
 /// One check of the rule, so a test can neuter it and show which fixture
 /// depends on it.
 #[cfg(test)]
