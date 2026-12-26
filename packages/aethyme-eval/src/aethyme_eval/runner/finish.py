@@ -8,10 +8,8 @@ from pathlib import Path
 
 from . import services
 from .collect import collect
-from .model import ABORTING, OUTCOMES, RETRYABLE
+from .model import ABORTING, RETRYABLE
 from .scoring import score_plan
-
-PRIORITY = tuple(reversed([o for o in OUTCOMES if o not in ("completed", "failed_task")]))
 
 
 def abort_siblings(attempt: dict) -> None:

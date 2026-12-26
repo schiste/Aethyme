@@ -1,6 +1,8 @@
 import pytest
 from runner_support import run_suite, write_suite
 
+from aethyme_eval.runner.finish import worst
+
 CASES = (
     ('attempts = ["success"]', "completed", 1),
     ('attempts = ["fail"]', "failed_task", 1),
@@ -37,3 +39,9 @@ def test_stall_and_deadline_time_out_without_retry(tmp_path, monkeypatch, kind, 
     assert state["trials"][0]["outcome"] == "timed_out"
     assert len(state["trials"][0]["attempts"]) == 1
     assert all(a["closed"] for a in state["trials"][0]["attempts"][0]["agents"])
+
+
+@pytest.mark.parametrize("outcomes", [("rate_limited", "launch_failed"), ("launch_failed", "rate_limited")])
+def test_launch_failure_takes_priority_over_rate_limit(outcomes):
+    attempt = {"agents": [{"outcome": outcome} for outcome in outcomes]}
+    assert worst(attempt) == "launch_failed"
