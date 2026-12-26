@@ -10,6 +10,7 @@ from . import services
 from .collect import collect
 from .model import ABORTING, RETRYABLE
 from .scoring import score_plan
+from .transitions import transition
 
 
 def abort_siblings(attempt: dict) -> None:
@@ -45,6 +46,7 @@ def hook_ran(attempt: dict) -> bool:
 
 
 def finish(run, trial: dict) -> None:
+    targets = transition(trial, "finish")
     attempt = trial["attempts"][-1]
     directory = Path(attempt["directory"])
     for agent in attempt["agents"]:
@@ -61,7 +63,8 @@ def finish(run, trial: dict) -> None:
         )
     retry = attempt["outcome"] in RETRYABLE and len(trial["attempts"]) < 2
     trial.update(
-        status="pending" if retry else "done", outcome=None if retry else attempt["outcome"]
+        status=targets["retry" if retry else "final"],
+        outcome=None if retry else attempt["outcome"],
     )
     if attempt["outcome"] == "blocked_trust":
         run.state["halted"] = (
