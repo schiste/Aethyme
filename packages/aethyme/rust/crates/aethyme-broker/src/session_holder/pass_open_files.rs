@@ -3,6 +3,11 @@
 use super::*;
 
 impl RecordedHolderProcessTable {
+    /// Is this pass still awaiting its first open-file observation?
+    pub(crate) fn needs_initial_process_use_snapshot(&self) -> bool {
+        self.process_use_snapshot.is_none()
+    }
+
     /// Share one complete-or-unknown `lsof` observation across retirement
     /// candidates in this maintenance pass. An observation older than its
     /// two-second freshness bound is taken again, but at most once per

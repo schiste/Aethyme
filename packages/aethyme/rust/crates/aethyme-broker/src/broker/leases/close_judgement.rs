@@ -1101,6 +1101,19 @@ impl Broker {
             }
             other => other,
         };
+        // Avoid a system-wide open-file listing when abandonment already
+        // cannot write. A pass that has an observation keeps using it.
+        if process_use_checked
+            && lane == SessionCloseLane::Abandonment
+            && process_table.needs_initial_process_use_snapshot()
+            && !self.store().abandonment_writer_available()?
+        {
+            return Ok(keep_with(
+                process_table,
+                AbandonmentKeepReason::DatabaseBusy,
+                AbandonedSessionCloseOutcome::DatabaseBusy,
+            ));
+        }
         if process_use_checked
             && let Some(kept) = process_use_verdict(
                 process_table,
