@@ -63,6 +63,8 @@ mod reference_resolution;
 mod relationships;
 #[path = "rust_indexer.rs"]
 mod rust_indexer;
+#[path = "shard_cleanup.rs"]
+mod shard_cleanup;
 #[path = "surface_flow_indexer.rs"]
 mod surface_flow_indexer;
 #[path = "surface_rules.rs"]
