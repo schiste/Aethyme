@@ -2,7 +2,7 @@
 
 use super::{AbilityCoverageDetector, patterns};
 use crate::util::py_strip;
-use crate::walk::{read_file_safe, rglob_all, should_skip_file};
+use crate::walk::{detector_entries, read_file_safe};
 use std::path::{Path, PathBuf};
 
 pub(super) struct ProtectedRoute {
@@ -16,7 +16,7 @@ impl AbilityCoverageDetector {
         let patterns = patterns();
         let mut routes = Vec::new();
 
-        for entry in rglob_all(repo_path) {
+        for entry in detector_entries(repo_path) {
             // rglob('*.py'): fnmatch NAME filter (see schema_drift's
             // note on the directory-named-x.py edge).
             let is_py = entry
@@ -25,9 +25,6 @@ impl AbilityCoverageDetector {
                 .map(|n| n.to_string_lossy().ends_with(".py"))
                 .unwrap_or(false);
             if !is_py {
-                continue;
-            }
-            if should_skip_file(&entry.path) {
                 continue;
             }
             let Some(content) = read_file_safe(&entry.path) else {
