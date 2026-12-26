@@ -196,6 +196,7 @@ fn collect(repo: &Path, group: FixSelection) -> Vec<FixProposal> {
 
 fn append_to_patch(patch: &mut PatchGenerator, proposals: Vec<FixProposal>) {
     for proposal in proposals {
+        assert!(proposal.file_path.is_absolute(), "{:?}", proposal.file_path);
         assert!(
             patch
                 .add_patch(
@@ -214,7 +215,9 @@ fn append_to_patch(patch: &mut PatchGenerator, proposals: Vec<FixProposal>) {
 #[test]
 fn every_public_fixer_proposes_and_applies_a_fixture_change() {
     let fixture = Fixture::new();
-    let root = fixture.path();
+    // Match autofix_cli even when the caller supplied a relative TMPDIR.
+    let absolute = fixture.path().canonicalize().unwrap();
+    let root = absolute.as_path();
     let mut patch = PatchGenerator::new(root, SafetyEngine::new());
 
     let docs = collect(root, FixSelection::Docs);
