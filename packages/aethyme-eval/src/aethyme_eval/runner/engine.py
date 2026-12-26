@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from . import attempt, services, state
+from . import attempt, model, services, state
 from .finish import abort_siblings, finish
 from .fixture import values_for
 from .limits import exceeded, live_usage
@@ -88,7 +88,12 @@ def stop(run, reason: str) -> None:
 
 def drive(run, *, launch: bool = True) -> None:
     """Run until nothing is left to do. `launch=False` only prepares what fits the slots."""
-    run.state["halted"] = None
+    # A trust refusal is terminal for this run. Rebuild the halt from its
+    # actual outcome even when loading state written by an older runner.
+    blocked = next((t for t in run.state["trials"] if t["outcome"] == "blocked_trust"), None)
+    run.state["halted"] = (
+        model.TRUST_HALT.format(slot=blocked["attempts"][-1]["slot"]) if blocked else None
+    )
     last, stuck = time.monotonic(), 0
     while True:
         reason = exceeded(run)

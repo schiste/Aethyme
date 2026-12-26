@@ -8,7 +8,7 @@ from pathlib import Path
 
 from . import services
 from .collect import collect
-from .model import ABORTING, RETRYABLE
+from .model import ABORTING, RETRYABLE, TRUST_HALT
 from .scoring import score_plan
 from .transitions import transition
 
@@ -67,7 +67,4 @@ def finish(run, trial: dict) -> None:
         outcome=None if retry else attempt["outcome"],
     )
     if attempt["outcome"] == "blocked_trust":
-        run.state["halted"] = (
-            f"blocked_trust in {attempt['slot']}: open the CLI there once and "
-            "answer its trust question yourself, then run the same command again"
-        )
+        run.state["halted"] = TRUST_HALT.format(slot=attempt["slot"])
