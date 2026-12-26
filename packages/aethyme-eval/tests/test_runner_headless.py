@@ -1,5 +1,6 @@
 """Observing an exit must preserve the leader until group cleanup."""
 
+import errno
 import os
 import signal
 import sys
@@ -75,3 +76,39 @@ def test_retry_after_denied_group_signal_keeps_descendants_reserved(monkeypatch)
     backend.close({}, {"pid": 456})
     assert not backend.processes
     assert signal_group.call_args_list == [call(456, signal.SIGKILL), call(456, 0), call(456, 0)]
+
+
+@pytest.mark.parametrize("probe", [ProcessLookupError(), None, PermissionError("uncertain")])
+def test_darwin_denied_signal_requires_proof_the_reaped_group_is_gone(monkeypatch, probe):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    backend = HeadlessBackend()
+    process = Mock(pid=456, returncode=None)
+    process.wait.side_effect = lambda: setattr(process, "returncode", 0)
+    backend.processes[456] = process
+    error = PermissionError(errno.EPERM, "denied")
+    send = Mock(side_effect=[error, probe])
+    monkeypatch.setattr(os, "killpg", send)
+    if isinstance(probe, ProcessLookupError):
+        backend.close({}, {"pid": 456})
+        assert not backend.processes
+    else:
+        with pytest.raises(PermissionError) as caught:
+            backend.close({}, {"pid": 456})
+        assert caught.value is error
+        assert backend.processes[456] is process
+    assert send.call_args_list == [call(456, signal.SIGKILL), call(456, 0)]
+
+
+@pytest.mark.parametrize("platform, code", [("linux", 0), ("darwin", -signal.SIGKILL)])
+def test_denied_termination_is_still_reported(monkeypatch, platform, code):
+    monkeypatch.setattr(sys, "platform", platform)
+    backend = HeadlessBackend()
+    process = Mock(pid=456, returncode=None)
+    process.wait.side_effect = lambda: setattr(process, "returncode", code)
+    backend.processes[456] = process
+    send = Mock(side_effect=PermissionError(errno.EPERM, "denied"))
+    monkeypatch.setattr(os, "killpg", send)
+    with pytest.raises(PermissionError):
+        backend.close({}, {"pid": 456})
+    send.assert_called_once_with(456, signal.SIGKILL)
+    assert backend.processes[456] is process
