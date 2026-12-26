@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections import Counter
 from pathlib import Path
 
 from ..shared.leaks import artifacts_present
@@ -13,20 +14,37 @@ from .machine import digest, surfaces, version
 KEYS = ("cli", "aethyme", "plugins", "hooks", "mcp", "launch", "memory", "start", "files")
 
 
+def executable_env(agent: dict) -> dict:
+    """Resolve the CLI on the seat's own search path without copying secrets into the report."""
+    env = dict(os.environ)
+    env["PATH"] = agent.get("launch_env", {}).get("PATH", env.get("PATH", os.defpath))
+    if agent["path"]:
+        env["PATH"] = agent["path"] + os.pathsep + env["PATH"]
+    return env
+
+
 def fingerprint(agents: list, arm, start: str, *, live: bool) -> dict:
     """`agents` carry `cli`, `log_home`, `launch_env`, `provider_args` and `repo`."""
     record = {"cli": {}, "plugins": {}, "hooks": {}, "mcp": {}, "launch": {}, "memory": {}}
     record["start"] = start
-    env = dict(os.environ)
-    if agents and agents[0]["path"]:
-        env["PATH"] = agents[0]["path"] + os.pathsep + env.get("PATH", "")
+    counts = Counter(agent["cli"] for agent in agents)
+    tools, versions = {}, {}
     for agent in agents:
         cli = agent["cli"]
-        record["cli"][cli] = version(cli, env) if live else "fake"
+        # Preserve ordinary single-CLI keys. A repeated provider needs a stable seat name.
+        seat = cli if counts[cli] == 1 else f"{cli}:{agent['slot']}"
+        env = executable_env(agent)
+        path = env["PATH"]
+        if live:
+            for binary in (cli, "aethyme"):
+                if (binary, path) not in versions:
+                    versions[binary, path] = version(binary, env)
+        record["cli"][seat] = versions[cli, path] if live else "fake"
+        tools[seat] = versions["aethyme", path] if live else (arm.aethyme or "fake")
         found = surfaces(cli, Path(agent["log_home"]))
         for key in ("plugins", "hooks", "mcp"):
-            record[key][cli] = found[key]
-        record["launch"][cli] = {
+            record[key][seat] = found[key]
+        record["launch"][seat] = {
             "args": digest(agent["provider_args"]),
             "env_names": sorted(agent["env_names"]),
             "env": digest(agent["env_digest"]),
@@ -35,10 +53,14 @@ def fingerprint(agents: list, arm, start: str, *, live: bool) -> dict:
             # Claude keeps memory by folder path, so a reused slot can carry it between trials.
             slug = re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(agent["cwd"]))
             notes = Path(agent["log_home"]) / "projects" / slug / "memory"
-            record["memory"][cli] = digest(
+            record["memory"][seat] = digest(
                 sorted((p.name, p.stat().st_size) for p in notes.rglob("*.md"))
             )
-    record["aethyme"] = version("aethyme", env) if live else (arm.aethyme or "fake")
+    # Keep the existing scalar when all seats agree. Mixed installs must
+    # compare by seat too, without disclosing any local executable paths.
+    record["aethyme"] = (
+        next(iter(tools.values()), None) if len(set(tools.values())) <= 1 else digest(tools)
+    )
     record["files"] = sorted({name for a in agents for name in artifacts_present(a["repo"])})
     return record
 

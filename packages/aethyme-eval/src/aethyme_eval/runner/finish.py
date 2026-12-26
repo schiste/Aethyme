@@ -8,7 +8,7 @@ from pathlib import Path
 
 from . import services
 from .collect import collect
-from .model import ABORTING, RETRYABLE
+from .model import ABORTING, RETRYABLE, TRUST_HALT
 from .scoring import score_plan
 from .transitions import transition
 
@@ -57,6 +57,8 @@ def finish(run, trial: dict) -> None:
     task = run.suite.tasks[trial["task"]]
     if task.plan and attempt["agents"]:
         score_plan(run, trial, attempt)
+        if attempt["outcome"] == "done" and "score_error" in attempt:
+            attempt.update(outcome="infrastructure_error", detail=attempt["score_error"])
     elif attempt["agents"] and Path(attempt["agents"][0]["repo"]).is_dir():
         shutil.copytree(
             attempt["agents"][0]["repo"], directory / "result", symlinks=True, dirs_exist_ok=True
@@ -67,7 +69,4 @@ def finish(run, trial: dict) -> None:
         outcome=None if retry else attempt["outcome"],
     )
     if attempt["outcome"] == "blocked_trust":
-        run.state["halted"] = (
-            f"blocked_trust in {attempt['slot']}: open the CLI there once and "
-            "answer its trust question yourself, then run the same command again"
-        )
+        run.state["halted"] = TRUST_HALT.format(slot=attempt["slot"])

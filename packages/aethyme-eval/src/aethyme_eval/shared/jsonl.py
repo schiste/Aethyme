@@ -21,7 +21,7 @@ def read_jsonl(path) -> list:
     return records
 
 
-def write_json(path, value, *, private: bool = False) -> None:
+def write_json(path, value, *, private: bool = False, staging_dir: Path | None = None) -> None:
     """Replace `path` atomically, so an interrupted writer leaves the old content."""
     path = Path(path)
     text = json.dumps(value, indent=2, default=str) + "\n"
@@ -34,7 +34,8 @@ def write_json(path, value, *, private: bool = False) -> None:
     # Create a unique, owner-only file on the same filesystem before
     # writing any launch settings. A later chmod would expose a window.
     stream = tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
+        mode="w", encoding="utf-8", dir=staging_dir or path.parent,
+        prefix=f".{path.name}.", delete=False
     )
     try:
         with stream:

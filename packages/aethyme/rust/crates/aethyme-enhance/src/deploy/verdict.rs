@@ -8,6 +8,9 @@ impl VerifyResult {
     }
 
     pub(crate) fn verdict(&self) -> Verdict {
+        if self.invalid_hook_settings() {
+            return Verdict::Warn;
+        }
         match (
             self.exists,
             self.placeholder_present,

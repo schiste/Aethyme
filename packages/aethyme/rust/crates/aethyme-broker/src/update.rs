@@ -1287,43 +1287,65 @@ mod tests {
 
     #[test]
     fn post_switch_completion_failure_restores_previous_selector() {
-        let temp = tempfile::tempdir().unwrap();
-        let install_dir = temp.path().join("bin");
-        let target = current_release_target().unwrap();
-        bootstrap_install(
-            &fake_payload(temp.path(), "0.2.0", true),
-            &install_dir,
-            &manifest_file(temp.path(), "0.2.0"),
-            target,
-        )
-        .unwrap();
+        for fallback in [None, Some("0.1.0")] {
+            let temp = tempfile::tempdir().unwrap();
+            let install_dir = temp.path().join("bin");
+            let target = current_release_target().unwrap();
+            if let Some(version) = fallback {
+                bootstrap_install(
+                    &fake_payload(temp.path(), version, true),
+                    &install_dir,
+                    &manifest_file(temp.path(), version),
+                    target,
+                )
+                .unwrap();
+            }
+            bootstrap_install(
+                &fake_payload(temp.path(), "0.2.0", true),
+                &install_dir,
+                &manifest_file(temp.path(), "0.2.0"),
+                target,
+            )
+            .unwrap();
 
-        let receipt = install_receipt(&install_dir);
-        let previous = read_selector_link(&receipt.current_link).unwrap().unwrap();
-        let manifest_bytes = manifest("stable", "0.3.0");
-        let update_lock = acquire_test_update_lock(&receipt);
-        let error = activate_payload_with_completion(
-            &fake_payload(temp.path(), "0.3.0", true),
-            &receipt,
-            "0.3.0",
-            &sha256_bytes(&manifest_bytes),
-            &update_lock,
-            || {
-                assert!(
-                    try_acquire_installation_update_lock(&receipt)
-                        .unwrap()
-                        .is_none(),
-                    "a second updater must remain excluded through completion"
-                );
-                Err("injected receipt persistence failure".into())
-            },
-        )
-        .unwrap_err();
+            let receipt = install_receipt(&install_dir);
+            let prior = read_selector_link(&receipt.previous_link).unwrap();
+            let previous = read_selector_link(&receipt.current_link).unwrap().unwrap();
+            let manifest_bytes = manifest("stable", "0.3.0");
+            let update_lock = acquire_test_update_lock(&receipt);
+            let error = activate_payload_with_completion(
+                &fake_payload(temp.path(), "0.3.0", true),
+                &receipt,
+                "0.3.0",
+                &sha256_bytes(&manifest_bytes),
+                &update_lock,
+                || {
+                    assert!(
+                        try_acquire_installation_update_lock(&receipt)
+                            .unwrap()
+                            .is_none(),
+                        "a second updater must remain excluded through completion"
+                    );
+                    Err("injected receipt persistence failure".into())
+                },
+            )
+            .unwrap_err();
 
-        assert!(error.contains("injected receipt persistence failure"));
-        assert!(error.contains("restored previous selector"));
-        let restored = read_selector_link(&receipt.current_link).unwrap().unwrap();
-        assert_eq!(restored.target, previous.target);
+            assert!(error.contains("injected receipt persistence failure"));
+            assert!(error.contains("restored previous selector"));
+            let restored = read_selector_link(&receipt.current_link).unwrap().unwrap();
+            assert_eq!(restored.target, previous.target);
+            assert_eq!(
+                read_selector_link(&receipt.previous_link)
+                    .unwrap()
+                    .map(|link| link.target),
+                prior.map(|link| link.target)
+            );
+            verify_public_pair(&receipt, "0.2.0").unwrap();
+            if let Some(version) = fallback {
+                verify_payload(&receipt.previous_link, version).unwrap();
+            }
+        }
     }
 
     #[test]

@@ -197,6 +197,52 @@ fn report(broker: &mut Broker, query: InsightsQuery) -> InsightsReport {
 }
 
 #[test]
+fn insight_closed_verified_work_is_neither_live_nor_never_submitted() {
+    let (_root, mut broker, ids) = fixture(2);
+    for id in &ids {
+        let entry = broker.store().submit(*id, "head", "base").unwrap();
+        broker
+            .store()
+            .set_merge_status(entry.id, aethyme_broker::MergeStatus::Verified, None, None)
+            .unwrap();
+    }
+    broker
+        .store()
+        .set_session_status(ids[0], SessionStatus::Closed, None)
+        .unwrap();
+    let rows = broker.store().insight_session_rows().unwrap();
+    assert!(
+        !rows
+            .iter()
+            .find(|r| r.session_id == ids[0])
+            .unwrap()
+            .in_flight
+    );
+    assert!(
+        rows.iter()
+            .find(|r| r.session_id == ids[1])
+            .unwrap()
+            .in_flight
+    );
+    let summary = report(&mut broker, InsightsQuery::default());
+    assert_eq!(summary.coverage.sessions, 2);
+    assert_eq!(summary.funnel.submitted, 2);
+    assert_eq!(summary.outcomes.in_flight, 1);
+    assert_eq!(summary.outcomes.unsubmitted, 0);
+    assert_eq!(summary.sessions_total, 1);
+    assert_eq!(summary.sessions[0].session_id, ids[1]);
+
+    let now = broker.store().newest_event_ts();
+    event_at(&mut broker, now, "merge.externally_landed", ids[0]);
+    assert_eq!(
+        report(&mut broker, InsightsQuery::default())
+            .outcomes
+            .landed,
+        1
+    );
+}
+
+#[test]
 fn a_landed_lifecycle_is_reported_as_a_full_funnel() {
     let (_root, mut broker, ids) = fixture(1);
     let base = broker.store().newest_event_ts();
@@ -249,6 +295,29 @@ fn a_rejection_the_session_recovered_from_is_still_a_landing() {
     let report = report(&mut broker, InsightsQuery::default());
     assert_eq!(report.outcomes.landed, 1);
     assert_eq!(report.outcomes.rejected, 0);
+}
+
+#[test]
+fn insight_failure_and_stage_times_use_chronology_in_either_insertion_order() {
+    let (_root, mut broker, ids) = fixture(2);
+    let base = broker.store().newest_event_ts();
+    for (id, times) in [(ids[0], [300, 100]), (ids[1], [100, 300])] {
+        for delta in times {
+            event_at(&mut broker, base + delta, "merge.submitted", id);
+            event_at(&mut broker, base + delta, "merge.rejected", id);
+        }
+        event_at(&mut broker, base + 200, "merge.conflict", id);
+    }
+    let input = assemble(broker.store());
+    for id in ids {
+        assert_eq!(
+            input.stage_times[&id][&insights::Stage::Submitted],
+            base + 100
+        );
+    }
+    let summary = insights::report(InsightsQuery::default(), &input);
+    assert_eq!(summary.outcomes.rejected, 2);
+    assert_eq!(summary.coordination.conflicts_caught_pre_gate, 2);
 }
 
 #[test]
