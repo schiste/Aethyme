@@ -40,6 +40,16 @@ pub(super) fn assemble(
     // Merge events arrive out of order across prefixes; the fold takes the
     // first of each kind by timestamp, so order does not change the answer.
     events.sort_by_key(|event| event.id);
+    let session_rows = store.insight_session_rows()?;
+    if measured {
+        // An impossible early timestamp must not displace a valid first
+        // submission or failure when the fold takes the minimum.
+        let starts = session_rows
+            .iter()
+            .map(|row| (row.session_id, row.created_at))
+            .collect();
+        retain_session_events(&mut events, &starts);
+    }
     let folded = insights::fold_events(&events);
 
     let mut pull_requests: Vec<PullRequestObservation> = store.insight_pull_requests()?;
@@ -57,8 +67,7 @@ pub(super) fn assemble(
     let mut stage_times = insights::stage_map(&folded, &pull_requests);
     let activity = store.activity_until(until)?;
 
-    let sessions: Vec<SessionInsightRow> = store
-        .insight_session_rows()?
+    let sessions: Vec<SessionInsightRow> = session_rows
         .into_iter()
         .filter(|row| row.created_at < until)
         .map(|row| {
@@ -170,4 +179,34 @@ pub(super) fn cached_gate_totals(events: &[crate::types::Event]) -> (u64, i64) {
         );
     }
     (count, saved_ms)
+}
+
+fn retain_session_events(
+    events: &mut Vec<crate::types::Event>,
+    starts: &std::collections::BTreeMap<i64, i64>,
+) {
+    events.retain(|event| {
+        event
+            .session_id
+            .and_then(|id| starts.get(&id))
+            .is_none_or(|start| event.ts >= *start)
+    });
+}
+
+#[test]
+fn insight_fold_uses_earliest_valid_session_event() {
+    let mut events = [150, 90, 190]
+        .into_iter()
+        .map(|ts| crate::types::Event {
+            id: ts,
+            schema_version: 1,
+            ts,
+            kind: "merge.submitted".into(),
+            session_id: Some(1),
+            payload_json: None,
+        })
+        .collect();
+    retain_session_events(&mut events, &[(1, 100)].into_iter().collect());
+    let folded = insights::fold_events(&events);
+    assert_eq!(folded.stages[&1][&insights::Stage::Submitted], 150);
 }

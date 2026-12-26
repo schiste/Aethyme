@@ -252,6 +252,29 @@ fn a_rejection_the_session_recovered_from_is_still_a_landing() {
 }
 
 #[test]
+fn insight_failure_and_stage_times_use_chronology_in_either_insertion_order() {
+    let (_root, mut broker, ids) = fixture(2);
+    let base = broker.store().newest_event_ts();
+    for (id, times) in [(ids[0], [300, 100]), (ids[1], [100, 300])] {
+        for delta in times {
+            event_at(&mut broker, base + delta, "merge.submitted", id);
+            event_at(&mut broker, base + delta, "merge.rejected", id);
+        }
+        event_at(&mut broker, base + 200, "merge.conflict", id);
+    }
+    let input = assemble(broker.store());
+    for id in ids {
+        assert_eq!(
+            input.stage_times[&id][&insights::Stage::Submitted],
+            base + 100
+        );
+    }
+    let summary = insights::report(InsightsQuery::default(), &input);
+    assert_eq!(summary.outcomes.rejected, 2);
+    assert_eq!(summary.coordination.conflicts_caught_pre_gate, 2);
+}
+
+#[test]
 fn a_rejection_nothing_recovered_from_is_the_session_outcome() {
     let (_root, mut broker, ids) = fixture(1);
     let base = broker.store().newest_event_ts();
