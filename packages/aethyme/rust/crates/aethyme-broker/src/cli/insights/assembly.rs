@@ -13,14 +13,7 @@ pub(super) fn assemble(
     let store = broker.store();
     let measured = insights::turn::enabled();
     let _span = measured.then(|| crate::phase_telemetry::span("insights_snapshot"));
-    let snapshot = measured
-        .then(|| store.connection().unchecked_transaction())
-        .transpose()
-        .map_err(crate::BrokerError::from)?;
-    if let Some(tx) = &snapshot {
-        tx.query_row("SELECT MAX(id) FROM events", [], |_| Ok(()))
-            .map_err(crate::BrokerError::from)?;
-    }
+    let snapshot = measured.then(|| store.insight_snapshot()).transpose()?;
     let now = crate::clock::epoch_ms();
     let until = if measured { now } else { i64::MAX };
 
