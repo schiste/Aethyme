@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import fcntl
+import os
 import uuid
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from ..shared.jsonl import write_json
@@ -13,13 +15,31 @@ from .model import SuiteError
 def lock(directory) -> object:
     """An exclusive lock that lasts as long as the returned file object."""
     Path(directory).mkdir(parents=True, exist_ok=True)
-    handle = (Path(directory) / ".eval-runner.lock").open("w")
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError as error:
-        handle.close()
-        raise SuiteError(f"another runner is using {directory}") from error
-    return handle
+    path = Path(directory) / ".eval-runner.lock"
+    with ExitStack() as stack:
+        handle = stack.enter_context(
+            open(path, "a", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW, 0o600))
+        )
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise SuiteError(f"another runner is using {directory}") from error
+        stack.pop_all()
+        return handle
+
+
+@contextmanager
+def lock_slots(run):
+    """The caller holds the run lock. Include previous slots when resuming or cleaning."""
+    roots = {Path(path).expanduser().resolve().parent for _, path in run.slots}
+    for name in run.state["claimed"]:
+        parent = Path(name).resolve().parent
+        if parent.is_dir():
+            roots.add(parent)
+    with ExitStack() as held:
+        for root in sorted(roots - {run.directory.resolve()}):
+            held.enter_context(lock(root))
+        yield
 
 
 def load(run_dir: Path, suite, trials: list[dict], backend: str) -> dict:
