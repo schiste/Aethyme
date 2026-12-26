@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import shutil
 from pathlib import Path
 
 from .collect import close
-from .slots import MARKER, owned, reset
+from .model import SuiteError
+from .slots import reset
 
 
 def clean(run) -> list[str]:
@@ -20,17 +20,17 @@ def clean(run) -> list[str]:
                 if agent.get("handle") and not agent.get("closed"):
                     reason = agent.get("close_error", "unknown reason")
                     left.append(f"tab of {agent['key']}: {reason}")
+    run_id = run.state.get("run_id")
+    if not isinstance(run_id, str) or not run_id:
+        return [*left, "cannot clean slots without a run ID"]
     for name in run.state["claimed"]:
         slot = Path(name)
         if not slot.is_dir():
             continue
-        mine = (
-            owned(slot) and json.loads((slot / MARKER).read_text())["run_id"] == run.state["run_id"]
-        )
-        if not mine:
-            left.append(f"slot {slot} (no longer this run's)")
-            continue
-        reset(slot)
-        if name in run.state["created_dirs"]:
-            shutil.rmtree(slot)
+        try:
+            reset(slot, run_id=run_id)
+            if name in run.state["created_dirs"]:
+                shutil.rmtree(slot)
+        except (SuiteError, OSError) as error:
+            left.append(f"cleanup of {slot} failed: {error}")
     return left
