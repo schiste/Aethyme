@@ -8,8 +8,20 @@ impl BrokerStore {
         since_ms: i64,
         until: i64,
     ) -> Result<Vec<crate::InsightGateRow>, BrokerError> {
+        // The preflight writers record a zero-duration error without a process,
+        // output or machine sample. Preserve the refusal for coordination counts.
+        // An executed command can also finish within one millisecond.
         let mut stmt = self.conn.prepare(
-            "SELECT gate_name, status, duration_ms, wait_duration_ms, first_output_ms, failure_class
+            "SELECT gate_name, status, duration_ms, wait_duration_ms, first_output_ms, failure_class,
+                    (status IN ('error', 'cancelled') AND duration_ms IS NULL
+                    AND wait_duration_ms IS NOT NULL AND exit_code IS NULL
+                    AND first_output_ms IS NULL AND COALESCE(output_bytes, 0) = 0)
+                    OR (status = 'error' AND failure_class IN ('resource_contention', 'environment')
+                    AND duration_ms = 0 AND exit_code IS NULL AND first_output_ms IS NULL
+                    AND COALESCE(output_bytes, 0) = 0 AND cpu_count IS NULL
+                    AND load_avg_1m_start IS NULL AND load_avg_1m_end IS NULL
+                    AND free_disk_bytes_start IS NULL AND execution_profile_hash IS NULL)
+                    AS preflight_refusal
              FROM gate_results WHERE created_at >= ?1 AND created_at < ?2 ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([since_ms, until], |row| {
@@ -22,7 +34,11 @@ impl BrokerStore {
                     "cancelled" => "cancelled",
                     _ => "error",
                 },
-                duration_ms: row.get(2)?,
+                duration_ms: if row.get::<_, Option<bool>>(6)?.unwrap_or(false) {
+                    None
+                } else {
+                    row.get(2)?
+                },
                 wait_duration_ms: row.get(3)?,
                 first_output_ms: row.get(4)?,
                 failure_class: row.get(5)?,
