@@ -10,7 +10,7 @@ Baseline [8da8c63](https://github.com/schiste/Aethyme/commit/8da8c63225b209afb72
 ## Wave 2 — Trust and architecture
 
 - [x] #11 Configuration hygiene and secret isolation
-- [ ] #5 Type safety and boundary validation
+- [x] #5 Type safety and boundary validation
 - [ ] #12 Redundant defensive checks
 - [ ] #14 Architectural layer boundaries — design first
 
@@ -147,3 +147,9 @@ Paths below are relative to `packages/aethyme-eval/src/aethyme_eval/runner/`.
 Fourteen configuration and mock integration tests passed at baseline. Fifteen new negative cases failed on unvalidated responses, while four valid controls passed. After moving decoding into chau7_response.py, the focused suite with configuration tests passed in 0.94 s. The full evaluation package passed 320 tests with the optional writer-contention binary skipped.
 
 Requests retain the original numeric IDs and wire shape. Capture each ID before I/O, reject mismatched or boolean IDs, validate results and content blocks, and keep notification handling separate. Malformed tool responses clear the session without retrying the call. Server refusals stay sanitized. The adapter checks a tab handle before it can reach the persistence callback. Existing successful text, list and structured results retain their shapes.
+
+## #5 Phases B–D — Plan and score ingress
+
+PR #2729 merged at c679cb3. Twelve malformed cases failed on baseline. All 17 boundary cases passed in 0.72 s after validation. The full evaluation package passed 337 tests, with the optional writer-contention binary skipped. Preserved additional plan metadata and nullable flags. In particular `packages/aethyme-eval/benchmarks/broker/score.py:158–160,352` reports a null observation when no landing exists. Null is a valid observation that cannot satisfy pass_true. Missing required keys and wrong flag types are invalid.
+
+Review confirmed that invalid inputs cannot start a second agent in a duplicate slot or populate a partial score. No change to command execution order or task-specific scoring rules. The adapters cover the manifest entries above. Untyped dictionaries remain in other parts of the runner.

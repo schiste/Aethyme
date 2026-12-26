@@ -12,6 +12,7 @@ from pathlib import Path
 
 from ..shared.proc import run_bounded
 from .fixture import values_for
+from .task_inputs import read_headline
 
 
 def score_hidden(check: Path, result: Path) -> bool:
@@ -57,8 +58,11 @@ def score_plan(run, trial: dict, attempt: dict) -> None:
         argv = [part.format(**values) for part in command]
         run_bounded(argv, cwd=suite.path.parent, timeout=600, capture_output=True, text=True)
     try:
-        head = json.loads((directory / "score.json").read_text(encoding="utf-8"))["headline"]
-    except (OSError, ValueError, KeyError):
+        head = read_headline(directory, task)
+    except ValueError:
+        attempt["score_error"] = "the scorer wrote an invalid score.json"
+        return
+    except OSError:
         attempt["score_error"] = "the scorer wrote no score.json"
         return
     attempt["headline"] = head
