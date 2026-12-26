@@ -26,7 +26,7 @@ Baseline [8da8c63](https://github.com/schiste/Aethyme/commit/8da8c63225b209afb72
 - [x] #2 Resource cleanup — one module at a time
 - [x] #3 Data fetching and sequential I/O — one module at a time
 - [x] #6 Over-fetching and payload size
-- [ ] #10 CPU hotspots and render churn — one module at a time
+- [x] #10 CPU hotspots and render churn — one module at a time
 - [ ] #15 Cache invalidation, stampedes and bounds — one module at a time
 
 ## #4 Phase A — Discovery
@@ -280,3 +280,15 @@ Baseline 940d1f3. In packages/aethyme/rust/crates/aethyme-broker/src:
 ## #6 Phases B–D — Event windows
 
 Three baseline gate findings, zero after remediation in 0.05 s. All 30 staged rule suites passed. Combined reachability passed in 1.88 s on this run. Cargo passed 44 focused unit and 31 integration tests. A SQLite authorizer denied reading payload_json, blocking full event reads while counts succeeded. Compared event IDs and order against the original filter at both boundaries. Review retained LIKE semantics, snapshot lifetime, error propagation and the complete lifecycle history for attribution. No schema, CLI or JSON changes.
+
+## #10 Phase A — Runner CPU
+
+Baseline cf095c6. Only packages/aethyme-eval/src/aethyme_eval/runner.
+
+- engine.py:19–44 scans all N trials for each pending trial even when every slot is occupied. Initialize running seats and occupied slots in one pass. Update on preparation and synchronous completion, preserving arm constraints, plan order and capacity.
+- report.py:29–51,71–72,82–102 repeatedly scans the complete table for every arm. Index rows, pairs and setup records by arm once and hoist common metric discovery. Preserve suite order, last duplicate wins, seeded pairing order, missing values and all fields.
+- Exclude genuine pairwise fingerprint checks, seeded resampling, CLI setup and file execution order. No JSX render paths.
+
+## #10 Phases B–D — Scheduling and report CPU
+
+Three baseline failures, one release-order control passed. All four passed in 1.36 s after indexing. With 128 waiting trials plus one running, the input traversal count fell from 130 to 2. Contrasts on 20 arms fell from 77 table traversals to 5. These are counts, not elapsed speedups. Ten synthetic seeded reports matched the original implementation, including repeated keys and missing outcomes. 392 evaluation tests passed with one optional skip. Review confirmed reservation before subsequent allocation, release after finish and unchanged pairing and save order.

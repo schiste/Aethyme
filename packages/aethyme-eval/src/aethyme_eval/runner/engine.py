@@ -16,19 +16,20 @@ from .watch import watch
 
 def fill_seats(run, *, launch: bool) -> None:
     """Start pending trials in plan order while there are free agents and slots."""
-    active = [t for t in run.state["trials"] if t["status"] == "running"]
-    seats = sum(agents_needed(run.suite, t) for t in active)
+    busy = set()
+    seats = 0
+    for trial in run.state["trials"]:
+        if trial["status"] in ("running", "prepared"):
+            busy.add(trial["attempts"][-1]["slot"])
+        if trial["status"] == "running":
+            seats += agents_needed(run.suite, trial)
+
     for trial in run.state["trials"]:
         if run.state["halted"] or trial["status"] not in ("pending", "prepared"):
             continue
         if trial["status"] == "prepared":
             current = trial["attempts"][-1]
         else:
-            busy = {
-                t["attempts"][-1]["slot"]
-                for t in run.state["trials"]
-                if t["status"] in ("running", "prepared")
-            }
             slot = free_slot(run.slots, trial["arm"], busy)
             if slot is None:
                 continue
@@ -36,11 +37,13 @@ def fill_seats(run, *, launch: bool) -> None:
             return
         if trial["status"] == "pending":
             current = attempt.prepare(run, trial, slot)
+            busy.add(current["slot"])
         if launch and current["outcome"] is None:
             attempt.launch(run, trial, current)
             seats += agents_needed(run.suite, trial)
         elif current["outcome"]:
             finish(run, trial)
+            busy.discard(current["slot"])
         state.save(run.directory, run.state)
 
 
