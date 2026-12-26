@@ -3,15 +3,7 @@
 from __future__ import annotations
 
 from .collect import usage_of
-
-SPENT_WITHOUT_EVIDENCE = (
-    "done",
-    "completed",
-    "failed_task",
-    "timed_out",
-    "rate_limited",
-    "blocked_approval",
-)
+from .model import SPENT_WITHOUT_EVIDENCE
 
 
 def tokens_used(state: dict) -> tuple[int, bool]:
