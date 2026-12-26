@@ -35,3 +35,5 @@ else
   tar --uid 0 --gid 0 --uname '' --gname '' --numeric-owner --no-xattrs --format ustar \
     -C "$stage" -cf - "$@" | gzip -n -9 > "$out"
 fi
+
+bash "$(dirname "$0")/check-release-size.sh" "$out"

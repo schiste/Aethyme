@@ -4,8 +4,8 @@ Baseline [8da8c63](https://github.com/schiste/Aethyme/commit/8da8c63225b209afb72
 
 ## Wave 1 — Subtract first
 
-- [ ] #4 Dead code, zombie exports and orphan artifacts — local verification complete, broker submission pending
-- [ ] #13 Bundle, dependency and supply-chain bloat
+- [x] #4 Dead code, zombie exports and orphan artifacts
+- [x] #13 Bundle, dependency and supply-chain bloat
 
 ## Wave 2 — Trust and architecture
 
@@ -74,4 +74,24 @@ Removed the uncalled upgrade wrappers, kept the live linker fields and corrected
 - Baseline on Rust 1.96.0 passed 53 CLI unit tests and 79 of 80 selected integration tests on the first run. The process-group test passed on retry with a local Linux child reaper. The linker baseline passed 2 unit and 27 integration tests after moving temporary playgrounds outside the broker checkout to satisfy its write guard.
 - After cleanup the same 162 tests passed with isolated playgrounds and the child reaper for CLI tests. Cargo compiled the affected targets. Scoped rustfmt and git diff whitespace checks passed.
 - The focused staged gate passed in 0.17 s with zero findings. All 27 reachability self-test suites passed. The combined repository driver passed in 3.65 s and remains above the focused check budget.
-- Pending delivery requires human approval of the repository gate policy on this machine, broker verification and merge. Hold #13 until #4 is complete.
+- Human approval recorded for the checkout policy. Broker verification passed. PRs [#2723](https://github.com/schiste/Aethyme/pull/2723) and [#2724](https://github.com/schiste/Aethyme/pull/2724) merged at 86981e2 and ee95d8b. The combined tree matched the verified merge tree. The optional collaboration history report was incomplete on the shallow clone.
+
+## #13 Phase A — Production dependencies and release size
+
+Baseline ee95d8b. Reviewed the 14 Cargo manifests, workspace dependency inheritance, locked normal CLI dependency graph, Python metadata and distribution packaging. No production browser entry or JavaScript chunks. No confirmed trivial native replacements, unused workspace dependencies, production test imports or monolithic cloud clients. The evaluation package has no runtime dependencies (packages/aethyme-eval/pyproject.toml:11–15).
+
+| Location | Finding and risk | Proposed action |
+| --- | --- | --- |
+| `.github/scripts/rust_checks/workspace.py:41–57` | High confidence. The existing production dependency check rejects testkit but allows Criterion, including renamed target-specific entries. A misplaced benchmark dependency can grow production builds. | Keep the dev dependency at `packages/aethyme/rust/crates/aethyme-cli/Cargo.toml:34`. Reject direct production and build edges by package name. |
+| `.github/actions/build-release-target/action.yml:156–170` and `.github/scripts/package-release-archive.sh:30–37` | High confidence. Reproducible archives have no growth check. The four published v0.8.291 tarballs span 35,983,138–40,358,491 bytes. | Check compressed bytes with a separate ceiling per measured target. Allow approximately 10% growth rounded up to whole MiB. Keep archive contents and naming unchanged. |
+| `packages/aethyme/rust/crates/aethyme-contract-check/src/main.rs:38` | Keep serde_json. The path-included broker contract module reads PR data in contract_check/pr_lookup.rs. | Preserve explicit path resolution in the existing reachability gate. |
+| `packages/aethyme/rust/crates/aethyme-engine/Cargo.toml:21,36` | Keep opt-in heap profiling. The default CLI graph excludes dhat, testkit and Criterion. | Keep parser, storage and security dependencies with nontrivial behavior. |
+| `.github/workflows/release.yml:493–497,789–801` | High confidence. The Windows ZIP bypasses the tarball packager. Its v0.8.291 baseline is 10,982,744 bytes. | Check the ZIP in the Linux collection job before generating checksums. |
+
+## #13 Phases B–D — Dependency placement and archive budgets
+
+The baseline accepted a synthetic production Criterion import. The updated rule rejected ordinary, build and target-specific aliases and accepted a dev-only edge. The focused scan of all 14 staged manifests plus controls took 0.15 s. It resolves explicit package aliases and checks direct names. It does not resolve third-party transitive dependencies or aliases defined only at the workspace root.
+
+Added compressed archive checks for Apple Silicon (38 MiB), Linux ARM64 GNU (40 MiB), Linux x64 GNU and musl (43 MiB each), and Windows x64 (12 MiB). Each accepted its exact ceiling and rejected one byte over. The published Linux x64 GNU archive passed. The fixture tarball was byte-identical across the change. Unmeasured targets have no cap. Review the budget when adding a target or intentionally growing the distribution.
+
+All 40 CI validation and 41 release contract tests passed, including the production version check. Bash syntax, YAML parsing, reachability suites and whitespace checks passed. No dependencies or lockfiles changed. The checks add no concurrent operations and propagate failure before publication. No release was published.
