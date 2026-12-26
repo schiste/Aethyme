@@ -7,6 +7,7 @@ from pathlib import Path
 
 from ..shared.usage import add_known, native_usage
 from .chau7 import Chau7Error
+from .model import SuiteError
 from .nativelog import find_logs
 
 MEASURES = ("input", "cached", "output", "cache_write", "total", "turns", "tool_calls")
@@ -27,18 +28,25 @@ def usage_of(logs: list) -> dict:
     return result
 
 
+class UnconfirmedClose(SuiteError):
+    """The runner must retain this attempt until closure is confirmed."""
+
+
 def close(agent: dict, backend) -> None:
     """Close only what this run launched; a failed close is retried by `run-clean`."""
     if agent.get("handle") and not agent.get("closed"):
         try:
             backend.close(agent, agent["handle"])
             agent["closed"] = True
+            agent.pop("close_error", None)
         except (Chau7Error, OSError) as error:
             agent["close_error"] = str(error)[:200]
 
 
 def collect(agent: dict, backend, attempt_dir: Path) -> None:
     close(agent, backend)
+    if agent.get("handle") and not agent.get("closed"):
+        raise UnconfirmedClose(f"cannot close {agent['key']}: {agent['close_error']}")
     logs = find_logs(agent)  # after closing: the log is final now
     agent["usage"] = usage_of(logs)
     target = attempt_dir / "telemetry" / agent["slot"] / "native"
