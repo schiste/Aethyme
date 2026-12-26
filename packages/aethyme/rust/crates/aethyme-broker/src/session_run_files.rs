@@ -1,6 +1,6 @@
 //! Remove small files that sessions and pull requests leave behind.
 //!
-//! Every session gets up to four lock files in `.aethyme/run`, and nothing
+//! Every session gets up to five lock files in `.aethyme/run`, and nothing
 //! removed them: the busiest repository held 34,700, nearly all of cleaned
 //! sessions. Every background review adds a log to `.aethyme/logs` (3,400
 //! there). The detached worker removes both here, a bounded number per pass.
@@ -27,9 +27,10 @@ const LOCK_MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const REVIEW_LOG_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Files one pass removes at most, of each kind.
 const REMOVE_CAP: usize = 2_000;
-const LOCK_PREFIXES: [&str; 4] = [
+const LOCK_PREFIXES: [&str; 5] = [
     "session-operation-",
     "session-commit-",
+    "session-submit-",
     "session-freshen-",
     "checkout-retirement-",
 ];

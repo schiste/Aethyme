@@ -1,4 +1,4 @@
-//! Environment and commit locks.
+//! Environment and session command locks.
 
 use super::*;
 
@@ -37,25 +37,41 @@ pub(crate) fn try_acquire_session_commit_lock(
     main_root: &Path,
     session_id: i64,
 ) -> io::Result<ExclusiveFileLock> {
+    try_session_command(main_root, session_id, "commit")
+}
+
+impl ExclusiveFileLock {
+    /// Only submissions for the same session contend. Its ordinary Git writes
+    /// and unrelated sessions do not wait behind a running gate.
+    pub(crate) fn for_submission(main_root: &Path, session_id: i64) -> io::Result<Self> {
+        try_session_command(main_root, session_id, "submit")
+    }
+}
+
+fn try_session_command(
+    main_root: &Path,
+    session_id: i64,
+    command: &'static str,
+) -> io::Result<ExclusiveFileLock> {
     if session_id <= 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "session commit lock requires a positive session id",
+            format!("session {command} lock requires a positive session id"),
         ));
     }
-    let name = format!("session-commit-{session_id}.lock");
+    let name = format!("session-{command}-{session_id}.lock");
     let path = repository_runtime_lock_path(main_root, &name)?;
     let file = open_lock_file_nofollow(&path)?;
     let lock = ExclusiveFileLock::try_acquire(file)?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::WouldBlock,
-            format!("another broker commit is running for session {session_id}"),
+            format!("another broker {command} is running for session {session_id}"),
         )
     })?;
     if repository_runtime_lock_path(main_root, &name)? != path {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "broker session commit lock path changed while it was acquired",
+            format!("broker session {command} lock path changed while it was acquired"),
         ));
     }
     verify_named_lock_file(&path, &lock.file)?;
