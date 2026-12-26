@@ -55,6 +55,8 @@ def read_headline(directory: Path, task: Task) -> dict:
     required = {key for pair in task.pass_equal for key in pair}
     if not isinstance(headline, dict) or not required.issubset(headline):
         raise ValueError("invalid or incomplete headline")
+    if any(type(headline[key]) is not int or headline[key] < 0 for key in required):
+        raise ValueError("invalid headline counter")
     # A scorer may explicitly report an unmeasured flag as null. It
     # cannot satisfy pass_true, but it is a valid result.
     if not all(

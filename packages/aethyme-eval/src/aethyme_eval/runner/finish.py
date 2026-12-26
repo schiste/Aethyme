@@ -57,6 +57,8 @@ def finish(run, trial: dict) -> None:
     task = run.suite.tasks[trial["task"]]
     if task.plan and attempt["agents"]:
         score_plan(run, trial, attempt)
+        if attempt["outcome"] == "done" and "score_error" in attempt:
+            attempt.update(outcome="infrastructure_error", detail=attempt["score_error"])
     elif attempt["agents"] and Path(attempt["agents"][0]["repo"]).is_dir():
         shutil.copytree(
             attempt["agents"][0]["repo"], directory / "result", symlinks=True, dirs_exist_ok=True
