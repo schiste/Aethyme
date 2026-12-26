@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import uuid
 from pathlib import Path
+from typing import TypedDict
 
 from .command import agent_argv
 from .machine import digest
@@ -16,7 +17,21 @@ PARENT_NOTE = (
 )
 
 
-def seats(task, provider: str, plan: dict | None, repo: Path, slot: Path, start: str) -> list[dict]:
+class LaunchSeat(TypedDict):
+    slot: str
+    provider: str
+    cwd: str
+    repo: str
+    prompt: str
+    env: dict[str, str]
+    path: list[str]
+    args: list[str]
+    moves: bool
+
+
+def seats(
+    task, provider: str, plan: dict | None, repo: Path, slot: Path, start: str
+) -> list[LaunchSeat]:
     """Seat name, provider, directory and prompt for each agent of a trial."""
     if plan is None:
         inside = start == "repo"
@@ -30,6 +45,7 @@ def seats(task, provider: str, plan: dict | None, repo: Path, slot: Path, start:
                 "env": {},
                 "path": [],
                 "args": [],
+                "moves": False,
             }
         ]
     return [
@@ -48,7 +64,9 @@ def seats(task, provider: str, plan: dict | None, repo: Path, slot: Path, start:
     ]
 
 
-def agent_record(seat: dict, provider, arm, backend, attempt_dir: Path, pinned: str | None) -> dict:
+def agent_record(
+    seat: LaunchSeat, provider, arm, backend, attempt_dir: Path, pinned: str | None
+) -> dict:
     """The persisted record. `launch_env` is dropped from the state once the attempt ends."""
     env = {**provider.env, **arm.env, **seat["env"]}
     if pinned:
@@ -76,7 +94,7 @@ def agent_record(seat: dict, provider, arm, backend, attempt_dir: Path, pinned: 
         "env_digest": digest(sorted(env.items())),
         "launch_env": env,
         "log_home": str(home),
-        "moves": seat.get("moves", False),
+        "moves": seat["moves"],
         "handle": None,
         "outcome": None,
         "detail": None,
