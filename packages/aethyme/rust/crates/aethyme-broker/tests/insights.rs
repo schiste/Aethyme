@@ -197,6 +197,52 @@ fn report(broker: &mut Broker, query: InsightsQuery) -> InsightsReport {
 }
 
 #[test]
+fn insight_closed_verified_work_is_neither_live_nor_never_submitted() {
+    let (_root, mut broker, ids) = fixture(2);
+    for id in &ids {
+        let entry = broker.store().submit(*id, "head", "base").unwrap();
+        broker
+            .store()
+            .set_merge_status(entry.id, aethyme_broker::MergeStatus::Verified, None, None)
+            .unwrap();
+    }
+    broker
+        .store()
+        .set_session_status(ids[0], SessionStatus::Closed, None)
+        .unwrap();
+    let rows = broker.store().insight_session_rows().unwrap();
+    assert!(
+        !rows
+            .iter()
+            .find(|r| r.session_id == ids[0])
+            .unwrap()
+            .in_flight
+    );
+    assert!(
+        rows.iter()
+            .find(|r| r.session_id == ids[1])
+            .unwrap()
+            .in_flight
+    );
+    let summary = report(&mut broker, InsightsQuery::default());
+    assert_eq!(summary.coverage.sessions, 2);
+    assert_eq!(summary.funnel.submitted, 2);
+    assert_eq!(summary.outcomes.in_flight, 1);
+    assert_eq!(summary.outcomes.unsubmitted, 0);
+    assert_eq!(summary.sessions_total, 1);
+    assert_eq!(summary.sessions[0].session_id, ids[1]);
+
+    let now = broker.store().newest_event_ts();
+    event_at(&mut broker, now, "merge.externally_landed", ids[0]);
+    assert_eq!(
+        report(&mut broker, InsightsQuery::default())
+            .outcomes
+            .landed,
+        1
+    );
+}
+
+#[test]
 fn a_landed_lifecycle_is_reported_as_a_full_funnel() {
     let (_root, mut broker, ids) = fixture(1);
     let base = broker.store().newest_event_ts();

@@ -80,14 +80,27 @@ pub fn report(query: InsightsQuery, input: &InsightsInput) -> InsightsReport {
         let outcome = resolve_outcome(
             if open_only { Stage::Submitted } else { reached },
             input.failure_times.get(&row.session_id),
-            row.in_flight || open_only,
+            row.in_flight || (open_only && row.closed_at.is_none()),
         );
-        accumulator.outcomes.record(outcome);
 
         match row.active_ms {
             Some(_) => coverage.sessions_with_activity += 1,
             None => coverage.sessions_without_activity += 1,
         }
+
+        // A closed submission without a terminal event has no representable
+        // outcome in v1. Keep its coverage and funnel evidence. Only emit
+        // summaries for outcomes we can substantiate.
+        if outcome == Outcome::Unsubmitted
+            && row.closed_at.is_some()
+            && matches!(
+                reached,
+                Stage::Submitted | Stage::Verified | Stage::PullRequestOpened
+            )
+        {
+            continue;
+        }
+        accumulator.outcomes.record(outcome);
 
         let wall_clock_ms = row.closed_at.map(|closed| closed - row.created_at);
         let idle_ms = match (wall_clock_ms, row.active_ms) {

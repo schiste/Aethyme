@@ -114,6 +114,12 @@ sessions a human had to step in for.
 | `in_flight` | live, with queue work that has not landed |
 | `unsubmitted` | never submitted |
 
+A submitted session can close without a recorded landing or stopping event.
+Its outcome is unknown. It contributes to coverage and every observed funnel
+stage. Version 1 has no unknown outcome, so only classified sessions contribute
+to the outcome counts, the session list and its total. The difference between
+`coverage.sessions` and `sessions_total` counts these unclassified sessions.
+
 Two decisions here are worth stating because they cut against a naive reading:
 
 - **A recovery still counts as a landing.** A session rejected once and landed on
