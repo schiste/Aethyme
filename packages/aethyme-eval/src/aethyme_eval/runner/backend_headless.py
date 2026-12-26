@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 from ..shared.proc import kill_group
+from .headless_status import exited_without_reaping, require_group_gone
 
 
 class HeadlessBackend:
@@ -52,12 +53,12 @@ class HeadlessBackend:
     def observe(self, spec: dict, handle: dict) -> dict:
         process = self.processes.get(handle["pid"])
         if process is not None:
-            exited = process.poll() is not None
+            exited = exited_without_reaping(process)
         else:  # started by an interrupted runner: look, never signal
             try:
                 os.kill(handle["pid"], 0)
                 exited = False
-            except OSError:
+            except ProcessLookupError:
                 exited = True
         output = Path(handle["output"])
         screen = output.read_text(errors="replace")[-4000:] if output.is_file() else ""
@@ -67,7 +68,9 @@ class HeadlessBackend:
         """Only a process this runner started is killed; a recorded pid may have been reused."""
         process = self.processes.get(handle.get("pid"))
         if process is not None:
-            if process.returncode is None:  # observe() may already have reaped it
+            if process.returncode is None:
                 kill_group(process)
             process.wait()
             del self.processes[process.pid]
+        else:
+            require_group_gone(handle.get("pid"))

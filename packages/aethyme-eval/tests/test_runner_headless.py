@@ -1,0 +1,58 @@
+"""Observing an exit must preserve the leader until group cleanup."""
+
+import os
+import sys
+import time
+from unittest.mock import Mock
+
+import pytest
+
+from aethyme_eval.runner import backend_headless
+from aethyme_eval.runner.backend_headless import HeadlessBackend
+
+
+def test_observing_exit_retains_process_group_until_close(tmp_path, monkeypatch):
+    backend = HeadlessBackend()
+    prompt = tmp_path / "prompt"
+    prompt.write_text("test")
+    spec = dict(prompt_file=prompt, env={}, path="", attempt_dir=tmp_path, slot="a1",
+                cwd=tmp_path, argv=[sys.executable, "-c", "pass"])
+    handle = {}
+    backend.launch(spec, handle.update)
+    process = backend.processes[handle["pid"]]
+    stop = Mock(wraps=backend_headless.kill_group)
+    monkeypatch.setattr(backend_headless, "kill_group", stop)
+    try:
+        until = time.monotonic() + 10
+        while not backend.observe(spec, handle)["exited"]:
+            assert time.monotonic() < until
+            time.sleep(0.01)
+        assert backend.observe(spec, handle)["exited"]
+        assert process.returncode is None
+    finally:
+        backend.close(spec, handle)
+    stop.assert_called_once_with(process)
+    assert process.returncode == 0 and not backend.processes
+
+
+def test_restored_handle_stays_open_until_group_disappears(monkeypatch):
+    backend = HeadlessBackend()
+    probe = Mock(side_effect=[None, PermissionError("unknown"), ProcessLookupError()])
+    monkeypatch.setattr(os, "killpg", probe)
+    with pytest.raises(OSError, match="still active"):
+        backend.close({}, {"pid": 456})
+    with pytest.raises(PermissionError):
+        backend.close({}, {"pid": 456})
+    backend.close({}, {"pid": 456})
+    assert [call.args for call in probe.call_args_list] == [(456, 0)] * 3
+
+
+def test_missing_group_is_distinct_from_failed_probe(monkeypatch, tmp_path):
+    backend = HeadlessBackend()
+    probe = Mock(side_effect=[None, PermissionError("unknown"), ProcessLookupError()])
+    monkeypatch.setattr(os, "kill", probe)
+    handle = {"pid": 456, "output": str(tmp_path / "nonexistent")}
+    assert not backend.observe({}, handle)["exited"]
+    with pytest.raises(PermissionError):
+        backend.observe({}, handle)
+    assert backend.observe({}, handle)["exited"]

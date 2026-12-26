@@ -104,6 +104,5 @@ def test_reaped_process_is_never_signalled(monkeypatch):
     stop = Mock()
     monkeypatch.setattr(backend_headless, "kill_group", stop)
     backend.close({}, {"pid": 123})
-    backend.close({}, {"pid": 456})
     stop.assert_not_called()
     assert not backend.processes
