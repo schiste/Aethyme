@@ -7,7 +7,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from .reports import judge, number, opportunities
+from .reports import judge, measurements, number, opportunities
 
 
 def digest(value):
@@ -148,8 +148,7 @@ def transition(state, action, data):
         state["baseline"] = baseline
         p["stage"] = "baseline"
         return
-    families = ("sentinel", "retrieval", "maintenance", "profile", "agent")
-    receipt = digest({key: data["report"][key] for key in families})
+    receipt = digest(measurements(data["report"], plan["primary"]))
     if receipt in state.setdefault("used", []):
         raise ValueError("replayed evidence")
     state["used"].append(receipt)

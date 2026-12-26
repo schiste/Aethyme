@@ -11,8 +11,8 @@ from .model import SuiteError
 from .slots import MARKER, OWNER, owned, reset
 
 
-def clean(run) -> list[str]:
-    """Returns what could not be cleaned. Transcripts stay in the run directory."""
+def close_agents(run) -> list[str]:
+    """Attempt every close before considering any workspace disposable."""
     left = []
     for trial in run.state["trials"]:
         for attempt in trial["attempts"]:
@@ -21,6 +21,14 @@ def clean(run) -> list[str]:
                 if agent.get("handle") and not agent.get("closed"):
                     reason = agent.get("close_error", "unknown reason")
                     left.append(f"tab of {agent['key']}: {reason}")
+    return left
+
+
+def clean(run) -> list[str]:
+    """Returns what could not be cleaned. Transcripts stay in the run directory."""
+    left = close_agents(run)
+    if left:
+        return left
     run_id = run.state.get("run_id")
     if not isinstance(run_id, str) or not run_id:
         return [*left, "cannot clean slots without a run ID"]

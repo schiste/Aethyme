@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import sys
+from contextlib import contextmanager
 from dataclasses import replace
 
 from ..shared.jsonl import write_json
 from . import dryrun, plan, services, state
 from .backends import make_backend
-from .clean import clean
+from .clean import clean, close_agents
+from .collect import UnconfirmedClose
 from .context import Run
 from .engine import drive
 from .interrupt import end_running, treat_termination_as_interrupt
@@ -19,6 +21,23 @@ from .report import build
 from .scoring import score_all
 from .suite import load_suite
 from .summary import render
+
+
+@contextmanager
+def retain_on_close_error(run):
+    """Preserve the unfinished trial, including when interrupted during teardown."""
+    try:
+        yield
+    except UnconfirmedClose as error:
+        run.state["halted"] = str(error)
+        for trial in run.state["trials"]:
+            if trial["status"] == "running":
+                for agent in trial["attempts"][-1]["agents"]:
+                    if not agent["outcome"]:
+                        agent.update(outcome="infrastructure_error", detail="teardown interrupted")
+        close_agents(run)
+        state.save(run.directory, run.state)
+        raise
 
 
 def run_suite(args) -> int:
@@ -39,7 +58,7 @@ def run_suite(args) -> int:
         backend = make_backend(args.backend, suite, directory, args.chau7_config)
         run = Run(suite, directory, backend, saved, slots)
         write_json(directory / "options.json", {"suite": str(suite.path), "backend": args.backend})
-        with state.lock_slots(run), treat_termination_as_interrupt():
+        with state.lock_slots(run), treat_termination_as_interrupt(), retain_on_close_error(run):
             try:
                 drive(run, launch=args.until != "prepare")
             except KeyboardInterrupt:
@@ -55,8 +74,11 @@ def run_suite(args) -> int:
             score_all(run)
             state.save(directory, saved)
             if not (args.keep_slots or saved["halted"]):
-                for left in clean(run):
-                    print(f"not cleaned: {left}", file=sys.stderr)
+                left = clean(run)
+                if left:
+                    saved["halted"] = "cleanup incomplete"
+                for item in left:
+                    print(f"not cleaned: {item}", file=sys.stderr)
                 state.save(directory, saved)
         report = build(run)
         write_json(directory / "report.json", report)
