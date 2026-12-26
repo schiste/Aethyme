@@ -18,6 +18,7 @@ from .interrupt import end_running, treat_termination_as_interrupt
 from .model import SuiteError
 from .options import slot_list
 from .report import build
+from .resume import bind_launch
 from .scoring import score_all
 from .suite import load_suite
 from .summary import render
@@ -56,6 +57,7 @@ def run_suite(args) -> int:
     with state.lock(directory):
         saved = state.load(directory, suite, trials, args.backend)
         backend = make_backend(args.backend, suite, directory, args.chau7_config)
+        bind_launch(saved, suite, slots, backend)
         run = Run(suite, directory, backend, saved, slots)
         write_json(directory / "options.json", {"suite": str(suite.path), "backend": args.backend})
         with state.lock_slots(run), treat_termination_as_interrupt(), retain_on_close_error(run):
