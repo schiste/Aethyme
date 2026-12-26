@@ -1,6 +1,6 @@
 # Automatic checkout maintenance
 
-Last Updated: 2026-11-17
+Last Updated: 2026-12-26
 
 A session becoming closed and its checkout being removed are separate steps.
 Idle-session retirement makes a checkout eligible for later inspection; it does
@@ -564,6 +564,13 @@ a working directory, and nothing when the session's checkout is itself under
 Closing deletes nothing: committed work stays on the branch, and
 `aethyme broker start --reuse` resumes the session from its checkout (or with
 its path once the checkout is retired).
+
+If an abandonment decision needs the first open-file observation of a pass,
+the broker checks whether it can acquire the SQLite writer lock. Contention
+keeps the session open for a later pass. The broker releases the probe lock
+before the open-file scan. A successful probe grants no authority to close
+a session. The broker still checks process use and rechecks session state in
+the closing transaction.
 
 No session closes without a complete process listing in the same pass. A pass
 refused the listing (a worker started from a sandboxed caller inherits the
