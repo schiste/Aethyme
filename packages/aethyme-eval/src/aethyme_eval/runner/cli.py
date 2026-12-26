@@ -39,8 +39,7 @@ def run_suite(args) -> int:
         backend = make_backend(args.backend, suite, directory, args.chau7_config)
         run = Run(suite, directory, backend, saved, slots)
         write_json(directory / "options.json", {"suite": str(suite.path), "backend": args.backend})
-        with state.lock_slots(run):
-            treat_termination_as_interrupt()
+        with state.lock_slots(run), treat_termination_as_interrupt():
             try:
                 drive(run, launch=args.until != "prepare")
             except KeyboardInterrupt:

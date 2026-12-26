@@ -237,3 +237,16 @@ Baseline 921cf11. In packages/aethyme-eval/src/aethyme_eval/runner:
 ## #9 Phases B–D — Outcome policy
 
 The duplication gate failed before remediation. Eleven behavior controls passed both before and after the change. All 12 focused checks passed in 0.56 s. Final suite passed 380 tests with one optional skip, including the original 14 outcome tests and all new tests in a separate file. Review confirmed no change to retry priority, scoring or serialized names. The AST gate targets these short outcome groups. No repository-wide jscpd threshold is enforced.
+
+## #2 Phase A — Runner module
+
+Baseline a9bc86f. Scope packages/aethyme-eval/src/aethyme_eval/runner only.
+
+- interrupt.py:19–22 and cli.py:42–44 install process-wide SIGTERM and SIGHUP handlers without restoration, affecting callers after return. Scope registration and rollback partial setup.
+- backend_headless.py:24–35 registers a spawned process before calling the record callback. A persistence exception can leave a live process after launch fails. Reap only the locally owned child group on failed handoff. Preserve successful handles and avoid signalling resumed PIDs.
+- Context-managed log files, HTTP responses and temporary scoring directories already close on exit. Services have a finally path. No browser resources.
+- backend_headless.py:54–57 drops the handle before cleanup, losing retry ownership when signalling fails. Retain live children for retry. The small gap before service registration in services.py is separate from the headless backend.
+
+## #2 Phases B–D — Headless and signal lifetimes
+
+Five checks failed at baseline. All six focused checks passed in 0.69 s with a real child and injected failures. Full suite passed 386 tests with one optional skip. Review confirmed signal restoration on partial setup and exit, rollback of unrecorded child launches, and live process ownership until wait succeeds. Do not send a group signal using a reaped leader's potentially reused PID. This cannot guarantee cleanup of descendants already detached from that leader.
