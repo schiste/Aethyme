@@ -6,8 +6,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from ..shared.proc import kill_group
-from .headless_status import exited_without_reaping, require_group_gone
+from .headless_status import exited_without_reaping, kill_group, require_group_gone
 
 
 class HeadlessBackend:
