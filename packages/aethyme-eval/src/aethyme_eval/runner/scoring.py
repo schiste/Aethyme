@@ -18,7 +18,11 @@ def score_hidden(check: Path, result: Path) -> bool:
     with tempfile.TemporaryDirectory(prefix="eval-check-") as scratch:
         shutil.copyfile(check, Path(scratch) / "hidden.py")
         env = {
-            **os.environ,
+            # Candidate modules are imported by the check. Give them a clean
+            # process environment, independent of the operator's login.
+            "HOME": scratch,
+            "TMPDIR": scratch,
+            "PATH": os.defpath,
             "PYTHONPATH": str(result),
             "EVAL_WORKSPACE": str(result),
             "PYTHONDONTWRITEBYTECODE": "1",

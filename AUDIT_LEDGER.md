@@ -114,3 +114,9 @@ Wave 1 completed with PR #2725 on a607006. The existing Gitleaks workflow checks
 All three existing integration tests passed at baseline. Eleven synthetic checks failed before remediation and passed in 0.66 s afterward, including pytest startup. The full evaluation suite passed 297 tests with the optional writer-contention binary absent. No live credentials or external endpoints were used.
 
 Validated URL structure and expanded HTTP headers before launch, corrected empty defaults, and scoped configured headers to the original request. Remote refusal text no longer enters saved failure details. The fixed tab-limit diagnostic and HTTP status codes remain available. Review found no changes to RPC method names, payload fields, retry behavior or persisted schemas. Operators using redirects for authenticated endpoints must configure the final URL. State permissions, scoring isolation and Rust telemetry remain open.
+
+## #11 Phases B–D — Hidden scoring and resumable state
+
+PR #2726 merged at 2d54a39. The next four isolation tests failed against the original runner and passed after remediation in 1.07 s. All 301 evaluation tests passed except for one additional optional trial skipped without its isolated binary.
+
+Hidden checks now receive an explicit environment with a temporary home and system search path. This limits inherited credentials but does not sandbox code or prevent filesystem access. State saves use unique owner-only temporary files in the destination directory. The old state survives a replacement error, and the error propagates. Only new saves acquire these permissions. Existing files are unchanged until saved. Review confirmed the launch data needed by resume and ordinary report permissions are preserved. No state schema changes.
