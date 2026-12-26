@@ -24,7 +24,7 @@ Baseline [8da8c63](https://github.com/schiste/Aethyme/commit/8da8c63225b209afb72
 ## Wave 4 — Latency, CPU and memory
 
 - [x] #2 Resource cleanup — one module at a time
-- [ ] #3 Data fetching and sequential I/O — one module at a time
+- [x] #3 Data fetching and sequential I/O — one module at a time
 - [ ] #6 Over-fetching and payload size
 - [ ] #10 CPU hotspots and render churn — one module at a time
 - [ ] #15 Cache invalidation, stampedes and bounds — one module at a time
@@ -258,3 +258,13 @@ At d35026a, packages/aethyme-eval/src/aethyme_eval/runner/services.py:16–25 ex
 ## #2 Phases B–D — Service handoff
 
 Both baseline failures passed after moving registration inside the log scope. Six focused tests in 0.80 s. 388 package tests passed with one optional skip. The one-line production change preserves process arguments, log destinations, exception propagation and service stop order.
+
+## #3 Phase A — Broker insights module
+
+Baseline f7115dc. In packages/aethyme/rust/crates/aethyme-broker/src, cli/insights/assembly.rs:46,164–166 reads all milestones (store/queue/insights.rs:66–80) then prepares one SELECT per historical PR (store/queue/pull_request_owners.rs:28–38). High confidence, medium scaling risk. Use one ordered left join on repository and PR number and fold adjacent rows. Preserve unlinked milestones, nullable times, chronology, insertion order on ties and ascending session IDs. No early display limit because attribution needs the full history. Preserve the single-PR public method and measured snapshot. No async web loaders.
+
+## #3 Phases B–D — Batch PR links
+
+The focused gate caught assembly.rs:166 on baseline and passed in 0.06 s after the join. All 29 staged self-test suites passed. Test-only rusqlite tracing verified one executed statement for 0, 1 and 1,000 milestones. Cargo passed 43 focused unit and 31 integration tests. A separate SQLite comparison on 5,000 synthetic PRs matched the old output, including tied timestamps. The query plan used the existing covering link index and a temporary ordering tree. No general latency guarantee.
+
+Review confirmed matching on both keys and preserved NULLs, unlinked milestones and session order. One statement reads a consistent view, errors still propagate and the public single-PR methods remain available.
