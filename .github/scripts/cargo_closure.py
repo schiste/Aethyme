@@ -17,6 +17,8 @@ def inspect_graph(metadata):
         (key, ()) for key in sorted(metadata["workspace_members"])
         if packages[key]["name"] != "aethyme-testkit"
     )
+    if not pending:
+        raise ValueError("Cargo metadata contains no production roots")
     seen, versions, violations = set(), defaultdict(set), []
     while pending:
         key, path = pending.popleft()

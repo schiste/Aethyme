@@ -84,6 +84,18 @@ class CargoClosureTests(unittest.TestCase):
             )
             self.assertEqual(jobs, b"contracts=true\n")
 
+    def test_a_workspace_with_only_the_test_harness_has_no_production_proof(self):
+        data = graph()
+        data["workspace_members"] = ["kit"]
+        with self.assertRaisesRegex(ValueError, "production"):
+            inspect_graph(data)
+
+    def test_unresolved_edge_fails_closed(self):
+        data = graph()
+        link(data, "app", "bench")
+        with self.assertRaisesRegex(ValueError, "Unresolved edge"):
+            inspect_graph(data)
+
     def test_missing_resolution_is_not_a_pass(self):
         data = graph()
         data["resolve"] = None

@@ -342,7 +342,7 @@ Review baseline [7b19699](https://github.com/schiste/Aethyme/commit/7b19699902a2
 | M9 | `gates/preflight.rs:30` | Refused launches counted as executed. Separate refusal counts from measured executions. Older samples without child identity can remain ambiguous. | #2758 |
 | M10 | `store/queue/insights.rs:15` | Closed work without a terminal event appeared active. Preserve coverage and omit unclassified rows from classified outcomes. | #2759 |
 | L3 | `insights/events.rs:81` | Input order determined the earliest failure. Test out-of-order and pre-session events. | #2765 |
-| Delivery policy | `insights/report.rs:76` | Opening a PR could count as delivery. Require landing or merge evidence in the measured mode. Keep the historical default comparable. | #2767 |
+| Delivery policy | `insights/report.rs:76` | Opening a PR could count as delivery. Require landing or merge evidence in both modes. Recomputed historical reports can show fewer landed sessions. | #2767 |
 | Report cost | `insights/report.rs:117` | Grouping cloned gate histories. Assert borrowing and compare serialized output. On 100,000 synthetic entries allocation requests fell from 220,407 to 414 with byte-identical JSON. | #2769 |
 | M11 | `query_cli/subcommands.rs:38` | Path and file ID lookups disagreed. Test a known dependency, leaf and missing file. | #2756 |
 | M12 | `pipeline/build.rs:79` | Removed symbols survived reindexing. Verify pruning and persistence of cleanup work after deletion fails. | #2755 |
@@ -351,9 +351,15 @@ Review baseline [7b19699](https://github.com/schiste/Aethyme/commit/7b19699902a2
 | L2 | `engine/inspect.rs:25` | Unknown detector names produced a clean result. Reject unknown names explicitly. | #2753 |
 | Schema integrity | `schema/runner.rs:5` | Invalid versions looked uninitialized and a failed commit left a transaction open. Check both markers under the write lock and roll back on failure. Preserve compatible additive schemas. Exercise deferred constraint failure and concurrent migration. | #2775 |
 
+### Follow-up findings from the combined checks
+
+- #2778 addresses `runner/headless_status.py:21` after #2745. The native macOS job caught a context-manager assumption that a permissive mock had hidden. Close the queue explicitly, test exceptions as well as normal returns and keep the leader unreaped. The seven restricted-interface cases failed before the fix. All 494 evaluation tests passed on Linux afterward.
+- #2777 separates the queue decisions at `broker/finish/close.rs:230` after #2760. All 160 comparisons of status, details, delivery and entry presence retained the same warnings, actions and finalization counts. Production code in the original file fell from 453 to 388 lines.
+- #2779 covers a V2 false negative in `walk/skip.rs:23`. Under a snapshot directory inside `.cache` or `build`, a tracked README disappeared from link inspection. Filter relative to the scan root and test both excluded ancestors and genuine in-tree exclusions.
+
 ### Scope and evidence
 
 - The combined evaluation tree passed 489 Python tests. Twelve concurrent SQLite writers preserved all 300 writes, with clean integrity and foreign-key checks. The graph indexer passed 310 tests.
 - At the baseline, a whole-function comparison of at least 60 lexical tokens found seven Rust groups with 715 redundant tokens in 2,735,450 eligible tokens. No Python group matched. The comparison excludes partial and approximate clones. #2774 unifies `environments/prebuild/checkout.rs:7` and `environments/shared/inputs.rs:12` and checks NUL-delimited paths, whitespace and failure diagnostics. Versioned storage encoders and policy loaders remain separate because their compatibility requirements differ.
 - #2771 adds path-based CI for ready PRs. Workflow contracts, affected Rust tests, Python evaluation, macOS process handling and Windows CLI smoke checks have separate triggers. Changes to the dispatcher itself exercise both native jobs. Release publication stays manual.
-- Cargo dependency review walks locked package IDs and normal and build edges across all targets and features. Development edges and the test harness root are excluded. Of 411 resolved packages, 396 were reachable. Neither `criterion` nor `aethyme-testkit` was reachable. Multiple versions are reported for review. A synthetic renamed indirect build dependency fails the check.
+- Cargo dependency review walks locked package IDs and normal and build edges across all targets and features. Development edges and the test harness root are excluded. Of 411 resolved packages, 396 were reachable. Neither `criterion` nor `aethyme-testkit` was reachable. Multiple versions are reported for review. Synthetic checks reject a renamed indirect build dependency, unresolved edges and a workspace without production roots.
