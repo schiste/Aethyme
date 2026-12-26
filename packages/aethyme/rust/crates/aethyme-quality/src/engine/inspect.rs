@@ -1,7 +1,7 @@
 //! Inspection of the tracked snapshot.
 
 use super::ScorecardEngine;
-use crate::detectors::{Detector, all_detectors};
+use crate::detectors::all_detectors;
 use crate::model::{InspectionDetectorResult, QualityInspection, Severity};
 use crate::snapshot::{GeneratedFiles, TrackedSnapshot};
 use std::time::Instant;
@@ -24,14 +24,16 @@ impl ScorecardEngine {
         generated: GeneratedFiles,
     ) -> Result<QualityInspection, String> {
         let start = Instant::now();
+        let mut to_run = all_detectors();
+        if let Some(names) = detectors {
+            for name in names {
+                if !to_run.iter().any(|detector| detector.name() == name) {
+                    return Err(format!("unknown quality detector '{name}'"));
+                }
+            }
+            to_run.retain(|detector| names.iter().any(|name| detector.name() == name));
+        }
         let snapshot = TrackedSnapshot::materialize_with(&self.repo_path, generated)?;
-        let to_run: Vec<Box<dyn Detector>> = match detectors {
-            None => all_detectors(),
-            Some(names) => all_detectors()
-                .into_iter()
-                .filter(|detector| names.iter().any(|name| name == detector.name()))
-                .collect(),
-        };
 
         let mut findings = Vec::new();
         let mut detector_results = Vec::new();
