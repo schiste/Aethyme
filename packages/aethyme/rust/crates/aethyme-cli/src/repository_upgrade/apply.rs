@@ -2,15 +2,6 @@
 
 use super::*;
 
-#[allow(dead_code)]
-pub fn apply(
-    repo_hint: &Path,
-    requested_mode: Option<RepositoryMode>,
-    confirmation: &str,
-) -> Result<RepositoryUpgradePlan, String> {
-    apply_with_resolution_file(repo_hint, requested_mode, confirmation, None)
-}
-
 pub fn apply_initial_enrollment(
     repo_hint: &Path,
     enrollment_session_id: i64,

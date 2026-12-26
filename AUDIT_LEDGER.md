@@ -1,0 +1,77 @@
+# Aethyme audit ledger
+
+Baseline [8da8c63](https://github.com/schiste/Aethyme/commit/8da8c63225b209afb723f400ac9d946480966b33) on main, merge #2719. A check mark requires discovery, a demonstrated gate, remediation, verification and diff review. Keep each PR to one topic and 3–5 files. Preserve external contracts.
+
+## Wave 1 — Subtract first
+
+- [ ] #4 Dead code, zombie exports and orphan artifacts — local verification complete, broker submission pending
+- [ ] #13 Bundle, dependency and supply-chain bloat
+
+## Wave 2 — Trust and architecture
+
+- [ ] #11 Configuration hygiene and secret isolation
+- [ ] #5 Type safety and boundary validation
+- [ ] #12 Redundant defensive checks
+- [ ] #14 Architectural layer boundaries — design first
+
+## Wave 3 — Domain correctness and concurrency
+
+- [ ] #1 State machines and lifecycle flags — design first
+- [ ] #7 Error propagation and silent failures
+- [ ] #8 Races and concurrency — design first
+- [ ] #9 Duplicate business logic and semantic drift — design first
+
+## Wave 4 — Latency, CPU and memory
+
+- [ ] #2 Resource cleanup — one module at a time
+- [ ] #3 Data fetching and sequential I/O — one module at a time
+- [ ] #6 Over-fetching and payload size
+- [ ] #10 CPU hotspots and render churn — one module at a time
+- [ ] #15 Cache invalidation, stampedes and bounds — one module at a time
+
+## #4 Phase A — Discovery
+
+### Scope and method
+
+- `packages/aethyme/rust/Cargo.toml:1–19` lists 14 members. Trace binary, library, test and build roots, platform includes, module declarations, re-exports, call sites and lint allowances. Rust 1.96.0, rustfmt, Clippy, Cargo tests and optional nextest apply. See `rust-toolchain.toml:4–6`, `.aethyme/gates.toml:47,248` and `.github/workflows/oss-ci.yml:821`.
+- `packages/aethyme-eval/pyproject.toml:19–43` defines three console scripts, pytest and Ruff. Trace Python entry points, imports and name reads. No production browser entry, SSR router or CSS bundle surfaced. Node manifests belong to benchmark inputs. Keep frozen fixtures and browser evaluation scripts intact.
+- Review conventional module parents and explicit file references across 7,365 Rust source files under crate src trees. Resolve indirect includes and inline modules by hand. No confirmed orphan module, stale rollout switch, commented-out implementation or unbound product route. These are static findings, with no runtime coverage claim.
+
+### Manifest
+
+Rust paths below are relative to `packages/aethyme/rust/crates/`.
+
+| Location | Evidence and defect | Confidence and risk | Proposed change |
+| --- | --- | --- | --- |
+| `aethyme-cli/src/repository_upgrade/apply.rs:5–12` | Uncalled `apply` suppresses dead code and always passes no resolution file. `command.rs:95` calls the implementation directly. | High, low removal risk. A second entry can drift. | Delete the wrapper and allowance. Retain initial enrollment and the resolution-aware operation. |
+| `aethyme-cli/src/repository_upgrade/plan_entry.rs:5–18` | Uncalled `plan` suppresses dead code. `command.rs:79` calls `build_plan` directly. | High, low removal risk. The wrapper hardcodes planning options. | Delete only this wrapper and allowance. Preserve enrollment planning. |
+| `packages/aethyme-eval/src/aethyme_eval/runner/finish.py:11,14` | `PRIORITY` has no reads. Reversing model order would rank rate limits ahead of launch failures, unlike `worst` at lines 27–39. | High, low removal risk. Reusing the tuple would change retry decisions. | Drop the tuple and local OUTCOMES import. Test mixed outcomes against the existing order. |
+| `aethyme-graph-indexer/src/linker.rs:203–214` | Two stale allowances and comments describe live fields. `linker/reexports.rs:38` filters on both file and kind. | High, deleting fields would break matching. | Keep both fields. Remove obsolete allowances and correct comments. |
+
+### Exclusions and evidence
+
+- The CLI is binary-only (`aethyme-cli/Cargo.toml:10–12`). `src/main.rs:6,9` includes the platform roots. `src/main_unix.rs:37,330` mounts the private upgrade module. Keep the enrollment callers in `src/repository_enrollment/execution.rs:219,228` and `planning.rs:50`.
+- Keep the seven modules declared by `aethyme-broker/src/quick_test.rs:3–9`. See `src/lib.rs:613–616` and `src/cli/gates/check_commands.rs:105`. Preserve platform and profiling features, test-only adapters, macros, vendored code and published interfaces.
+- Keep operator-facing workload helpers pending caller evidence. See `packages/aethyme-eval/docs/qualification.md:25`. Preserve tracked qualification artifacts under `target/local-resume` referenced by `packages/aethyme/docs/architecture/local-v3-qualification/final-source-2026-10-16/integrity-verifier-v11.py.txt:303`.
+
+### Verification and next gate
+
+The staged Rust reachability check passed in 2.46 s on this checkout. Its 26 rule suites passed in 0.10 s with `--self-test`. The full scan exceeded the 2 s target and missed both CLI wrappers.
+
+## #4 Phase B — Demonstrated gates
+
+- `python3 .github/scripts/rust_checks/dead_code.py` scanned the staged CLI and graph indexer sources in 0.14 s and detected all four unconditional allowances. The existing CI driver loads this rule and its synthetic controls automatically. This focused check complements compiler warnings. It does not parse every Rust token or resolve conditional attributes.
+- `tests/test_runner_constants.py` in [PR #2723](https://github.com/schiste/Aethyme/pull/2723) flagged only PRIORITY before removal (1.71 s including pytest startup). A clean run took 1.56 s. Checks are conservative about names referenced elsewhere, including imports and literal strings. Unrelated names can mask a dead constant.
+
+## #4 Phases C and D — Evaluation runner
+
+[PR #2723](https://github.com/schiste/Aethyme/pull/2723) removes the unused ordering and import. The live retry decision and report schema are unchanged. The ten initial outcome tests passed. At 4d0fae2 the full suite passed 286 tests with one optional writer-contention trial skipped for lack of its isolated executable. Test playgrounds ran outside the checkout. The new cases cover both mixed failure orders and preservation of completed and failed_task results. Review found no change to exception handling, scheduling or wire values. GitHub contract and secret checks passed. Broker submission requires interactive human trust of the checkout policy.
+
+## #4 Phases C and D — Rust CLI and graph indexer
+
+Removed the uncalled upgrade wrappers, kept the live linker fields and corrected their comments. The diff leaves CLI dispatch, published types, storage, error paths and concurrency unchanged.
+
+- Baseline on Rust 1.96.0 passed 53 CLI unit tests and 79 of 80 selected integration tests on the first run. The process-group test passed on retry with a local Linux child reaper. The linker baseline passed 2 unit and 27 integration tests after moving temporary playgrounds outside the broker checkout to satisfy its write guard.
+- After cleanup the same 162 tests passed with isolated playgrounds and the child reaper for CLI tests. Cargo compiled the affected targets. Scoped rustfmt and git diff whitespace checks passed.
+- The focused staged gate passed in 0.17 s with zero findings. All 27 reachability self-test suites passed. The combined repository driver passed in 3.65 s and remains above the focused check budget.
+- Pending delivery requires human approval of the repository gate policy on this machine, broker verification and merge. Hold #13 until #4 is complete.
