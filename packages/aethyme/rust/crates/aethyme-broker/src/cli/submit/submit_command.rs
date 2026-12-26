@@ -20,9 +20,6 @@ pub(in super::super) fn run_submit(
         "broker_open": open_ms, "contract_preflight": preflight_ms,
     }}));
     preflight?;
-    let file_rules_started = std::time::Instant::now();
-    let file_rules = file_rules_preflight(&broker, session, parsed.json)?;
-    let file_rules_ms = file_rules_started.elapsed().as_millis() as u64;
     // A stale session branch is caught up with the default branch before it
     // is verified. Only a conflict refuses; see `session_freshen`.
     // One catch-up at a time per session, held through the submission.
@@ -65,6 +62,11 @@ pub(in super::super) fn run_submit(
         }
         Some(outcome.report)
     };
+    // Catch-up can move both the tracking ref and the session head. Measure
+    // the committed change only once, after those inputs have settled.
+    let file_rules_started = std::time::Instant::now();
+    let file_rules = file_rules_preflight(&broker, session, parsed.json)?;
+    let file_rules_ms = file_rules_started.elapsed().as_millis() as u64;
     // Preflight (dogfood feedback 2026-07-14): show exactly what
     // will be submitted before anything runs — and warn about
     // uncommitted work, which never integrates.
