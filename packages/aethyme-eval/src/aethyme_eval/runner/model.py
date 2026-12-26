@@ -17,7 +17,9 @@ OUTCOMES = (
 )
 RETRYABLE = ("launch_failed", "infrastructure_error")
 # A trial with one of these says nothing about the arm, so its sibling agents are stopped.
-ABORTING = ("launch_failed", "infrastructure_error", "blocked_trust")
+ABORTING = (*RETRYABLE, "blocked_trust")
+# An agent may finish before its task is scored. Its usage still counts.
+SPENT_WITHOUT_EVIDENCE = ("done", *(name for name in OUTCOMES if name not in ABORTING))
 
 
 class SuiteError(ValueError):

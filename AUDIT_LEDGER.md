@@ -19,7 +19,7 @@ Baseline [8da8c63](https://github.com/schiste/Aethyme/commit/8da8c63225b209afb72
 - [x] #1 State machines and lifecycle flags — design first
 - [x] #7 Error propagation and silent failures
 - [x] #8 Races and concurrency — design first
-- [ ] #9 Duplicate business logic and semantic drift — design first
+- [x] #9 Duplicate business logic and semantic drift — design first
 
 ## Wave 4 — Latency, CPU and memory
 
@@ -226,3 +226,14 @@ Baseline 51c7568. No payment or frontend event handlers. Rust uses SQLite transa
 ## #8 Phases B–D — Slot coordination
 
 Five checks failed on baseline. All six focused tests passed in 0.82 s. Exactly one of ten simultaneous threads holding separate file handles acquired the common second root. Verified release after partial failure, cleanup coverage and safe lock opening. Full suite passed 368 tests with one optional skip. Review confirmed saved claims with existing parents participate even if current slot selection changes. The locks do not reserve slots between runs.
+
+## #9 Phase A — Outcome policy design
+
+Baseline 921cf11. In packages/aethyme-eval/src/aethyme_eval/runner:
+
+- model.py:18–20 and rows.py:15,33 independently list the same unmeasured outcomes in different orders. Drift could count an aborted trial as a task failure. limits.py:7–14,26 duplicates the complement plus the intermediate agent outcome done. Drift could silently bypass unknown-token limits.
+- Policy decision before implementation — derive ABORTING from RETRYABLE plus blocked_trust. Use it for unmeasured trial rows. Derive the token evidence set from the closed OUTCOMES minus ABORTING plus done. Keep pending None, unknown legacy values, actual token sums, failure precedence and retry eligibility unchanged. Test all outcomes against the prior behavior. The unrelated retrieval host audit has a different vocabulary. No frontend formatting code.
+
+## #9 Phases B–D — Outcome policy
+
+The duplication gate failed before remediation. Eleven behavior controls passed both before and after the change. All 12 focused checks passed in 0.56 s. Final suite passed 380 tests with one optional skip, including the original 14 outcome tests and all new tests in a separate file. Review confirmed no change to retry priority, scoring or serialized names. The AST gate targets these short outcome groups. No repository-wide jscpd threshold is enforced.
