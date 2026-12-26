@@ -29,10 +29,12 @@ class Client:
         if not notify:
             body["id"] = self.number
         session = {"Mcp-Session-Id": self.session} if self.session else {}
-        request = urllib.request.Request(
-            self.url, json.dumps(body).encode(), {**self.headers, **session}
-        )
         try:
+            request = urllib.request.Request(self.url, json.dumps(body).encode())
+            # urllib copies normal headers when following redirects. Credentials
+            # and session identifiers belong only to the configured endpoint.
+            for key, value in {**self.headers, **session}.items():
+                request.add_unredirected_header(key, value)
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 text = response.read().decode()
                 self.session = response.headers.get("Mcp-Session-Id") or self.session
@@ -46,7 +48,7 @@ class Client:
             code = getattr(error, "code", "")
             raise Chau7Error(f"{method} failed: {type(error).__name__} {code}".strip()) from None
         if "error" in reply:
-            raise Chau7Error(f"{method} refused: {str(reply['error'])[:200]}")
+            raise Chau7Error(f"{method} refused")
         return reply.get("result")
 
     def tool(self, name: str, arguments: dict) -> dict:
@@ -72,7 +74,8 @@ class Client:
         if not isinstance(value, dict):
             value = {"items": value}
         if result.get("isError") or value.get("error"):
-            raise Chau7Error(
-                f"{name} refused: {str(value.get('error') or value.get('text'))[:200]}"
-            )
+            # Failure details are persisted. Never copy arbitrary server text.
+            reason = value.get("error") or value.get("text")
+            detail = ": tab limit reached" if reason == "tab limit reached" else ""
+            raise Chau7Error(f"{name} refused{detail}")
         return value

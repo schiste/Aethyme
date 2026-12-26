@@ -95,3 +95,22 @@ The baseline accepted a synthetic production Criterion import. The updated rule 
 Added compressed archive checks for Apple Silicon (38 MiB), Linux ARM64 GNU (40 MiB), Linux x64 GNU and musl (43 MiB each), and Windows x64 (12 MiB). Each accepted its exact ceiling and rejected one byte over. The published Linux x64 GNU archive passed. The fixture tarball was byte-identical across the change. Unmeasured targets have no cap. Review the budget when adding a target or intentionally growing the distribution.
 
 All 40 CI validation and 41 release contract tests passed, including the production version check. Bash syntax, YAML parsing, reachability suites and whitespace checks passed. No dependencies or lockfiles changed. The checks add no concurrent operations and propagate failure before publication. No release was published.
+
+## #11 Phase A — Configuration and secret isolation
+
+Wave 1 completed with PR #2725 on a607006. The existing Gitleaks workflow checks added lines (.github/workflows/secret-check.yml:15–25). No browser distribution or frontend env substitution requires a client bundle scan. Configuration belongs at each CLI or worker invocation because these processes also run under different hosts. Keep legitimate optional paths, Git presence flags, test injections and dynamic per-command settings.
+
+| Location | Evidence and risk | Proposed action |
+| --- | --- | --- |
+| `packages/aethyme-eval/src/aethyme_eval/runner/chau7.py:32–35,48–49,74–77` | High. Remote refusals include arbitrary response text. Server-echoed credentials reach saved details through attempt.py:83–87. Ordinary request headers may be forwarded on redirects. | Keep sensitive headers on the original request and report fixed diagnostics for refusals. Preserve the actionable tab limit message. |
+| `packages/aethyme-eval/src/aethyme_eval/runner/chau7_config.py:15–30` | High. Empty values skip the documented fallback. Invalid endpoint or header shapes escape the configuration boundary. | Validate HTTP endpoints and expanded headers once before launch and fail with sanitized Chau7Error. |
+| `packages/aethyme-eval/src/aethyme_eval/runner/scoring.py:17–33` | High. Hidden checks import candidate code with the full host environment. | Pass a minimal execution environment and isolated home. |
+| `packages/aethyme-eval/src/aethyme_eval/runner/spec.py:53,77` and `shared/jsonl.py:24–28` | High. Resumable launch state is written with default file permissions. | Preserve resume data and restrict state file access from creation. |
+| `packages/aethyme/rust/crates/aethyme-broker/src/cli/telemetry/recording_rules.rs:11–17` | High. Padded false and malformed opt-ins enable measurement of read-only commands. | Parse explicit affirmative values at invocation time. |
+| `packages/aethyme/rust/crates/aethyme-broker/src/environments/store/settings.rs:7–17` | High. Uppercase FALSE and unknown overrides can enable CI timing. | Normalize the explicit override and preserve CI defaults. |
+
+## #11 Phases B–D — Chau7 endpoint
+
+All three existing integration tests passed at baseline. Eleven synthetic checks failed before remediation and passed in 0.66 s afterward, including pytest startup. The full evaluation suite passed 297 tests with the optional writer-contention binary absent. No live credentials or external endpoints were used.
+
+Validated URL structure and expanded HTTP headers before launch, corrected empty defaults, and scoped configured headers to the original request. Remote refusal text no longer enters saved failure details. The fixed tab-limit diagnostic and HTTP status codes remain available. Review found no changes to RPC method names, payload fields, retry behavior or persisted schemas. Operators using redirects for authenticated endpoints must configure the final URL. State permissions, scoring isolation and Rust telemetry remain open.
