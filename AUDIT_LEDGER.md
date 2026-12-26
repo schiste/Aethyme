@@ -12,7 +12,7 @@ Baseline [8da8c63](https://github.com/schiste/Aethyme/commit/8da8c63225b209afb72
 - [x] #11 Configuration hygiene and secret isolation
 - [x] #5 Type safety and boundary validation
 - [x] #12 Redundant defensive checks
-- [ ] #14 Architectural layer boundaries — design first
+- [x] #14 Architectural layer boundaries — design first
 
 ## Wave 3 — Domain correctness and concurrency
 
@@ -164,3 +164,16 @@ Baseline 5e33ef8 (#2730). No first-party web client. Rust scan found no explicit
 ## #12 Phases B–D — Internal launch defaults
 
 The AST gate and single-seat case failed on baseline. All five focused tests passed in 0.76 s after introducing LaunchSeat, including both explicit boolean values. The pytest-aethyme-eval suite passed 342 tests with the optional writer-contention binary skipped. No configured Python type checker. Reviewed the handoff and persistence path. No new concurrency, exception handling or record shape changes.
+
+## #14 Phase A — Store boundary and target design
+
+Baseline e3d2709. No cycle in Cargo normal local path dependencies after resolving the engine alias (aethyme-engine/Cargo.toml). No cycle in top-level relative imports across 109 evaluation modules. Dynamic imports and nested Rust modules are outside these scans. No application web routes or shared UI.
+
+- packages/aethyme/rust/crates/aethyme-broker/src/cli/insights/assembly.rs:16–23,140 directly opens a transaction and executes SQL despite store.rs:3–5. Moving the first read could mix time windows during writes. Other hits in cli/leases.rs:127,263 and cli/tests.rs are test setup or assertions.
+- Design decision before implementation — CLI owns whether instrumentation is enabled, the clock and guard lifetime. BrokerStore::insight_snapshot(&self) returns a crate-private opaque read guard or BrokerError. Store opens a deferred transaction and pins the snapshot with the same events read before returning. Release on drop at the original point and on every early return. Unmeasured path opens no transaction. No new public types, dependencies or SQL schema.
+
+## #14 Phases B–D — Insights storage
+
+The new staged reachability rule detected both calls on baseline in 0.12 s. Zero after remediation in 0.10 s. It catches explicit SQLite imports and common connection calls in report code, not aliases or arbitrary dependency cycles. All 28 staged self-test suites passed. Combined reachability took 2.41 s.
+
+Cargo compiled and passed 42 focused unit and 31 integration tests, including a two-connection isolation test with a write between acquiring the guard and reading. Review confirmed the original drop point, error conversion, SQL and time cutoff ordering. No report fields or public exports changed.
