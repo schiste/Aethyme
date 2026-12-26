@@ -9,6 +9,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from ..shared.jsonl import write_json
+from .checkpoint import read_checkpoint
 from .model import SuiteError
 from .slots import owned
 
@@ -55,14 +56,15 @@ def lock_slots(run):
 
 def load(run_dir: Path, suite, trials: list[dict], backend: str) -> dict:
     """The saved state of this run, or a new one. A changed suite is a new run."""
-    path = run_dir / "state.json"
-    if path.is_file():
-        import json
-
-        state = json.loads(path.read_text(encoding="utf-8"))
+    state = read_checkpoint(run_dir, allow_missing=True)
+    if state is not None:
         if (state["suite_digest"], state["backend"]) != (suite.digest, backend):
             raise SuiteError(f"{run_dir} belongs to another suite version or backend")
-        if [t["id"] for t in state["trials"]] != [t["id"] for t in trials]:
+        if len(state["trials"]) != len(trials) or any(
+            old[key] != new[key]
+            for old, new in zip(state["trials"], trials, strict=True)
+            for key in ("id", "task", "arm", "provider", "position", "repetition")
+        ):
             raise SuiteError(f"{run_dir} was planned with a different arm selection")
         return state
     return {
