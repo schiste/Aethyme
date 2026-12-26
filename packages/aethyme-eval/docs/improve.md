@@ -39,6 +39,9 @@ Use the same invocation with one action and one JSON object on stdin.
 
 1. plan takes hypothesis, responsible subsystem, primary (recall, ndcg or
    grounded_answer), minimum_gain, cumulative budget in micro-USD and max_ms.
+   Exact equality with either limit is allowed. The ledger adds the decimal
+   representation of each parsed charge and keeps exact subtotals across
+   restarts. History still displays JSON numbers and can round fractions.
    Include four lowercase SHA-256 digests. workload identifies the frozen
    Playground inputs, independent identifies the separately protected
    evaluator and guardrails, candidate identifies an isolated experiment
