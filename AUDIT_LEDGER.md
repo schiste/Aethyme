@@ -194,3 +194,15 @@ No outgoing edge from done. Reject other combinations with InvalidStateTransitio
 ## #1 Phases B–D — Trial transitions
 
 Nine baseline failures. All 12 focused checks passed in 0.63 s, including the three-flag synthetic control and stale launch attempts. The AST check covers literal assignments and dictionaries in attempt and finish. The full evaluation package passed 354 tests with the optional writer-contention binary skipped. Review confirmed the check runs before resets, starts or collection. The state commit, scoring, retry decision and handle persistence stay in place. These process-local checks do not coordinate simultaneous runner processes.
+
+## #7 Phase A — Error propagation
+
+Baseline 6216ac3. No frontend promises or HTTP handlers. In packages/aethyme-eval/src/aethyme_eval:
+
+- runner/slots.py:21–25 treats all read failures as absent ownership. Raise SuiteError with the original I/O cause for errors other than missing files. Keep malformed markers untrusted.
+- runner/clean.py:27–33 rereads the marker and indexes a possibly absent run_id. Use the same ownership check, require the matching run and report failures per slot so other cleanup proceeds.
+- shared/proc.py:11–14 ignores signal permission failures. A later unbounded communicate may hang. Preserve process-not-found, propagate permission failures and verify cleanup for the direct child. Optional machine fingerprints and explicitly recorded tab failures stay separate.
+
+## #7 Phases B–D — Slot errors
+
+Three original slot checks failed on baseline. All four passed in 0.70 s including the null state ID control. Full suite passed 358 with one optional skip. Marker I/O errors now retain their cause and cleanup reports failures per slot. Review confirmed a single ownership read at reset, valid run ID required for cleanup and no path deletion on invalid evidence. Concurrent owners are a separate issue. The signal permission test also failed on baseline and remains for the next batch.

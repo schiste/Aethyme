@@ -18,11 +18,18 @@ MARKER = ".work-slot.json"
 OWNER = "work-slot-runner"
 
 
-def owned(slot: Path) -> bool:
+def owned(slot: Path, run_id: str | None = None) -> bool:
     try:
-        return json.loads((slot / MARKER).read_text(encoding="utf-8"))["owner"] == OWNER
-    except (OSError, ValueError, KeyError, TypeError):
+        marker = json.loads((slot / MARKER).read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
         return False
+    except OSError as error:
+        raise SuiteError(f"cannot read slot marker in {slot}: {error.strerror}") from error
+    return (
+        isinstance(marker, dict)
+        and marker.get("owner") == OWNER
+        and (run_id is None or marker.get("run_id") == run_id)
+    )
 
 
 def claim(slot: Path, state: dict) -> Path:
@@ -42,9 +49,11 @@ def claim(slot: Path, state: dict) -> Path:
     return slot
 
 
-def reset(slot: Path) -> None:
+def reset(slot: Path, *, run_id: str | None = None) -> None:
     """Remove everything but the marker. Never follows a symlink out of the slot."""
-    if not owned(slot):
+    if not owned(slot, run_id):
+        if run_id is not None:
+            raise SuiteError(f"slot {slot} (no longer this run's)")
         raise SuiteError(f"refusing to reset {slot}: no runner marker")
     for entry in slot.iterdir():
         if entry.name == MARKER:
