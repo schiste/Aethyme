@@ -27,7 +27,7 @@ Baseline [8da8c63](https://github.com/schiste/Aethyme/commit/8da8c63225b209afb72
 - [x] #3 Data fetching and sequential I/O — one module at a time
 - [x] #6 Over-fetching and payload size
 - [x] #10 CPU hotspots and render churn — one module at a time
-- [ ] #15 Cache invalidation, stampedes and bounds — one module at a time
+- [x] #15 Cache invalidation, stampedes and bounds — one module at a time
 
 ## #4 Phase A — Discovery
 
@@ -292,3 +292,18 @@ Baseline cf095c6. Only packages/aethyme-eval/src/aethyme_eval/runner.
 ## #10 Phases B–D — Scheduling and report CPU
 
 Three baseline failures, one release-order control passed. All four passed in 1.36 s after indexing. With 128 waiting trials plus one running, the input traversal count fell from 130 to 2. Contrasts on 20 arms fell from 77 table traversals to 5. These are counts, not elapsed speedups. Ten synthetic seeded reports matched the original implementation, including repeated keys and missing outcomes. 392 evaluation tests passed with one optional skip. Review confirmed reservation before subsequent allocation, release after finish and unchanged pairing and save order.
+
+## #15 Phase A — Runner client lifetime
+
+Baseline 791dadc. Scope packages/aethyme-eval/src/aethyme_eval/runner.
+
+- backend_chau7.py:19,27,32 constructs a Client on every setdefault, including hits. Successful closes and refused creates leave session objects and copies of headers reachable for the whole run. Lazily retain one per attempt key and backend, publish only after successful creation, evict on successful close.
+- attempt.py:44 identifies trial, attempt and seat. interrupt.py:1–4 and collect.py:30–37 require the owning connection for close retries. Keep it through failed exec or close. Cold reads and closes after resume still need a client. No automatic retry of mutations. This is a synchronous owner registry, so TTL or LRU eviction could strand a live tab. No client SPA or tenant switch.
+
+## #15 Phases B–D — Client invalidation
+
+Five baseline failures. All five focused checks passed in 0.69 s. Ten launch, poll and close cycles retained zero completed clients. Tests also covered independent backends and attempts, resumed observations, refused creates and explicit close retry after execution failure. The full evaluation package passed 398 tests with no skips after enabling the optional two-writer fixture with the pinned v0.8.291 CLI in private scratch. Review confirmed no retry of create or exec, no new credential persistence and eviction only after successful close. Outstanding or repeatedly failing tabs retain an owner until close or backend disposal.
+
+## Coverage and limits
+
+The checklist records verified manifest batches, not a proof of repository-wide absence of defects. The product is Rust with a standalone Python evaluation package. Browser and Node benchmark inputs were excluded. Checks use staged Rust rules, Cargo and pytest rather than introducing a JavaScript workspace. The individual focused gates were under two seconds here. Combined reachability timings varied. There is no global clone threshold or full transitive dependency analysis. Rust tests were scoped to affected modules. Python tests exercised the evaluation package, with no configured Python static type checker. No production release or deployment is part of this audit.
