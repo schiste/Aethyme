@@ -37,7 +37,7 @@ def test_empty_environment_uses_default(tmp_path, monkeypatch):
     {"result": {"isError": True, "content": [{"text": "private-marker"}]}},
 ])
 def test_server_cannot_reflect_credentials_into_errors(monkeypatch, reply):
-    response = io.BytesIO(json.dumps(reply).encode())
+    response = io.BytesIO(json.dumps({"jsonrpc": "2.0", "id": 1, **reply}).encode())
     response.headers = {}
     monkeypatch.setattr("urllib.request.urlopen", lambda *a, **kw: response)
     client = Client("https://example.org", {"Authorization": "Bearer private-marker"})
