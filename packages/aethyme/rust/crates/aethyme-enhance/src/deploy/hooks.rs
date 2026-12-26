@@ -3,6 +3,9 @@
 use super::*;
 
 pub(crate) fn settings_has_hook(settings: &Value) -> bool {
+    if settings.get("disableAllHooks") == Some(&Value::Bool(true)) {
+        return false;
+    }
     settings
         .get("hooks")
         .and_then(|hooks| hooks.get("SessionStart"))
@@ -21,7 +24,7 @@ fn settings_has_hook_entry(session_start: &Value) -> bool {
                 .and_then(Value::as_array)
                 .map(|hooks| {
                     hooks.iter().any(|hook| {
-                        hook.is_object()
+                        hook.get("type").and_then(Value::as_str) == Some("command")
                             && hook.get("command").and_then(Value::as_str) == Some(HOOK_COMMAND)
                     })
                 })

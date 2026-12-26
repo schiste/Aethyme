@@ -104,3 +104,22 @@ pub(super) fn atomic_symlink_with_sync(
     })?;
     Ok(published)
 }
+
+/// Recover the previous rollback target only while the link is still ours.
+pub(super) fn restore_fallback(
+    receipt: &InstallReceipt,
+    published: &SelectorLink,
+    prior: Option<&SelectorLink>,
+) -> Result<(), String> {
+    let path = &receipt.previous_link;
+    if read_selector_link(path)?.as_ref() != Some(published) {
+        return Err("another writer changed the rollback selector".into());
+    }
+    if let Some(link) = prior {
+        atomic_symlink(&link.target, path).map_err(|error| error.to_string())?;
+    } else {
+        fs::remove_file(path).map_err(|error| format!("remove {}: {error}", path.display()))?;
+        sync_directory(&receipt.managed_root)?;
+    }
+    Ok(())
+}

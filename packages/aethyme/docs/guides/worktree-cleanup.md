@@ -27,8 +27,10 @@ session without a live agent (`session_abandoned_after_hours`, 24 hours). See
 closes and then, for a broker-spawned worktree whose cleanup
 is already proven safe, removes the checkout and its local session branch in the
 same step, unless `--keep-worktree` is given or the repository's retention policy
-sets `auto_cleanup_worktrees_on_finish = false`; an adopted worktree is
-retained by `finish`, and retired by the background lane once it has been
+sets `auto_cleanup_worktrees_on_finish = false`. Repeating `finish` on a closed
+session honors the same retention setting. An unreadable policy also keeps the
+checkout. Explicit `finish cleanup <session>` still checks eligibility.
+An adopted worktree is retained by `finish` and retired by the background lane once it has been
 closed and unused for three days (see
 [closed adopted checkouts](automatic-checkout-maintenance.md#closed-adopted-checkouts)).
 Delivery changes the target refs, while cleanup

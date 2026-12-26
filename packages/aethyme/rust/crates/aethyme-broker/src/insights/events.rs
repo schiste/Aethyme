@@ -83,6 +83,7 @@ pub fn fold_events(events: &[crate::types::Event]) -> FoldedEvents {
                 .entry(session_id)
                 .or_default()
                 .entry(stage)
+                .and_modify(|first| *first = (*first).min(event.ts))
                 .or_insert(event.ts);
         }
         if let Some(outcome) = outcome_for_event(&event.kind) {
@@ -96,6 +97,7 @@ pub fn fold_events(events: &[crate::types::Event]) -> FoldedEvents {
                 .entry(session_id)
                 .or_default()
                 .entry(outcome)
+                .and_modify(|first| *first = (*first).min(event.ts))
                 .or_insert(event.ts);
         }
     }

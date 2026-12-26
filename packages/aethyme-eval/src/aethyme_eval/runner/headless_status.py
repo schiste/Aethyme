@@ -5,7 +5,12 @@ from __future__ import annotations
 import errno
 import os
 import select
+import signal
 import subprocess
+import sys
+from contextlib import closing
+
+from ..shared.proc import kill_group as signal_group
 
 
 def exited_without_reaping(process: subprocess.Popen) -> bool:
@@ -18,7 +23,7 @@ def exited_without_reaping(process: subprocess.Popen) -> bool:
     # Older Python builds on macOS expose kqueue but lack waitid.
     event = select.kevent(process.pid, filter=select.KQ_FILTER_PROC,
                           flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT)
-    with select.kqueue() as queue:
+    with closing(select.kqueue()) as queue:
         try:
             events = queue.control([event], 1, 0)
         except ProcessLookupError:
@@ -44,3 +49,22 @@ def require_group_gone(pid: int) -> None:
     except ProcessLookupError:
         return
     raise OSError(f"headless process group {pid} is still active")
+
+
+def kill_group(process: subprocess.Popen) -> None:
+    """On Darwin an already exited, unreaped leader can cause killpg to report EPERM."""
+    try:
+        signal_group(process)
+    except PermissionError as denied:
+        if (
+            sys.platform != "darwin"
+            or denied.errno != errno.EPERM
+            or process.returncode in (None, -signal.SIGKILL)
+        ):
+            raise
+        # The shared helper reaped the leader. Its ID is no longer reserved.
+        # Probe only, and retain the original failure unless the group vanished.
+        try:
+            require_group_gone(process.pid)
+        except OSError as probe_error:
+            raise denied from probe_error

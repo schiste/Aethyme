@@ -2,23 +2,8 @@
 
 use super::PREBUILD_DIRECTORY;
 use crate::environments::cache::repository_dir;
+use crate::environments::git_trimmed as git;
 use std::path::{Path, PathBuf};
-
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let output = crate::git::git_command()
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .map_err(|error| format!("git {}: {error}", args.join(" ")))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
 
 pub(super) fn home(root: &Path, repository: &str, name: &str) -> PathBuf {
     root.join(PREBUILD_DIRECTORY)

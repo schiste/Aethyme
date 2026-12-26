@@ -3,20 +3,8 @@
 use std::path::Path;
 
 pub(super) fn git(worktree: &Path, args: &[&str]) -> Result<String, String> {
-    // The probed honest binary: a PATH wrapper may rewrite `git diff` (#176).
-    let output = crate::git::git_command()
-        .args(args)
-        .current_dir(worktree)
-        .output()
-        .map_err(|error| format!("git {}: {error}", args.join(" ")))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let stdout = crate::environments::git_output(worktree, args)?;
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
 
 /// Paths from `git diff --name-status -z -M` output: both sides of a rename

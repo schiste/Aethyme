@@ -80,14 +80,27 @@ pub fn report(query: InsightsQuery, input: &InsightsInput) -> InsightsReport {
         let outcome = resolve_outcome(
             if open_only { Stage::Submitted } else { reached },
             input.failure_times.get(&row.session_id),
-            row.in_flight || open_only,
+            row.in_flight || (open_only && row.closed_at.is_none()),
         );
-        accumulator.outcomes.record(outcome);
 
         match row.active_ms {
             Some(_) => coverage.sessions_with_activity += 1,
             None => coverage.sessions_without_activity += 1,
         }
+
+        // A closed submission without a terminal event has no representable
+        // outcome in v1. Keep its coverage and funnel evidence. Only emit
+        // summaries for outcomes we can substantiate.
+        if outcome == Outcome::Unsubmitted
+            && row.closed_at.is_some()
+            && matches!(
+                reached,
+                Stage::Submitted | Stage::Verified | Stage::PullRequestOpened
+            )
+        {
+            continue;
+        }
+        accumulator.outcomes.record(outcome);
 
         let wall_clock_ms = row.closed_at.map(|closed| closed - row.created_at);
         let idle_ms = match (wall_clock_ms, row.active_ms) {
@@ -256,7 +269,17 @@ fn gate_summary(observations: &[GateObservation]) -> GateSummary {
     let mut first_output = Vec::new();
     let mut passed = 0u64;
 
+    let mut runs = 0u64;
     for observation in observations {
+        // The store reports a wait without an execution for a gate
+        // stopped before spawn. Historical cancellation markers have neither.
+        if matches!(observation.status, "error" | "cancelled")
+            && observation.duration_ms.is_none()
+            && observation.wait_duration_ms.is_some()
+        {
+            continue;
+        }
+        runs += 1;
         if observation.status == "pass" {
             passed += 1;
         }
@@ -271,7 +294,6 @@ fn gate_summary(observations: &[GateObservation]) -> GateSummary {
         }
     }
 
-    let runs = observations.len() as u64;
     GateSummary {
         runs,
         passed,
