@@ -11,6 +11,7 @@ import shutil
 from pathlib import Path
 
 from ..shared.gitcmd import refuse_inside_git
+from ..shared.jsonl import write_json
 from .model import SuiteError
 
 # Neutral names: an agent can see the folder it starts in and should not learn it is measured.
@@ -18,7 +19,10 @@ MARKER = ".work-slot.json"
 OWNER = "work-slot-runner"
 
 
-def owned(slot: Path, run_id: str | None = None) -> bool:
+def owned(slot: Path, run_id: str | None = None, *, claim_id: str | None = None,
+          released: bool = False) -> bool:
+    if (slot / MARKER).is_symlink():
+        return False
     try:
         marker = json.loads((slot / MARKER).read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError):
@@ -28,30 +32,44 @@ def owned(slot: Path, run_id: str | None = None) -> bool:
     return (
         isinstance(marker, dict)
         and marker.get("owner") == OWNER
+        and (marker.get("released") is True) == released
         and (run_id is None or marker.get("run_id") == run_id)
+        and (claim_id is None or marker.get("claim_id") == claim_id)
     )
 
 
-def claim(slot: Path, state: dict) -> Path:
-    """Create or adopt an empty folder, or re-use one that already carries the marker."""
+def claim(slot: Path, state: dict, claim_id: str) -> Path:
+    """Only reuse another run's slot after it was explicitly cleaned and released."""
+    run_id = state.get("run_id")
+    if not isinstance(run_id, str) or not run_id:
+        raise SuiteError("cannot claim a slot without a run ID")
     slot = Path(slot).expanduser().resolve()
     refuse_inside_git(slot)
     if not slot.exists():
         slot.mkdir(parents=True)
         state["created_dirs"].append(str(slot))
-    leftovers = [p for p in slot.iterdir() if p.name != "repo" or any(p.iterdir())]
-    if leftovers and not owned(slot):
-        raise SuiteError(f"refusing slot {slot}: it holds files and no runner marker")
-    marker = {"owner": OWNER, "run_id": state["run_id"]}
-    (slot / MARKER).write_text(json.dumps(marker) + "\n", encoding="utf-8")
+    contents = list(slot.iterdir())
+    if not owned(slot, run_id):
+        if owned(slot):
+            raise SuiteError(f"slot {slot} belongs to another run, use run-clean on that run first")
+        if owned(slot, released=True):
+            if contents != [slot / MARKER]:
+                raise SuiteError(f"refusing slot {slot}: files added after release")
+        elif contents and not (
+            contents == [slot / "repo"] and not contents[0].is_symlink()
+            and contents[0].is_dir() and not any(contents[0].iterdir())
+        ):
+            raise SuiteError(f"refusing slot {slot}: it holds files and no runner marker")
+    marker = {"owner": OWNER, "run_id": run_id, "claim_id": claim_id}
+    write_json(slot / MARKER, marker, private=True)
     if str(slot) not in state["claimed"]:
         state["claimed"].append(str(slot))
     return slot
 
 
-def reset(slot: Path, *, run_id: str | None = None) -> None:
+def reset(slot: Path, *, run_id: str | None = None, claim_id: str | None = None) -> None:
     """Remove everything but the marker. Never follows a symlink out of the slot."""
-    if not owned(slot, run_id):
+    if not owned(slot, run_id, claim_id=claim_id) or not run_id:
         if run_id is not None:
             raise SuiteError(f"slot {slot} (no longer this run's)")
         raise SuiteError(f"refusing to reset {slot}: no runner marker")

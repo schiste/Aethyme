@@ -10,6 +10,7 @@ from pathlib import Path
 
 from ..shared.jsonl import write_json
 from .model import SuiteError
+from .slots import owned
 
 
 def lock(directory) -> object:
@@ -39,6 +40,16 @@ def lock_slots(run):
     with ExitStack() as held:
         for root in sorted(roots - {run.directory.resolve()}):
             held.enter_context(lock(root))
+        # A previous invocation released its root lock. Check the persisted
+        # reservation before the first launch, observation or collection.
+        for trial in run.state.get("trials", ()):
+            if trial["status"] in ("prepared", "running") and run.suite is not None:
+                current = trial["attempts"][-1]
+                slot = Path(current["slot"])
+                claim_id = current.get("claim_id")
+                run_id = run.state.get("run_id")
+                if not run_id or not claim_id or not owned(slot, run_id, claim_id=claim_id):
+                    raise SuiteError(f"cannot resume: {slot} no longer belongs to this attempt")
         yield
 
 
