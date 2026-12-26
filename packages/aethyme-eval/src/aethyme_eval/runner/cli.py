@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import sys
 from dataclasses import replace
-from pathlib import Path
 
 from ..shared.jsonl import write_json
 from . import dryrun, plan, services, state
@@ -40,7 +39,7 @@ def run_suite(args) -> int:
         backend = make_backend(args.backend, suite, directory, args.chau7_config)
         run = Run(suite, directory, backend, saved, slots)
         write_json(directory / "options.json", {"suite": str(suite.path), "backend": args.backend})
-        with state.lock(Path(slots[0][1]).parent):
+        with state.lock_slots(run):
             treat_termination_as_interrupt()
             try:
                 drive(run, launch=args.until != "prepare")
@@ -72,7 +71,9 @@ def run_clean(args) -> int:
     with state.lock(directory):
         saved = json.loads((directory / "state.json").read_text(encoding="utf-8"))
         backend = make_backend(saved["backend"], None, directory, args.chau7_config)
-        left = clean(Run(None, directory, backend, saved, []))
+        run = Run(None, directory, backend, saved, [])
+        with state.lock_slots(run):
+            left = clean(run)
         state.save(directory, saved)
     for item in left:
         print(f"not cleaned: {item}", file=sys.stderr)

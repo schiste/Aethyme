@@ -18,7 +18,7 @@ Baseline [8da8c63](https://github.com/schiste/Aethyme/commit/8da8c63225b209afb72
 
 - [x] #1 State machines and lifecycle flags — design first
 - [x] #7 Error propagation and silent failures
-- [ ] #8 Races and concurrency — design first
+- [x] #8 Races and concurrency — design first
 - [ ] #9 Duplicate business logic and semantic drift — design first
 
 ## Wave 4 — Latency, CPU and memory
@@ -214,3 +214,15 @@ On 6780ad9 the shared/proc.py:11–14 catch hides denied signals. runner/service
 ## #7 Phases B–D — Child termination
 
 Three failures and one expected process-not-found pass at baseline. Four focused checks passed in 0.59 s. Full suite passed 362 tests with one optional skip. The permission case uses injected signal failure. Denial now surfaces even if the direct child can be reaped. Other group members may survive an OS denial. Review confirmed all service keys are captured before removal and the first failure is chained after attempting every stop.
+
+## #8 Phase A — Slot coordination design
+
+Baseline 51c7568. No payment or frontend event handlers. Rust uses SQLite transactions and operation guards. Specific race under packages/aethyme-eval/src/aethyme_eval/runner:
+
+- options.py:49–57 accepts slots across roots. cli.py:43 locks only the first parent before attempt.py:22–24 claims and clears a slot. Another run can use the second root simultaneously. cli.py:72–77 run-clean locks only the run directory and can race between checking a marker and removing files.
+- state.py:15–21 uses a truncating open before nonblocking flock. Avoid truncation and following a lock file symlink. Release handles on acquisition errors.
+- Design decision before implementation — after locking the run directory, state.lock_slots(run) takes nonblocking exclusive locks on sorted, resolved, distinct parents of configured and existing claimed slots. Skip the already-held run directory. Unwind partial acquisition on failure. Hold through mutation, including standalone cleanup. Ignore absent historical slots to avoid recreating removed paths. Keep current per-directory lock name and conflict exit. This coordinates cooperating local runners, not unrelated filesystem writers or nested overlapping roots.
+
+## #8 Phases B–D — Slot coordination
+
+Five checks failed on baseline. All six focused tests passed in 0.82 s. Exactly one of ten simultaneous threads holding separate file handles acquired the common second root. Verified release after partial failure, cleanup coverage and safe lock opening. Full suite passed 368 tests with one optional skip. Review confirmed saved claims with existing parents participate even if current slot selection changes. The locks do not reserve slots between runs.
