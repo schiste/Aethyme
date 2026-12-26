@@ -68,41 +68,26 @@ pub fn verify(repo: &Path) -> Result<Vec<VerifyResult>, String> {
     }
 
     // Settings hook check.
-    let settings_label = format!("{SETTINGS_FILE} (SessionStart hook)");
-    let settings_path = repo.join(SETTINGS_FILE);
-    if !settings_path.exists() {
-        out.push(VerifyResult {
-            relative_path: settings_label,
-            required: false,
-            exists: false,
-            placeholder_present: false,
-            matches_canonical: false,
-            policy_provenance: None,
-        });
-    } else {
-        let text = read_text(&settings_path)?;
-        match pyjson::loads(&text) {
-            Err(_) => out.push(VerifyResult {
-                relative_path: settings_label,
-                required: false,
-                exists: true,
-                placeholder_present: false,
-                matches_canonical: false,
-                policy_provenance: None,
-            }),
-            Ok(settings) => {
+    let settings = std::fs::read_to_string(repo.join(SETTINGS_FILE));
+    let (exists, matches_canonical) = match settings {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (false, false),
+        Err(_) => (true, false),
+        Ok(text) => match pyjson::loads(&text) {
+            Ok(settings) if settings.is_object() => {
                 let installed = settings_has_hook(&settings);
-                out.push(VerifyResult {
-                    relative_path: settings_label,
-                    required: false,
-                    exists: installed,
-                    placeholder_present: false,
-                    matches_canonical: installed,
-                    policy_provenance: None,
-                });
+                (installed, installed)
             }
-        }
-    }
+            _ => (true, false),
+        },
+    };
+    out.push(VerifyResult {
+        relative_path: settings_label(),
+        required: false,
+        exists,
+        placeholder_present: false,
+        matches_canonical,
+        policy_provenance: None,
+    });
 
     Ok(out)
 }
@@ -130,4 +115,16 @@ fn verify_agents_document(repo: &Path) -> Result<VerifyResult, String> {
         matches_canonical,
         policy_provenance: Some(policy_provenance),
     })
+}
+
+fn settings_label() -> String {
+    format!("{SETTINGS_FILE} (SessionStart hook)")
+}
+
+impl VerifyResult {
+    /// An absent or disabled command is reported as missing. A broken
+    /// settings file is present but cannot certify the optional hook.
+    pub(crate) fn invalid_hook_settings(&self) -> bool {
+        self.exists && !self.matches_canonical && self.relative_path == settings_label()
+    }
 }
