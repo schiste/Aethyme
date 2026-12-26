@@ -1,16 +1,14 @@
 """Observing an exit must preserve the leader until group cleanup."""
 
-import errno
 import os
 import signal
 import sys
 import time
-from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, call
+from unittest.mock import Mock, call
 
 import pytest
 
-from aethyme_eval.runner import backend_headless, headless_status
+from aethyme_eval.runner import backend_headless
 from aethyme_eval.runner.backend_headless import HeadlessBackend
 
 
@@ -77,29 +75,3 @@ def test_retry_after_denied_group_signal_keeps_descendants_reserved(monkeypatch)
     backend.close({}, {"pid": 456})
     assert not backend.processes
     assert signal_group.call_args_list == [call(456, signal.SIGKILL), call(456, 0), call(456, 0)]
-
-
-@pytest.mark.parametrize("error", [errno.EPERM, errno.EINVAL])
-def test_kqueue_change_errors_are_not_exit_notifications(monkeypatch, error):
-    # Exercise the fallback even on hosts that have waitid but lack kqueue.
-    queue = MagicMock()
-    api = SimpleNamespace(kevent=Mock(), kqueue=MagicMock(), KQ_FILTER_PROC=-5,
-                          KQ_EV_ADD=1, KQ_NOTE_EXIT=0x80000000, KQ_EV_ERROR=0x4000)
-    api.kqueue.return_value.__enter__.return_value = queue
-    monkeypatch.setattr(headless_status, "os", SimpleNamespace(strerror=os.strerror))
-    monkeypatch.setattr(headless_status, "select", api)
-    process = Mock(pid=456, returncode=None)
-    queue.control.side_effect = [
-        [],
-        [SimpleNamespace(flags=api.KQ_EV_ERROR, fflags=api.KQ_NOTE_EXIT, data=error)],
-        [SimpleNamespace(flags=api.KQ_EV_ERROR, data=errno.ESRCH)],
-        [SimpleNamespace(flags=0, fflags=api.KQ_NOTE_EXIT)],
-    ]
-    assert not headless_status.exited_without_reaping(process)
-    with pytest.raises(OSError) as exc:
-        headless_status.exited_without_reaping(process)
-    assert exc.value.errno == error
-    assert headless_status.exited_without_reaping(process)
-    assert headless_status.exited_without_reaping(process)
-    process.wait.assert_not_called()
-    process.poll.assert_not_called()

@@ -6,6 +6,7 @@ import errno
 import os
 import select
 import subprocess
+from contextlib import closing
 
 
 def exited_without_reaping(process: subprocess.Popen) -> bool:
@@ -18,7 +19,7 @@ def exited_without_reaping(process: subprocess.Popen) -> bool:
     # Older Python builds on macOS expose kqueue but lack waitid.
     event = select.kevent(process.pid, filter=select.KQ_FILTER_PROC,
                           flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT)
-    with select.kqueue() as queue:
+    with closing(select.kqueue()) as queue:
         try:
             events = queue.control([event], 1, 0)
         except ProcessLookupError:
