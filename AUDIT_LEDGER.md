@@ -307,3 +307,53 @@ Five baseline failures. All five focused checks passed in 0.69 s. Ten launch, po
 ## Coverage and limits
 
 The checklist records verified manifest batches, not a proof of repository-wide absence of defects. The product is Rust with a standalone Python evaluation package. Browser and Node benchmark inputs were excluded. Checks use staged Rust rules, Cargo and pytest rather than introducing a JavaScript workspace. The individual focused gates were under two seconds here. Combined reachability timings varied. There is no global clone threshold or full transitive dependency analysis. Rust tests were scoped to affected modules. Python tests exercised the evaluation package, with no configured Python static type checker. No production release or deployment is part of this audit.
+
+## Business rules and regression checks after the four waves
+
+Review baseline [7b19699](https://github.com/schiste/Aethyme/commit/7b19699902a2c8be1f01e4a2174e96ffdfad5ba2). Locations below use paths relative to `packages/aethyme-eval/src/aethyme_eval` or the owning Rust crate's `src` directory. The numbers refer to the original source unless a PR is named. H, M and L indicate high, medium and low priority.
+
+### Evaluation and recovery
+
+| Finding | Location | Failure and regression check | PR |
+| --- | --- | --- | --- |
+| H1 | `runner/slots.py:35` | A new run could replace a prepared checkout. Test contention between run and attempt owners, including cleanup and resume. | #2747 |
+| H2 | `runner/collect.py:30` | Failed close could still release the workspace. Keep it reserved until exit is confirmed. Exercise repeated failures and cleanup. | #2748 |
+| H3 | `runner/backend_headless.py:52` | A reaped leader hid living descendants. Exercise group teardown, retry after denied close and a kqueue registration error. | #2745 |
+| H4, M8 | `runner/scoring.py:51` | A stale or invalid result could pass or escape retry. Require successful commands, a fresh score and valid counters. Distinguish invalid measurements from a measured failure. | #2746 |
+| H5 | `improve/__init__.py:151` | Moving or relabeling a report defeated replay checks. Compare normalized observations independently of location and row order. | #2744 |
+| H7, M6 | `runner/limits.py:29`, `runner/collect.py:15` | Admission at the exact limit and incomplete subagent counts understated cost. Test equality and partial usage before scheduling. | #2750 |
+| M4, L1 | `runner/finish.py:64`, `runner/plan.py:10` | Retrying could skip a trust refusal. Retain the block and reject empty plans with actionable guidance. | #2751 |
+| M5 | `runner/cli.py:24` | A resume could mix launch settings. Check the original launch options before starting new work. | #2752 |
+| M7 | `runner/fingerprint.py:20` | Repeated CLIs overwrote setup information. Test distinct seat identities and preserve single-seat keys. | #2749 |
+| Recovery | `runner/attempt.py:22`, `runner/state.py:31` | A killed writer could leave ownership without a checkpoint. Persist intent first, exercise interruption and refuse damaged checkpoints before mutation. | #2766, #2772 |
+| Nested owners | `runner/slots.py:35` | Cleanup of an outer checkout could erase an inner run. Test nested paths, simultaneous contenders and process death. | #2773 |
+| Independent captures | `improve/__init__.py:151` | Identical independent observations were ambiguous. An optional private host receipt binds each payload to a distinct capture. Test substitutions and missing receipts. Without that independent collector, keep the conservative replay rule. | #2768 |
+| Budget arithmetic | `improve/__init__.py:140` | Binary rounding skewed fractional totals. Check exact budget equality, small overages and multiple charges. | #2770 |
+
+### Broker, reports and tools
+
+| Finding | Location | Failure and regression check | PR |
+| --- | --- | --- | --- |
+| H6 | `broker/finish/close.rs:21` | A repeated finish could undo retention. Test repeated closure with retention and explicit cleanup. | #2760 |
+| H8 | `merge/submit_queue.rs:120` | A late submission could revive a superseded head. Serialize same-session submission and test a competing caller. | #2762 |
+| M1 | `update/activation.rs:54` | Activation failure could lose the rollback pair. Inject completion failure with and without a previous fallback. | #2764 |
+| M2 | `cli/submit/submit_command.rs:23` | File limits described the head before catch-up. Check the actual submission head. | #2761 |
+| M3 | `store/queue/merge_submission.rs:18` | A reused entry retained an old verification base. Check a repeated head against a new upstream commit. | #2763 |
+| M9 | `gates/preflight.rs:30` | Refused launches counted as executed. Separate refusal counts from measured executions. Older samples without child identity can remain ambiguous. | #2758 |
+| M10 | `store/queue/insights.rs:15` | Closed work without a terminal event appeared active. Preserve coverage and omit unclassified rows from classified outcomes. | #2759 |
+| L3 | `insights/events.rs:81` | Input order determined the earliest failure. Test out-of-order and pre-session events. | #2765 |
+| Delivery policy | `insights/report.rs:76` | Opening a PR could count as delivery. Require landing or merge evidence in the measured mode. Keep the historical default comparable. | #2767 |
+| Report cost | `insights/report.rs:117` | Grouping cloned gate histories. Assert borrowing and compare serialized output. On 100,000 synthetic entries allocation requests fell from 220,407 to 414 with byte-identical JSON. | #2769 |
+| M11 | `query_cli/subcommands.rs:38` | Path and file ID lookups disagreed. Test a known dependency, leaf and missing file. | #2756 |
+| M12 | `pipeline/build.rs:79` | Removed symbols survived reindexing. Verify pruning and persistence of cleanup work after deletion fails. | #2755 |
+| M13 | `explore/observability/readiness.rs:24` | Staleness and readiness contradicted each other. Check both fields on a stale source. | #2757 |
+| M14 | `deploy/verify.rs:83` | Invalid hook settings returned success. Exercise malformed settings and the resulting verdict. | #2754 |
+| L2 | `engine/inspect.rs:25` | Unknown detector names produced a clean result. Reject unknown names explicitly. | #2753 |
+| Schema integrity | `schema/runner.rs:5` | Invalid versions looked uninitialized and a failed commit left a transaction open. Check both markers under the write lock and roll back on failure. Preserve compatible additive schemas. Exercise deferred constraint failure and concurrent migration. | #2775 |
+
+### Scope and evidence
+
+- The combined evaluation tree passed 489 Python tests. Twelve concurrent SQLite writers preserved all 300 writes, with clean integrity and foreign-key checks. The graph indexer passed 310 tests.
+- At the baseline, a whole-function comparison of at least 60 lexical tokens found seven Rust groups with 715 redundant tokens in 2,735,450 eligible tokens. No Python group matched. The comparison excludes partial and approximate clones. #2774 unifies `environments/prebuild/checkout.rs:7` and `environments/shared/inputs.rs:12` and checks NUL-delimited paths, whitespace and failure diagnostics. Versioned storage encoders and policy loaders remain separate because their compatibility requirements differ.
+- #2771 adds path-based CI for ready PRs. Workflow contracts, affected Rust tests, Python evaluation, macOS process handling and Windows CLI smoke checks have separate triggers. Changes to the dispatcher itself exercise both native jobs. Release publication stays manual.
+- Cargo dependency review walks locked package IDs and normal and build edges across all targets and features. Development edges and the test harness root are excluded. Of 411 resolved packages, 396 were reachable. Neither `criterion` nor `aethyme-testkit` was reachable. Multiple versions are reported for review. A synthetic renamed indirect build dependency fails the check.

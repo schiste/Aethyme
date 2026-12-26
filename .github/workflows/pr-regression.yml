@@ -97,6 +97,8 @@ jobs:
           workspaces: packages/aethyme/rust
           shared-key: rust-tests
           save-if: false
+      - run: python3 .github/scripts/test_cargo_closure.py
+      - run: python3 .github/scripts/cargo_closure.py
       - if: needs.scope.outputs.contracts == 'true' && needs.scope.outputs.rust != 'true'
         run: cargo test --locked --manifest-path packages/aethyme/rust/Cargo.toml -p aethyme-testkit --test ci_validation
       - if: needs.scope.outputs.rust == 'true'
