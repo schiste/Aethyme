@@ -574,6 +574,37 @@ mod abandoned_close_cas_tests {
     }
 
     #[test]
+    fn busy_abandonment_probe_preserves_timeout_and_releases_the_writer() {
+        let (_owner, mut store, observed) = store_with_session();
+        let writer = rusqlite::Connection::open(&store.path).unwrap();
+        let timeout = |store: &BrokerStore| {
+            store
+                .conn
+                .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        store
+            .conn
+            .busy_timeout(std::time::Duration::from_millis(1234))
+            .unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(!store.abandonment_writer_available().unwrap());
+        assert_eq!(timeout(&store), 1234);
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert!(store.abandonment_writer_available().unwrap());
+        assert_eq!(timeout(&store), 1234);
+        assert!(store.conn.is_autocommit());
+        writer.execute_batch("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+        store.conn.pragma_update(None, "query_only", true).unwrap();
+        assert!(matches!(
+            store.abandonment_writer_available(),
+            Err(BrokerError::Sqlite(_))
+        ));
+        assert_eq!(timeout(&store), 1234);
+        assert_unclosed_without_abandoned_event(&store, observed.id);
+    }
+
+    #[test]
     fn abandoned_close_cas_defers_without_waiting_on_another_database_writer() {
         let (_owner, mut store, observed) = store_with_session();
         let writer = rusqlite::Connection::open(&store.path).unwrap();

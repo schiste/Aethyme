@@ -3,6 +3,41 @@
 use super::*;
 
 impl BrokerStore {
+    /// A busy writer can only defer an abandonment. Roll back the probe
+    /// before inspecting the checkout. The close still needs its own CAS.
+    pub(crate) fn abandonment_writer_available(&mut self) -> Result<bool, BrokerError> {
+        let timeout_ms: u64 = self
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+        self.conn.busy_timeout(std::time::Duration::ZERO)?;
+        let result = match self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+        {
+            Ok(tx) => tx.rollback().map(|()| true),
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        };
+        // SQLite reports zero for the broker's custom busy handler. Keep
+        // a caller's explicit timeout when one replaced that handler.
+        let restored = if timeout_ms == 0 {
+            crate::db_busy::install_handler(&self.conn, &self.path)
+        } else {
+            self.conn
+                .busy_timeout(std::time::Duration::from_millis(timeout_ms))
+        };
+        let available = result?;
+        restored?;
+        Ok(available)
+    }
+
     // Each parameter is a distinct observed authority input to this transactional CAS.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn abandon_session_if_unchanged_with_cleanup_request(

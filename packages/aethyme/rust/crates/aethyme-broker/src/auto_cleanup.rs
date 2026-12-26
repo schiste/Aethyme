@@ -9506,6 +9506,55 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn busy_retirement_only_skips_an_uncached_open_file_listing() {
+        use crate::broker::AbandonedSessionCloseOutcome::{
+            DatabaseBusy, OperationEvidenceUnavailable,
+        };
+
+        let (_owner, _storage, mut broker, session) = retirement_fixture();
+        age_open_session(&mut broker, &session);
+        let writer = rusqlite::Connection::open(broker.store().db_path()).unwrap();
+        let mut table = crate::session_holder::RecordedHolderProcessTable::default();
+        table.install_process_table_for_test(crate::session_holder::ProcessTable::parse(""));
+        crate::session_holder::queue_process_use_snapshots_for_tests(
+            vec![crate::reclaim::OpenFileSnapshot::Incomplete {
+                reason: "injected observation failure".into(),
+                observed: Vec::new(),
+            }],
+            false,
+        );
+        let mut attempt = || {
+            broker
+                .try_close_abandoned_session(
+                    session.id,
+                    now_ms(),
+                    72 * 3_600_000,
+                    &mut table,
+                    true,
+                    None,
+                )
+                .unwrap()
+        };
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(attempt(), DatabaseBusy);
+        writer.execute_batch("ROLLBACK").unwrap();
+        // The next pass must still consult the unused observation and keep
+        // the session when it cannot prove the checkout is idle.
+        assert_eq!(attempt(), OperationEvidenceUnavailable);
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(
+            attempt(),
+            OperationEvidenceUnavailable,
+            "reuse the cached observation"
+        );
+        assert_eq!(
+            broker.store().session(session.id).unwrap().cleanup_state,
+            SessionCleanupState::Open
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn automatic_retirement_defers_a_busy_database_writer_without_waiting() {
         let (_owner, _storage, mut broker, session) = retirement_fixture();
         age_open_session(&mut broker, &session);
