@@ -8,7 +8,7 @@ from pathlib import Path
 from . import attempt, services, state
 from .finish import abort_siblings, finish
 from .fixture import values_for
-from .limits import exceeded, live_usage
+from .limits import exceeded, live_usage, tokens_used
 from .plan import agents_needed
 from .slots import free_slot
 from .watch import watch
@@ -77,6 +77,10 @@ def tick(run) -> None:
 def stop(run, reason: str) -> None:
     """A limit was reached: launch nothing more; over a measured limit, close what runs."""
     run.state["halted"] = reason
+    # At exact capacity, block new launches but let the final observed
+    # turn settle. An actual overrun still closes every active agent.
+    if reason == "token_limit" and tokens_used(run.state)[0] == run.suite.limits.max_tokens:
+        return
     if reason == "token_usage_unknown":
         return
     for trial in [t for t in run.state["trials"] if t["status"] == "running"]:
