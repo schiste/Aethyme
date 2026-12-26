@@ -214,6 +214,10 @@ mod tests {
             assert_eq!(p.detectors, Some(vec!["a".to_string(), "b".to_string()]));
         }
         for (args, message) in [
+            (
+                vec!["--detectors=, ,"],
+                "--detectors requires at least one name",
+            ),
             (vec!["--limit=0"], "--limit must be a positive integer"),
             (vec!["--limit", "x"], "--limit must be a positive integer"),
             (vec!["--format=xml"], "--format must be 'json' or 'md'"),
@@ -331,6 +335,13 @@ mod tests {
                     quality(&["inspect", &format!("--repo={}", tmp.display())]),
                     2
                 );
+                for names in ["misspelled", "relative-links,misspelled"] {
+                    assert_eq!(
+                        quality(&["inspect", &repo, "--detectors", names, &output]),
+                        2
+                    );
+                    assert!(!report.exists(), "an incomplete report must not be written");
+                }
                 assert_eq!(quality(&["inspect", &repo, "--include-generated"]), 0);
                 assert_eq!(quality(&["inspect", &repo, "--format=json", &output]), 0);
                 assert!(
@@ -354,6 +365,7 @@ mod tests {
             assert!(out.contains("# Repository Quality Inspection"), "{out}");
             for message in [
                 "Error: expected `aethyme quality inspect`",
+                "Error: unknown quality detector 'misspelled'",
                 "Error: no such option '--nope'",
                 "Error: Repository path does not exist",
                 "Error: quality inspection requires a Git working tree",

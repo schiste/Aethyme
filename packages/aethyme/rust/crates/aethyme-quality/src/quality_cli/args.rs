@@ -82,6 +82,9 @@ pub(super) fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
     if !["json", "md"].contains(&parsed.format.as_str()) {
         return Err("--format must be 'json' or 'md'".to_string());
     }
+    if parsed.detectors.as_ref().is_some_and(Vec::is_empty) {
+        return Err("--detectors requires at least one name".to_string());
+    }
     Ok(Some(parsed))
 }
 
