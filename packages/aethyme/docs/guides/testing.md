@@ -244,7 +244,10 @@ replace earlier runs. Editing a title or description leaves the tests alone.
   changes also run the runner and process tests on macOS. The optional writer
   contention test needs a separately supplied `AETHYME_WRITER_TRIAL_BINARY`.
 - Rust changes use `test-like-ci.sh --changed` and include reverse dependencies.
-  A workspace input can select the entire workspace. Changes confined to CI
+  CI builds a single nextest archive and runs the selection in six hash
+  partitions. An individual partition can be empty. The build rejects a
+  selection with no runnable tests. Workspace inputs and changes to
+  `pr-regression.yml` exercise the full workspace. Changes confined to other
   workflows, actions or regression routing run the `ci_validation` contract.
 - Changes to the Windows CLI entry point or its smoke script run the supported
   Windows CLI smoke tests on a native runner.

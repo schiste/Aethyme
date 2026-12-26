@@ -74,6 +74,26 @@ fn ready_pull_requests_run_scoped_read_only_regressions() {
         assert!(lines.iter().any(|line| line.contains(&predicate)), "{job}");
         assert!(lines.iter().any(|line| line.contains(run)), "{job}");
     }
+    let build = block(&ci, "  rust:").join("\n");
+    assert!(build.contains("--print-selection"));
+    assert_eq!(build.matches("test-like-ci.sh --archive").count(), 1);
+    assert!(build.contains("cargo nextest list --locked --workspace"));
+    assert!(build.contains("if-no-files-found: error"));
+    let tests = block(&ci, "  rust-tests:").join("\n");
+    for required in [
+        "needs: [scope, rust]",
+        "needs.scope.outputs.rust == 'true'",
+        "fail-fast: false",
+        "shard: [1, 2, 3, 4, 5, 6]",
+        "test-like-ci.sh --from-archive",
+        r#"--partition "hash:${{ matrix.shard }}/6""#,
+        r#"--selection "$selection""#,
+    ] {
+        assert!(tests.contains(required), "missing {required}");
+    }
+    assert!(build.contains("name: pr-rust-tests"));
+    assert!(tests.contains("name: pr-rust-tests"));
+    assert!(!tests.contains("continue-on-error"));
     assert!(ci.contains("--test ci_validation"));
 }
 
@@ -106,7 +126,10 @@ fn pr_regression_selection_covers_mixed_changes_and_preserves_path_boundaries() 
             vec!["evaluation", "rust"],
         ),
         ("docs/example\npackages/aethyme/rust/example.rs\0", vec![]),
-        (".github/workflows/pr-regression.yml\0", vec!["contracts"]),
+        (
+            ".github/workflows/pr-regression.yml\0",
+            vec!["contracts", "rust"],
+        ),
         ("rust-toolchain.toml\0", vec!["rust"]),
         (
             "packages/aethyme/rust/crates/aethyme-testkit/tests/ci_validation.rs\0",
