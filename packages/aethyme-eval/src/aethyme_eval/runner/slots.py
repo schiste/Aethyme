@@ -12,9 +12,8 @@ from pathlib import Path
 
 from ..shared.gitcmd import refuse_inside_git
 from .model import SuiteError
+from .slot_paths import MARKER, check_contents
 
-# Neutral names: an agent can see the folder it starts in and should not learn it is measured.
-MARKER = ".work-slot.json"
 OWNER = "work-slot-runner"
 
 
@@ -55,6 +54,7 @@ def reset(slot: Path, *, run_id: str | None = None) -> None:
         if run_id is not None:
             raise SuiteError(f"slot {slot} (no longer this run's)")
         raise SuiteError(f"refusing to reset {slot}: no runner marker")
+    check_contents(slot)
     for entry in slot.iterdir():
         if entry.name == MARKER:
             continue

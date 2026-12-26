@@ -8,14 +8,17 @@ import uuid
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
+from .slot_paths import LOCK, check_layout, check_root
 from ..shared.jsonl import write_json
 from .model import SuiteError
 
 
 def lock(directory) -> object:
     """An exclusive lock that lasts as long as the returned file object."""
-    Path(directory).mkdir(parents=True, exist_ok=True)
-    path = Path(directory) / ".eval-runner.lock"
+    directory = Path(directory).resolve()
+    check_root(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / LOCK
     with ExitStack() as stack:
         handle = stack.enter_context(
             open(path, "a", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW, 0o600))
@@ -24,6 +27,8 @@ def lock(directory) -> object:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise SuiteError(f"another runner is using {directory}") from error
+        # A concurrent outer claim could publish during lock creation.
+        check_root(directory)
         stack.pop_all()
         return handle
 
@@ -31,11 +36,11 @@ def lock(directory) -> object:
 @contextmanager
 def lock_slots(run):
     """The caller holds the run lock. Include previous slots when resuming or cleaning."""
-    roots = {Path(path).expanduser().resolve().parent for _, path in run.slots}
-    for name in run.state["claimed"]:
-        parent = Path(name).resolve().parent
-        if parent.is_dir():
-            roots.add(parent)
+    configured = {Path(path).expanduser().resolve() for _, path in run.slots}
+    claimed = {Path(name).resolve() for name in run.state["claimed"]}
+    check_layout(run.directory.resolve(), configured | claimed)
+    roots = {slot.parent for slot in configured}
+    roots.update(slot.parent for slot in claimed if slot.parent.is_dir())
     with ExitStack() as held:
         for root in sorted(roots - {run.directory.resolve()}):
             held.enter_context(lock(root))
