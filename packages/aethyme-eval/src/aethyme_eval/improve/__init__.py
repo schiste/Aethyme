@@ -5,6 +5,7 @@ import json
 import re
 import sqlite3
 import time
+from fractions import Fraction
 from pathlib import Path
 
 from .reports import judge, measurements, number, opportunities
@@ -137,10 +138,16 @@ def transition(state, action, data):
         raise ValueError("drift")
     if data["candidate"] != plan["candidate"]:
         raise ValueError("candidate drift")
-    p["cost"] += number(data["cost"])
-    p["duration_ms"] += number(data["duration_ms"])
-    if p["cost"] > plan["budget"] or p["duration_ms"] > plan["max_ms"]:
-        raise ValueError("over budget")
+    # Add the decimal representations of incoming JSON numbers. Carry the
+    # exact subtotal between transactions, even if public history rounds it.
+    totals = state.setdefault("exact_totals", {})
+    for field, cap in (("cost", "budget"), ("duration_ms", "max_ms")):
+        prior = Fraction(totals.get(field, str(p[field])))
+        total = prior + Fraction(str(number(data[field])))
+        if total > Fraction(str(plan[cap])):
+            raise ValueError("over budget")
+        totals[field] = str(total)
+        p[field] = total.numerator if total.denominator == 1 else float(total)
     if action == "baseline":
         baseline = number(data["baseline"])
         if baseline > 1:
