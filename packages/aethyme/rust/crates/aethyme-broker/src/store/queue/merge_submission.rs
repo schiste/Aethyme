@@ -50,7 +50,7 @@ impl BrokerStore {
         merged_tree: Option<&str>,
         details_json: Option<&str>,
     ) -> Result<(), BrokerError> {
-        self.set_merge_status_inner(entry_id, status, merged_tree, details_json, None)
+        self.set_merge_status_inner(entry_id, status, merged_tree, details_json, None, None)
     }
 
     /// Record the candidate and its verdict atomically, while keeping the
@@ -63,16 +63,24 @@ impl BrokerStore {
         details_json: Option<&str>,
         candidate: &crate::types::VerificationCandidate,
     ) -> Result<(), BrokerError> {
-        self.set_merge_status_inner(entry_id, status, merged_tree, details_json, Some(candidate))
+        self.set_merge_status_inner(
+            entry_id,
+            status,
+            merged_tree,
+            details_json,
+            Some(candidate),
+            None,
+        )
     }
 
-    fn set_merge_status_inner(
+    pub(super) fn set_merge_status_inner(
         &mut self,
         entry_id: i64,
         status: MergeStatus,
         merged_tree: Option<&str>,
         details_json: Option<&str>,
         candidate: Option<&crate::types::VerificationCandidate>,
+        simulation_base: Option<&str>,
     ) -> Result<(), BrokerError> {
         let now = now_ms();
         let tx = self.conn.transaction()?;
@@ -86,11 +94,19 @@ impl BrokerStore {
         tx.execute(
             "UPDATE merge_queue
              SET status = ?2,
-                 merged_tree = COALESCE(?3, merged_tree),
-                 details_json = COALESCE(?4, details_json),
+                 base_commit = COALESCE(?6, base_commit),
+                 merged_tree = CASE WHEN ?6 IS NULL THEN COALESCE(?3, merged_tree) END,
+                 details_json = CASE WHEN ?6 IS NULL THEN COALESCE(?4, details_json) END,
                  updated_at = ?5
              WHERE id = ?1",
-            params![entry_id, status.as_str(), merged_tree, details_json, now],
+            params![
+                entry_id,
+                status.as_str(),
+                merged_tree,
+                details_json,
+                now,
+                simulation_base
+            ],
         )?;
         if let Some(candidate) = candidate {
             let inputs_json = serde_json::to_string(&candidate.inputs)

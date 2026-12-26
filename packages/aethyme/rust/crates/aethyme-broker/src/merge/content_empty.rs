@@ -79,8 +79,7 @@ impl Broker {
         let entry = self.store().submit(session.id, head, &base)?;
         drop(lifecycle_claim);
         self.supersede_older_entries(session.id, entry.id)?;
-        self.store()
-            .set_merge_status(entry.id, MergeStatus::Simulating, None, None)?;
+        self.store().begin_merge_simulation(entry.id, &base)?;
         let mut outcome = self.record_content_empty(&entry, session, &base, &tree, plan)?;
         outcome.verified_against = Some(verification);
         Ok(outcome)

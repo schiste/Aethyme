@@ -551,6 +551,88 @@ fn verification_commit_carries_the_contract_justification() {
 }
 
 #[test]
+fn a_paused_submission_cannot_revive_a_superseded_head_or_erase_the_new_notice() {
+    use std::time::{Duration, Instant};
+
+    let tmp = common::FixtureRepository::new();
+    init_repo(tmp.path());
+    let signal = tmp.owner_path().join("gate-started");
+    let release = tmp.owner_path().join("gate-release");
+    let command = format!(
+        "touch '{}' && while [ ! -f '{}' ]; do sleep 0.02; done",
+        signal.display(),
+        release.display()
+    );
+    commit_base_gate(
+        tmp.path(),
+        &format!(
+            "[[gate]]\nname = \"paused\"\ncommand = {command:?}\ntimeout_seconds = 60\ntriggers = [\"**/*.py\"]\n"
+        ),
+    );
+    let wt = agent_worktree(tmp.path(), "race");
+    // Upstream conflicts only with the second session commit.
+    std::fs::write(tmp.path().join("src/b.py"), "b = 4\n").unwrap();
+    sh(
+        tmp.path(),
+        &["commit", "-qm", "advance upstream", "--", "src/b.py"],
+    );
+    let mut broker = common::open_fixture_repository_broker(&tmp)
+        .unwrap()
+        .into_broker();
+    let id = broker.adopt(&wt, None).unwrap().id;
+    drop(broker);
+    commit_edit(&wt, "src/a.py", "a = 3\n");
+
+    let root = tmp.path().to_path_buf();
+    let first = std::thread::spawn(move || {
+        common::open_fixture_repository_path_broker(&root)
+            .unwrap()
+            .into_broker()
+            .submit(id)
+    });
+    let started = Instant::now();
+    while !signal.exists() {
+        assert!(!first.is_finished() && started.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    commit_edit(&wt, "src/b.py", "b = 5\n");
+    // Open this handle after the first submit created the repository binding.
+    let mut broker = common::open_fixture_repository_broker(&tmp)
+        .unwrap()
+        .into_broker();
+    let second = broker.submit(id);
+    std::fs::write(&release, "").unwrap();
+    let earlier = first.join().unwrap().unwrap();
+    let notice = wt.join(aethyme_broker::ACTION_REQUIRED_RELPATH);
+    assert!(
+        matches!(
+            second,
+            Err(aethyme_broker::BrokerOpError::UnsafeSubmissionPlan { .. })
+        ),
+        "second = {second:?}, first = {:?}, notice remains = {}",
+        earlier.entry.status,
+        notice.exists()
+    );
+    assert_eq!(earlier.entry.status, MergeStatus::Verified);
+    assert_eq!(
+        broker.submit(id).unwrap().entry.status,
+        MergeStatus::Conflict
+    );
+    let note = std::fs::read_to_string(&notice).unwrap();
+    assert!(note.contains("src/b.py"));
+    assert!(broker.simulate_and_gate(earlier.entry.id).is_err());
+    assert_eq!(
+        broker
+            .store()
+            .merge_queue_entry(earlier.entry.id)
+            .unwrap()
+            .status,
+        MergeStatus::Superseded
+    );
+    assert_eq!(std::fs::read_to_string(notice).unwrap(), note);
+}
+
+#[test]
 fn conflicting_submission_rejected_pre_gate_with_instruction_drop() {
     let tmp = common::FixtureRepository::new();
     init_repo(tmp.path());
@@ -1887,5 +1969,47 @@ mod queued_submit {
         };
         assert_single(&survivor.result());
         assert_eq!(fixture.gates().len(), 2);
+    }
+}
+
+#[test]
+fn resubmitting_one_head_rebinds_verification_and_conflicts_to_the_new_base() {
+    let tmp = common::FixtureRepository::new();
+    init_repo(tmp.path());
+    let mut broker = common::open_fixture_repository_broker(&tmp)
+        .unwrap()
+        .into_broker();
+    let wt = agent_worktree(tmp.path(), "resubmit");
+    let session = broker.adopt(&wt, Some("same head")).unwrap();
+    commit_edit(&wt, "src/b.py", "b = 2\n");
+    let first = broker.submit(session.id).unwrap();
+    assert_eq!(first.entry.status, MergeStatus::Verified);
+
+    for (file, change, expected) in [
+        ("src/a.py", "a = 3\n", MergeStatus::Verified),
+        ("src/b.py", "b = 3\n", MergeStatus::Conflict),
+    ] {
+        std::fs::write(tmp.path().join(file), change).unwrap();
+        sh(tmp.path(), &["commit", "-qm", "advance main", "--", file]);
+        let base = resolve(tmp.path(), "main");
+        let next = broker.submit(session.id).unwrap();
+        assert_eq!(next.entry.id, first.entry.id);
+        assert_eq!(next.entry.head_commit, first.entry.head_commit);
+        assert_eq!(next.entry.status, expected);
+        assert_eq!(next.verified_against.unwrap().commit, base);
+        assert_eq!(next.entry.base_commit, base);
+        if expected == MergeStatus::Conflict {
+            let notice =
+                std::fs::read_to_string(wt.join(aethyme_broker::ACTION_REQUIRED_RELPATH)).unwrap();
+            assert!(notice.contains(&format!("git rebase {base}")));
+        }
+        assert_eq!(
+            broker
+                .store()
+                .merge_queue_entry(first.entry.id)
+                .unwrap()
+                .base_commit,
+            base
+        );
     }
 }

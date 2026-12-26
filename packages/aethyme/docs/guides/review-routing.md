@@ -627,8 +627,9 @@ guidance states `pr_size` only when a repository wrote it.
 `[review.file_rules]` is **on by default in every repository**. `broker push`
 (every push, with or without `--pr`) and `broker submit` measure each code file
 the change adds or modifies, from its committed content, against the merge base
-with the default branch's tracking ref. The policy is read from the default
-branch, never from the change.
+with the default branch's tracking ref. Submit measures after automatic
+catch-up, so the report covers the updated head even when the combined
+edits first cross a limit. The policy comes from the default branch.
 
 - **Functions per file** (`max_functions = 4`, `functions_level = "error"`).
   Functions are what `aethyme quality code-shape` counts as callables:
