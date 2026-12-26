@@ -50,8 +50,7 @@ def run_suite(args) -> int:
                 print("stopped; run the same command again to resume", file=sys.stderr)
                 return 130
             finally:  # an interrupted runner must not leave a merge queue behind
-                for key in list(run.services):
-                    services.stop(run.services, key)
+                services.stop(run.services, *run.services)
             if args.until == "prepare":
                 print("prepared:\n" + "\n".join(f"  {s}" for s in saved["claimed"]))
                 return 0

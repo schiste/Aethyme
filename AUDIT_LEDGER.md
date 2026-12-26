@@ -17,7 +17,7 @@ Baseline [8da8c63](https://github.com/schiste/Aethyme/commit/8da8c63225b209afb72
 ## Wave 3 — Domain correctness and concurrency
 
 - [x] #1 State machines and lifecycle flags — design first
-- [ ] #7 Error propagation and silent failures
+- [x] #7 Error propagation and silent failures
 - [ ] #8 Races and concurrency — design first
 - [ ] #9 Duplicate business logic and semantic drift — design first
 
@@ -206,3 +206,11 @@ Baseline 6216ac3. No frontend promises or HTTP handlers. In packages/aethyme-eva
 ## #7 Phases B–D — Slot errors
 
 Three original slot checks failed on baseline. All four passed in 0.70 s including the null state ID control. Full suite passed 358 with one optional skip. Marker I/O errors now retain their cause and cleanup reports failures per slot. Review confirmed a single ownership read at reset, valid run ID required for cleanup and no path deletion on invalid evidence. Concurrent owners are a separate issue. The signal permission test also failed on baseline and remains for the next batch.
+
+## #7 Phase A follow-up — Child termination
+
+On 6780ad9 the shared/proc.py:11–14 catch hides denied signals. runner/services.py:27–30 and runner/cli.py:53–54 would abandon later services if the first signal raised. Attempt remaining stops before reporting the failure, retain the first cause and fall back to killing and reaping the directly owned process when its group cannot be signalled. Never signal an arbitrary saved PID.
+
+## #7 Phases B–D — Child termination
+
+Three failures and one expected process-not-found pass at baseline. Four focused checks passed in 0.59 s. Full suite passed 362 tests with one optional skip. The permission case uses injected signal failure. Denial now surfaces even if the direct child can be reaped. Other group members may survive an OS denial. Review confirmed all service keys are captured before removal and the first failure is chained after attempting every stop.
