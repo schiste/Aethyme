@@ -22,18 +22,32 @@ class HeadlessBackend:
         if spec["path"]:
             env["PATH"] = spec["path"] + os.pathsep + env.get("PATH", "")
         out = Path(spec["attempt_dir"]) / f"{spec['slot']}.output"
-        with out.open("wb") as stream:
-            process = subprocess.Popen(
-                [*spec["argv"], prompt],
-                cwd=spec["cwd"],
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=stream,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-        self.processes[process.pid] = process
-        record({"pid": process.pid, "output": str(out)})
+        process = None
+        try:
+            with out.open("wb") as stream:
+                process = subprocess.Popen(
+                    [*spec["argv"], prompt],
+                    cwd=spec["cwd"],
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=stream,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            self.processes[process.pid] = process
+            record({"pid": process.pid, "output": str(out)})
+        except BaseException as error:
+            # The stream can fail to close before the child is in self.processes.
+            if process is not None:
+                try:
+                    if process.returncode is None:
+                        kill_group(process)
+                    process.wait()
+                    if self.processes.get(process.pid) is process:
+                        del self.processes[process.pid]
+                except BaseException as cleanup_error:
+                    raise error from cleanup_error
+            raise
 
     def observe(self, spec: dict, handle: dict) -> dict:
         process = self.processes.get(handle["pid"])
@@ -51,7 +65,9 @@ class HeadlessBackend:
 
     def close(self, spec: dict, handle: dict) -> None:
         """Only a process this runner started is killed; a recorded pid may have been reused."""
-        process = self.processes.pop(handle.get("pid"), None)
+        process = self.processes.get(handle.get("pid"))
         if process is not None:
-            kill_group(process)
+            if process.returncode is None:  # observe() may already have reaped it
+                kill_group(process)
             process.wait()
+            del self.processes[process.pid]
