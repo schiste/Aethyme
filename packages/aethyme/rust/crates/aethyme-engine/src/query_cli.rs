@@ -20,6 +20,7 @@ use crate::graph::neighborhood::impact_frontier_redb;
 use crate::graph::search::symbol_search_redb;
 use crate::store::redb::graph_store::{GraphStore, NeighborDirection};
 
+mod dependencies;
 mod subcommands;
 #[cfg(test)]
 use subcommands::file_path_from_id;
