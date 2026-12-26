@@ -16,7 +16,7 @@ Baseline [8da8c63](https://github.com/schiste/Aethyme/commit/8da8c63225b209afb72
 
 ## Wave 3 — Domain correctness and concurrency
 
-- [ ] #1 State machines and lifecycle flags — design first
+- [x] #1 State machines and lifecycle flags — design first
 - [ ] #7 Error propagation and silent failures
 - [ ] #8 Races and concurrency — design first
 - [ ] #9 Duplicate business logic and semantic drift — design first
@@ -177,3 +177,20 @@ Baseline e3d2709. No cycle in Cargo normal local path dependencies after resolvi
 The new staged reachability rule detected both calls on baseline in 0.12 s. Zero after remediation in 0.10 s. It catches explicit SQLite imports and common connection calls in report code, not aliases or arbitrary dependency cycles. All 28 staged self-test suites passed. Combined reachability took 2.41 s.
 
 Cargo compiled and passed 42 focused unit and 31 integration tests, including a two-connection isolation test with a write between acquiring the guard and reading. Review confirmed the original drop point, error conversion, SQL and time cutoff ordering. No report fields or public exports changed.
+
+## #1 Phase A — Trial lifecycle design
+
+Baseline f5eb798 (#2732). Rust already has explicit host operation guards and local target transitions. The Python runner has independent trial status, attempt launch and outcome fields. No web client. Under packages/aethyme-eval/src/aethyme_eval/runner:
+
+| Source and risk | From | Event | To |
+| --- | --- | --- | --- |
+| attempt.py:17–54 can reset an occupied slot | pending | prepare | prepared |
+| attempt.py:58–63 can relaunch an old attempt | prepared, current attempt unlaunched and undecided | launch | running |
+| finish.py:47–65 can collect and score twice | prepared with setup failure, or running with all agents decided | retry permitted | pending |
+| finish.py:47–65 can complete a live attempt | same as retry | final outcome | done |
+
+No outgoing edge from done. Reject other combinations with InvalidStateTransitionError before side effects. Keep the existing status writes at their original persistence boundaries. Preserve interrupt.py:27–33 and engine.py:68–83 agent outcomes and the one-retry limit. Independent agent flags and stored field names stay intact.
+
+## #1 Phases B–D — Trial transitions
+
+Nine baseline failures. All 12 focused checks passed in 0.63 s, including the three-flag synthetic control and stale launch attempts. The AST check covers literal assignments and dictionaries in attempt and finish. The full evaluation package passed 354 tests with the optional writer-contention binary skipped. Review confirmed the check runs before resets, starts or collection. The state commit, scoring, retry decision and handle persistence stay in place. These process-local checks do not coordinate simultaneous runner processes.
