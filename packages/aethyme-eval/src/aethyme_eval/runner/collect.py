@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
+from ..shared.jsonl import read_jsonl
 from ..shared.usage import add_known, native_usage
 from .chau7 import Chau7Error
 from .model import SuiteError
@@ -13,14 +14,30 @@ from .nativelog import find_logs
 MEASURES = ("input", "cached", "output", "cache_write", "total", "turns", "tool_calls")
 
 
+def setup_only(path) -> bool:
+    """Only unambiguous setup records justify omitting a child with no usage."""
+    rows = read_jsonl(path)
+    return bool(rows) and all(
+        isinstance(row, dict) and row.get("type") in ("session_meta", "user", "turn_context")
+        for row in rows
+    )
+
+
 def usage_of(logs: list) -> dict:
     """Summed over the primary log and its subagents; anything unreadable stays `None`."""
-    found = [native_usage(path) for path in logs]
-    if not found or found[0] is None:
-        return dict.fromkeys(MEASURES)
-    found = [item for item in found if item]
+    found = []
+    for index, path in enumerate(logs):
+        item = native_usage(path)
+        if item is None:
+            if index and setup_only(path):
+                continue
+            item = dict.fromkeys((*MEASURES, "model_calls"))
+        found.append(item)
     result = {key: add_known(item[key] for item in found) for key in MEASURES[:3]}
     result["total"] = add_known(item["total"] for item in found)
+    if result["total"] is None:
+        result["known_total"] = sum(item["total"] or 0 for item in found)
+        result["unmeasured_child"] = any(item["total"] is None for item in found[1:])
     written = [item["cache_write"] for item in found]
     result["cache_write"] = add_known(written)
     result["turns"] = add_known(item["model_calls"] for item in found)
