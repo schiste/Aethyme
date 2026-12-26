@@ -154,6 +154,31 @@ mod tests {
     }
 
     #[test]
+    fn content_detectors_ignore_only_exclusions_inside_the_checkout() {
+        use crate::testsupport::{build_problematic_scorecard_repo, tmpdir};
+
+        let parent = tmpdir("content-ancestors");
+        let root = build_problematic_scorecard_repo(&parent.join(".cache/build"));
+        build_problematic_scorecard_repo(&root.join(".cache"));
+        build_problematic_scorecard_repo(&root.join("build"));
+        let detectors: [&dyn Detector; 4] = [
+            &data_ui_coverage::DataUiCoverageDetector,
+            &folder_docs::FolderDocsDetector,
+            &i18n_gaps::I18nGapsDetector,
+            &generated_files::GeneratedFilesDetector,
+        ];
+        for detector in detectors {
+            let findings = detector.detect(&root);
+            assert!(!findings.is_empty(), "{}", detector.name());
+            for finding in findings {
+                let path = Path::new(&finding.file_path);
+                assert!(!path.starts_with(".cache") && !path.starts_with("build"));
+            }
+        }
+        let _ = fs::remove_dir_all(parent);
+    }
+
+    #[test]
     fn detectors_skip_undecodable_empty_and_excluded_files() {
         let root = crate::testsupport::tmpdir("detector-skips");
         let suffixes = ["tsx", "ts", "js", "py", "md", "jsx", "vue"];
