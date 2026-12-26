@@ -20,7 +20,12 @@ def selected(paths):
                 EVAL + b"tests/test_shared_process_and_git.py",
             )):
                 jobs.add("macos")
-        if path in (CI_TEST, b".github/scripts/pr-regression.py") or path.startswith(
+        # Exercise the native jobs when the dispatcher itself changes.
+        if path == b".github/scripts/pr-regression.py":
+            jobs.update(("contracts", "evaluation", "macos", "windows"))
+        if path in (
+            CI_TEST, b".github/scripts/cargo_closure.py", b".github/scripts/test_cargo_closure.py"
+        ) or path.startswith(
             (b".github/workflows/", b".github/actions/")
         ):
             jobs.add("contracts")
