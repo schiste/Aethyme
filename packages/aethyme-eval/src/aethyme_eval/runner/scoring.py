@@ -53,10 +53,28 @@ def score_plan(run, trial: dict, attempt: dict) -> None:
     suite, directory = run.suite, Path(attempt["directory"])
     task, arm = suite.tasks[trial["task"]], suite.arms[trial["arm"]]
     values = values_for(suite, arm, trial, Path(attempt["slot"]), directory)
-    (Path(attempt["slot"]) / "operator_log.jsonl").write_text(operator_log(attempt))
-    for command in (*arm.after, task.score):
-        argv = [part.format(**values) for part in command]
-        run_bounded(argv, cwd=suite.path.parent, timeout=600, capture_output=True, text=True)
+    attempt.pop("score_error", None)
+    attempt.pop("headline", None)
+    attempt["check_passed"] = None
+    stage = "operator log"
+    try:
+        (Path(attempt["slot"]) / "operator_log.jsonl").write_text(operator_log(attempt))
+        for index, command in enumerate((*arm.after, task.score)):
+            stage = "scorer" if index == len(arm.after) else f"after command {index + 1}"
+            if not command:
+                attempt["score_error"] = f"missing {stage} command"
+                return
+            if index == len(arm.after):
+                # A previous invocation or an after-command may have left output behind.
+                (directory / "score.json").unlink(missing_ok=True)
+            argv = [part.format(**values) for part in command]
+            result = run_bounded(argv, cwd=suite.path.parent, timeout=600, capture_output=True)
+            if result.returncode:
+                attempt["score_error"] = f"{stage} exited with status {result.returncode}"
+                return
+    except (OSError, KeyError, ValueError, IndexError) as error:
+        attempt["score_error"] = f"{stage} failed ({type(error).__name__})"
+        return
     try:
         head = read_headline(directory, task)
     except ValueError:

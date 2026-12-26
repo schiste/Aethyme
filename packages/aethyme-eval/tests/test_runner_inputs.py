@@ -1,6 +1,8 @@
 """Reject malformed task output before it can launch work or affect a score."""
 
 import json
+import sys
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -41,6 +43,11 @@ def test_plan_retains_extension_fields(tmp_path, suite):
 
 
 @pytest.mark.parametrize("headline,expected", [
+    ({"done": None, "total": None, "green": True}, None),
+    ({"done": True, "total": 1, "green": True}, None),
+    ({"done": -1, "total": -1, "green": True}, None),
+    ({"done": 1.0, "total": 1, "green": True}, None),
+    ({"done": 1, "total": 2, "green": True}, False),
     (None, None), ([], None), ({"done": 1}, None),
     ({"done": 1, "total": 2, "green": "false"}, None),
     ({"done": 0, "total": 0}, None),
@@ -49,11 +56,13 @@ def test_plan_retains_extension_fields(tmp_path, suite):
     ({"done": 1, "total": 1, "green": True}, True),
 ])
 def test_score_validation_precedes_comparison(tmp_path, suite, headline, expected):
-    (tmp_path / "score.json").write_text(json.dumps({"headline": headline}))
+    output = tmp_path / "result.json"
+    output.write_text(json.dumps({"headline": headline}))
+    command = (sys.executable, "-c", "import os; os.replace('result.json', 'score.json')")
+    suite.tasks["t"] = replace(suite.tasks["t"], score=command)
     attempt = {"slot": str(tmp_path), "directory": str(tmp_path), "check_passed": None,
                "started": 0, "ended": 1}
-    with patch("aethyme_eval.runner.scoring.run_bounded"):
-        score_plan(SimpleNamespace(suite=suite), TRIAL, attempt)
+    score_plan(SimpleNamespace(suite=suite), TRIAL, attempt)
     assert attempt["check_passed"] is expected
     assert ("score_error" in attempt) == (expected is None)
     assert ("headline" in attempt) == (expected is not None)

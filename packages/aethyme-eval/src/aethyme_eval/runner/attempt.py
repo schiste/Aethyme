@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+import uuid
 from pathlib import Path
 
 from . import services, slots, state
@@ -19,12 +20,14 @@ def prepare(run, trial: dict, slot: Path) -> dict:
     """Reset the slot and build the attempt record. Nothing is launched."""
     target = transition(trial, "prepare")["success"]
     suite, number = run.suite, len(trial["attempts"]) + 1
-    slot = slots.claim(slot, run.state)
+    claim_id = uuid.uuid4().hex
+    slot = slots.claim(slot, run.state, claim_id)
     state.save(run.directory, run.state)
-    slots.reset(slot)
+    slots.reset(slot, run_id=run.state["run_id"], claim_id=claim_id)
     directory = run.attempt_dir(trial, number)
     attempt = {
         "number": number,
+        "claim_id": claim_id,
         "slot": str(slot),
         "directory": str(directory),
         "agents": [],
