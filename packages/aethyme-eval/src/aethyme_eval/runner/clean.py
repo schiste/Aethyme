@@ -5,9 +5,10 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
+from ..shared.jsonl import write_json
 from .collect import close
 from .model import SuiteError
-from .slots import reset
+from .slots import MARKER, OWNER, owned, reset
 
 
 def clean(run) -> list[str]:
@@ -28,9 +29,13 @@ def clean(run) -> list[str]:
         if not slot.is_dir():
             continue
         try:
+            if owned(slot, released=True):
+                continue
             reset(slot, run_id=run_id)
             if name in run.state["created_dirs"]:
                 shutil.rmtree(slot)
+            else:
+                write_json(slot / MARKER, {"owner": OWNER, "released": True}, private=True)
         except (SuiteError, OSError) as error:
             left.append(f"cleanup of {slot} failed: {error}")
     return left
