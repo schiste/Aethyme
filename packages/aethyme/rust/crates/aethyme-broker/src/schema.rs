@@ -352,6 +352,102 @@ mod tests {
     }
 
     #[test]
+    fn migration_rejects_damaged_metadata_before_writing() {
+        for (key, value) in [
+            ("schema_version", "broken"),
+            ("schema_version", "-1"),
+            ("schema_version", "0"),
+            ("min_compatible_schema", "broken"),
+            ("min_compatible_schema", "-1"),
+            ("min_compatible_schema", "0"),
+        ] {
+            let conn = migrated();
+            conn.execute("UPDATE meta SET value=?2 WHERE key=?1", [key, value])
+                .unwrap();
+            let before = conn.total_changes();
+            assert!(
+                matches!(migrate(&conn), Err(BrokerError::InvalidSchemaMetadata(_))),
+                "{key}={value}"
+            );
+            assert_eq!(conn.total_changes(), before);
+            assert!(conn.is_autocommit());
+        }
+        let conn = migrated();
+        set_meta(&conn, "min_compatible_schema", SCHEMA_VERSION + 1);
+        assert!(matches!(
+            migrate(&conn),
+            Err(BrokerError::SchemaTooNew { .. })
+        ));
+        conn.execute("DELETE FROM meta WHERE key='schema_version'", [])
+            .unwrap();
+        assert!(migrate(&conn).is_err());
+    }
+
+    #[test]
+    fn failed_metadata_recheck_releases_the_migration_lock() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TRIGGER change_floor AFTER INSERT ON meta
+             WHEN NEW.key='schema_version' AND NEW.value='1'
+             BEGIN
+                 INSERT INTO meta VALUES ('min_compatible_schema', 'broken');
+             END;",
+        )
+        .unwrap();
+        assert!(matches!(
+            migrate(&conn),
+            Err(BrokerError::InvalidSchemaMetadata(_))
+        ));
+        assert!(conn.is_autocommit());
+        conn.execute("DELETE FROM meta WHERE key='min_compatible_schema'", [])
+            .unwrap();
+        assert_eq!(current_version(&conn).unwrap(), 1);
+        migrate(&conn).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn failed_migration_commit_releases_the_lock_and_rolls_back_ddl() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE parent (id INTEGER PRIMARY KEY);
+             CREATE TABLE child (id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER reject_commit AFTER INSERT ON meta
+             WHEN NEW.key='schema_version'
+             BEGIN
+                 INSERT INTO child VALUES (1);
+             END;",
+        )
+        .unwrap();
+        assert!(migrate(&conn).is_err());
+        assert!(conn.is_autocommit());
+        assert!(!table_exists(&conn, "sessions").unwrap());
+        assert_eq!(current_version(&conn).unwrap(), 0);
+        conn.execute_batch("DROP TRIGGER reject_commit").unwrap();
+        migrate(&conn).unwrap();
+    }
+
+    #[test]
+    fn migration_bootstraps_empty_metadata_and_preserves_a_valid_higher_floor() {
+        for version in [None, Some(0)] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                .unwrap();
+            if let Some(version) = version {
+                set_meta(&conn, "schema_version", version);
+            }
+            migrate(&conn).unwrap();
+            assert_eq!(current_version(&conn).unwrap(), SCHEMA_VERSION);
+            set_meta(&conn, "min_compatible_schema", SCHEMA_VERSION);
+            migrate(&conn).unwrap();
+            assert!(!schema_is_compatible_with(&conn, SCHEMA_VERSION, SCHEMA_VERSION - 1).unwrap());
+        }
+    }
+
+    #[test]
     fn migrate_records_the_min_compatible_schema() {
         let conn = migrated();
         let value: String = conn
