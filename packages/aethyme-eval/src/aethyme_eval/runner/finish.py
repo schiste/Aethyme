@@ -23,6 +23,7 @@ def abort_siblings(attempt: dict) -> None:
 
 
 def worst(attempt: dict) -> str:
+    """Pick the failure that governs retry, preserving the attempt outcome otherwise."""
     found = {agent["outcome"] for agent in attempt["agents"]}
     for outcome in (
         "infrastructure_error",

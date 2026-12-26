@@ -41,7 +41,14 @@ def test_stall_and_deadline_time_out_without_retry(tmp_path, monkeypatch, kind, 
     assert all(a["closed"] for a in state["trials"][0]["attempts"][0]["agents"])
 
 
-@pytest.mark.parametrize("outcomes", [("rate_limited", "launch_failed"), ("launch_failed", "rate_limited")])
+@pytest.mark.parametrize(
+    "outcomes", [("rate_limited", "launch_failed"), ("launch_failed", "rate_limited")]
+)
 def test_launch_failure_takes_priority_over_rate_limit(outcomes):
     attempt = {"agents": [{"outcome": outcome} for outcome in outcomes]}
     assert worst(attempt) == "launch_failed"
+
+
+@pytest.mark.parametrize("outcome", ["completed", "failed_task"])
+def test_no_runner_failure_preserves_attempt_result(outcome):
+    assert worst({"agents": [{"outcome": outcome}], "outcome": outcome}) == outcome

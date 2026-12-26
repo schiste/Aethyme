@@ -9,7 +9,7 @@ def unused_constants(sources):
     references = set()
     for path, source in sources.items():
         tree = ast.parse(source, filename=str(path))
-        if path.parent.name == "runner":
+        if path.is_relative_to("src/aethyme_eval/runner"):
             for stmt in tree.body:
                 if isinstance(stmt, ast.Assign):
                     targets = stmt.targets
@@ -31,17 +31,18 @@ def unused_constants(sources):
                 references.update(alias.name for alias in node.names)
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
                 references.add(node.value)
-    return sorted(f"{path}:{line}: {name}" for path, line, name in declarations
+    return sorted(f"{path.as_posix()}:{line}: {name}" for path, line, name in declarations
                   if name not in references)
 
 
 def test_constant_detection():
     sources = {
-        Path("runner/model.py"): "OLD: int = 0\nKEEP = 1\nEXPORTED = 2\nDYNAMIC = 3\n",
+        Path("src/aethyme_eval/runner/model.py"): "OLD: int = 0\nKEEP = 1\nEXPORTED = 2\nDYNAMIC = 3\n",
+        Path("tests/runner/fixture.py"): "FIXTURE = 1",
         Path("client.py"): "from .runner.model import EXPORTED as alias\n"
                            "print(model.KEEP, getattr(model, 'DYNAMIC'))",
     }
-    assert unused_constants(sources) == ["runner/model.py:1: OLD"]
+    assert unused_constants(sources) == ["src/aethyme_eval/runner/model.py:1: OLD"]
 
 
 def test_runner_constants_have_references():
