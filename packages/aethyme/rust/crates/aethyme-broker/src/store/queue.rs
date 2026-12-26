@@ -3,6 +3,7 @@ use super::*;
 mod checkpoints;
 mod gate_cache;
 mod gate_history;
+mod insight_events;
 mod insight_snapshot;
 mod insights;
 mod measurement;

@@ -35,9 +35,8 @@ pub(super) fn assemble(
 
     let mut events = Vec::new();
     for prefix in insights::STAGE_EVENT_PREFIXES {
-        events.extend(store.events_after_filtered(0, i64::MAX, Some(prefix))?);
+        events.extend(store.insight_events(prefix, since_ms, until)?);
     }
-    events.retain(|event| event.ts >= since_ms && event.ts < until);
     // Merge events arrive out of order across prefixes; the fold takes the
     // first of each kind by timestamp, so order does not change the answer.
     events.sort_by_key(|event| event.id);
@@ -85,14 +84,9 @@ pub(super) fn assemble(
     // Cache hits are not funnel events, so they are not in `events`: read them
     // on their own. Counting them from the funnel's events would report zero
     // cache hits for every repository.
-    let mut cache_hits =
-        store.events_after_filtered(0, i64::MAX, Some(crate::events::GATE_CACHED))?;
-    cache_hits.retain(|event| event.ts >= since_ms && event.ts < until);
+    let cache_hits = store.insight_events(crate::events::GATE_CACHED, since_ms, until)?;
     let (cached, cached_saved_ms) = cached_gate_totals(&cache_hits);
-
-    let mut cache_misses =
-        store.events_after_filtered(0, i64::MAX, Some(crate::events::GATE_CACHE_MISSED))?;
-    cache_misses.retain(|event| event.ts >= since_ms && event.ts < until);
+    let gates_cache_misses = store.insight_cache_misses(since_ms, until)?;
 
     let (succeeded, failed, outcome_unknown) =
         store.insight_operation_counts_until(since_ms, until)?;
@@ -107,7 +101,7 @@ pub(super) fn assemble(
             .map(Into::into)
             .collect(),
         gates_cached: cached,
-        gates_cache_misses: cache_misses.len() as u64,
+        gates_cache_misses,
         gates_cached_saved_ms: cached_saved_ms,
         pull_requests,
         overlaps_warned: folded.overlaps_warned,

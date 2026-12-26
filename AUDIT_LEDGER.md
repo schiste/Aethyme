@@ -25,7 +25,7 @@ Baseline [8da8c63](https://github.com/schiste/Aethyme/commit/8da8c63225b209afb72
 
 - [x] #2 Resource cleanup — one module at a time
 - [x] #3 Data fetching and sequential I/O — one module at a time
-- [ ] #6 Over-fetching and payload size
+- [x] #6 Over-fetching and payload size
 - [ ] #10 CPU hotspots and render churn — one module at a time
 - [ ] #15 Cache invalidation, stampedes and bounds — one module at a time
 
@@ -268,3 +268,15 @@ Baseline f7115dc. In packages/aethyme/rust/crates/aethyme-broker/src, cli/insigh
 The focused gate caught assembly.rs:166 on baseline and passed in 0.06 s after the join. All 29 staged self-test suites passed. Test-only rusqlite tracing verified one executed statement for 0, 1 and 1,000 milestones. Cargo passed 43 focused unit and 31 integration tests. A separate SQLite comparison on 5,000 synthetic PRs matched the old output, including tied timestamps. The query plan used the existing covering link index and a temporary ordering tree. No general latency guarantee.
 
 Review confirmed matching on both keys and preserved NULLs, unlinked milestones and session order. One statement reads a consistent view, errors still propagate and the public single-PR methods remain available.
+
+## #6 Phase A — Report event projections
+
+Baseline 940d1f3. In packages/aethyme/rust/crates/aethyme-broker/src:
+
+- cli/insights/assembly.rs:37–40,88–95 reads historical stage, cache hit and miss payloads and drops out-of-window rows. Misses only need a count. Push inclusive start and exclusive end into the store, count misses without loading their JSON. Preserve id > 0, LIKE prefix semantics and event order.
+- cli/insights/assembly.rs:121–131 uses lifecycle history to reconstruct task windows. Keep the prior lower bound. Keep explicitly requested all-history reports and public event APIs. No GraphQL or SSR surfaces.
+- Wildcard review includes whole-row inventory and inspection (collaboration_sensitive/database_inventory.rs, local_authority/inspection.rs), migrations, retention exports and test fixtures. Avoid narrowing those indiscriminately. Gate the report store.
+
+## #6 Phases B–D — Event windows
+
+Three baseline gate findings, zero after remediation in 0.05 s. All 30 staged rule suites passed. Combined reachability passed in 1.88 s on this run. Cargo passed 44 focused unit and 31 integration tests. A SQLite authorizer denied reading payload_json, blocking full event reads while counts succeeded. Compared event IDs and order against the original filter at both boundaries. Review retained LIKE semantics, snapshot lifetime, error propagation and the complete lifecycle history for attribution. No schema, CLI or JSON changes.
