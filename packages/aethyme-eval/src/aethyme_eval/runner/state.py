@@ -48,4 +48,4 @@ def load(run_dir: Path, suite, trials: list[dict], backend: str) -> dict:
 
 
 def save(run_dir: Path, state: dict) -> None:
-    write_json(run_dir / "state.json", state)
+    write_json(run_dir / "state.json", state, private=True)
