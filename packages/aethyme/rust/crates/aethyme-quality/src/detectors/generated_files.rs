@@ -2,7 +2,7 @@
 //! `src/scorecard/detectors/generated_files.py`).
 
 use crate::model::{Finding, Severity};
-use crate::walk::{py_suffix, read_file_safe, rglob_all, should_skip_file};
+use crate::walk::{detector_entries, py_suffix, read_file_safe};
 use std::path::Path;
 
 mod patterns;
@@ -46,11 +46,8 @@ impl super::Detector for GeneratedFilesDetector {
         let patterns = patterns();
         let mut findings = Vec::new();
 
-        for entry in rglob_all(repo_path) {
+        for entry in detector_entries(repo_path) {
             if !entry.is_file || !EXTENSIONS.contains(&py_suffix(&entry.path).as_str()) {
-                continue;
-            }
-            if should_skip_file(&entry.path) {
                 continue;
             }
 
