@@ -11,7 +11,7 @@ Baseline [8da8c63](https://github.com/schiste/Aethyme/commit/8da8c63225b209afb72
 
 - [x] #11 Configuration hygiene and secret isolation
 - [x] #5 Type safety and boundary validation
-- [ ] #12 Redundant defensive checks
+- [x] #12 Redundant defensive checks
 - [ ] #14 Architectural layer boundaries — design first
 
 ## Wave 3 — Domain correctness and concurrency
@@ -153,3 +153,14 @@ Requests retain the original numeric IDs and wire shape. Capture each ID before 
 PR #2729 merged at c679cb3. Twelve malformed cases failed on baseline. All 17 boundary cases passed in 0.72 s after validation. The full evaluation package passed 337 tests, with the optional writer-contention binary skipped. Preserved additional plan metadata and nullable flags. In particular `packages/aethyme-eval/benchmarks/broker/score.py:158–160,352` reports a null observation when no landing exists. Null is a valid observation that cannot satisfy pass_true. Missing required keys and wrong flag types are invalid.
 
 Review confirmed that invalid inputs cannot start a second agent in a duplicate slot or populate a partial score. No change to command execution order or task-specific scoring rules. The adapters cover the manifest entries above. Untyped dictionaries remain in other parts of the runner.
+
+## #12 Phase A — Internal launch defaults
+
+Baseline 5e33ef8 (#2730). No first-party web client. Rust scan found no explicit exemptions for Clippy unnecessary unwrap or redundant pattern matching. That check does not establish semantic necessity of every fallback.
+
+- packages/aethyme-eval/src/aethyme_eval/runner/spec.py:22–33,45,79 — single seats omit moves while plan seats already normalize it. The record writer silently treats a missing internal flag as stationary, risking log attribution to the wrong working directory. Require a complete typed seat in both constructors and remove fallback reads in the writer.
+- runner/attempt.py:37–39 is the sole production handoff. Preserve optional plan fields at task_inputs.py:19–35 and reads of older persisted records in nativelog.py. No scoring, fixture or wire changes.
+
+## #12 Phases B–D — Internal launch defaults
+
+The AST gate and single-seat case failed on baseline. All five focused tests passed in 0.76 s after introducing LaunchSeat, including both explicit boolean values. The pytest-aethyme-eval suite passed 342 tests with the optional writer-contention binary skipped. No configured Python type checker. Reviewed the handoff and persistence path. No new concurrency, exception handling or record shape changes.
