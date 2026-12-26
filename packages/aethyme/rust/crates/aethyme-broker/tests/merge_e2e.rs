@@ -1889,3 +1889,45 @@ mod queued_submit {
         assert_eq!(fixture.gates().len(), 2);
     }
 }
+
+#[test]
+fn resubmitting_one_head_rebinds_verification_and_conflicts_to_the_new_base() {
+    let tmp = common::FixtureRepository::new();
+    init_repo(tmp.path());
+    let mut broker = common::open_fixture_repository_broker(&tmp)
+        .unwrap()
+        .into_broker();
+    let wt = agent_worktree(tmp.path(), "resubmit");
+    let session = broker.adopt(&wt, Some("same head")).unwrap();
+    commit_edit(&wt, "src/b.py", "b = 2\n");
+    let first = broker.submit(session.id).unwrap();
+    assert_eq!(first.entry.status, MergeStatus::Verified);
+
+    for (file, change, expected) in [
+        ("src/a.py", "a = 3\n", MergeStatus::Verified),
+        ("src/b.py", "b = 3\n", MergeStatus::Conflict),
+    ] {
+        std::fs::write(tmp.path().join(file), change).unwrap();
+        sh(tmp.path(), &["commit", "-qm", "advance main", "--", file]);
+        let base = resolve(tmp.path(), "main");
+        let next = broker.submit(session.id).unwrap();
+        assert_eq!(next.entry.id, first.entry.id);
+        assert_eq!(next.entry.head_commit, first.entry.head_commit);
+        assert_eq!(next.entry.status, expected);
+        assert_eq!(next.verified_against.unwrap().commit, base);
+        assert_eq!(next.entry.base_commit, base);
+        if expected == MergeStatus::Conflict {
+            let notice =
+                std::fs::read_to_string(wt.join(aethyme_broker::ACTION_REQUIRED_RELPATH)).unwrap();
+            assert!(notice.contains(&format!("git rebase {base}")));
+        }
+        assert_eq!(
+            broker
+                .store()
+                .merge_queue_entry(first.entry.id)
+                .unwrap()
+                .base_commit,
+            base
+        );
+    }
+}
