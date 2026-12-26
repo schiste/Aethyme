@@ -45,3 +45,35 @@ fn the_last_symbol_can_disappear_without_deleting_the_source() {
         assert_eq!(index().stale_artifacts_removed, 0);
     }
 }
+
+#[test]
+fn failed_fragment_removal_preserves_ownership_for_the_next_pass() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let ctx = IndexerContext::new("example", root.to_path_buf(), "0.1.0")
+        .unwrap()
+        .with_source_revision("0123456789abcdef0123456789abcdef01234567")
+        .unwrap()
+        .with_source_tree_digest("tree-digest")
+        .unwrap();
+    let index = || index_repo_to_disk(&ctx, &WalkOptions::default());
+    let source = root.join("gone.py");
+    fs::write(&source, "def stale(): pass\n").unwrap();
+    fs::write(root.join("keep.py"), "def keep(): pass\n").unwrap();
+    index().unwrap();
+
+    let graph = root.join(".aethyme/graph");
+    let fragment = graph.join("gone.py.bin");
+    let prior = fs::read(graph.join("units.ndjson")).unwrap();
+    fs::remove_file(source).unwrap();
+    fs::remove_file(&fragment).unwrap();
+    fs::create_dir(&fragment).unwrap();
+    assert!(index().is_err());
+    assert!(fragment.is_dir());
+    assert_eq!(fs::read(graph.join("units.ndjson")).unwrap(), prior);
+
+    fs::remove_dir(&fragment).unwrap();
+    index().unwrap();
+    assert!(!graph.join("_index/gone.ndjson").exists());
+    assert_eq!(index().unwrap().stale_artifacts_removed, 0);
+}

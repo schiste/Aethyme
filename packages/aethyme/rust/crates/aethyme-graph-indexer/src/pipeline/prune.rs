@@ -57,8 +57,12 @@ pub(in crate::pipeline) fn prune_stale_artifacts(
         }
         let fragment = graph_root.join(format!("{source_path}.bin"));
         aethyme_graph_storage::write_guard::ensure_graph_write_target(repo_root, &fragment)?;
-        if fragment.is_file() && std::fs::remove_file(&fragment).is_ok() {
-            removed.push(fragment.clone());
+        // Preserve the previous ownership record on refusal. Otherwise the
+        // next refresh can no longer identify this fragment for cleanup.
+        match std::fs::remove_file(&fragment) {
+            Ok(()) => removed.push(fragment.clone()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
         stale_modules.insert(crate::linker::synthesize_module_name(source_path));
         // Drop the now-empty source directory so the tree does not
