@@ -504,6 +504,65 @@ fn a_pull_request_whose_open_time_was_never_recorded_reports_no_lifetime() {
 }
 
 #[test]
+fn insight_preflight_failures_count_as_contention_but_not_executions() {
+    use aethyme_broker::{GateEnvironment, GateFailureClass};
+
+    let (_root, mut broker, ids) = fixture(1);
+    let mut gate = NewGateResult {
+        gate_name: "test".into(),
+        tree_hash: "tree".into(),
+        definition_hash: "def".into(),
+        status: GateStatus::Error,
+        failure_class: Some(GateFailureClass::ResourceContention),
+        exit_code: None,
+        duration_ms: Some(0),
+        wait_duration_ms: Some(900),
+        first_output_ms: None,
+        output_bytes: Some(0),
+        log_path: None,
+        session_id: Some(ids[0]),
+    };
+    broker.store().record_gate_result(&gate).unwrap();
+    let refused = report(&mut broker, InsightsQuery::default());
+    assert_eq!(refused.gates.runs, 0);
+    assert_eq!(refused.gates.pass_rate, None);
+    assert_eq!(refused.coordination.resource_contention_failures, 1);
+
+    // A real command can fail in less than a millisecond and have no exit code.
+    let machine = GateEnvironment {
+        cpu_count: Some(4),
+        ..Default::default()
+    };
+    broker
+        .store()
+        .record_gate_result_with_environment(&gate, &machine)
+        .unwrap();
+    // A failed spawn still samples the host, but has no execution time.
+    gate.duration_ms = None;
+    gate.failure_class = Some(GateFailureClass::Environment);
+    broker
+        .store()
+        .record_gate_result_with_environment(&gate, &machine)
+        .unwrap();
+    gate.duration_ms = Some(0);
+    gate.failure_class = Some(GateFailureClass::ResourceContention);
+    gate.exit_code = Some(1);
+    broker.store().record_gate_result(&gate).unwrap();
+    gate.status = GateStatus::Pass;
+    gate.failure_class = None;
+    gate.duration_ms = Some(1200);
+    gate.exit_code = Some(0);
+    broker.store().record_gate_result(&gate).unwrap();
+
+    let mixed = report(&mut broker, InsightsQuery::default());
+    assert_eq!(mixed.gates.runs, 3);
+    assert_eq!(mixed.gates.pass_rate, Some(1.0 / 3.0));
+    assert_eq!(mixed.gates.execute_ms.mean_ms, Some(400));
+    assert_eq!(mixed.gates_by_name["test"].runs, 3);
+    assert_eq!(mixed.coordination.resource_contention_failures, 3);
+}
+
+#[test]
 fn gate_waits_are_separated_from_gate_execution() {
     // `wait_duration_ms` has been written on every gate row since v14 and read
     // by nothing. This is its first consumer, and without it "the gates took
