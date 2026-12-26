@@ -23,7 +23,7 @@ Baseline [8da8c63](https://github.com/schiste/Aethyme/commit/8da8c63225b209afb72
 
 ## Wave 4 — Latency, CPU and memory
 
-- [ ] #2 Resource cleanup — one module at a time
+- [x] #2 Resource cleanup — one module at a time
 - [ ] #3 Data fetching and sequential I/O — one module at a time
 - [ ] #6 Over-fetching and payload size
 - [ ] #10 CPU hotspots and render churn — one module at a time
@@ -250,3 +250,11 @@ Baseline a9bc86f. Scope packages/aethyme-eval/src/aethyme_eval/runner only.
 ## #2 Phases B–D — Headless and signal lifetimes
 
 Five checks failed at baseline. All six focused checks passed in 0.69 s with a real child and injected failures. Full suite passed 386 tests with one optional skip. Review confirmed signal restoration on partial setup and exit, rollback of unrecorded child launches, and live process ownership until wait succeeds. Do not send a group signal using a reaped leader's potentially reused PID. This cannot guarantee cleanup of descendants already detached from that leader.
+
+## #2 Phase A follow-up — Service handoff
+
+At d35026a, packages/aethyme-eval/src/aethyme_eval/runner/services.py:16–25 exits the service log context before registration. A close error strands the process outside cli.py's finally sweep. Register inside the log scope without changing service order or lifecycle.
+
+## #2 Phases B–D — Service handoff
+
+Both baseline failures passed after moving registration inside the log scope. Six focused tests in 0.80 s. 388 package tests passed with one optional skip. The one-line production change preserves process arguments, log destinations, exception propagation and service stop order.

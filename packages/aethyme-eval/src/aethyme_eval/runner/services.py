@@ -22,7 +22,7 @@ def start(running: dict, key: str, commands, values: dict, attempt_dir: Path) ->
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
-        running.setdefault(key, []).append(process)
+            running.setdefault(key, []).append(process)
 
 
 def stop(running: dict, *keys: str) -> None:
