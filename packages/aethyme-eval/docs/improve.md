@@ -72,6 +72,42 @@ is installed. The ledger serializes concurrent writers and bounds lock wait
 to one second. A budget violation refuses the receipt and leaves prior state
 intact. It cannot stop an external experiment.
 
+## Identical independent measurements
+
+The default replay check uses normalized observations. Paths, annotations,
+numeric formatting, row order and slice names cannot make a repeat independent.
+Without external evidence, two identical observations count only once.
+
+A trusted collector can opt into recording separate invocations with identical
+results. Protect the ledger parent and collector from candidate access. Before
+planning, create a private directory beside the ledger named
+`<ledger>.captures` (mode 0700). The mode is fixed for that plan. No future
+report or digest is needed at planning time.
+
+After each real measurement the collector writes an owner-only file (mode
+0600) named `<ledger>.captures/<id>.<action>.json` for `run`, `verify` or
+`followup`. For example, an independent Python collector can construct its
+receipt using the same digest function as the ledger.
+
+```python
+from aethyme_eval.improve import digest
+
+# payload is the exact action object, including id, pin, cost, duration_ms and report.
+record = {"capture_id": invocation_id, "binding": digest([action, payload])}
+```
+
+Generate the 32 lowercase hexadecimal digits of `invocation_id` once at the
+start of an independent invocation. Keep that identity on repeated imports.
+Never generate it from report metadata or assign a new one to a copy. Publish
+the small JSON file atomically before importing the action. Replace a previous
+followup receipt only after the next measurement completes. Missing files,
+unsafe permissions, symlinks, mismatched bindings and reused identities abort
+the import without charging the ledger. History contains no capture IDs.
+
+The collector vouches for each invocation. The ledger checks its binding and
+uniqueness within this ledger. It cannot certify the collector itself. Without
+a protected collector, leave the directory absent.
+
 ## Report contract
 
 Supply five original JSON reports under report. sentinel is the existing

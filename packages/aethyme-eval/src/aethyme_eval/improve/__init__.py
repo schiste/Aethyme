@@ -8,6 +8,7 @@ import time
 from fractions import Fraction
 from pathlib import Path
 
+from . import _captures
 from .reports import judge, measurements, number, opportunities
 
 
@@ -72,6 +73,7 @@ def execute(path, action, data):
                     key = len(rows) + 1
                     state = {
                         "plan": data,
+                        "collector": _captures.enabled(path),
                         "start": time.time_ns(),
                         "public": {
                             "schema_version": 1,
@@ -88,6 +90,17 @@ def execute(path, action, data):
                     duplicate = False
             else:
                 state = rows[data["id"]]
+                if action in ("run", "verify", "followup"):
+                    if _captures.enabled(path) != state.get("collector", False):
+                        raise ValueError("capture mode changed")
+                    if state.get("collector"):
+                        identity = _captures.read(
+                            path, state["public"]["id"], action, digest([action, data])
+                        )
+                        receipt = digest({"capture": identity})
+                        if any(receipt in row.get("used", ()) for row in rows.values()):
+                            raise ValueError("replayed evidence")
+                        state["pending_capture"] = receipt
                 transition(state, action, data)
                 state["generation"] = state.get("generation", 0) + 1
                 duplicate = False
@@ -155,7 +168,10 @@ def transition(state, action, data):
         state["baseline"] = baseline
         p["stage"] = "baseline"
         return
-    receipt = digest(measurements(data["report"], plan["primary"]))
+    if state.get("collector"):
+        receipt = state.pop("pending_capture")
+    else:
+        receipt = digest(measurements(data["report"], plan["primary"]))
     if receipt in state.setdefault("used", []):
         raise ValueError("replayed evidence")
     state["used"].append(receipt)
