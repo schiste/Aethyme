@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import select
 import subprocess
@@ -19,13 +20,23 @@ def exited_without_reaping(process: subprocess.Popen) -> bool:
                           flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT)
     with select.kqueue() as queue:
         try:
-            return bool(queue.control([event], 1, 0))
+            events = queue.control([event], 1, 0)
         except ProcessLookupError:
             return True
+    if not events:
+        return False
+    result = events[0]
+    # kevent can report a failed registration in the event list. The
+    # returned change still carries the requested NOTE_EXIT flag.
+    if result.flags & select.KQ_EV_ERROR:
+        if result.data == errno.ESRCH:
+            return True
+        raise OSError(result.data, os.strerror(result.data))
+    return bool(result.fflags & select.KQ_NOTE_EXIT)
 
 
 def require_group_gone(pid: int) -> None:
-    """A restored handle grants permission to probe, never to terminate."""
+    """Probe a group whose leader may have been reaped or its PID reused."""
     if type(pid) is not int or pid <= 0:
         raise OSError("invalid process group")
     try:

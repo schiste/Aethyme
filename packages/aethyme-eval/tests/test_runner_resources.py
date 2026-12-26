@@ -102,7 +102,10 @@ def test_reaped_process_is_never_signalled(monkeypatch):
     backend = HeadlessBackend()
     backend.processes[123] = Mock(pid=123, returncode=0)
     stop = Mock()
+    probe = Mock(side_effect=ProcessLookupError)
     monkeypatch.setattr(backend_headless, "kill_group", stop)
+    monkeypatch.setattr(backend_headless.os, "killpg", probe)
     backend.close({}, {"pid": 123})
     stop.assert_not_called()
+    probe.assert_called_once_with(123, 0)
     assert not backend.processes

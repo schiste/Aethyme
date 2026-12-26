@@ -70,6 +70,10 @@ class HeadlessBackend:
         if process is not None:
             if process.returncode is None:
                 kill_group(process)
+            else:
+                # A denied group signal can reap only the leader. On retry
+                # we may probe the old group ID but can no longer kill it.
+                require_group_gone(process.pid)
             process.wait()
             del self.processes[process.pid]
         else:
