@@ -5,6 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
+TRUST_HALT = (
+    "blocked_trust in {slot}: answer the CLI trust question there yourself, "
+    "then use run-clean on the blocked run and start with a new --run-dir"
+)
+
 OUTCOMES = (
     "completed",
     "failed_task",

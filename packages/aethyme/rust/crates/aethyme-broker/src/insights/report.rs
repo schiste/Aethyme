@@ -266,7 +266,17 @@ fn gate_summary(observations: &[GateObservation]) -> GateSummary {
     let mut first_output = Vec::new();
     let mut passed = 0u64;
 
+    let mut runs = 0u64;
     for observation in observations {
+        // The store reports a wait without an execution for a gate
+        // stopped before spawn. Historical cancellation markers have neither.
+        if matches!(observation.status, "error" | "cancelled")
+            && observation.duration_ms.is_none()
+            && observation.wait_duration_ms.is_some()
+        {
+            continue;
+        }
+        runs += 1;
         if observation.status == "pass" {
             passed += 1;
         }
@@ -281,7 +291,6 @@ fn gate_summary(observations: &[GateObservation]) -> GateSummary {
         }
     }
 
-    let runs = observations.len() as u64;
     GateSummary {
         runs,
         passed,

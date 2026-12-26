@@ -25,11 +25,121 @@ fn block<'a>(text: &'a str, header: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// Heavy CI runs only when a release is cut. The pull-request lanes are the
-/// ones whose verdict is only useful before the merge: the contract check, and
-/// the secret scan of the added lines (one light Gitleaks job).
 #[test]
-fn pull_requests_trigger_only_the_contract_check() {
+fn ready_pull_requests_run_scoped_read_only_regressions() {
+    let ci = workflow("pr-regression.yml");
+    assert_eq!(
+        block(&ci, "on:"),
+        [
+            "  pull_request:",
+            "    branches: [main, master]",
+            "    types: [opened, reopened, ready_for_review, synchronize, edited]",
+        ]
+    );
+    assert_eq!(block(&ci, "permissions:"), ["  contents: read"]);
+    assert!(!ci.contains("secrets."));
+    assert!(ci.contains("!github.event.pull_request.draft"));
+    assert!(ci.contains("github.event.changes.base"));
+    assert!(ci.contains("cancel-in-progress: true"));
+    for line in ci.lines().filter(|line| line.contains("uses: ")) {
+        let action = line.split_once("uses: ").unwrap().1;
+        if !action.starts_with("./") {
+            let sha = action
+                .split_once('@')
+                .unwrap()
+                .1
+                .split_whitespace()
+                .next()
+                .unwrap();
+            assert!(
+                sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{action}"
+            );
+        }
+    }
+    assert!(ci.contains(r#"git diff --no-renames --name-only -z "$BASE" HEAD"#));
+    assert!(ci.contains("python3 .github/scripts/pr-regression.py"));
+    for (job, flag, run) in [
+        ("evaluation", "evaluation", "python -m pytest -q tests"),
+        ("processes", "macos", "tests/test_runner_*.py"),
+        (
+            "rust",
+            "rust",
+            r#"test-like-ci.sh --changed --base "$BASE""#,
+        ),
+        ("windows", "windows", "scripts/windows-release-smoke.ps1"),
+    ] {
+        let lines = block(&ci, &format!("  {job}:"));
+        let predicate = format!("needs.scope.outputs.{flag} == 'true'");
+        assert!(lines.iter().any(|line| line.contains(&predicate)), "{job}");
+        assert!(lines.iter().any(|line| line.contains(run)), "{job}");
+    }
+    assert!(ci.contains("--test ci_validation"));
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_regression_selection_covers_mixed_changes_and_preserves_path_boundaries() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(5)
+        .unwrap();
+    let script = root.join(".github/scripts/pr-regression.py");
+    for (paths, expected) in [
+        ("docs/start.md\0", vec![]),
+        (
+            "packages/aethyme-eval/tests/test_score.py\0",
+            vec!["evaluation"],
+        ),
+        (
+            "packages/aethyme-eval/src/aethyme_eval/runner/backend_headless.py\0",
+            vec!["evaluation", "macos"],
+        ),
+        (
+            "packages/aethyme/rust/crates/aethyme-cli/src/main_windows/commands.rs\0",
+            vec!["rust", "windows"],
+        ),
+        (
+            "packages/aethyme-eval/tests/x.py\0packages/aethyme/rust/crates/aethyme-broker/src/lib.rs\0",
+            vec!["evaluation", "rust"],
+        ),
+        ("docs/example\npackages/aethyme/rust/example.rs\0", vec![]),
+        (".github/workflows/pr-regression.yml\0", vec!["contracts"]),
+        ("rust-toolchain.toml\0", vec!["rust"]),
+        (
+            "packages/aethyme/rust/crates/aethyme-testkit/tests/ci_validation.rs\0",
+            vec!["contracts"],
+        ),
+    ] {
+        let mut child = Command::new("python3")
+            .arg(&script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(paths.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let flags = String::from_utf8(out.stdout).unwrap();
+        let selected = flags
+            .lines()
+            .filter_map(|line| line.strip_suffix("=true"))
+            .collect::<Vec<_>>();
+        assert_eq!(selected, expected, "{paths:?}");
+    }
+}
+
+/// Keep the full release suites manual. PR jobs validate the contract,
+/// scan added lines and test the affected product paths.
+#[test]
+fn pull_requests_trigger_only_the_expected_checks() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(5)
@@ -49,7 +159,11 @@ fn pull_requests_trigger_only_the_contract_check() {
     triggered.sort();
     assert_eq!(
         triggered,
-        ["cross-process-contract.yml", "secret-check.yml"]
+        [
+            "cross-process-contract.yml",
+            "pr-regression.yml",
+            "secret-check.yml"
+        ]
     );
 
     // Heavy work runs only when a release is cut, never on a merge to main.

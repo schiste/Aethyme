@@ -5,10 +5,10 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from . import attempt, services, state
+from . import attempt, model, services, state
 from .finish import abort_siblings, finish
 from .fixture import values_for
-from .limits import exceeded, live_usage
+from .limits import exceeded, live_usage, tokens_used
 from .plan import agents_needed
 from .slots import free_slot
 from .watch import watch
@@ -77,6 +77,10 @@ def tick(run) -> None:
 def stop(run, reason: str) -> None:
     """A limit was reached: launch nothing more; over a measured limit, close what runs."""
     run.state["halted"] = reason
+    # At exact capacity, block new launches but let the final observed
+    # turn settle. An actual overrun still closes every active agent.
+    if reason == "token_limit" and tokens_used(run.state)[0] == run.suite.limits.max_tokens:
+        return
     if reason == "token_usage_unknown":
         return
     for trial in [t for t in run.state["trials"] if t["status"] == "running"]:
@@ -88,7 +92,12 @@ def stop(run, reason: str) -> None:
 
 def drive(run, *, launch: bool = True) -> None:
     """Run until nothing is left to do. `launch=False` only prepares what fits the slots."""
-    run.state["halted"] = None
+    # A trust refusal is terminal for this run. Rebuild the halt from its
+    # actual outcome even when loading state written by an older runner.
+    blocked = next((t for t in run.state["trials"] if t["outcome"] == "blocked_trust"), None)
+    run.state["halted"] = (
+        model.TRUST_HALT.format(slot=blocked["attempts"][-1]["slot"]) if blocked else None
+    )
     last, stuck = time.monotonic(), 0
     while True:
         reason = exceeded(run)

@@ -86,9 +86,13 @@ impl Broker {
         if session.status == SessionStatus::Closed {
             report.status = FinishStatus::AlreadyClosed;
             report.closed = true;
-            if options.keep_worktree || session.origin != SessionOrigin::Spawned {
+            let policy_hold = session.origin == SessionOrigin::Spawned && !auto_cleanup_enabled;
+            if options.keep_worktree || session.origin != SessionOrigin::Spawned || policy_hold {
                 report.cleanup.kept = options.keep_worktree;
                 report.summary = format!("session {session_id} is already closed");
+                if policy_hold && !options.keep_worktree {
+                    retain_by_policy(&mut report, auto_cleanup_policy.is_err());
+                }
                 // Only eligibility is read here, and it never depends on the
                 // size, so this does not walk the checkout.
                 report.cleanup_safe = self
@@ -476,23 +480,7 @@ impl Broker {
         );
         if report.cleanup_safe {
             if broker_owned && !options.keep_worktree && !auto_cleanup_enabled {
-                report.cleanup.kept = true;
-                if auto_cleanup_policy.is_err() {
-                    report.summary = format!(
-                        "session {session_id} closed; worktree retained because retention policy could not be loaded"
-                    );
-                    report.warnings.push(
-                        "automatic finish cleanup was skipped because the repository retention policy could not be loaded"
-                            .into(),
-                    );
-                } else {
-                    report.summary = format!(
-                        "session {session_id} closed; worktree retained by repository policy"
-                    );
-                    report
-                        .warnings
-                        .push("automatic finish cleanup is disabled by repository policy".into());
-                }
+                retain_by_policy(&mut report, auto_cleanup_policy.is_err());
             }
             report
                 .next_commands
@@ -510,5 +498,25 @@ impl Broker {
             self.wake_checkout_cleanup_after_close(session_id, &mut report.cleanup);
         }
         Ok(report)
+    }
+}
+
+fn retain_by_policy(report: &mut FinishReport, unreadable: bool) {
+    let session_id = report.session_id;
+    report.cleanup.kept = true;
+    if unreadable {
+        report.summary = format!(
+            "session {session_id} closed; worktree retained because retention policy could not be loaded"
+        );
+        report.warnings.push(
+            "automatic finish cleanup was skipped because the repository retention policy could not be loaded"
+                .into(),
+        );
+    } else {
+        report.summary =
+            format!("session {session_id} closed; worktree retained by repository policy");
+        report
+            .warnings
+            .push("automatic finish cleanup is disabled by repository policy".into());
     }
 }

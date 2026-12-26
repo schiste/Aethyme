@@ -298,6 +298,29 @@ fn a_rejection_the_session_recovered_from_is_still_a_landing() {
 }
 
 #[test]
+fn insight_failure_and_stage_times_use_chronology_in_either_insertion_order() {
+    let (_root, mut broker, ids) = fixture(2);
+    let base = broker.store().newest_event_ts();
+    for (id, times) in [(ids[0], [300, 100]), (ids[1], [100, 300])] {
+        for delta in times {
+            event_at(&mut broker, base + delta, "merge.submitted", id);
+            event_at(&mut broker, base + delta, "merge.rejected", id);
+        }
+        event_at(&mut broker, base + 200, "merge.conflict", id);
+    }
+    let input = assemble(broker.store());
+    for id in ids {
+        assert_eq!(
+            input.stage_times[&id][&insights::Stage::Submitted],
+            base + 100
+        );
+    }
+    let summary = insights::report(InsightsQuery::default(), &input);
+    assert_eq!(summary.outcomes.rejected, 2);
+    assert_eq!(summary.coordination.conflicts_caught_pre_gate, 2);
+}
+
+#[test]
 fn a_rejection_nothing_recovered_from_is_the_session_outcome() {
     let (_root, mut broker, ids) = fixture(1);
     let base = broker.store().newest_event_ts();
@@ -547,6 +570,65 @@ fn a_pull_request_whose_open_time_was_never_recorded_reports_no_lifetime() {
     assert_eq!(report.pull_requests[0].to_merge_ms, None);
     assert_eq!(report.coverage.prs_without_open_time, 1);
     assert_eq!(report.coverage.prs_with_open_time, 0);
+}
+
+#[test]
+fn insight_preflight_failures_count_as_contention_but_not_executions() {
+    use aethyme_broker::{GateEnvironment, GateFailureClass};
+
+    let (_root, mut broker, ids) = fixture(1);
+    let mut gate = NewGateResult {
+        gate_name: "test".into(),
+        tree_hash: "tree".into(),
+        definition_hash: "def".into(),
+        status: GateStatus::Error,
+        failure_class: Some(GateFailureClass::ResourceContention),
+        exit_code: None,
+        duration_ms: Some(0),
+        wait_duration_ms: Some(900),
+        first_output_ms: None,
+        output_bytes: Some(0),
+        log_path: None,
+        session_id: Some(ids[0]),
+    };
+    broker.store().record_gate_result(&gate).unwrap();
+    let refused = report(&mut broker, InsightsQuery::default());
+    assert_eq!(refused.gates.runs, 0);
+    assert_eq!(refused.gates.pass_rate, None);
+    assert_eq!(refused.coordination.resource_contention_failures, 1);
+
+    // A real command can fail in less than a millisecond and have no exit code.
+    let machine = GateEnvironment {
+        cpu_count: Some(4),
+        ..Default::default()
+    };
+    broker
+        .store()
+        .record_gate_result_with_environment(&gate, &machine)
+        .unwrap();
+    // A failed spawn still samples the host, but has no execution time.
+    gate.duration_ms = None;
+    gate.failure_class = Some(GateFailureClass::Environment);
+    broker
+        .store()
+        .record_gate_result_with_environment(&gate, &machine)
+        .unwrap();
+    gate.duration_ms = Some(0);
+    gate.failure_class = Some(GateFailureClass::ResourceContention);
+    gate.exit_code = Some(1);
+    broker.store().record_gate_result(&gate).unwrap();
+    gate.status = GateStatus::Pass;
+    gate.failure_class = None;
+    gate.duration_ms = Some(1200);
+    gate.exit_code = Some(0);
+    broker.store().record_gate_result(&gate).unwrap();
+
+    let mixed = report(&mut broker, InsightsQuery::default());
+    assert_eq!(mixed.gates.runs, 3);
+    assert_eq!(mixed.gates.pass_rate, Some(1.0 / 3.0));
+    assert_eq!(mixed.gates.execute_ms.mean_ms, Some(400));
+    assert_eq!(mixed.gates_by_name["test"].runs, 3);
+    assert_eq!(mixed.coordination.resource_contention_failures, 3);
 }
 
 #[test]
