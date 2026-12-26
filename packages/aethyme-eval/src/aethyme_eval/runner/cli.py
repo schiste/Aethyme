@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import sys
 from contextlib import contextmanager
 from dataclasses import replace
@@ -92,7 +91,7 @@ def run_suite(args) -> int:
 def run_clean(args) -> int:
     directory = args.run_dir.expanduser().resolve()
     with state.lock(directory):
-        saved = json.loads((directory / "state.json").read_text(encoding="utf-8"))
+        saved = state.read_checkpoint(directory)
         backend = make_backend(saved["backend"], None, directory, args.chau7_config)
         run = Run(None, directory, backend, saved, [])
         with state.lock_slots(run):
