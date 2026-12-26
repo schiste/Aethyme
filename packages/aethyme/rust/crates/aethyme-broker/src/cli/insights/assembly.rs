@@ -43,7 +43,7 @@ pub(super) fn assemble(
     events.sort_by_key(|event| event.id);
     let folded = insights::fold_events(&events);
 
-    let mut pull_requests = load_pull_requests(store)?;
+    let mut pull_requests: Vec<PullRequestObservation> = store.insight_pull_requests()?;
     if measured {
         pull_requests.retain_mut(|pr| {
             if pr.opened_at.is_some_and(|at| at >= until) {
@@ -155,22 +155,6 @@ fn open_read_only() -> Result<crate::Broker, UsageError> {
     let cwd = std::env::current_dir()
         .map_err(|err| UsageError::Message(format!("cannot resolve cwd: {err}")))?;
     Ok(crate::Broker::open_snapshot(&cwd)?)
-}
-
-fn load_pull_requests(
-    store: &crate::BrokerStore,
-) -> Result<Vec<PullRequestObservation>, UsageError> {
-    let mut pull_requests = Vec::new();
-    for (repository, pr_number, opened_at, merged_at) in store.pull_request_milestones()? {
-        pull_requests.push(PullRequestObservation {
-            session_ids: store.pull_request_sessions(&repository, pr_number)?,
-            repository,
-            pr_number,
-            opened_at,
-            merged_at,
-        });
-    }
-    Ok(pull_requests)
 }
 
 /// `gate.cached` carries the avoided run's duration in `saved_ms`.
