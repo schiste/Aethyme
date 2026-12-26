@@ -23,6 +23,8 @@ def selected(paths):
         # Exercise the native jobs when the dispatcher itself changes.
         if path == b".github/scripts/pr-regression.py":
             jobs.update(("contracts", "evaluation", "macos", "windows"))
+        if path == b".github/workflows/pr-regression.yml":
+            jobs.add("rust")
         if path in (
             CI_TEST, b".github/scripts/cargo_closure.py", b".github/scripts/test_cargo_closure.py"
         ) or path.startswith(

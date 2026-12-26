@@ -131,7 +131,7 @@ impl Stage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
-    /// Reached `Stage::Landed`.
+    /// Reached `Stage::Landed` or `Stage::PullRequestMerged`.
     Landed,
     /// At least one submission was rejected by a gate.
     Rejected,
@@ -141,7 +141,7 @@ pub enum Outcome {
     Conflicted,
     /// Never submitted.
     Unsubmitted,
-    /// Still in flight: the session is live and has work in the queue.
+    /// The session is live with queue work or an open PR milestone.
     InFlight,
 }
 
@@ -527,6 +527,58 @@ mod tests {
             ]),
         );
         input
+    }
+
+    #[test]
+    fn opening_a_pr_does_not_replace_landing_evidence_or_hide_a_rejection() {
+        let mut input = InsightsInput::default();
+        for id in 1..=5 {
+            let mut session = row(id, 0);
+            if id < 5 {
+                session.closed_at = None;
+            }
+            input.sessions.push(session);
+            input.stage_times.insert(
+                id,
+                stages(&[(Stage::Registered, 0), (Stage::PullRequestOpened, 100)]),
+            );
+        }
+        for id in [2, 3, 4] {
+            input
+                .failure_times
+                .insert(id, BTreeMap::from([(Outcome::Rejected, 110)]));
+        }
+        input
+            .stage_times
+            .get_mut(&3)
+            .unwrap()
+            .insert(Stage::Landed, 120);
+        input
+            .stage_times
+            .get_mut(&4)
+            .unwrap()
+            .insert(Stage::PullRequestMerged, 120);
+
+        let summary = report(InsightsQuery::default(), &input);
+        assert_eq!(summary.coverage.sessions, 5);
+        assert_eq!(summary.funnel.pr_opened, 5);
+        assert_eq!(summary.funnel.pr_merged, 1);
+        assert_eq!(summary.funnel.landed, 1);
+        assert_eq!(summary.sessions_total, 4);
+        let outcomes: BTreeMap<_, _> = summary
+            .sessions
+            .iter()
+            .map(|session| (session.session_id, session.outcome))
+            .collect();
+        assert_eq!(
+            outcomes,
+            BTreeMap::from([
+                (1, Outcome::InFlight),
+                (2, Outcome::Rejected),
+                (3, Outcome::Landed),
+                (4, Outcome::Landed),
+            ])
+        );
     }
 
     #[test]
