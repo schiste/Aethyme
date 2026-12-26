@@ -21,8 +21,9 @@ def prepare(run, trial: dict, slot: Path) -> dict:
     target = transition(trial, "prepare")["success"]
     suite, number = run.suite, len(trial["attempts"]) + 1
     claim_id = uuid.uuid4().hex
-    slot = slots.claim(slot, run.state, claim_id)
-    state.save(run.directory, run.state)
+    slot = slots.claim(
+        slot, run.state, claim_id, checkpoint=lambda: state.save(run.directory, run.state)
+    )
     slots.reset(slot, run_id=run.state["run_id"], claim_id=claim_id)
     directory = run.attempt_dir(trial, number)
     attempt = {
