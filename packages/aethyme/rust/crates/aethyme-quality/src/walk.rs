@@ -36,6 +36,7 @@ mod content;
 mod skip;
 mod traverse;
 pub use content::{py_suffix, read_file_safe};
+pub(crate) use skip::detector_entries;
 pub use skip::{count_files_skip, should_skip_file};
 pub use traverse::{any_entry_named, rglob_all};
 
@@ -120,7 +121,7 @@ mod tests {
         assert!(should_skip_file(Path::new("/r/a/.git/x")));
         assert!(!should_skip_file(Path::new("/r/src/x.py")));
         assert!(!should_skip_file(Path::new("/r/.env.example")));
-        // Full-path quirk: dotted ancestor outside the repo still skips.
+        // The raw predicate still examines every supplied component.
         assert!(should_skip_file(Path::new(
             "/home/u/.claude/wt/repo/src/x.py"
         )));

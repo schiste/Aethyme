@@ -1,5 +1,6 @@
 //! Directories the detectors ignore.
 
+use super::{WalkEntry, rglob_all};
 use std::path::Path;
 
 /// Directory names excluded by every detector (`BaseDetector`'s
@@ -20,12 +21,19 @@ pub(super) const EXCLUDE_DIRS: [&str; 13] = [
     ".tox",
 ];
 
-/// Port of `BaseDetector.should_skip_file`. Operates on the FULL
-/// (absolute) path's components, exactly like the Python
-/// `file_path.parts` checks — including the quirk that a repository
-/// living under a dotted directory (e.g. a `.claude/worktrees/...`
-/// checkout) causes every path to be skipped. Parity first; V2 may
-/// scope this to the repo-relative path.
+/// Ignore names inside the repository or tracked snapshot only. Keep the
+/// original entry paths for reads, reporting and traversal order.
+pub(crate) fn detector_entries(root: &Path) -> impl Iterator<Item = WalkEntry> {
+    rglob_all(root).into_iter().filter(move |entry| {
+        entry
+            .path
+            .strip_prefix(root)
+            .is_ok_and(|relative| !should_skip_file(relative))
+    })
+}
+
+/// Check all supplied components. Detectors pass repo-relative paths via
+/// `detector_entries` so checkout and temporary-directory names never count.
 pub fn should_skip_file(path: &Path) -> bool {
     for component in path.components() {
         let std::path::Component::Normal(name) = component else {
