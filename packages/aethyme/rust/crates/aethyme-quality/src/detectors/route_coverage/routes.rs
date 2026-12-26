@@ -1,7 +1,7 @@
 //! Finding route declarations.
 
 use super::{RouteCoverageDetector, patterns};
-use crate::walk::{py_suffix, read_file_safe, rglob_all, should_skip_file};
+use crate::walk::{detector_entries, py_suffix, read_file_safe};
 use std::path::{Path, PathBuf};
 
 pub(super) struct RouteDefinition {
@@ -16,11 +16,8 @@ impl RouteCoverageDetector {
         let patterns = patterns();
         let mut routes = Vec::new();
 
-        for entry in rglob_all(repo_path) {
+        for entry in detector_entries(repo_path) {
             if !entry.is_file {
-                continue;
-            }
-            if should_skip_file(&entry.path) {
                 continue;
             }
             let suffix = py_suffix(&entry.path);
