@@ -128,3 +128,22 @@ PR #2727 merged at 2f76f55. The original CLI treated both padded FALSE and an un
 Both consumers now read configuration through one module at invocation time. Only 1, true, yes or on opt in after trimming and ASCII case normalization. Omitted lifecycle overrides keep the CI-dependent default. Unknown nonempty CI providers still count as CI. Invalid Unicode cannot opt into output measurement or override a timing decision to enable recording.
 
 Five existing output-measurement integration tests passed before and after the change. Twelve isolated process cases covered the actual environment readers, including invalid Unicode. Rust formatting, reachability and whitespace checks passed. The focused harness separately compiled the two changed settings modules. No telemetry row schema, public call path, scheduling or error propagation changed. The configuration checks cover the identified boundaries, not all possible environment reads in the repository.
+
+## #5 Phase A — Boundary validation
+
+PR #2728 merged at 3a232c4. Traced Rust CLI and Python evaluation ingress, type suppressions and JSON consumers. No deployed TypeScript frontend. The Rust content gate uses duplicate-aware parsing and typed Serde decoding at `packages/aethyme/rust/crates/aethyme-cli/src/content_gate_runner.rs:40–43,91`. Its unchecked JSON examples below line 147 are test fixtures. Keep them out of the production gate. No Python type-ignore directives found in evaluation source.
+
+Paths below are relative to `packages/aethyme-eval/src/aethyme_eval/runner/`.
+
+| Location | Defect and risk | Proposed action |
+| --- | --- | --- |
+| `chau7.py:40–52,65–76` | High. Unchecked JSON-RPC envelopes accept mismatched IDs or missing results. Non-object replies and malformed content blocks can raise ordinary Python errors outside the transport handler. | Decode and correlate at ingress. Validate tool results and retain plain-text and structured results. Never retry a mutation. |
+| `backend_chau7.py:19–24` | High. A collection or boolean can be persisted as a tab identifier and then used for execution. | Narrow to a nonempty string or integer before saving a handle. |
+| `fixture.py:37–45` | High. Unchecked plan values can crash setup. Comparing sets loses duplicate seats. | Validate slot shapes, uniqueness and referenced values before starting agents. |
+| `scoring.py:60–67` | High. Non-object files, malformed headlines and absent comparison keys escape the existing score-error handling. | Validate required score fields before assigning results. Preserve legitimate false scores and report invalid inputs. |
+
+## #5 Phases B–D — RPC ingress
+
+Fourteen configuration and mock integration tests passed at baseline. Fifteen new negative cases failed on unvalidated responses, while four valid controls passed. After moving decoding into chau7_response.py, the focused suite with configuration tests passed in 0.94 s. The full evaluation package passed 320 tests with the optional writer-contention binary skipped.
+
+Requests retain the original numeric IDs and wire shape. Capture each ID before I/O, reject mismatched or boolean IDs, validate results and content blocks, and keep notification handling separate. Malformed tool responses clear the session without retrying the call. Server refusals stay sanitized. The adapter checks a tab handle before it can reach the persistence callback. Existing successful text, list and structured results retain their shapes.
