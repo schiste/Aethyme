@@ -1,22 +1,10 @@
 //! Which invocations write a timing line.
 
+pub(crate) use crate::telemetry_config::output_measurement_opted_in;
+
 /// Whether this invocation should contribute command-latency telemetry.
 /// Report-only commands stay telemetry-free; variants that mutate broker,
 /// repository, or installation state remain observable.
-/// Whether the operator opted into measuring read-only command output.
-///
-/// Off by default so inspection stays side-effect free. `AETHYME_MEASURE_OUTPUT`
-/// is read per invocation rather than cached, so enabling it needs no restart of
-/// anything and a wrapper can scope it to a single command.
-pub(crate) fn output_measurement_opted_in() -> bool {
-    std::env::var_os("AETHYME_MEASURE_OUTPUT")
-        .map(|value| {
-            let value = value.to_string_lossy().to_ascii_lowercase();
-            !matches!(value.as_str(), "" | "0" | "false" | "no" | "off")
-        })
-        .unwrap_or(false)
-}
-
 pub(in super::super) fn command_records_metric(args: &[String]) -> bool {
     if super::super::routine_status(args) {
         return false;

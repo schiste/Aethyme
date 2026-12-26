@@ -9,7 +9,7 @@ Baseline [8da8c63](https://github.com/schiste/Aethyme/commit/8da8c63225b209afb72
 
 ## Wave 2 — Trust and architecture
 
-- [ ] #11 Configuration hygiene and secret isolation
+- [x] #11 Configuration hygiene and secret isolation
 - [ ] #5 Type safety and boundary validation
 - [ ] #12 Redundant defensive checks
 - [ ] #14 Architectural layer boundaries — design first
@@ -120,3 +120,11 @@ Validated URL structure and expanded HTTP headers before launch, corrected empty
 PR #2726 merged at 2d54a39. The next four isolation tests failed against the original runner and passed after remediation in 1.07 s. All 301 evaluation tests passed except for one additional optional trial skipped without its isolated binary.
 
 Hidden checks now receive an explicit environment with a temporary home and system search path. This limits inherited credentials but does not sandbox code or prevent filesystem access. State saves use unique owner-only temporary files in the destination directory. The old state survives a replacement error, and the error propagates. Only new saves acquire these permissions. Existing files are unchanged until saved. Review confirmed the launch data needed by resume and ordinary report permissions are preserved. No state schema changes.
+
+## #11 Phases B–D — Broker telemetry
+
+PR #2727 merged at 2f76f55. The original CLI treated both padded FALSE and an unknown token as true. The isolated settings test caught the uppercase override, and the source guard caught reads outside telemetry configuration. Both checks passed after remediation (0.30 s to build the focused test harness, under 0.01 s to execute).
+
+Both consumers now read configuration through one module at invocation time. Only 1, true, yes or on opt in after trimming and ASCII case normalization. Omitted lifecycle overrides keep the CI-dependent default. Unknown nonempty CI providers still count as CI. Invalid Unicode cannot opt into output measurement or override a timing decision to enable recording.
+
+Five existing output-measurement integration tests passed before and after the change. Twelve isolated process cases covered the actual environment readers, including invalid Unicode. Rust formatting, reachability and whitespace checks passed. The focused harness separately compiled the two changed settings modules. No telemetry row schema, public call path, scheduling or error propagation changed. The configuration checks cover the identified boundaries, not all possible environment reads in the repository.

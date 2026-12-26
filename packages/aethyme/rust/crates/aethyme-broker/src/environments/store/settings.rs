@@ -1,21 +1,7 @@
 //! Timing switches, identifiers and the clock.
 
-/// Whether to record lifecycle timings, from `CI` and the
-/// `AETHYME_ENV_TIMINGS` opt-in. An explicit opt-in or opt-out wins; without
-/// one, any CI environment (`CI` set to anything but empty, `0` or `false`)
-/// turns recording off.
-pub fn timings_enabled(ci: Option<&str>, opt_in: Option<&str>) -> bool {
-    let truthy = |value: &str| !matches!(value.trim(), "" | "0" | "false" | "no" | "off");
-    match opt_in {
-        Some(value) if !value.trim().is_empty() => truthy(value),
-        _ => !ci.is_some_and(truthy),
-    }
-}
-
-pub(super) fn timings_enabled_from_env() -> bool {
-    let var = |name: &str| std::env::var(name).ok();
-    timings_enabled(var("CI").as_deref(), var("AETHYME_ENV_TIMINGS").as_deref())
-}
+pub use crate::telemetry_config::timings_enabled;
+pub(super) use crate::telemetry_config::timings_enabled_from_env;
 
 /// `env-` plus 12 lowercase hex: the only shape an id has, checked before an
 /// id ever becomes part of a path.
@@ -32,4 +18,31 @@ pub(super) fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[test]
+fn telemetry_settings_require_explicit_consent() {
+    for value in [" FALSE ", "unknown", "0", " NO ", "oFf"] {
+        assert!(!timings_enabled(Some("true"), Some(value)), "{value}");
+        assert!(!timings_enabled(None, Some(value)), "{value}");
+    }
+    for value in ["1", "TRUE", " on ", " YeS "] {
+        assert!(timings_enabled(Some("CI"), Some(value)), "{value}");
+    }
+    assert!(timings_enabled(Some(" FALSE "), None));
+    assert!(!timings_enabled(Some("build-server"), None));
+    assert!(!timings_enabled(Some("1"), Some("  ")));
+    assert!(timings_enabled(None, None));
+}
+
+#[test]
+fn only_telemetry_config_reads_the_switches() {
+    for source in [
+        include_str!("../../cli/telemetry/recording_rules.rs"),
+        include_str!("settings.rs"),
+    ] {
+        for name in ["\"AETHYME_MEASURE_OUTPUT\"", "\"AETHYME_ENV_TIMINGS\""] {
+            assert!(!source.contains(name), "read {name} via telemetry_config");
+        }
+    }
 }
