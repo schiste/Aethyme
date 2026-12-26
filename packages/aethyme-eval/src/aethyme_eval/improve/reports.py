@@ -1,8 +1,9 @@
 """Read the sentinel and M1 report formats without importing candidate code."""
 
+import json
 import math
 
-from .quality import assess
+from .quality import GUARDS, assess, measure
 
 
 def number(x):
@@ -107,3 +108,24 @@ def judge(plan, report, baseline):
         ),
         "delta": metric["delta"],
     }
+
+
+def measurements(report, primary):
+    """Identify observations, independent of paths, annotations and row order.
+
+    A new guardrail verdict on the same samples is not a second measurement.
+    Older sentinel rows carry only ratios instead of current metric medians.
+    """
+    rows = []
+    for row in report["sentinel"]["rows"]:
+        observed = row.get("current") or {
+            key: row.get(key)
+            for key in ("cost_ratio", "duration_ratio", "token_ratio", "quality_delta")
+        }
+        sample = (row.get("key"), row.get("current_n"), observed)
+        rows.append(json.dumps(sample, sort_keys=True, allow_nan=False))
+    retrieval = {
+        name: {key: measure(metrics.get(key)) for key in (*GUARDS, primary)}
+        for name, metrics in report["retrieval"].items()
+    }
+    return {"sentinel": sorted(rows), "retrieval": retrieval}
