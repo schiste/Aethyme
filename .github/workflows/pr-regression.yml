@@ -1,0 +1,130 @@
+name: PR regression tests
+
+on:
+  pull_request:
+    branches: [main, master]
+    types: [opened, reopened, ready_for_review, synchronize, edited]
+
+permissions:
+  contents: read
+
+# Ignore title/body edits without letting a skipped run cancel real tests.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}-${{ github.event.action == 'edited' && !github.event.changes.base && github.run_id || 'code' }}
+  cancel-in-progress: true
+
+jobs:
+  scope:
+    if: ${{ !github.event.pull_request.draft && (github.event.action != 'edited' || github.event.changes.base) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      contracts: ${{ steps.paths.outputs.contracts }}
+      evaluation: ${{ steps.paths.outputs.evaluation }}
+      macos: ${{ steps.paths.outputs.macos }}
+      rust: ${{ steps.paths.outputs.rust }}
+      windows: ${{ steps.paths.outputs.windows }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - run: bash .github/scripts/test-oss-checkout-credentials.sh .github/workflows/pr-regression.yml --workflow-only
+      # Compare the merge commit with its base. Include deletions and both
+      # sides of a rename, including changes beyond GitHub's 300-path filter.
+      - id: paths
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --no-renames --name-only -z "$BASE" HEAD |
+            python3 .github/scripts/pr-regression.py >> "$GITHUB_OUTPUT"
+
+  evaluation:
+    needs: scope
+    if: needs.scope.outputs.evaluation == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - working-directory: packages/aethyme-eval
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          sh scripts/ensure-venv.sh
+          PYTHONPATH=src .venv/bin/python -m pytest -q tests
+
+  processes:
+    needs: scope
+    if: needs.scope.outputs.macos == 'true'
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - working-directory: packages/aethyme-eval
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          sh scripts/ensure-venv.sh
+          PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_runner_*.py tests/test_shared_process_and_git.py
+
+  rust:
+    needs: scope
+    if: needs.scope.outputs.rust == 'true' || needs.scope.outputs.contracts == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_NET_RETRY: "10"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-rust-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: packages/aethyme/rust
+          shared-key: rust-tests
+          save-if: false
+      - if: needs.scope.outputs.contracts == 'true' && needs.scope.outputs.rust != 'true'
+        run: cargo test --locked --manifest-path packages/aethyme/rust/Cargo.toml -p aethyme-testkit --test ci_validation
+      - if: needs.scope.outputs.rust == 'true'
+        uses: ./.github/actions/setup-test-jujutsu
+      - if: needs.scope.outputs.rust == 'true'
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-nextest@0.9.146
+      - if: needs.scope.outputs.rust == 'true'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          CARGO_BUILD_JOBS: "3"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: packages/aethyme/scripts/test-like-ci.sh --changed --base "$BASE" -- --test-threads 4
+
+  windows:
+    needs: scope
+    if: needs.scope.outputs.windows == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - working-directory: packages/aethyme/rust
+        run: cargo build --locked -p aethyme-cli --bin aethyme -p aethyme-engine --bin aethyme-engine-cli -p aethyme-graph-indexer --bin aethyme-graph-index
+      - shell: pwsh
+        run: |
+          $bin = Join-Path $env:GITHUB_WORKSPACE "packages/aethyme/rust/target/debug"
+          & ./scripts/windows-release-smoke.ps1 -RouterPath "$bin/aethyme.exe" -EnginePath "$bin/aethyme-engine-cli.exe" -IndexerPath "$bin/aethyme-graph-index.exe"
