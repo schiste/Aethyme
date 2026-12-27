@@ -34,6 +34,7 @@ pub(crate) fn classify(code: &str) -> CodeClass {
         | "adopted_outside_pool"
         | "adopted_unregistered"
         | "adopted_nested_worktree"
+        | "adopted_nested_repository"
         | "adopted_pinned"
         | "not_owned"
         | "ownership_unknown"
