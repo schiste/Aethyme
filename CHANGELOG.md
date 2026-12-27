@@ -4,21 +4,26 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
-## [Unreleased]
+## [0.8.293] - 2026-12-27
+
+The local operation journal keeps fewer secrets, cleanup is safer, and a release is published only after the macOS tests pass.
 
 ### Security
 
-- **The local operation journal no longer stores some credentials passed to `broker advanced git` and `broker advanced gh`.** It kept values behind bundled flags (`gh api -if token=...`), in headers such as `Cookie` and `X-Api-Key`, in the user part of URLs in Git settings, and in query parameters. Existing journal rows are not rewritten: replace any credential passed that way.
+- **The local operation journal no longer stores some credentials passed to `broker advanced git` and `broker advanced gh`.** (#2797) It kept values behind bundled flags (`gh api -if token=...`), in headers such as `Cookie` and `X-Api-Key`, in the user part of URLs in Git settings, and in query parameters. Existing journal rows are not rewritten: replace any credential passed that way.
 
 ### Fixed
 
-- Under coordinated maintenance, a queued `git gc` is stopped after 30 minutes instead of holding up every other repository without limit.
-- Under coordinated maintenance, a damaged queue file no longer turns cleanup off silently. Cleanup runs without waiting its turn, and the command metrics record why.
-- **Automatic cleanup keeps an adopted checkout that holds another Git repository in an ignored folder.** The recovery snapshot does not save ignored files, so a clone there, with its unpushed commits, was deleted with the checkout. Such a checkout is now kept as `adopted_nested_repository`. Folders a package manager or Cargo can rebuild are not searched.
+- Under coordinated maintenance, a queued `git gc` is stopped after 30 minutes instead of holding up every other repository without limit. (#2796)
+- Under coordinated maintenance, a damaged queue file no longer turns cleanup off silently. Cleanup runs without waiting its turn, and the command metrics record why. (#2796)
+- **Automatic cleanup keeps an adopted checkout that holds another Git repository in an ignored folder.** (#2795) The recovery snapshot does not save ignored files, so a clone there, with its unpushed commits, was deleted with the checkout. Such a checkout is now kept as `adopted_nested_repository`. Folders a package manager or Cargo can rebuild are not searched.
 
 ### Internal
 
-- **A release is published only after the macOS test suite passes on its tag.** The suite used to report after publication. (0.8.290, 0.8.291 and 0.8.292 were already public when it failed.)
+- **A release is published only after the macOS test suite passes on its tag.** (#2798) The suite used to report after publication. (0.8.290, 0.8.291 and 0.8.292 were already public when it failed.)
+- **The macOS archive is built on an Apple Silicon and an Intel machine at once, and the first one finished is used.** (#2792) The build can also start before the release is tagged. In a rehearsal the Apple Silicon build took 17 minutes, against 32 to 40 minutes for recent releases on Intel alone.
+- A macOS test no longer fails when listing the running processes takes longer than its 30 second limit; Aethyme keeps the files in that case, as intended. (#2793)
+- The agent hook, Explore command and insights sources are split into smaller files. Behavior is unchanged. (#2790, #2791)
 
 ## [0.8.292] - 2026-12-27
 
