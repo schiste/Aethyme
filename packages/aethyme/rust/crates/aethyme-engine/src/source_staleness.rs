@@ -14,15 +14,18 @@
 //! understates the gap rather than slowing the command down.
 
 mod probe;
+mod ref_text;
+mod repository;
 mod safety;
 
 use std::path::Path;
-use std::process::Command;
 
 use serde::Serialize;
 use serde_json::{Value, json};
 
 pub use probe::Probe;
+use ref_text::{shell_quote, short_name};
+use repository::{canonical, git};
 
 /// Local refs that can hold newer source than the checkout. On a tie the
 /// first listed names the gap, so `origin/main` is preferred to the
@@ -147,49 +150,6 @@ pub fn detect(repo: &Path) -> Option<Staleness> {
         linked_worktree,
         suggestion,
     })
-}
-
-fn git(repo: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8(output.stdout).ok()
-}
-
-fn canonical(repo: &Path, dir: &str) -> std::path::PathBuf {
-    let path = Path::new(dir);
-    let path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        repo.join(path)
-    };
-    path.canonicalize().unwrap_or(path)
-}
-
-fn short_name(reference: &str) -> String {
-    reference
-        .strip_prefix("refs/heads/")
-        .or_else(|| reference.strip_prefix("refs/remotes/"))
-        .unwrap_or(reference)
-        .to_string()
-}
-
-fn shell_quote(value: &str) -> String {
-    if !value.is_empty()
-        && value.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-' | b':' | b'@')
-        })
-    {
-        value.to_string()
-    } else {
-        format!("'{}'", value.replace('\'', "'\\''"))
-    }
 }
 
 #[cfg(test)]
