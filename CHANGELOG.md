@@ -4,7 +4,19 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
-## [Unreleased]
+## [0.8.292] - 2026-12-27
+
+Agents start fewer Git processes and can now share a maintenance schedule across repositories on the same host.
+
+### Changed
+
+- **The broker batches Git reads and reuses results within a command.** To coordinate background maintenance across agents and repositories, write `enforce` to `maintenance-mode` in the shared Aethyme host state directory. Coordination is opt-in. Remove that file to return to the previous scheduling behavior. (#2787)
+- Explore checks for a stale checkout while the search runs. (#2579)
+
+### Fixed
+
+- A failed update activation preserves the previous bundle for rollback.
+- Delivery reports require evidence that a change landed or merged. (#2767)
 
 ### Internal
 
