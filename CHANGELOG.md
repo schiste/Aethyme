@@ -12,6 +12,10 @@ artifacts and their exact source revision are recorded in each signed
 - **`broker push --pr` never takes a fork's pull request on the same branch name for the session's own.** When GitHub does not say where a pull request comes from, the command fails without opening another; run it again.
 - Commands printed by `broker start` work when a path or a task contains spaces, quotes or `$`.
 
+### Internal
+
+- The macOS tests can run on the release branch before the tag. A tag takes a green run on its own commit instead of testing again, so a failing test no longer costs a version number.
+
 ## [0.8.293] - 2026-12-27
 
 The local operation journal keeps fewer secrets, cleanup is safer, and a release is published only after the macOS tests pass.
