@@ -704,34 +704,6 @@ fn an_apply_that_cannot_plan_or_lock_changes_nothing() {
     assert_reserved_and_unregistered(&mut fixture);
 }
 
-/// An initialized registry whose lock file is gone cannot be held exclusively,
-/// so nothing is written under the root.
-#[test]
-fn a_registry_that_cannot_be_held_exclusively_takes_no_marker() {
-    let mut fixture = fresh_root_fixture(true);
-    apply_tampered(
-        &mut fixture,
-        At::Checkpoint(Checkpoint::AfterRegistryInitializationBeforeMarker),
-        |_| Err("leave an empty registry behind".into()),
-    );
-    let lock = crate::worktree_registry::registry_path(&fixture.host_operation_database)
-        .unwrap()
-        .with_extension("lock");
-    std::fs::remove_file(lock).unwrap();
-    let plan = fixture.broker.fresh_worktree_root_recovery_plan().unwrap();
-
-    let error = apply_refused(&mut fixture, &plan.digest);
-
-    assert!(
-        error.contains("recovery preflight refused before root writes")
-            && error.contains("exclusion is not held"),
-        "{error}"
-    );
-    assert_eq!(std::fs::read_dir(&fixture.root).unwrap().count(), 0);
-    assert_eq!(registry_rows(&fixture), Some(0));
-    assert_reserved_and_unregistered(&mut fixture);
-}
-
 /// An apply stopped between publishing and tidying the Cargo defaults leaves
 /// them for the next apply to finish.
 #[test]

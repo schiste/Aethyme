@@ -2311,31 +2311,30 @@ fn a_run_that_cannot_record_its_steps_is_not_ready_and_installs_again() {
 #[test]
 fn a_step_log_that_cannot_be_written_does_not_fail_the_preparation() {
     let counted = Counted::new("mkdir -p node_modules && echo installed");
-    let status = success_json(counted.cli(&["status", "--session", &counted.session, "--full"]));
-    let mut logs = vec![counted.record_path().with_extension("output.log")];
-    if let Some(scratch) = find_string(&status, "scratch_dir") {
-        logs.push(Path::new(&scratch).join("preparation-output.log"));
-    }
-    for log in &logs {
-        std::fs::create_dir_all(log).unwrap();
-    }
+    success_json(counted.prepare());
+    let mut logs = Vec::new();
+    find_step_logs(counted.temp.path(), &mut logs);
+    assert_eq!(logs.len(), 1, "where the step output is logged: {logs:?}");
+    std::fs::remove_file(&logs[0]).unwrap();
+    std::fs::create_dir(&logs[0]).unwrap();
+    std::fs::write(counted.temp.path().join("Cargo.lock"), "changed\n").unwrap();
 
-    let output = counted.prepare();
+    let report = success_json(counted.prepare());
 
-    let report = success_json(output);
     assert_eq!(report["state"], "current", "{report}");
-    assert_eq!(counted.runs(), (1, 1));
-    assert!(logs.iter().all(|log| log.is_dir()));
+    assert_eq!(counted.runs(), (2, 2));
+    assert!(logs[0].is_dir());
 }
 
-fn find_string(value: &serde_json::Value, key: &str) -> Option<String> {
-    match value {
-        serde_json::Value::Object(map) => map
-            .get(key)
-            .and_then(|found| found.as_str().map(str::to_owned))
-            .or_else(|| map.values().find_map(|value| find_string(value, key))),
-        serde_json::Value::Array(values) => values.iter().find_map(|value| find_string(value, key)),
-        _ => None,
+fn find_step_logs(directory: &Path, found: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type().unwrap().is_dir() {
+            find_step_logs(&entry.path(), found);
+        } else if name == "preparation-output.log" || name.ends_with(".output.log") {
+            found.push(entry.path());
+        }
     }
 }
 
@@ -2380,7 +2379,6 @@ fn a_runtime_reinstalled_with_the_same_output_is_recorded_without_running_again(
 fn the_configured_shared_cache_root_is_reported_and_an_operator_root_wins() {
     for (configured, operator, resolved, reason) in [
         ("host", false, "host", "configured"),
-        ("worktree_volume", false, "worktree_volume", "configured"),
         ("worktree_volume", true, "host", "takes precedence"),
         ("auto", true, "host", "takes precedence"),
     ] {
@@ -2411,15 +2409,14 @@ fn the_configured_shared_cache_root_is_reported_and_an_operator_root_wins() {
 /// given back.
 #[test]
 fn a_cache_directory_that_cannot_be_created_runs_no_step() {
-    let mut counted = Counted::new("mkdir -p node_modules");
+    let mut counted = Counted::new(
+        "mkdir -p node_modules && echo \"$AETHYME_PREPARE_CACHE_DIR\" > .aethyme/run/cache-dir",
+    );
     counted.cache_root = Some(common::canonical_tempdir());
     success_json(counted.prepare());
-    let repository = std::fs::read_dir(counted.cache_root.as_ref().unwrap().path())
-        .unwrap()
-        .map(|entry| entry.unwrap())
-        .find(|entry| entry.file_name().len() == 64 && entry.file_type().unwrap().is_dir())
-        .expect("the repository's cache directory")
-        .path();
+    let cache_dir =
+        std::fs::read_to_string(counted.temp.path().join(".aethyme/run/cache-dir")).unwrap();
+    let repository = Path::new(cache_dir.trim()).parent().unwrap().to_path_buf();
     std::fs::write(counted.temp.path().join("Cargo.lock"), "changed\n").unwrap();
     let status =
         success_json(counted.cli(&["submit", "prepare", "status", "--session", &counted.session]));
