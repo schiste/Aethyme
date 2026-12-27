@@ -190,6 +190,11 @@ the requested version change.
    tests`: `gh run list --workflow release.yml --branch vX.Y.Z --json
    databaseId`, then `gh run view <id> --json jobs`. It is not a release gate:
    the release is attached, and the tap updated, without waiting for it.
+   Do not rerun a macOS test job that failed on a runner: nextest already ran
+   the failing test twice there, so fix the test on `main` instead. The reruns
+   of 0.8.290 and 0.8.291 repeated one failure up to six times, for hours. To
+   rerun only the jobs that never got a runner, dispatch `Rerun jobs without a
+   runner` with the release's `run_id`.
 7. Prove that the Apple Silicon archive runs. When `Publish the macOS release`
    reaches its step `Wait for proof that the archive runs on Apple Silicon`,
    run, on an Apple Silicon Mac, from the release worktree:
