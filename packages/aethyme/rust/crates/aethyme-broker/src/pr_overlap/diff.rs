@@ -10,7 +10,7 @@ pub(super) fn checked_key(session: i64) -> String {
     format!("pr_overlap.checked.{session}")
 }
 
-/// Parse `gh pr list --json number,url,state,headRefName,headRefOid,isDraft`.
+/// Parse `gh pr list --json number,url,state,headRefName,headRefOid,isDraft,isCrossRepository`.
 /// Anything that is not an open PR is dropped; unparseable output is empty.
 pub(super) fn parse_open_prs(stdout: &str) -> Vec<OpenPr> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(stdout.trim()) else {
@@ -35,6 +35,7 @@ pub(super) fn parse_open_prs(stdout: &str) -> Vec<OpenPr> {
                     .filter(|oid| !oid.is_empty())
                     .map(str::to_string),
                 draft: pr["isDraft"].as_bool(),
+                cross_repository: pr["isCrossRepository"].as_bool(),
             })
         })
         .take(MAX_OPEN_PRS)

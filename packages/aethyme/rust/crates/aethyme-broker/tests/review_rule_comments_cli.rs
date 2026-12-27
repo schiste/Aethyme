@@ -72,6 +72,17 @@ comments_json() {
   done
   printf ']'
 }
+case "$*" in
+  "api --paginate repos/"*"/files?per_page=100 "*)
+    printf '%s\n' "$FAKE_PR_FILES" | sed 's/"path"/"filename"/g'
+    exit 0
+    ;;
+  *" --jq .author_association")
+    [ "$FAKE_ASSOCIATION" = "fail" ] && exit 1
+    printf '%s\n' "${FAKE_ASSOCIATION:-MEMBER}"
+    exit 0
+    ;;
+esac
 if [ "$1" = "api" ] && [ "$2" = "graphql" ] && [ "${4#query=query AethymeReviewSnapshot}" != "$4" ]; then
   printf '{"data":{"repository":{"pullRequest":{"headRefOid":"%s","baseRefName":"main","baseRef":{"name":"main","target":{"oid":"%s"}},"isDraft":%s,"state":"OPEN","isCrossRepository":%s,"reviews":{"totalCount":0}}}}}\n' "$FAKE_PR_HEAD" "$FAKE_PR_BASE" "false" "${FAKE_FORK:-false}"
   exit 0
@@ -508,4 +519,33 @@ fn plan_shows_the_rendered_comment_and_its_decision_without_writing() {
         "{decision}"
     );
     assert!(fixture.writes().is_empty());
+}
+
+/// Whether the rule matches turns on the author's history. Not reading it is no
+/// reason to take down what a run that did read it posted.
+#[test]
+fn an_unread_author_neither_posts_nor_removes_a_comment() {
+    let mut fixture = Fixture::new(&COMMENT_LARGE.replace(
+        "min_tier = \"large\"\ncomment = { template = \"large-pr\", key = \"size-heads-up\" }",
+        "first_time_contributor = true\ncomment = { template = \"large-pr\", key = \
+         \"size-heads-up\", on_unmatch = \"delete\" }",
+    ));
+    let associated = |value: &str| vec![("FAKE_ASSOCIATION".to_string(), value.to_string())];
+    fixture.env = associated("fail");
+    let report = fixture.run(HEAD_A, LARGE);
+    assert!(fixture.writes().is_empty(), "{report:#}");
+
+    fixture.env = associated("NONE");
+    fixture.run(HEAD_A, LARGE);
+    assert_eq!(fixture.writes(), ["create"]);
+
+    fixture.env = associated("fail");
+    let report = fixture.run(HEAD_A, LARGE);
+    assert_eq!(fixture.writes(), ["create"], "{report:#}");
+    assert_eq!(report["rule_comments"][0]["decision"], "suppressed");
+
+    // Read again, the answer decides.
+    fixture.env = associated("MEMBER");
+    fixture.run(HEAD_A, LARGE);
+    assert_eq!(fixture.writes(), ["create", "delete 101"]);
 }

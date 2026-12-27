@@ -98,8 +98,9 @@ fn facts(paths: &[&str], message: &str) -> ChangeFacts {
         trigger: Some(ReviewTrigger::PullRequestOpened),
         paths: paths.iter().map(|p| p.to_string()).collect(),
         classification: parse_classification(message),
-        from_fork: false,
-        first_time_contributor: false,
+        paths_complete: true,
+        from_fork: Some(false),
+        first_time_contributor: Some(false),
         authored_by_model: None,
         change: None,
     }

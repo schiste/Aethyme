@@ -6,9 +6,9 @@ use super::*;
 ///
 /// `None` means the question could not be answered -- no `gh`, no auth, no such
 /// pull request. Callers treat that as "no observation", which makes the tick
-/// derive `PullRequestOpened` and re-ask rather than invent a transition. An
-/// unnecessary review is the documented cost of an unverified signal; a
-/// silently skipped one is not.
+/// derive `PullRequestOpened` and re-ask rather than invent a transition, and
+/// as "whose pull request this is was not read". An unnecessary review is the
+/// documented cost of an unverified signal; a silently skipped one is not.
 pub(in super::super) fn read_pull_request_snapshot(
     root: &Path,
     repository: &str,
@@ -72,7 +72,7 @@ pub(in super::super) fn read_pull_request_snapshot(
             .as_str()
             .unwrap_or("open")
             .to_ascii_lowercase(),
-        from_fork: json["isCrossRepository"].as_bool().unwrap_or(false),
+        from_fork: json["isCrossRepository"].as_bool(),
         dismissed_reviews,
         author_association: read_author_association(root, repository, pull_request),
     })
@@ -82,8 +82,7 @@ pub(in super::super) fn read_pull_request_snapshot(
 ///
 /// A separate call because `gh pr view --json` does not expose
 /// `authorAssociation`; the REST representation does. Read-only, and a failure
-/// answers `None`, which [`crate::first_time_contributor`] treats as "not new"
-/// rather than as "new".
+/// answers `None`, which [`crate::first_time_contributor`] reports as unknown.
 pub(in super::super) fn read_author_association(
     root: &Path,
     repository: &str,
@@ -118,6 +117,7 @@ pub(in super::super) fn read_author_association(
 /// one tick can route a repository it has never cloned.
 /// One pull request's change, as the provider describes it.
 pub(in super::super) struct ProviderChange {
+    /// Every path in `files`, a rename's source included.
     pub(in super::super) paths: Vec<String>,
     pub(in super::super) classification: crate::CommitClassification,
     pub(in super::super) head: String,
@@ -128,8 +128,16 @@ pub(in super::super) struct ProviderChange {
     /// The provider diff base, whose `.gitattributes` decides generated files.
     /// Review freshness uses the live target from the independent snapshot.
     pub(in super::super) base_commit: Option<String>,
+    /// The unified diff; `None` when it could not be read.
+    pub(in super::super) diff: Option<Vec<String>>,
 }
 
+/// `head` is read first, and the file list and the diff only after it, so
+/// neither can be older than the head they are taken for. A caller that grants
+/// anything on them reads the head again afterwards: unchanged on both sides
+/// means they describe that head.
+///
+/// `None` when the change or its file list could not be read.
 pub(in super::super) fn read_change_from_provider(
     root: &Path,
     repository: &str,
@@ -144,7 +152,7 @@ pub(in super::super) fn read_change_from_provider(
             "--repo",
             repository,
             "--json",
-            "files,commits,headRefOid,baseRefOid,changedFiles",
+            "commits,headRefOid,baseRefOid,changedFiles",
         ])
         .output()
         .ok()?;
@@ -152,15 +160,19 @@ pub(in super::super) fn read_change_from_provider(
         return None;
     }
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-    let paths = json["files"]
-        .as_array()
-        .map(|files| {
-            files
-                .iter()
-                .filter_map(|file| file["path"].as_str().map(String::from))
-                .collect()
+    let head = json["headRefOid"].as_str()?.to_string();
+    let files_read = {
+        let (root, repository) = (root.to_path_buf(), repository.to_string());
+        spawn("review_run_files_read", move || {
+            read_pull_request_files(&root, &repository, pull_request)
         })
-        .unwrap_or_default();
+    };
+    let diff_read = {
+        let (root, repository) = (root.to_path_buf(), repository.to_string());
+        spawn("review_run_diff_read", move || {
+            read_pull_request_diff(&root, &repository, pull_request)
+        })
+    };
     // Trailers live in the body, and `merge` is oldest-first, so the order the
     // provider returns commits in is the order declarations must be read in.
     let classification = crate::CommitClassification::merge(
@@ -178,38 +190,25 @@ pub(in super::super) fn read_change_from_provider(
             })
             .unwrap_or_default(),
     );
-    let head = json["headRefOid"].as_str()?.to_string();
-    // The same `files` array carries per-file line counts, which is what the
-    // change classification measures (#584).
-    let files: Vec<crate::ChangedFile> = json["files"]
-        .as_array()
-        .map(|files| {
-            files
-                .iter()
-                .filter_map(|file| {
-                    Some(crate::ChangedFile {
-                        path: file["path"].as_str()?.to_string(),
-                        old_path: None,
-                        added: file["additions"].as_u64(),
-                        deleted: file["deletions"].as_u64(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let diff = joined(diff_read).flatten();
+    let files = joined(files_read).flatten()?;
     let base_commit = json["baseRefOid"].as_str().map(String::from);
     // The provider caps the file list; a list shorter than the change's own
-    // count cannot clear a path-based signal.
+    // count cannot clear a path-based signal. Distinct names, because a page
+    // boundary that moved between two pages can repeat an entry.
+    let listed: std::collections::BTreeSet<&str> =
+        files.iter().map(|file| file.path.as_str()).collect();
     let files_complete = json["changedFiles"]
         .as_u64()
-        .is_some_and(|count| count == files.len() as u64);
+        .is_some_and(|count| count == listed.len() as u64);
     Some(ProviderChange {
-        paths,
+        paths: touched_paths(&files),
         classification,
         head,
         files,
         files_complete,
         base_commit,
+        diff,
     })
 }
 

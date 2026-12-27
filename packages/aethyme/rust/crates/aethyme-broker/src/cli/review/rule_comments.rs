@@ -110,15 +110,14 @@ pub(super) fn plan_rule_comments_for(
     trigger: &crate::ReviewTriggerPolicy,
     projection: &crate::PrProjectionPolicy,
     facts: &crate::ChangeFacts,
-    fork_known: bool,
     pr_facts: &crate::PrProjectionFacts,
     context: &crate::RuleCommentContext,
 ) -> crate::RuleCommentPlan {
     let wants = crate::rule_comment_wants(trigger, facts, context);
     let reserved = carried_reserved_label(projection, &pr_facts.current_labels);
-    let suppressed = if !fork_known {
+    let suppressed = if facts.from_fork.is_none() {
         Some("whether the pull request comes from a fork could not be read".to_string())
-    } else if facts.from_fork && !trigger.include_forks {
+    } else if facts.from_fork == Some(true) && !trigger.include_forks {
         Some(
             "pull request is from a fork; rule comments are not posted on forks unless \
              `[review.trigger] include_forks = true`"

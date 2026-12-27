@@ -24,6 +24,19 @@ pub fn plan_rule_comments(
             body: None,
         });
     }
+    for undecided in &wants.undecided {
+        plan.decisions.push(RuleCommentDecision {
+            key: undecided.key.clone(),
+            rule: undecided.rule.clone(),
+            decision: "suppressed",
+            why: Some(format!(
+                "whether the rule matches was not determined, so its comment is left as it is; \
+                 not read: {}",
+                undecided.unread
+            )),
+            body: None,
+        });
+    }
     let blocked = suppressed.map(str::to_string).or_else(|| {
         existing.is_none().then(|| {
             "the pull request's comments could not be read as the broker's own; a create could \

@@ -48,7 +48,7 @@ impl Broker {
                         "--limit".into(),
                         MAX_OPEN_PRS.to_string(),
                         "--json".into(),
-                        "number,url,state,headRefName,headRefOid,isDraft".into(),
+                        "number,url,state,headRefName,headRefOid,isDraft,isCrossRepository".into(),
                     ],
                     cwd,
                 )

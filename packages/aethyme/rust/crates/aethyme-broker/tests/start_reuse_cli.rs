@@ -30,7 +30,10 @@ fn git(repo: &Path, args: &[&str]) {
 }
 
 fn fixture() -> common::FixtureRepository {
-    let tmp = common::FixtureRepository::new();
+    committed(common::FixtureRepository::new())
+}
+
+fn committed(tmp: common::FixtureRepository) -> common::FixtureRepository {
     git(tmp.path(), &["init", "-q", "-b", "main"]);
     std::fs::write(tmp.path().join("README.md"), "fixture\n").unwrap();
     std::fs::write(tmp.path().join(".gitignore"), "/.aethyme/\n").unwrap();
@@ -210,5 +213,79 @@ fn start_reuses_the_abandoned_session_and_new_forces_a_session() {
             .as_u64()
             .unwrap()
             >= 5
+    );
+}
+
+/// Run `script` in `sh` and return what it printed.
+#[cfg(unix)]
+fn shell(script: &str) -> String {
+    let output = Command::new("sh").args(["-c", script]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "sh refused {script:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// The commands `start` prints are pasted into a shell: a worktree path with a
+/// space and a task with quotes and `$(...)` must reach it as one literal word.
+#[cfg(unix)]
+#[test]
+fn printed_commands_survive_a_shell_with_spaced_paths_and_quoted_tasks() {
+    const TRICKY: &str = "Fix the \"widget\" parser $(echo overflow) it's a bug";
+    let tmp = committed(common::FixtureRepository::from_tempdir(
+        tempfile::Builder::new()
+            .prefix("aethyme start with spaces ")
+            .tempdir()
+            .unwrap(),
+    ));
+    let first = start(tmp.path(), TRICKY, AGENT, &["--tab-name", TAB]);
+    let first_path = Path::new(first["worktree_path"].as_str().unwrap())
+        .canonicalize()
+        .unwrap();
+    assert!(first_path.to_str().unwrap().contains(' '), "{first_path:?}");
+
+    make_stale(&tmp, &first);
+    let reused = start(tmp.path(), TRICKY, AGENT, &["--tab-name", TAB]);
+    let force_new = reused["start_reuse"]["force_new"].as_str().unwrap();
+    assert_eq!(
+        shell(&format!(
+            "aethyme() {{ for last; do :; done; printf '%s' \"$last\"; }}; {force_new}"
+        )),
+        TRICKY,
+        "{force_new}"
+    );
+
+    // Another tab gets a new session and a suggestion to continue the first.
+    make_stale(&tmp, &first);
+    let output = run(
+        tmp.path(),
+        &[
+            "start",
+            "--task",
+            TRICKY,
+            "--agent",
+            AGENT,
+            "--tab-name",
+            "tab-two",
+        ],
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    let enter = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Worktree: "))
+        .unwrap_or_else(|| panic!("no worktree line: {text}"));
+    let entered = shell(&format!("{enter} && pwd -P"));
+    assert!(entered.trim_end().contains("aethyme start with spaces "));
+    assert_ne!(Path::new(entered.trim_end()), first_path);
+    let resume = text
+        .split_once("To continue it instead: ")
+        .and_then(|(_, rest)| rest.split_once(" && aethyme"))
+        .unwrap_or_else(|| panic!("no suggestion: {text}"))
+        .0;
+    assert_eq!(
+        Path::new(shell(&format!("{resume} && pwd -P")).trim_end()),
+        first_path
     );
 }

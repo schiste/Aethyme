@@ -9,7 +9,9 @@ use super::*;
 /// predate the PR closing or leaving draft, and the draft flag decides whether
 /// a review runs. Only positive evidence counts -- an absent PR may still be
 /// open against another base or beyond the listing's cap, so absence falls
-/// back to the lookup -- and only with a reported draft flag.
+/// back to the lookup -- and only with a reported draft flag. A fork's pull
+/// request with the same branch name is not the session's, and one GitHub did
+/// not place is left to the lookup.
 pub(super) fn listed_session_pr(
     listing: &OpenPrListing,
     branch: &str,
@@ -18,9 +20,12 @@ pub(super) fn listed_session_pr(
     if !fetched_by_this_push {
         return None;
     }
-    let mut matches = listing.prs.iter().filter(|pr| pr.head == branch);
+    let mut matches = listing
+        .prs
+        .iter()
+        .filter(|pr| pr.head == branch && pr.cross_repository != Some(true));
     let pr = matches.next()?;
-    if matches.next().is_some() || pr.url.is_empty() {
+    if matches.next().is_some() || pr.url.is_empty() || pr.cross_repository.is_none() {
         return None;
     }
     Some(ListedSessionPr {

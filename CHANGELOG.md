@@ -4,6 +4,14 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [Unreleased]
+
+### Fixed
+
+- **`broker advanced review run` no longer decides on answers GitHub did not give.** An unread fork status makes the review wait, an unread author gets the reviews a new contributor gets, and an incomplete file list no longer clears a path rule. File lists are read past 100 files. A renamed file counts under both its paths, locally too. A waiver is written only if the head did not move while the change was read.
+- **`broker push --pr` never takes a fork's pull request on the same branch name for the session's own.** When GitHub does not say where a pull request comes from, the command fails without opening another; run it again.
+- Commands printed by `broker start` work when a path or a task contains spaces, quotes or `$`.
+
 ## [0.8.293] - 2026-12-27
 
 The local operation journal keeps fewer secrets, cleanup is safer, and a release is published only after the macOS tests pass.

@@ -6,7 +6,8 @@ use super::*;
 ///
 /// Deterministic: rules in file order, one entry per type. `eligible` is what
 /// [`eligible_types`] found; a type in it is required by some rule or
-/// declaration, and `require` beats `waive`.
+/// declaration, and `require` beats `waive`. A rule that may match, on a fact
+/// nobody read, waives nothing and leaves its labels as they are.
 pub fn rule_actions(
     policy: &ReviewTriggerPolicy,
     facts: &ChangeFacts,
@@ -39,16 +40,20 @@ pub fn rule_actions(
     let mut seen_waive: BTreeSet<String> = BTreeSet::new();
     let mut seen_label: BTreeSet<String> = BTreeSet::new();
     for (index, rule) in policy.rule.iter().enumerate() {
-        if !rule.matches(facts) {
+        let matched = rule.matches(facts);
+        if matched == RuleMatch::No {
             continue;
         }
         let name = rule.label(index);
         for label in &rule.labels {
-            if seen_label.insert(label.clone()) {
-                actions.labels.push(RuleLabel {
-                    label: label.clone(),
-                    rule: name.clone(),
-                });
+            let wanted = RuleLabel {
+                label: label.clone(),
+                rule: name.clone(),
+            };
+            if matched == RuleMatch::Unknown {
+                actions.undetermined_labels.push(wanted);
+            } else if seen_label.insert(label.clone()) {
+                actions.labels.push(wanted);
             }
         }
         for review_type in &rule.waive {
@@ -79,6 +84,13 @@ pub fn rule_actions(
                     "{} could not be determined, and the broker never waives on an \
                      undetermined input",
                     change.signals.unknown.join(", ")
+                )));
+                continue;
+            }
+            if matched != RuleMatch::Yes {
+                actions.refused_waivers.push(refuse(format!(
+                    "whether the rule matches was not determined; not read: {}",
+                    facts.unread()
                 )));
                 continue;
             }
@@ -116,5 +128,9 @@ pub fn rule_actions(
             });
         }
     }
+    // A label another rule certainly wants is not in doubt.
+    actions
+        .undetermined_labels
+        .retain(|wanted| !seen_label.contains(&wanted.label));
     actions
 }

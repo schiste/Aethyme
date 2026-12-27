@@ -17,14 +17,18 @@ pub fn eligible_types(policy: &ReviewTriggerPolicy, facts: &ChangeFacts) -> Vec<
         return Vec::new();
     }
     for (index, rule) in policy.rule.iter().enumerate() {
-        if !rule.matches(facts) {
-            continue;
-        }
+        let because = match rule.matches(facts) {
+            RuleMatch::No => continue,
+            RuleMatch::Yes => rule.label(index),
+            // Not read is not "does not apply": the review is asked for, and
+            // the reason says what would have ruled it out.
+            RuleMatch::Unknown => format!("{} (not read: {})", rule.label(index), facts.unread()),
+        };
         for review_type in &rule.require {
             found
                 .entry(review_type.clone())
                 .or_default()
-                .push(rule.label(index));
+                .push(because.clone());
         }
     }
     for requested in &facts.classification.requested {
@@ -38,14 +42,19 @@ pub fn eligible_types(policy: &ReviewTriggerPolicy, facts: &ChangeFacts) -> Vec<
     // An author declaration is excluded too -- a fork's author writes its
     // trailers, and escalating into a reviewer is exactly what must not be
     // theirs to ask for.
-    let excluded =
-        (facts.from_fork && !policy.include_forks).then(|| FORK_EXCLUDED_WHY.to_string());
+    let withheld = |fork: Option<bool>, why: &str| {
+        (facts.from_fork == fork && !policy.include_forks).then(|| why.to_string())
+    };
+    let excluded = withheld(Some(true), FORK_EXCLUDED_WHY);
+    // Neither reviewed as ours nor settled as a fork's: it waits for the read.
+    let undetermined = withheld(None, FORK_UNKNOWN_WHY);
     found
         .into_iter()
         .map(|(review_type, because)| EligibleReview {
             review_type,
             because,
             excluded: excluded.clone(),
+            undetermined: undetermined.clone(),
         })
         .collect()
 }

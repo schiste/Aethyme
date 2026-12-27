@@ -44,9 +44,19 @@ comments_json() {
 }
 draft=${AETHYME_FAKE_DRAFT:-false}
 if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
-  printf '[{"number":7,"url":"https://github.com/acme/project/pull/7","state":"OPEN","headRefName":"%s","isDraft":%s}]\n' "$AETHYME_FAKE_BRANCH" "$draft"
+  printf '[{"number":7,"url":"https://github.com/acme/project/pull/7","state":"OPEN","headRefName":"%s","isDraft":%s,"isCrossRepository":false}]\n' "$AETHYME_FAKE_BRANCH" "$draft"
   exit 0
 fi
+case "$*" in
+  "api --paginate repos/"*"/files?per_page=100 "*)
+    printf '%s\n' "$AETHYME_FAKE_PR_FILES" | sed 's/"path"/"filename"/g'
+    exit 0
+    ;;
+  *" --jq .author_association")
+    printf 'MEMBER\n'
+    exit 0
+    ;;
+esac
 if [ "$1" = "api" ] && [ "$2" = "graphql" ] && [ "${4#query=query AethymeReviewSnapshot}" != "$4" ]; then
   [ -n "$AETHYME_FAKE_VIEW_FAIL" ] && exit 1
   printf '{"data":{"repository":{"pullRequest":{"headRefOid":"%s","baseRefName":"main","baseRef":{"name":"main","target":{"oid":"%s"}},"isDraft":%s,"state":"OPEN","isCrossRepository":%s,"reviews":{"totalCount":0}}}}}\n' "$AETHYME_FAKE_PR_HEAD" "$AETHYME_FAKE_PR_BASE" "$draft" "false"

@@ -77,6 +77,7 @@ use labels::read_branch_pull_request_labels;
 use operation_waits::fetch_operation_wait;
 use operation_waits::push_operation_wait;
 use pr_listing::BaseBranchFiles;
+use pr_listing::PULL_REQUEST_LOOKUP_LIMIT;
 use pr_listing::parse_complete_pull_request_list;
 #[cfg(test)]
 use pr_listing::parse_pull_request_list;
@@ -401,10 +402,12 @@ mod tests {
     #[test]
     fn a_pull_request_listing_matches_the_exact_head_branch() {
         let listing = r#"[
-            {"number":3,"url":"https://github.com/a/b/pull/3","state":"OPEN","headRefName":"agent/other"},
-            {"number":7,"url":"https://github.com/a/b/pull/7","state":"OPEN","headRefName":"agent/mine"}
+            {"number":3,"url":"https://github.com/a/b/pull/3","state":"OPEN","headRefName":"agent/other","isCrossRepository":false},
+            {"number":7,"url":"https://github.com/a/b/pull/7","state":"OPEN","headRefName":"agent/mine","isCrossRepository":false}
         ]"#;
-        let found = parse_pull_request_list(listing, "agent/mine").unwrap();
+        let found = parse_pull_request_list(listing, "agent/mine")
+            .unwrap()
+            .unwrap();
         assert_eq!(found.number, 7);
         assert!(!found.created);
         assert!(parse_complete_pull_request_list(listing, "agent/mine", false).is_ok());
@@ -412,7 +415,25 @@ mod tests {
             parse_complete_pull_request_list(listing, "agent/mine", true).is_err(),
             "a valid JSON prefix must not be treated as a complete absence/presence check"
         );
-        assert_eq!(parse_pull_request_list(listing, "agent/none"), None);
-        assert_eq!(parse_pull_request_list("not json", "agent/mine"), None);
+        assert_eq!(parse_pull_request_list(listing, "agent/none"), Ok(None));
+        assert!(parse_pull_request_list("not json", "agent/mine").is_err());
+    }
+
+    #[test]
+    fn a_lookup_full_of_forks_does_not_prove_ours_is_absent() {
+        let forks = |count: usize| {
+            serde_json::Value::from(
+                (0..count)
+                    .map(|number| {
+                        serde_json::json!({"number": number, "state": "OPEN",
+                            "headRefName": "agent/mine", "isCrossRepository": true})
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .to_string()
+        };
+        assert_eq!(parse_pull_request_list(&forks(3), "agent/mine"), Ok(None));
+        let unproven = parse_pull_request_list(&forks(PULL_REQUEST_LOOKUP_LIMIT), "agent/mine");
+        assert!(unproven.unwrap_err().contains("cut short"));
     }
 }

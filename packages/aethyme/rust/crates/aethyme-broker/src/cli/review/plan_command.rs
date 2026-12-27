@@ -40,20 +40,11 @@ pub(in super::super) fn run_review_plan(parsed: Parsed) -> Result<(), UsageError
         .clone()
         .unwrap_or_else(|| "<owner/name>".to_string());
 
-    let paths = git_lines(
-        &change_root,
-        &["diff", "--name-only", &format!("{base}...HEAD")],
-    )?;
-    let messages = git_output(
-        &change_root,
-        &["log", "--format=%B%x00", &format!("{base}..HEAD")],
-    )?;
-    let classification = crate::CommitClassification::merge(
-        messages
-            .split('\0')
-            .filter(|m| !m.trim().is_empty())
-            .map(crate::parse_classification),
-    );
+    let LocalChange {
+        head,
+        paths,
+        classification,
+    } = read_local_change(&change_root, &base)?;
 
     let trigger = crate::ReviewTriggerPolicy::load(&root).map_err(to_usage)?;
     let routing = crate::ReviewRoutingPolicy::load(&root).map_err(to_usage)?;
@@ -70,31 +61,34 @@ pub(in super::super) fn run_review_plan(parsed: Parsed) -> Result<(), UsageError
     let mut facts = crate::ChangeFacts {
         trigger: Some(crate::ReviewTrigger::PullRequestOpened),
         paths: paths.clone(),
+        paths_complete: true,
         authored_by_model: classification.model.clone(),
         classification: classification.clone(),
-        from_fork: false,
-        first_time_contributor: false,
+        // Offline: fork and first-time status are assumptions here, not
+        // readings, so the change is measured with both unknown and the plan
+        // never shows a waiver that `review run` would only write after
+        // reading them.
+        from_fork: None,
+        first_time_contributor: None,
         change: None,
     };
-    // Offline: fork and first-time status are assumptions here, not
-    // readings, so the plan reports them unknown and never shows a waiver
-    // that `review run` would only write after reading them.
     let change = classify_local_change(
         &change_root,
         &root,
         &base,
+        &head,
         &facts,
-        false,
         &classification_policy,
         // Offline: the plan assumes the pull request carries no labels.
         &[],
     )?;
     facts.change = Some(change.clone());
+    // Which rules match is shown under the stated assumption: a known
+    // contributor, not a fork.
+    facts.from_fork = Some(false);
+    facts.first_time_contributor = Some(false);
     let eligible = crate::eligible_types(&trigger, &facts);
     let rule_actions = crate::rule_actions(&trigger, &facts, &eligible);
-    let head = git_output(&change_root, &["rev-parse", "HEAD"])?
-        .trim()
-        .to_string();
     let decisions = crate::schedule(
         &trigger,
         &eligible,
@@ -155,7 +149,7 @@ pub(in super::super) fn run_review_plan(parsed: Parsed) -> Result<(), UsageError
         conflicts: Vec::new(),
         quality_report: None,
         change: Some(change.clone()),
-        rule_labels: rule_labels(&rule_actions),
+        rule_labels: rule_labels(&rule_actions, &projection_policy.label_prefix, &[]),
     };
     let assumed_pr = crate::PrProjectionFacts {
         pull_request,
@@ -169,7 +163,6 @@ pub(in super::super) fn run_review_plan(parsed: Parsed) -> Result<(), UsageError
         &trigger,
         &projection_policy,
         &facts,
-        true,
         &assumed_pr,
         &crate::RuleCommentContext {
             pull_request,

@@ -6,7 +6,8 @@ use super::*;
 ///
 /// Nothing when the trigger is disabled. A rule that matches but has no
 /// measured change to render from is listed in `unrendered`, never posted with
-/// empty values.
+/// empty values. A rule that may match, on a fact nobody read, is listed in
+/// `undecided`: its comment is neither posted nor retired.
 pub fn rule_comment_wants(
     policy: &ReviewTriggerPolicy,
     facts: &crate::ChangeFacts,
@@ -25,7 +26,16 @@ pub fn rule_comment_wants(
             continue;
         }
         let name = rule.label(index);
-        if !rule.matches(facts) {
+        let matched = rule.matches(facts);
+        if matched == crate::review_trigger::RuleMatch::Unknown {
+            wants.undecided.push(UndecidedComment {
+                key: comment.key.clone(),
+                rule: name,
+                unread: facts.unread(),
+            });
+            continue;
+        }
+        if matched == crate::review_trigger::RuleMatch::No {
             if comment.on_unmatch == OnUnmatch::Delete {
                 wants.retire.push(RetiredComment {
                     key: comment.key.clone(),

@@ -9,11 +9,14 @@ use super::*;
 /// parsed, loaded, and never matched. Returns the snapshot alongside the facts
 /// so the caller can record the observation once the tick has acted on it.
 /// `snapshot` is [`read_pull_request_snapshot`]'s answer, read by the caller
-/// alongside its other provider reads.
+/// alongside its other provider reads. Without one the transition is taken as
+/// an opening, which asks for more rather than less, and whose pull request it
+/// is stays unknown.
 pub(in super::super) fn gather_change_facts(
     store_root: &Path,
     snapshot: Option<crate::ProviderPullRequest>,
     paths: Vec<String>,
+    paths_complete: bool,
     classification: crate::CommitClassification,
     previous: Option<&crate::PullRequestObservation>,
 ) -> (crate::ChangeFacts, Option<crate::ProviderPullRequest>) {
@@ -23,9 +26,10 @@ pub(in super::super) fn gather_change_facts(
                 trigger: Some(crate::ReviewTrigger::PullRequestOpened),
                 authored_by_model: classification.model.clone(),
                 paths,
+                paths_complete,
                 classification,
-                from_fork: false,
-                first_time_contributor: false,
+                from_fork: None,
+                first_time_contributor: None,
                 change: None,
             },
             None,
@@ -37,6 +41,7 @@ pub(in super::super) fn gather_change_facts(
     let facts = crate::ChangeFacts {
         trigger: Some(crate::derive_trigger(previous, &snapshot, descends)),
         paths,
+        paths_complete,
         authored_by_model: classification.model.clone(),
         classification,
         from_fork: snapshot.from_fork,

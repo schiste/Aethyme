@@ -165,6 +165,8 @@ impl Broker {
             .max()
     }
 
+    /// This repository's open pull request for `branch`, never a fork's with
+    /// the same branch name. Fails when GitHub's answer does not settle it.
     pub(crate) fn find_session_pull_request(
         &mut self,
         session_id: i64,
@@ -191,8 +193,10 @@ impl Broker {
                     branch.to_string(),
                     "--state".into(),
                     "open".into(),
+                    "--limit".into(),
+                    PULL_REQUEST_LOOKUP_LIMIT.to_string(),
                     "--json".into(),
-                    "number,url,state,headRefName,isDraft".into(),
+                    "number,url,state,headRefName,isDraft,isCrossRepository".into(),
                 ],
             },
             cwd,

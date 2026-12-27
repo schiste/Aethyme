@@ -623,3 +623,35 @@ fn a_reviewed_empty_unrecorded_commit_is_dropped() {
         "only the pending promotion is replayed"
     );
 }
+
+#[test]
+fn unrecorded_work_without_a_reviewed_disposition_gives_no_plan_digest() {
+    let mut repo = Repo::new();
+    repo.promote("b.txt", "pending\n");
+    let unrecorded =
+        common::commit_onto_integration(&repo.root, &[("d.txt", "by hand\n")], "unrecorded work");
+    repo.upstream(&[("c.txt", "external\n")]);
+
+    let report = repo.reconcile(None, None, true).unwrap();
+
+    assert_eq!(report.plan_digest, None, "{report:#?}");
+    assert!(
+        report
+            .next_action
+            .contains("--write-resolution-template <path> --dry-run"),
+        "{}",
+        report.next_action
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains(&unrecorded)),
+        "{:?}",
+        report.warnings
+    );
+    assert!(report.resolution_template.is_some(), "{report:#?}");
+    assert!(!report.safe && !report.applied, "{report:#?}");
+    assert_eq!(repo.integration(), unrecorded);
+    assert_eq!(repo.pending_intents(), 0);
+}
