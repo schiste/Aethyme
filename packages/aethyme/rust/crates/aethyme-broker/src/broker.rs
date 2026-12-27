@@ -23,14 +23,15 @@ use crate::types::{
 use crate::version::{VersionDriftReport, VersionDriftStatus};
 use crate::worktree_reconcile::WorktreeReconciliation;
 pub(crate) use aethyme_refs::{AethymeRefsReport, DUE_KEY as AETHYME_REFS_DUE_KEY};
+#[cfg(test)]
+pub(crate) use leases::{
+    AFTER_SECOND_LOOK, BEFORE_ACTIVITY_PROBE, BEFORE_CLOSE_CAS, BEFORE_LANDED_RECHECK,
+    DEADLINE_AT_LATE_PROBE, EARLY_LOOK_UNREADABLE, LANDED_PROOF_TIMEOUTS_KEY,
+    UNDER_OPERATION_CLAIM, doubled_proof_budget, landed_proof_session_budget_for_test,
+};
 pub(crate) use leases::{
     AbandonedSessionCloseOutcome, AbandonmentKeepReason, LandedProof, LandedSessionDecline,
     long_proof_grant, validate_session_commit_args,
-};
-#[cfg(test)]
-pub(crate) use leases::{
-    BEFORE_ACTIVITY_PROBE, BEFORE_LANDED_RECHECK, DEADLINE_AT_LATE_PROBE, EARLY_LOOK_UNREADABLE,
-    LANDED_PROOF_TIMEOUTS_KEY, doubled_proof_budget, landed_proof_session_budget_for_test,
 };
 pub use owners::{CommitOwner, MAX_OWNER_COMMITS, OwnedCommit, OwnersReport};
 pub(crate) use park::{

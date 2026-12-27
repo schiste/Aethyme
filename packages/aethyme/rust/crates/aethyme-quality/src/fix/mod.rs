@@ -55,6 +55,10 @@ impl FixSelection {
 /// One scanning pass, in the order `cli.py` runs them: docs, links,
 /// selectors, i18n, format. Order matters — it is patch order, hence
 /// diff order.
+///
+/// Proposal paths include `repo_path`. To pass them directly to
+/// [`patch::PatchGenerator::add_patch`], canonicalize the checkout once and
+/// use that absolute path for both this function and [`patch::PatchGenerator::new`].
 pub fn collect_group(
     repo_path: &Path,
     selection: FixSelection,

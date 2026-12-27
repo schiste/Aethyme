@@ -756,6 +756,13 @@ impl Broker {
             ));
         }
 
+        #[cfg(test)]
+        UNDER_OPERATION_CLAIM.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+
         // The repository lifecycle claim is taken only for the close itself,
         // at the end. Every check from here to there runs under the
         // per-session operation claim taken above; held through them, the
@@ -1101,6 +1108,19 @@ impl Broker {
             }
             other => other,
         };
+        // Avoid a system-wide open-file listing when abandonment already
+        // cannot write. A pass that has an observation keeps using it.
+        if process_use_checked
+            && lane == SessionCloseLane::Abandonment
+            && process_table.needs_initial_process_use_snapshot()
+            && !self.store().abandonment_writer_available()?
+        {
+            return Ok(keep_with(
+                process_table,
+                AbandonmentKeepReason::DatabaseBusy,
+                AbandonedSessionCloseOutcome::DatabaseBusy,
+            ));
+        }
         if process_use_checked
             && let Some(kept) = process_use_verdict(
                 process_table,

@@ -11,8 +11,13 @@ def kill_group(process: subprocess.Popen) -> None:
     """Kill a child started with `start_new_session=True`, and everything under it."""
     try:
         os.killpg(process.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        # Do not leave the direct child running or wait on group-owned pipes.
+        process.kill()
+        process.wait()
+        raise
 
 
 def run_bounded(argv, *, timeout, **kwargs) -> subprocess.CompletedProcess:

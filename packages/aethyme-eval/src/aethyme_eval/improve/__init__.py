@@ -5,9 +5,11 @@ import json
 import re
 import sqlite3
 import time
+from fractions import Fraction
 from pathlib import Path
 
-from .reports import judge, number, opportunities
+from . import _captures
+from .reports import judge, measurements, number, opportunities
 
 
 def digest(value):
@@ -71,6 +73,7 @@ def execute(path, action, data):
                     key = len(rows) + 1
                     state = {
                         "plan": data,
+                        "collector": _captures.enabled(path),
                         "start": time.time_ns(),
                         "public": {
                             "schema_version": 1,
@@ -87,6 +90,17 @@ def execute(path, action, data):
                     duplicate = False
             else:
                 state = rows[data["id"]]
+                if action in ("run", "verify", "followup"):
+                    if _captures.enabled(path) != state.get("collector", False):
+                        raise ValueError("capture mode changed")
+                    if state.get("collector"):
+                        identity = _captures.read(
+                            path, state["public"]["id"], action, digest([action, data])
+                        )
+                        receipt = digest({"capture": identity})
+                        if any(receipt in row.get("used", ()) for row in rows.values()):
+                            raise ValueError("replayed evidence")
+                        state["pending_capture"] = receipt
                 transition(state, action, data)
                 state["generation"] = state.get("generation", 0) + 1
                 duplicate = False
@@ -137,10 +151,16 @@ def transition(state, action, data):
         raise ValueError("drift")
     if data["candidate"] != plan["candidate"]:
         raise ValueError("candidate drift")
-    p["cost"] += number(data["cost"])
-    p["duration_ms"] += number(data["duration_ms"])
-    if p["cost"] > plan["budget"] or p["duration_ms"] > plan["max_ms"]:
-        raise ValueError("over budget")
+    # Add the decimal representations of incoming JSON numbers. Carry the
+    # exact subtotal between transactions, even if public history rounds it.
+    totals = state.setdefault("exact_totals", {})
+    for field, cap in (("cost", "budget"), ("duration_ms", "max_ms")):
+        prior = Fraction(totals.get(field, str(p[field])))
+        total = prior + Fraction(str(number(data[field])))
+        if total > Fraction(str(plan[cap])):
+            raise ValueError("over budget")
+        totals[field] = str(total)
+        p[field] = total.numerator if total.denominator == 1 else float(total)
     if action == "baseline":
         baseline = number(data["baseline"])
         if baseline > 1:
@@ -148,8 +168,10 @@ def transition(state, action, data):
         state["baseline"] = baseline
         p["stage"] = "baseline"
         return
-    families = ("sentinel", "retrieval", "maintenance", "profile", "agent")
-    receipt = digest({key: data["report"][key] for key in families})
+    if state.get("collector"):
+        receipt = state.pop("pending_capture")
+    else:
+        receipt = digest(measurements(data["report"], plan["primary"]))
     if receipt in state.setdefault("used", []):
         raise ValueError("replayed evidence")
     state["used"].append(receipt)

@@ -1625,6 +1625,21 @@ fn finish_retention_policy_keeps_safe_worktrees_when_disabled_or_invalid() {
                 .any(|command| command.contains("finish cleanup")),
             "{finished:#?}"
         );
+
+        let repeated = broker.finish(session.id).unwrap();
+        assert_eq!(repeated.status, FinishStatus::AlreadyClosed);
+        assert!(repeated.cleanup.kept, "{repeated:#?}");
+        assert!(!repeated.cleanup.attempted, "{repeated:#?}");
+        assert!(repeated.warnings.iter().any(|text| text.contains(warning)));
+        assert!(wt.exists(), "repeating finish must retain {wt:?}");
+        assert!(ref_exists(
+            tmp.path(),
+            &format!("refs/heads/{}", session.branch)
+        ));
+
+        // The policy disables automation only. Explicit cleanup still proves safety.
+        broker.cleanup(session.id, false).unwrap();
+        assert!(!wt.exists());
     }
 }
 

@@ -29,6 +29,12 @@ impl PatchGenerator {
     /// `None` where the Python returns `None`: a path outside the repo,
     /// a no-op change, or a file the safety engine refuses.
     ///
+    /// Relative paths start at the repository root. Absolute paths must
+    /// be inside that root. The safety checks examine the full destination,
+    /// including the checkout's ancestors. A checkout under a protected
+    /// directory such as `build/` can therefore have zero accepted patches
+    /// even when quality inspection reports findings.
+    ///
     /// The low→medium escalation on an unsafe validation is preserved.
     /// Combined with the doubling check tripping on empty originals,
     /// that is why every newly created file lands as medium risk and so

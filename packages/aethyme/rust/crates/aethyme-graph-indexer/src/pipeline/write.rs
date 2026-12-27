@@ -213,7 +213,8 @@ pub fn index_repo_to_disk_with(
         .map(|built| built.source_path.to_string())
         .collect();
 
-    // Remove fragments and shards whose source file no longer exists.
+    // A module may also lose its last symbol while its file survives.
+    // The complete set of emitted shards accounts for shared module names.
     //
     // Writing is not enough to keep the fragment store accurate: a
     // deleted or renamed source leaves its `*.bin` fragment and its
@@ -225,9 +226,13 @@ pub fn index_repo_to_disk_with(
     // directory before rebuilding, so the divergence was invisible on
     // that path; only a direct `index_repo_to_disk` accumulated stale
     // artifacts. Pruning here makes both paths behave the same.
-    let stale_artifacts =
-        prune_stale_artifacts(ctx.repo_root(), &previously_indexed, &currently_indexed)
-            .map_err(IndexRepoError::WriteGuard)?;
+    let stale_artifacts = prune_stale_artifacts(
+        ctx.repo_root(),
+        &previously_indexed,
+        &currently_indexed,
+        &shards_written,
+    )
+    .map_err(IndexRepoError::WriteGuard)?;
 
     let coverage = assemble(ctx, &walk, &observations, &built_fragments);
     let coverage_paths = if ctx.source_revision().is_some() {

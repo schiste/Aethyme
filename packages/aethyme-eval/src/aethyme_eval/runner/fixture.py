@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 
 from ..shared.leaks import artifacts_present
 from .model import SuiteError
 from .prepare import make_repository, pinned_aethyme, run_commands
+from .task_inputs import read_plan
 
 
 def values_for(suite, arm, trial: dict, slot: Path, attempt_dir: Path) -> dict:
@@ -34,9 +34,7 @@ def fill(suite, trial: dict, slot: Path, attempt_dir: Path) -> tuple:
     if not task.plan:
         return make_repository(task, arm, slot, values, env), None, pinned
     run_commands([task.plan], values, cwd=suite.path.parent, env=env)
-    plan = json.loads((slot / "launch_plan.json").read_text(encoding="utf-8"))
-    if {s["slot"] for s in plan["slots"]} != set(task.slots):
-        raise SuiteError(f"task {task.name}: the plan's slots do not match the suite's")
+    plan = read_plan(slot, task)
     for seat in plan["slots"]:
         provider = suite.providers[task.slots[seat["slot"]]]
         if (seat.get("harness"), seat.get("model")) != (provider.cli, provider.model):

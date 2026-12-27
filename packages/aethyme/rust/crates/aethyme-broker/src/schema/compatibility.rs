@@ -19,15 +19,34 @@ pub(crate) fn schema_is_compatible_with(
     if found <= supported {
         return Ok(true);
     }
-    let minimum: Option<i64> = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key = 'min_compatible_schema'",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .ok()
-        .and_then(|value| value.parse().ok());
+    let (_, minimum) = read_markers(conn)?;
     Ok(minimum.is_some_and(|minimum| supported >= minimum))
+}
+
+/// Read the version and compatibility floor from the same SQLite snapshot.
+/// Only a missing row may be interpreted as a missing marker.
+pub(super) fn read_markers(conn: &Connection) -> Result<(i64, Option<i64>), BrokerError> {
+    let (version, minimum): (Option<String>, Option<String>) = conn.query_row(
+        "SELECT (SELECT value FROM meta WHERE key='schema_version'),
+                (SELECT value FROM meta WHERE key='min_compatible_schema')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let parse = |name: &str, value: String, lower: i64| {
+        value
+            .parse::<i64>()
+            .ok()
+            .filter(|value| *value >= lower)
+            .ok_or_else(|| BrokerError::InvalidSchemaMetadata(name.into()))
+    };
+    let found = version
+        .map(|v| parse("schema_version", v, 0))
+        .transpose()?
+        .unwrap_or(0);
+    let floor = minimum
+        .map(|v| parse("min_compatible_schema", v, 1))
+        .transpose()?;
+    Ok((found, floor))
 }
 
 /// Revalidate an already-open controller before a checkout lifecycle mutation.
@@ -35,20 +54,9 @@ pub(crate) fn schema_is_compatible_with(
 /// A compatible additive future schema remains usable; an unreadable marker
 /// must never silently turn into permission to mutate a checkout.
 pub(crate) fn require_live_schema_compatible(conn: &Connection) -> Result<(), BrokerError> {
-    let (version, minimum): (Option<String>, Option<String>) = conn.query_row(
-        "SELECT (SELECT value FROM meta WHERE key='schema_version'),
-                (SELECT value FROM meta WHERE key='min_compatible_schema')",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    let parse = |name: &str, value: Option<String>| -> Result<i64, BrokerError> {
-        value
-            .and_then(|value| value.parse::<i64>().ok())
-            .filter(|value| *value > 0)
-            .ok_or_else(|| BrokerError::InvalidSchemaMetadata(name.into()))
-    };
-    let found = parse("schema_version", version)?;
-    let minimum = parse("min_compatible_schema", minimum)?;
+    let (found, minimum) = read_markers(conn)?;
+    let minimum = minimum
+        .ok_or_else(|| BrokerError::InvalidSchemaMetadata("min_compatible_schema".into()))?;
     if minimum > SCHEMA_VERSION {
         return Err(BrokerError::SchemaTooNew {
             found: found.max(minimum),

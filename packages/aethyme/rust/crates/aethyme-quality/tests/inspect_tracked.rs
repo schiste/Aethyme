@@ -105,3 +105,29 @@ fn include_generated_brings_back_recorded_results() {
         ]
     );
 }
+
+#[test]
+fn detector_exclusions_start_at_the_snapshot_root() {
+    use aethyme_quality::detectors::{Detector, relative_links::RelativeLinksDetector};
+
+    let repo = fixture_repo("snapshot-ancestors");
+    let snapshot = repo.0.join(".cache/build/snapshot");
+    let link = "See [the notes](/Users/alice/notes.md).\n";
+    for ignored in [".cache/ignored.md", "build/ignored.md", "src/.hidden.md"] {
+        write(&snapshot, ignored, link);
+    }
+    assert!(
+        !RelativeLinksDetector
+            .applicability(&snapshot)
+            .is_applicable()
+    );
+    write(&snapshot, "README.md", link);
+    assert!(
+        RelativeLinksDetector
+            .applicability(&snapshot)
+            .is_applicable()
+    );
+    let findings = RelativeLinksDetector.inspect(&snapshot);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].file_path, "README.md");
+}

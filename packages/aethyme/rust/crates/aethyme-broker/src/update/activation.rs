@@ -53,11 +53,7 @@ pub(super) fn activate_payload_with_completion(
 
     let relative_target = PathBuf::from("versions").join(&bundle_name);
     let old_selector = read_selector_link(&receipt.current_link)?;
-    if let Some(old) = &old_selector
-        && old.target != relative_target
-    {
-        atomic_symlink(&old.target, &receipt.previous_link).map_err(|error| error.to_string())?;
-    }
+    let old_fallback = read_selector_link(&receipt.previous_link)?;
     let published_selector = publish_current_selector(
         receipt,
         update_lock,
@@ -66,15 +62,25 @@ pub(super) fn activate_payload_with_completion(
         || atomic_symlink(&relative_target, &receipt.current_link),
     )?;
 
-    let mut gc_service_refresh = Vec::new();
+    let mut published_fallback = None;
     let post_switch = (|| {
         ensure_public_links(receipt)?;
         verify_public_pair(receipt, version)?;
-        // Rebind GC services to the new pair before their old bundle can go;
-        // a service launchd may still run keeps its bundle this time.
-        let (protected, outcomes) = refresh_gc_services(receipt, &final_bundle);
-        gc_service_refresh = outcomes;
-        cleanup_old_bundles_keeping(receipt, &protected)?;
+        if let Some(old) = &old_selector
+            && old.target != relative_target
+        {
+            if read_selector_link(&receipt.previous_link)? != old_fallback {
+                return Err("rollback selector changed during activation".into());
+            }
+            match atomic_symlink(&old.target, &receipt.previous_link) {
+                Ok(link) => published_fallback = Some(link),
+                Err(error) => {
+                    // A directory sync can fail after publishing the link.
+                    published_fallback = error.published;
+                    return Err(error.message);
+                }
+            }
+        }
         completion()
     })();
     if let Err(error) = post_switch {
@@ -84,11 +90,21 @@ pub(super) fn activate_payload_with_completion(
             &published_selector,
             old_selector.as_ref(),
         );
-        return Err(format!(
-            "activation failed after selector switch: {error}; {recovery}"
-        ));
+        let mut failure = format!("activation failed after selector switch: {error}; {recovery}");
+        if let Some(link) = published_fallback
+            && let Err(reason) = symlinks::restore_fallback(receipt, &link, old_fallback.as_ref())
+        {
+            failure.push_str(&format!("; rollback selector recovery failed: {reason}"));
+        }
+        return Err(failure);
     }
 
+    // Completion commits the new installation. Only now may services move and
+    // the older fallback disappear. A pruning failure can be retried later.
+    let (protected, gc_service_refresh) = refresh_gc_services(receipt, &final_bundle);
+    if let Err(error) = cleanup_old_bundles_keeping(receipt, &protected) {
+        eprintln!("warning: update completed, old bundle cleanup failed: {error}");
+    }
     let rollback_bundle = fs::read_link(&receipt.previous_link)
         .ok()
         .map(|path| receipt.managed_root.join(path));

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import signal
 import time
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 
 from .finish import finish
 
@@ -16,10 +18,14 @@ def raise_interrupt(_number, _frame) -> None:
     raise KeyboardInterrupt
 
 
-def treat_termination_as_interrupt() -> None:
-    """`kill` and a closed terminal then take the same path as Ctrl-C."""
-    for name in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(name, raise_interrupt)
+@contextmanager
+def treat_termination_as_interrupt() -> Iterator[None]:
+    """Route `kill` and a closed terminal through Ctrl-C handling during the run."""
+    with ExitStack() as restore:
+        for name in (signal.SIGTERM, signal.SIGHUP):
+            previous = signal.signal(name, raise_interrupt)
+            restore.callback(signal.signal, name, previous)
+        yield
 
 
 def end_running(run) -> None:

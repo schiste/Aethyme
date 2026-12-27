@@ -1,28 +1,13 @@
 //! Revisions and input digests of the main checkout.
 
 use crate::environments::ENVIRONMENTS_FILE;
+pub(super) use crate::environments::git_trimmed as git;
 use crate::environments::lifecycle::LifecycleError;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
 pub(super) fn io(error: impl std::fmt::Display) -> LifecycleError {
     LifecycleError::Io(error.to_string())
-}
-
-pub(super) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let output = crate::git::git_command()
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .map_err(|error| format!("git {}: {error}", args.join(" ")))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 /// The digest a `redeploy_on = "inputs"` entry redeploys on (#1297): every

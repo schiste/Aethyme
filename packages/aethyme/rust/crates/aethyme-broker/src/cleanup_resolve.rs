@@ -322,6 +322,8 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
+    mod apply_refusal_tests;
+
     use super::*;
 
     /// A legacy manifest (schemas 2 to 4) has no `ignored_files` list: it

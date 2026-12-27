@@ -86,9 +86,13 @@ impl Broker {
         if session.status == SessionStatus::Closed {
             report.status = FinishStatus::AlreadyClosed;
             report.closed = true;
-            if options.keep_worktree || session.origin != SessionOrigin::Spawned {
+            let policy_hold = session.origin == SessionOrigin::Spawned && !auto_cleanup_enabled;
+            if options.keep_worktree || session.origin != SessionOrigin::Spawned || policy_hold {
                 report.cleanup.kept = options.keep_worktree;
                 report.summary = format!("session {session_id} is already closed");
+                if policy_hold && !options.keep_worktree {
+                    retain_by_policy(&mut report, auto_cleanup_policy.is_err());
+                }
                 // Only eligibility is read here, and it never depends on the
                 // size, so this does not walk the checkout.
                 report.cleanup_safe = self
@@ -226,80 +230,10 @@ impl Broker {
         if let Some(entry) = delivery
             .latest_for_head
             .filter(|_| !delivery.head_is_delivered)
+            && queue_blockers::queue_blocks_finish(&mut report, entry)
         {
-            match entry.status {
-                // Nothing promotes, so every verified entry stays `Verified`;
-                // demanding a promotion before finish would block every
-                // session permanently (#290 phase 2.2).
-                MergeStatus::Promoted | MergeStatus::ExternallyLanded | MergeStatus::Verified => {}
-                MergeStatus::Conflict => {
-                    report.warnings.push(format!(
-                        "latest submit qid {} conflicted; repair and resubmit before finish",
-                        entry.id
-                    ));
-                    report.next_commands.push(format!(
-                        "aethyme broker advanced repair --session {session_id}"
-                    ));
-                    report
-                        .next_commands
-                        .push(format!("aethyme broker submit --session {session_id}"));
-                    self.finalize_finish_report(&mut report);
-                    return Ok(report);
-                }
-                MergeStatus::Rejected => {
-                    let environmental = crate::exit_status::failures_are_environmental(
-                        gate_failures(entry.details_json.as_deref())
-                            .iter()
-                            .map(|failure| failure.failure_class.as_deref()),
-                    );
-                    report.warnings.push(if environmental {
-                        format!(
-                            "latest submit qid {} reported an environment or resource error; inspect \
-                             the gate log before deciding whether to fix code or retry",
-                            entry.id
-                        )
-                    } else {
-                        format!(
-                            "latest submit qid {} was rejected; commit a fix and resubmit before finish",
-                            entry.id
-                        )
-                    });
-                    report
-                        .next_commands
-                        .push(format!("aethyme broker submit --session {session_id}"));
-                    self.finalize_finish_report(&mut report);
-                    return Ok(report);
-                }
-                // A deferred entry is `Submitted` too, but nothing is running
-                // it: "wait for it" would leave the agent waiting forever.
-                MergeStatus::Submitted if submission_was_deferred(entry) => {
-                    report.warnings.push(format!(
-                        "latest submit qid {} was deferred: a gate did not complete on this host, \
-                         so the change was not judged; inspect gate evidence and use only \
-                         authorized validation before retrying. Remote checks do not complete \
-                         the broker submission",
-                        entry.id
-                    ));
-                    report
-                        .next_commands
-                        .push(format!("aethyme broker submit --session {session_id}"));
-                    self.finalize_finish_report(&mut report);
-                    return Ok(report);
-                }
-                MergeStatus::Submitted | MergeStatus::Simulating => {
-                    report.warnings.push(format!(
-                        "queue entry {} is still {}; wait for it before finish",
-                        entry.id,
-                        entry.status.as_str()
-                    ));
-                    report
-                        .next_commands
-                        .push("aethyme broker advanced queue".into());
-                    self.finalize_finish_report(&mut report);
-                    return Ok(report);
-                }
-                MergeStatus::Superseded => {}
-            }
+            self.finalize_finish_report(&mut report);
+            return Ok(report);
         }
 
         // `--abandon --reason` closes over undelivered work too, as its help
@@ -476,23 +410,7 @@ impl Broker {
         );
         if report.cleanup_safe {
             if broker_owned && !options.keep_worktree && !auto_cleanup_enabled {
-                report.cleanup.kept = true;
-                if auto_cleanup_policy.is_err() {
-                    report.summary = format!(
-                        "session {session_id} closed; worktree retained because retention policy could not be loaded"
-                    );
-                    report.warnings.push(
-                        "automatic finish cleanup was skipped because the repository retention policy could not be loaded"
-                            .into(),
-                    );
-                } else {
-                    report.summary = format!(
-                        "session {session_id} closed; worktree retained by repository policy"
-                    );
-                    report
-                        .warnings
-                        .push("automatic finish cleanup is disabled by repository policy".into());
-                }
+                retain_by_policy(&mut report, auto_cleanup_policy.is_err());
             }
             report
                 .next_commands
@@ -510,5 +428,25 @@ impl Broker {
             self.wake_checkout_cleanup_after_close(session_id, &mut report.cleanup);
         }
         Ok(report)
+    }
+}
+
+fn retain_by_policy(report: &mut FinishReport, unreadable: bool) {
+    let session_id = report.session_id;
+    report.cleanup.kept = true;
+    if unreadable {
+        report.summary = format!(
+            "session {session_id} closed; worktree retained because retention policy could not be loaded"
+        );
+        report.warnings.push(
+            "automatic finish cleanup was skipped because the repository retention policy could not be loaded"
+                .into(),
+        );
+    } else {
+        report.summary =
+            format!("session {session_id} closed; worktree retained by repository policy");
+        report
+            .warnings
+            .push("automatic finish cleanup is disabled by repository policy".into());
     }
 }
