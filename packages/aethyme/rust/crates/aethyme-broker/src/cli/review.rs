@@ -59,6 +59,7 @@ pub(super) use tick::run_review_tick;
 use undecided::waits_for_provenance;
 use waiver_labels::auto_waived_reviews;
 use waiver_labels::auto_waiver_author;
+use waiver_labels::refuse_waivers;
 use waiver_labels::rule_labels;
 
 // ---------------------------------------------------------------------------

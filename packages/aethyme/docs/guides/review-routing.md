@@ -1014,8 +1014,10 @@ max_tier = "trivial"
   never less. This holds for a rule that waives on `groups_all` too.
 - Path signals see every path the change touches, including a rename's source,
   so moving a file out of `.github/workflows/` still counts as a workflow change.
-- The waiver binds to the head that was classified. `review run` re-reads the
-  head immediately before writing and writes nothing if it moved.
+- The waiver binds to the head that was classified. `review run` reads the head,
+  then the file list and the diff, then the head again, and waives nothing if it
+  moved: the measurements and the waiver are always about the same commit. The
+  waiver is then listed as refused and the pull request does not show it.
 - Rule terms are revalidated when a waiver is planned, not only at load.
 - Only the dimensions a rule names: no wildcard, which is rejected at load.
 - `require` beats `waive`: a dimension any rule or declaration requires on this

@@ -211,7 +211,32 @@ pub(in super::super) fn run_review_run(parsed: Parsed) -> Result<serde_json::Val
     drop(classify);
     facts.change = Some(change.clone());
     let eligible = crate::eligible_types(&trigger, &facts);
-    let rule_actions = crate::rule_actions(&trigger, &facts, &eligible);
+    let mut rule_actions = crate::rule_actions(&trigger, &facts, &eligible);
+    // A waiver binds to the head that was classified, and holds only if the
+    // file list and the diff described that head. Both were read after it, so
+    // the same head now, before anything shows or writes the waiver, proves
+    // it: a push in between must not carry an excuse onto code nobody
+    // measured. Unreadable counts as moved.
+    if !rule_actions.waivers.is_empty() && !parsed.dry_run {
+        let current = if parsed.from_provider {
+            read_pull_request_head(&root, &repository, pull_request)
+        } else {
+            git_output(&change_root, &["rev-parse", "HEAD"])
+                .ok()
+                .map(|head| head.trim().to_string())
+        };
+        if current.as_deref() != Some(head.as_str()) {
+            eprintln!(
+                "Warning: {repository}#{pull_request} is no longer at {} after it was \
+                 classified; no automatic waiver was written. The next run classifies the new head.",
+                short_sha(&head)
+            );
+            refuse_waivers(
+                &mut rule_actions,
+                "the head moved while the change was being read",
+            );
+        }
+    }
     // A provider-driven run must never present a local tracking ref as the
     // current target of the PR, nor use a snapshot of a different head.
     // A local run without a provider observation
@@ -370,27 +395,7 @@ pub(in super::super) fn run_review_run(parsed: Parsed) -> Result<serde_json::Val
     // `review waive`, bound to this head, before anything is projected that
     // shows them. One already written at this head is left alone, and a
     // satisfied review is never replaced by an excuse.
-    // A waiver binds to the head that was classified. Re-read it right before
-    // writing: a push between classification and here must not carry an
-    // excuse onto code nobody measured. Unreadable counts as moved.
-    let head_unchanged = rule_actions.waivers.is_empty() || {
-        let current = if parsed.from_provider {
-            read_pull_request_head(&root, &repository, pull_request)
-        } else {
-            git_output(&change_root, &["rev-parse", "HEAD"])
-                .ok()
-                .map(|head| head.trim().to_string())
-        };
-        current.as_deref() == Some(head.as_str())
-    };
-    if !head_unchanged {
-        eprintln!(
-            "Warning: {repository}#{pull_request} is no longer at {} after it was \
-             classified; no automatic waiver was written. The next run classifies the new head.",
-            short_sha(&head)
-        );
-    }
-    for planned in rule_actions.waivers.iter().filter(|_| head_unchanged) {
+    for planned in &rule_actions.waivers {
         if crate::waiver_for(&reconciled, &planned.review_type, &head).is_some() {
             continue;
         }

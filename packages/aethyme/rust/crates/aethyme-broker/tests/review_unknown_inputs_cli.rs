@@ -376,6 +376,28 @@ fn a_local_path_git_would_quote_still_matches_its_rule() {
 const WAIVE_TRIVIAL: &str = "[review.trigger]\nenabled = true\n\n[[review.trigger.rule]]\n\
      name = \"trivial-code\"\nwaive = [\"code\"]\nmax_tier = \"trivial\"\n";
 
+/// A push lands while the diff is read, so the diff and the recorded head are
+/// two different commits. Neither is waived; the next run, on a head that holds
+/// still, is.
+#[test]
+fn a_diff_taken_from_another_head_waives_nothing() {
+    let fixture = Fixture::new(WAIVE_TRIVIAL);
+    fixture.run(&[("FAKE_MOVE_TO", HEAD_B)]);
+    assert!(
+        fixture.state_file("moved").exists(),
+        "the push never landed"
+    );
+    assert_eq!(
+        fixture.ledger(),
+        Vec::<Row>::new(),
+        "waived on another head's diff"
+    );
+
+    fixture.run(&[("FAKE_MOVE_TO", HEAD_B)]);
+    let waived: Row = ("code".into(), "waived".into(), HEAD_B.into());
+    assert_eq!(fixture.ledger(), vec![waived]);
+}
+
 /// The pull request everything was read about is decided as before, for one
 /// more provider call: the file list.
 #[test]
