@@ -82,6 +82,21 @@ impl Fixture {
         std::fs::write(
             &gh,
             r#"#!/bin/sh
+case "$*" in
+  "api --paginate repos/"*"/files?per_page=100 "*)
+    printf '[{"filename":"README.md","previous_filename":null,"additions":1,"deletions":1}]\n'
+    exit 0
+    ;;
+  *" --jq .author_association")
+    printf 'MEMBER\n'
+    exit 0
+    ;;
+esac
+if [ "$1" = "api" ] && [ "$2" = "graphql" ] && [ "${4#query=query AethymeReviewSnapshot}" != "$4" ]; then
+  printf '{"data":{"repository":{"pullRequest":{"headRefOid":"%s","baseRefName":"main","baseRef":{"name":"main","target":{"oid":"%s"}},"isDraft":false,"state":"OPEN","isCrossRepository":false,"reviews":{"totalCount":0}}}}}\n' \
+    "$AETHYME_REVIEW_HEAD" "$AETHYME_REVIEW_HEAD"
+  exit 0
+fi
 if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
   if [ "$AETHYME_FAKE_GH_MODE" = "outage" ]; then
     exit 1

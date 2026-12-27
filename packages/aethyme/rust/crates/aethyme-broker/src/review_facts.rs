@@ -38,8 +38,9 @@ pub struct ProviderPullRequest {
     pub is_draft: bool,
     /// `open`, `closed`, or `merged`, lowercased.
     pub state: String,
-    /// The head branch lives in a different repository than the base.
-    pub from_fork: bool,
+    /// The head branch lives in a different repository than the base. `None`
+    /// when the provider did not say, which is never treated as "ours".
+    pub from_fork: Option<bool>,
     /// How many reviews the provider reports as dismissed.
     ///
     /// A count rather than a flag: dismissal is not a state a pull request is
@@ -47,7 +48,7 @@ pub struct ProviderPullRequest {
     /// notice that there are more of them than there were.
     pub dismissed_reviews: i64,
     /// The author's relationship to the repository, lowercased, when the
-    /// provider said. `None` means unknown, which is never treated as "new".
+    /// provider said. `None` means unknown: neither new nor established.
     pub author_association: Option<String>,
 }
 
@@ -110,18 +111,19 @@ pub fn derive_trigger(
     ReviewTrigger::Scheduled
 }
 
-/// Whether the author has not previously landed a change here.
+/// Whether the author has not previously landed a change here, `None` when the
+/// provider did not say.
 ///
 /// GitHub's `authorAssociation` is the provider's own answer, so this does not
-/// go counting merged pull requests. Unknown is not new: a missing association
-/// means the call did not report one, and inventing "first-time contributor"
-/// from silence would apply the strictest rules to everyone the moment the
-/// provider changed a field name.
-pub fn first_time_contributor(association: Option<&str>) -> bool {
-    matches!(
-        association.map(str::trim),
-        Some("none") | Some("first_time_contributor") | Some("first_timer")
-    )
+/// go counting merged pull requests. A missing or unrecognised association is
+/// neither new nor established: calling it established would drop the reviews
+/// a new author gets, and calling it new would state something nobody said.
+pub fn first_time_contributor(association: Option<&str>) -> Option<bool> {
+    match association.map(str::trim)? {
+        "owner" | "member" | "collaborator" | "contributor" => Some(false),
+        "none" | "first_time_contributor" | "first_timer" => Some(true),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -165,7 +167,7 @@ mod tests {
             base_commit: None,
             is_draft: false,
             state: "open".into(),
-            from_fork: false,
+            from_fork: Some(false),
             dismissed_reviews: 0,
             author_association: None,
         }
@@ -251,12 +253,17 @@ mod tests {
     }
 
     #[test]
-    fn silence_about_the_author_is_not_a_claim_that_they_are_new() {
-        assert!(first_time_contributor(Some("none")));
-        assert!(first_time_contributor(Some("first_time_contributor")));
-        assert!(!first_time_contributor(Some("member")));
-        assert!(!first_time_contributor(Some("owner")));
-        assert!(!first_time_contributor(None));
+    fn silence_about_the_author_claims_neither_new_nor_established() {
+        for new in ["none", "first_time_contributor", "first_timer"] {
+            assert_eq!(first_time_contributor(Some(new)), Some(true), "{new}");
+        }
+        for established in ["owner", "member", "collaborator", "contributor"] {
+            let answer = first_time_contributor(Some(established));
+            assert_eq!(answer, Some(false), "{established}");
+        }
+        for unsaid in [None, Some(""), Some("[]"), Some("mannequin")] {
+            assert_eq!(first_time_contributor(unsaid), None, "{unsaid:?}");
+        }
     }
 
     /// `as_str` and the `rename_all = "snake_case"` that parses `on = [...]`

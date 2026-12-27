@@ -66,8 +66,8 @@ pub fn classify(
         workflows: matching(WORKFLOWS, &signal_paths),
         migrations: matching(&policy.migration_paths, &signal_paths),
         dependency_manifest: matching(DEPENDENCY_MANIFESTS, &signal_paths),
-        from_fork: inputs.from_fork,
-        first_time_contributor: inputs.first_time_contributor,
+        from_fork: inputs.from_fork.unwrap_or(false),
+        first_time_contributor: inputs.first_time_contributor.unwrap_or(false),
         authored_by_model: inputs.authored_by_model,
         unknown: {
             let mut unknown = Vec::new();
@@ -77,8 +77,10 @@ pub fn classify(
             if inputs.generated.is_none() {
                 unknown.push("generated_attributes".to_string());
             }
-            if !inputs.provenance_known {
+            if inputs.from_fork.is_none() {
                 unknown.push("from_fork".to_string());
+            }
+            if inputs.first_time_contributor.is_none() {
                 unknown.push("first_time_contributor".to_string());
             }
             if !inputs.files_complete {

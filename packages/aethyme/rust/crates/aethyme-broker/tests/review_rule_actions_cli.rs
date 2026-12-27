@@ -76,6 +76,16 @@ impl Fixture {
         std::fs::write(
             &gh,
             r#"#!/bin/sh
+case "$*" in
+  "api --paginate repos/"*"/files?per_page=100 "*)
+    printf '%s\n' "$FAKE_PR_FILES" | sed 's/"path"/"filename"/g'
+    exit 0
+    ;;
+  *" --jq .author_association")
+    printf 'MEMBER\n'
+    exit 0
+    ;;
+esac
 if [ "$1" = "api" ] && [ "$2" = "graphql" ] && [ "${4#query=query AethymeReviewSnapshot}" != "$4" ]; then
   printf '{"data":{"repository":{"pullRequest":{"headRefOid":"%s","baseRefName":"main","baseRef":{"name":"main","target":{"oid":"%s"}},"isDraft":%s,"state":"OPEN","isCrossRepository":%s,"reviews":{"totalCount":0}}}}}\n' "$FAKE_PR_HEAD" "$FAKE_PR_BASE" "false" "false"
   exit 0

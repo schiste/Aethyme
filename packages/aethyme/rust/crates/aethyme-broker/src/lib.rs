@@ -751,7 +751,7 @@ pub use review_trigger::{
 pub use rule_comments::{
     CommentTemplate, OnUnmatch, PlannedComment, RULE_COMMENT_VARIABLES, RetiredComment,
     RuleComment, RuleCommentAction, RuleCommentContext, RuleCommentDecision, RuleCommentPlan,
-    RuleCommentWants, own_rule_comments, plan_rule_comments, render_rule_comment,
+    RuleCommentWants, UndecidedComment, own_rule_comments, plan_rule_comments, render_rule_comment,
     rule_comment_wants,
 };
 pub use schema::{

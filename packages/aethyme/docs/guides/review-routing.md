@@ -216,7 +216,7 @@ with no agent started and no bot mentioned.
 | `require` | list of strings | Review dimensions this rule demands. **Required**; a rule with an empty `require` is rejected at load. |
 | `name` | string | Appears in the decision's `because`, so an operator can see which rule spent their quota. |
 | `on` | list | Lifecycle transitions this rule fires on. Empty means any. |
-| `paths` | list of globs | Matching any one path satisfies the condition. |
+| `paths` | list of globs | Matching any one path satisfies the condition. A renamed file counts under both its paths. |
 | `areas` | list | `Area:` values the author declared. |
 | `surfaces` | list | `Surface:` values the author declared. |
 | `min_risk` | string | Declared `Risk:` at or above this level. |
@@ -224,6 +224,15 @@ with no agent started and no bot mentioned.
 | `first_time_contributor` | bool | Only when the author has not landed here before. |
 | `authored_by_model` | bool | `true` only when a `Model:` trailer names one; `false` only when none does. |
 | `models` | list | Only when the declared `Model:` is one of these, compared case-insensitively. |
+
+**When a condition could not be read.** The provider can fail to say whether a
+pull request comes from a fork or who its author is, and it stops listing files
+at 3,000. A rule whose answer depends on what is missing is neither applied nor
+dismissed: its `require` still asks for the review, with `not read: ...` in
+`because`; it waives nothing; its labels and comment stay as the pull request
+has them. A condition that certainly fails still settles the rule. The next
+run that reads the answer decides, and a transition in `on` is not used up in
+between when the fork status or the author was missing.
 
 Dimension names in `require` are free strings. `code`, `security`,
 `performance`, `data`, `conventions` are conventions, not an enum -- a
@@ -260,6 +269,11 @@ eligible list shows which ones, each with an `excluded` reason -- but every
 resulting decision is a `skip` whose `why` says the pull request is from a fork
 and names the key, so a withheld review is not the same value as "no review
 needed". The pull request's Aethyme comment shows those dimensions as skipped.
+
+When the provider does not say whether the pull request comes from a fork, it is
+not taken for one of ours: each decision is a `defer` that says so, the eligible
+entry carries `undetermined`, and running the review again settles it. With
+`include_forks = true` the answer changes nothing, so the review is requested.
 
 ```toml
 [review.trigger]
@@ -841,8 +855,9 @@ effect without a new push. Aethyme does not add this job to its own CI.
 **Rules.** A `[[review.trigger.rule]]` can condition on the measured groups
 with `groups_any` (at least one named group is touched) and `groups_all` (every
 named group is touched). Like the other measured conditions, they never match an
-unmeasured or `unknown` change, and a name that is not a configured group never
-matches. They compose with the existing conditions, so a rule can label,
+unmeasured change; on an `unknown` one, whose file list is incomplete, the rule
+asks for its reviews and does nothing else. A name that is not a configured
+group never matches. They compose with the existing conditions, so a rule can label,
 comment on, or require a review for a crossing:
 
 ```toml
@@ -1177,15 +1192,17 @@ all.
 `on`, `from_fork`, `first_time_contributor` and `authored_by_model` are facts
 about a pull request, not about a diff, so `review run` reads them from the
 provider rather than inventing them. Pass `--from-provider` and it takes the
-changed paths and the commit trailers from `gh pr view --json files,commits`
-too, which is what makes the command usable from a directory that is not the
-pull request's checkout.
+commit trailers from `gh pr view --json commits` and the changed paths, renames
+included, from every page of `gh api repos/{owner}/{name}/pulls/{n}/files` too,
+which is what makes the command usable from a directory that is not the pull
+request's checkout. If either cannot be read, nothing is decided and the command
+fails; run it again.
 
 | Fact | Source |
 | --- | --- |
 | `on` | compared against `pull_request_observations`, the row holding what the last tick saw |
-| `from_fork` | `gh pr view --json isCrossRepository` |
-| `first_time_contributor` | `gh api repos/{owner}/{name}/pulls/{n} --jq .author_association` |
+| `from_fork` | the provider's `isCrossRepository`; unknown when it does not answer |
+| `first_time_contributor` | `gh api repos/{owner}/{name}/pulls/{n} --jq .author_association`; unknown when it does not answer |
 | `authored_by_model` | the `Model:` trailer on the change's commits |
 
 The transition is **derived by comparison**, not reported by a webhook. Each

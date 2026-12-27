@@ -52,14 +52,7 @@ pub(in super::super) fn run_review_run(parsed: Parsed) -> Result<serde_json::Val
     let ProviderPrefetch {
         snapshot: snapshot_read,
         pr_facts: pr_facts_read,
-        diff: diff_read,
-    } = ProviderPrefetch::start(
-        &root,
-        &change_root,
-        &repository,
-        pull_request,
-        parsed.from_provider,
-    );
+    } = ProviderPrefetch::start(&root, &change_root, &repository, pull_request);
 
     // Where the change is read from. The working directory is right for an
     // agent routing its own branch and impossible for a sweep, which visits
@@ -67,38 +60,27 @@ pub(in super::super) fn run_review_run(parsed: Parsed) -> Result<serde_json::Val
     // below would fail on the first one. So the source is chosen before either
     // is attempted, never after.
     let change_read = crate::phase_telemetry::span("review_run_change_read");
-    let (paths, classification, head, provider_files) = if parsed.from_provider {
+    let (paths, classification, head, provider_change) = if parsed.from_provider {
         let change =
             read_change_from_provider(&root, &repository, pull_request).ok_or_else(|| {
                 UsageError::Message(format!(
                     "cannot read pull request {pull_request} from {repository}; \
-                 --from-provider needs an authenticated gh"
+                 --from-provider needs an authenticated gh. Nothing was reviewed or \
+                 waived; run it again"
                 ))
             })?;
         (
-            change.paths,
-            change.classification,
-            change.head,
-            Some(((change.files, change.files_complete), change.base_commit)),
+            change.paths.clone(),
+            change.classification.clone(),
+            change.head.clone(),
+            Some(change),
         )
     } else {
-        let paths = git_lines(
-            &change_root,
-            &["diff", "--name-only", &format!("{base}...HEAD")],
-        )?;
-        let messages = git_output(
-            &change_root,
-            &["log", "--format=%B%x00", &format!("{base}..HEAD")],
-        )?;
-        let classification = crate::CommitClassification::merge(
-            messages
-                .split('\0')
-                .filter(|m| !m.trim().is_empty())
-                .map(crate::parse_classification),
-        );
-        let head = git_output(&change_root, &["rev-parse", "HEAD"])?
-            .trim()
-            .to_string();
+        let LocalChange {
+            head,
+            paths,
+            classification,
+        } = read_local_change(&change_root, &base)?;
         (paths, classification, head, None)
     };
     drop(change_read);
@@ -199,19 +181,19 @@ pub(in super::super) fn run_review_run(parsed: Parsed) -> Result<serde_json::Val
     let (mut facts, snapshot) = gather_change_facts(
         &root,
         joined(snapshot_read).flatten(),
-        paths.clone(),
+        paths,
+        // Git lists the whole change; the provider may not.
+        provider_change
+            .as_ref()
+            .is_none_or(|change| change.files_complete),
         classification.clone(),
         previous.as_ref(),
     );
     let classify = crate::phase_telemetry::span("review_run_classify");
-    let change = match provider_files {
-        Some(((files, complete), base_commit)) => classify_provider_change(
+    let change = match provider_change {
+        Some(change) => classify_provider_change(
             &root,
-            base_commit.as_deref(),
-            files,
-            complete,
-            diff_read.and_then(joined).flatten(),
-            snapshot.is_some(),
+            change,
             &facts,
             &classification_policy,
             &pr_facts.current_labels,
@@ -220,8 +202,8 @@ pub(in super::super) fn run_review_run(parsed: Parsed) -> Result<serde_json::Val
             &change_root,
             &root,
             &base,
+            &head,
             &facts,
-            snapshot.is_some(),
             &classification_policy,
             &pr_facts.current_labels,
         )?,
@@ -324,7 +306,11 @@ pub(in super::super) fn run_review_run(parsed: Parsed) -> Result<serde_json::Val
             conflicts: Vec::new(),
             quality_report: None,
             change: Some(change.clone()),
-            rule_labels: rule_labels(&rule_actions),
+            rule_labels: rule_labels(
+                &rule_actions,
+                &projection_policy.label_prefix,
+                &pr_facts.current_labels,
+            ),
         },
         &pr_facts,
     );
@@ -340,7 +326,6 @@ pub(in super::super) fn run_review_run(parsed: Parsed) -> Result<serde_json::Val
         &trigger,
         &projection_policy,
         &facts,
-        snapshot.is_some(),
         &pr_facts,
         &crate::RuleCommentContext {
             pull_request,
@@ -585,8 +570,12 @@ pub(in super::super) fn run_review_run(parsed: Parsed) -> Result<serde_json::Val
     // The tick acted, so this look becomes the one the next tick compares
     // against. Deliberately last: recording it earlier would mean a tick that
     // failed part-way had already declared the transition handled, and the
-    // next tick would see `Scheduled` and never retry what it missed.
-    if let Some(snapshot) = snapshot.as_ref() {
+    // next tick would see `Scheduled` and never retry what it missed. A tick
+    // that postponed something for want of the provenance has not handled the
+    // transition either.
+    if let Some(snapshot) = snapshot.as_ref().filter(|snapshot| {
+        !waits_for_provenance(snapshot, &eligible, &rule_actions, &rule_comments)
+    }) {
         broker
             .store()
             .record_pull_request_observation(&crate::PullRequestObservation {
