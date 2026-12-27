@@ -71,7 +71,7 @@ use index_stat::copy_index_for_refresh;
 use index_stat::stamp_racy;
 use parsing::is_object_id;
 use parsing::message_field;
-use parsing::path_from_bytes;
+pub(in crate::broker) use parsing::path_from_bytes;
 use pins::collect_pins;
 use pins::flagged_index_entries;
 use pins::pin_parents;

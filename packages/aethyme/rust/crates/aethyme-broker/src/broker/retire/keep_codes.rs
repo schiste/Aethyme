@@ -10,6 +10,7 @@ pub(super) fn kept_counter(code: &'static str) -> &'static str {
         "adopted_outside_pool" => "checkout_retirement_kept_adopted_outside_pool",
         "adopted_unregistered" => "checkout_retirement_kept_adopted_unregistered",
         "adopted_nested_worktree" => "checkout_retirement_kept_adopted_nested_worktree",
+        "adopted_nested_repository" => "checkout_retirement_kept_adopted_nested_repository",
         "adopted_pinned" => "checkout_retirement_kept_adopted_pinned",
         "checkout_missing" => "checkout_retirement_kept_checkout_missing",
         "not_owned" => "checkout_retirement_kept_not_owned",
@@ -82,6 +83,7 @@ pub(super) fn remembered_keep(code: &str) -> bool {
             | "adopted_outside_pool"
             | "adopted_unregistered"
             | "adopted_nested_worktree"
+            | "adopted_nested_repository"
             | "adopted_pinned"
             | "trash_refused"
             // Contention, not a verdict: remembered only for

@@ -15,8 +15,9 @@ name: Release binaries
 #   cancel-after-<job>      one canceller per job above and per build: the first
 #                           failure cancels the run at once
 #   build-macos-aarch64     the Apple Silicon archive, the only macOS build
-#                           (0.8.288 was the last with an Intel Mac archive),
-#                           built on a free Intel Mac, which cannot run it
+#                           (0.8.288 was the last with an Intel Mac archive):
+#                           the first one that release-macos-build.yml
+#                           finishes on an Apple Silicon or an Intel runner
 #   build / build-windows   the Linux and Windows archives
 #   macos-tests             the workspace suite on macOS (macos-tests.yml),
 #                           once the gates, the suite and the darwin build
@@ -401,29 +402,47 @@ jobs:
           test "$workspace" = "$INPUT_VERSION"
 
   # The aarch64 darwin archive, in its own job so that publishing macOS waits
-  # for this one build and not for the Linux or Windows ones. The steps are the
-  # shared build-release-target action. It runs on an Intel Mac because free
-  # Apple Silicon ones are too scarce: 144 of 508 macos-15 jobs between
-  # 2026-12-12 and 2026-12-24 were cancelled without a machine. That runner
-  # cannot run the archive; release-macos waits for proof that it runs. The
-  # timeout allows for a slow machine without a cache: the same uncached build
-  # took 31 minutes on one Intel runner and 55 on another (2026-12-24).
+  # for this one build and not for the Linux or Windows ones. The build itself
+  # is release-macos-build.yml, on an Apple Silicon and an Intel runner at once
+  # and possibly started before the tag; this job takes the first archive that
+  # is finished for this commit and hands it to the publishing jobs as this
+  # run's own artifact. Its timeout is that build's plus the wait for a runner.
   build-macos-aarch64:
     name: Build (aarch64-apple-darwin)
-    runs-on: macos-26-intel
-    timeout-minutes: 100
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      actions: write
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
 
-      - name: Build, verify, package and upload the archive
-        uses: ./.github/actions/build-release-target
+      - name: Take the first finished archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+          DISPATCHED_FILE: ${{ runner.temp }}/macos-build-run-id
+        run: bash .github/scripts/take-macos-build.sh "$RELEASE_TAG" macos-archive
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          target: aarch64-apple-darwin
-          tag: ${{ env.RELEASE_TAG }}
+          name: aethyme-aarch64-apple-darwin
+          path: macos-archive/aethyme-*-aarch64-apple-darwin.tar.gz
+          if-no-files-found: error
+
+      # Only a run this job dispatched, never one that was already there.
+      - name: Cancel the build when this job does not take its archive
+        if: ${{ failure() || cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISPATCHED_FILE: ${{ runner.temp }}/macos-build-run-id
+        run: |
+          [ -s "$DISPATCHED_FILE" ] || exit 0
+          gh run cancel "$(cat "$DISPATCHED_FILE")" --repo "$GITHUB_REPOSITORY" || true
 
   build:
     name: Build (${{ matrix.target }})
@@ -703,7 +722,7 @@ jobs:
             asset_matches "$release" "$file" || { echo "::error::$(basename "$file") on the release differs from the one built"; exit 1; }
           done
 
-      # The build ran on an Intel Mac, so nothing has run this archive yet. A
+      # An Intel Mac may have built it, so perhaps nothing ran this archive yet. A
       # rerun of this job signs the same archive again, keeps the draft and
       # accepts a proof posted before it started; a rebuilt archive has another
       # digest and needs its own.

@@ -44,10 +44,26 @@ fn sampling_requires_the_default_setting() {
 
 #[test]
 fn hooks_use_the_configured_mode() {
-    for source in [
-        include_str!("../agent_hook.rs"),
-        include_str!("../cli/telemetry/hook_sample.rs"),
-    ] {
-        assert!(!source.contains("\"AETHYME_MEASURE_OUTPUT\""));
+    // The hook is a module tree: every file in it is read, so a child cannot
+    // grow its own reading of the variable unnoticed.
+    let source_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut pending = vec![
+        source_dir.join("agent_hook.rs"),
+        source_dir.join("agent_hook"),
+        source_dir.join("cli/telemetry/hook_sample.rs"),
+    ];
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            for entry in std::fs::read_dir(&path).expect("hook source directory") {
+                pending.push(entry.expect("hook source entry").path());
+            }
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).expect("hook source file");
+        assert!(
+            !source.contains("\"AETHYME_MEASURE_OUTPUT\""),
+            "{}",
+            path.display()
+        );
     }
 }

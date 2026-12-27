@@ -280,6 +280,7 @@ A checkout is kept, and counted under the code, when:
 | `adopted_outside_pool` | It is not directly inside a worktree pool the broker owns for this repository. This includes the main checkout. |
 | `adopted_unregistered` | Git does not list it, or the folder and its registration do not name each other. |
 | `adopted_nested_worktree` | Another worktree of the repository is inside it. |
+| `adopted_nested_repository` | An ignored folder holds a separate Git repository, such as a clone, or the check could not finish in 20 seconds. Folders a package manager or Cargo can rebuild are not searched. |
 | `adopted_pinned` | A `[cleanup] keep` pattern names it. |
 
 Everything that keeps a spawned checkout keeps an adopted one too: an open

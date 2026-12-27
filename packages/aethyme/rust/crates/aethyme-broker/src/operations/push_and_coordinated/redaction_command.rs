@@ -1,5 +1,7 @@
 //! Redacting a command line.
 
+use super::redaction_clusters::{is_api, leading_switches};
+use super::redaction_urls::redact_query;
 use super::*;
 
 pub(super) fn redacted_command(
@@ -38,6 +40,7 @@ pub(super) fn redacted_command(
         .flatten()
         .map(|(_, indices)| indices);
     let mut redacted = vec![provider_executable(provider).to_string()];
+    let api = provider == OperationProvider::Github && is_api(args);
     let mut hide_next = false;
     let mut pending: Option<fn(&str) -> String> = None;
     for (index, arg) in args.iter().enumerate() {
@@ -58,6 +61,16 @@ pub(super) fn redacted_command(
             redacted.push(redact(arg));
             continue;
         }
+        // `-if token=x`: judge what follows the switches as its own flag,
+        // then put the switches back in front of it.
+        let bundled = (provider == OperationProvider::Github)
+            .then(|| leading_switches(args, arg))
+            .flatten();
+        if bundled.as_ref().is_some_and(|(_, rest)| rest.is_empty()) {
+            redacted.push(arg.clone());
+            continue;
+        }
+        let arg = bundled.as_ref().map_or(arg, |(_, rest)| rest);
         if provider == OperationProvider::Git && (arg == "-c" || arg == "--config-env") {
             redacted.push(arg.clone());
             pending = Some(redact_config_assignment);
@@ -69,15 +82,15 @@ pub(super) fn redacted_command(
             ));
         } else if provider == OperationProvider::Git && arg.starts_with("-c") {
             redacted.push(format!("-c{}", redact_config_assignment(&arg[2..])));
-        } else if provider == OperationProvider::Github && (arg == "-H" || arg == "--header") {
+        } else if api && (arg == "-H" || arg == "--header") {
             redacted.push(arg.clone());
             pending = Some(redact_header);
-        } else if provider == OperationProvider::Github && arg.starts_with("--header=") {
+        } else if api && arg.starts_with("--header=") {
             redacted.push(format!(
                 "--header={}",
                 redact_header(&arg["--header=".len()..])
             ));
-        } else if provider == OperationProvider::Github && arg.starts_with("-H") {
+        } else if api && arg.starts_with("-H") {
             redacted.push(format!("-H{}", redact_header(&arg[2..])));
         } else if sensitive_flags.contains(&arg.as_str()) {
             redacted.push(arg.clone());
@@ -99,8 +112,16 @@ pub(super) fn redacted_command(
             });
         } else if arg.contains("://") && arg.contains('@') {
             redacted.push("[REDACTED_URL]".into());
+        } else if arg.contains('?') && (api || arg.contains("://")) {
+            redacted.push(redact_query(arg));
         } else {
             redacted.push(arg.clone());
+        }
+        if let Some((switches, _)) = bundled
+            && let Some(last) = redacted.last_mut()
+            && let Some(flag) = last.strip_prefix('-')
+        {
+            *last = format!("{switches}{flag}");
         }
     }
     Ok(serde_json::to_string(&redacted)?)

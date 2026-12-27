@@ -441,8 +441,8 @@ fn release_workflow_smokes_the_installed_archive_contract() {
     }
 }
 
-/// Intel Macs have had no release build since 0.8.288. The one macOS archive is
-/// built on an Intel Mac and must still be proven to be arm64.
+/// Intel Macs have had no release build since 0.8.288. The one macOS archive may
+/// be built on an Intel Mac and must still be proven to be arm64.
 #[test]
 fn release_workflow_builds_no_intel_macos_archive() {
     let workflow = release_with_build_steps();
@@ -458,8 +458,7 @@ fn release_workflow_builds_no_intel_macos_archive() {
     }
     let arm_job = &workflow[workflow.find("  build-macos-aarch64:\n").unwrap()..];
     let arm_job = &arm_job[..arm_job.find("\n  build:\n").unwrap()];
-    assert!(arm_job.contains("    runs-on: macos-26-intel\n"));
-    assert!(arm_job.contains("          target: aarch64-apple-darwin\n"));
+    assert!(arm_job.contains("take-macos-build.sh"));
 
     let add_target = workflow_step_block(&workflow, "Add the target to the pinned toolchain");
     assert!(add_target.contains("run: rustup target add ${{ inputs.target }}"));

@@ -46,3 +46,35 @@ fn a_redirected_queue_cannot_create_tickets_elsewhere() {
     assert!(queue::path(host.path(), Path::new("one")).is_err());
     assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
 }
+
+/// A broken queue must cost the ordering, not the maintenance.
+#[cfg(unix)]
+#[test]
+fn a_broken_queue_still_lets_maintenance_run() {
+    let root = Path::new("one");
+    let redirected = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), redirected.path().join("run")).unwrap();
+    let blocked = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(queue::path(blocked.path(), root).unwrap()).unwrap();
+    for host in [redirected.path(), blocked.path()] {
+        std::fs::write(host.join("maintenance-mode"), "enforce").unwrap();
+        assert!(!before_spawn(Some(host), root));
+        assert!(wake::wait_turn_on(host, root).is_some());
+        assert!(!turn::dispatching());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_ticket_of_another_repository_is_passed_over() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let host = tempfile::tempdir().unwrap();
+    let mine = queue::take(queue::path(host.path(), Path::new("one")).unwrap())
+        .unwrap()
+        .unwrap();
+    let other = queue::path(host.path(), Path::new("two")).unwrap();
+    std::fs::write(&other, "").unwrap();
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(!queue::ahead(other.parent().unwrap(), Some(&mine)).unwrap());
+}

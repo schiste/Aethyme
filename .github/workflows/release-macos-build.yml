@@ -1,0 +1,61 @@
+name: Release macOS build
+
+# Builds the Apple Silicon release archive on two kinds of free runner at once.
+# release.yml takes the first archive that is finished and cancels the rest:
+# a free Apple Silicon machine builds it in 9 to 17 minutes but is often not
+# available (144 of 508 `macos-15` jobs between 2026-12-12 and 2026-12-24 got
+# none), and an Intel one is always available but needs 32 to 40.
+#
+# release.yml dispatches this on the tag unless a run on the same commit
+# exists. Dispatch it on the release branch head before the tag, beside the
+# pre-tag suite, and the tag run finds the archive finished or well under way:
+#   gh workflow run release-macos-build.yml --ref <branch> -f version=<version>
+#
+# It publishes nothing and holds no secret. An archive is uploaded only after
+# every check of the shared build action passed.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The workspace version to build, without the leading v
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_NET_RETRY: "10"
+
+concurrency:
+  group: release-macos-build-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (aarch64-apple-darwin on ${{ matrix.runner }})
+    strategy:
+      # One machine that fails or is lost must not stop the other.
+      fail-fast: false
+      matrix:
+        # macos-26-intel cannot run the archive and only inspects it. Whichever
+        # wins, release-macos waits for proof that the archive runs. Only the
+        # Intel build restores a cache: release-cache-warm.yml warms no scarce
+        # Apple Silicon runner.
+        runner: [macos-15, macos-26-intel]
+    runs-on: ${{ matrix.runner }}
+    # A slow Intel machine without a cache took 55 minutes (2026-12-24).
+    timeout-minutes: 100
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build, verify, package and upload the archive
+        uses: ./.github/actions/build-release-target
+        with:
+          target: aarch64-apple-darwin
+          tag: v${{ inputs.version }}
+          artifact: macos-archive-${{ matrix.runner }}

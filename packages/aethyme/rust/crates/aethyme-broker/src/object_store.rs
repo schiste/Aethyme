@@ -15,6 +15,7 @@ use std::path::Path;
 mod estimate;
 mod maintenance;
 mod queued;
+mod repack_child;
 const PENDING_REPACK: &str = "object_store.pending_repack";
 
 pub(crate) use estimate::estimated_loose_objects;
