@@ -69,6 +69,11 @@ impl Broker {
                     reason: format!("recovery preflight refused before root writes: {error}"),
                 })?;
         }
+        #[cfg(test)]
+        let _ = checkpoint(
+            FreshRootRecoveryApplyCheckpoint::PlanConfirmed,
+            &plan.worktree_root,
+        );
         let current_inventory = fresh_root_recovery_inventory(&plan.worktree_root, &marker)
             .map_err(|reason| BrokerOpError::WorktreeRootUnavailable {
                 path: plan.worktree_root.clone(),
@@ -127,6 +132,11 @@ impl Broker {
                     reason: format!("cannot protect recovered root: {error}"),
                 },
             )?;
+            #[cfg(test)]
+            let _ = checkpoint(
+                FreshRootRecoveryApplyCheckpoint::RootCreated,
+                &plan.worktree_root,
+            );
             verify_private_worktree_root_permissions(&plan.worktree_root).map_err(|reason| {
                 BrokerOpError::WorktreeRootUnavailable {
                     path: plan.worktree_root.clone(),
@@ -195,6 +205,11 @@ impl Broker {
                     ),
                 })?;
         }
+        #[cfg(test)]
+        let _ = checkpoint(
+            FreshRootRecoveryApplyCheckpoint::RegistryInitialized,
+            &plan.worktree_root,
+        );
         require_bound_directory_identity(&plan.worktree_root, &root_identity).map_err(
             |reason| BrokerOpError::WorktreeRootUnavailable {
                 path: plan.worktree_root.clone(),
@@ -279,6 +294,11 @@ impl Broker {
                         reason,
                     })?
             };
+        #[cfg(test)]
+        let _ = checkpoint(
+            FreshRootRecoveryApplyCheckpoint::MarkerWritten,
+            &plan.worktree_root,
+        );
         require_bound_directory_identity(&plan.worktree_root, &root_identity).map_err(
             |reason| BrokerOpError::WorktreeRootUnavailable {
                 path: plan.worktree_root.clone(),
@@ -351,6 +371,11 @@ impl Broker {
                 reason: format!("cannot durably record recovered worktree root: {error}"),
             }
         })?;
+        #[cfg(test)]
+        let _ = checkpoint(
+            FreshRootRecoveryApplyCheckpoint::RegistryRecorded,
+            &plan.worktree_root,
+        );
         require_bound_directory_identity(&plan.worktree_root, &root_identity).map_err(
             |reason| BrokerOpError::WorktreeRootUnavailable {
                 path: plan.worktree_root.clone(),

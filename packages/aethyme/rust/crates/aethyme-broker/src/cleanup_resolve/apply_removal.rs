@@ -279,6 +279,10 @@ impl Broker {
                                 })?;
                             let restart_span =
                                 crate::phase_telemetry::span("recovery_archive_apply_restart_plan");
+                            #[cfg(test)]
+                            if let Some(change) = BEFORE_RESTART_PLAN_FOR_TEST.take() {
+                                change();
+                            }
                             let revalidation_context =
                                 self.cleanup_resolve_retirement_context_until(operation_deadline)?;
                             let current_plan =

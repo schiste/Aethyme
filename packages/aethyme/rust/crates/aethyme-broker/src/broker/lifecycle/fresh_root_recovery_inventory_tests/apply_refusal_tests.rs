@@ -428,3 +428,351 @@ fn a_refused_binding_write_leaves_the_reservation_to_retry() {
         RepositoryWorktreeBindingState::Bound
     );
 }
+
+/// Move the reviewed root aside and leave another private directory at its name.
+fn replace_root(root: &Path) -> Result<(), String> {
+    replace_root_with_empty_directory(root);
+    Ok(())
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Apply a fresh plan and require the reservation to bind.
+fn assert_next_apply_binds(fixture: &mut FreshRootFixture) {
+    let retry = fixture.broker.fresh_worktree_root_recovery_plan().unwrap();
+    fixture
+        .broker
+        .apply_fresh_worktree_root_recovery(&retry.digest)
+        .unwrap();
+    assert_eq!(
+        binding_state(fixture),
+        RepositoryWorktreeBindingState::Bound
+    );
+}
+
+fn apply_refused(fixture: &mut FreshRootFixture, digest: &str) -> String {
+    fixture
+        .broker
+        .apply_fresh_worktree_root_recovery(digest)
+        .unwrap_err()
+        .to_string()
+}
+
+/// What changes between the confirmed plan and the first write stops the apply
+/// before the root or a marker is created.
+#[test]
+fn a_change_after_the_plan_is_confirmed_writes_nothing() {
+    let at = At::Checkpoint(Checkpoint::PlanConfirmed);
+
+    let mut fixture = fresh_root_fixture(true);
+    let error = apply_tampered(&mut fixture, at, |root| {
+        std::fs::write(root.join("stranger"), "not ours").unwrap();
+        Ok(())
+    });
+    assert!(
+        error.contains("reserved root changed after plan review"),
+        "{error}"
+    );
+    assert!(fixture.root.join("stranger").is_file());
+    assert!(!fixture.root.join(WORKTREE_ROOT_MARKER).exists());
+    assert_eq!(registry_rows(&fixture), None);
+
+    let mut fixture = fresh_root_fixture(false);
+    let error = apply_tampered(&mut fixture, at, |root| {
+        create_private_directory(root);
+        Ok(())
+    });
+    assert!(
+        error.contains("reserved root inventory changed after plan review"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_dir(&fixture.root).unwrap().count(), 0);
+    assert_eq!(registry_rows(&fixture), None);
+
+    let mut fixture = fresh_root_fixture(false);
+    let error = apply_tampered(&mut fixture, at, |root| {
+        let parent = root.parent().unwrap();
+        std::fs::rename(parent, parent.with_file_name("managed-roots-replaced")).unwrap();
+        create_private_directory(parent);
+        Ok(())
+    });
+    assert!(
+        error.contains("reserved root parent identity changed before creation"),
+        "{error}"
+    );
+    assert!(!fixture.root.exists(), "nothing is created under it");
+    assert_eq!(registry_rows(&fixture), None);
+}
+
+/// A root this apply created is checked again before it is relied on.
+#[test]
+fn a_created_root_that_changes_is_refused_and_a_later_apply_binds() {
+    let at = At::Checkpoint(Checkpoint::RootCreated);
+
+    let mut fixture = fresh_root_fixture(false);
+    let error = apply_tampered(&mut fixture, at, |root| {
+        set_mode(root, 0o770);
+        Ok(())
+    });
+    assert!(
+        error.contains("cannot verify recovered root permissions"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_dir(&fixture.root).unwrap().count(), 0);
+    set_mode(&fixture.root, 0o700);
+    assert_reserved_and_unregistered(&mut fixture);
+    assert_next_apply_binds(&mut fixture);
+
+    let mut fixture = fresh_root_fixture(false);
+    let error = apply_tampered(&mut fixture, at, replace_root);
+    assert!(
+        error.contains("newly created recovery root changed during protection"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_dir(&fixture.root).unwrap().count(), 0);
+    assert_reserved_and_unregistered(&mut fixture);
+    assert_next_apply_binds(&mut fixture);
+}
+
+#[test]
+fn a_root_replaced_around_the_registry_and_marker_writes_is_not_recorded() {
+    for (at, reason) in [
+        (
+            Checkpoint::RegistryInitialized,
+            "reserved root changed during registry initialization",
+        ),
+        (
+            Checkpoint::MarkerWritten,
+            "reserved root changed after marker publication",
+        ),
+    ] {
+        let mut fixture = fresh_root_fixture(true);
+        let error = apply_tampered(&mut fixture, At::Checkpoint(at), replace_root);
+
+        assert!(error.contains(reason), "{at:?}: {error}");
+        assert_eq!(
+            std::fs::read_dir(&fixture.root).unwrap().count(),
+            0,
+            "{at:?}"
+        );
+        assert_eq!(registry_rows(&fixture), Some(0), "{at:?}");
+        assert_eq!(
+            binding_state(&mut fixture),
+            RepositoryWorktreeBindingState::FreshReserved
+        );
+    }
+}
+
+#[test]
+fn a_marker_changed_after_it_is_written_is_not_recorded() {
+    type Change = fn(&Path);
+    let cases: [(Change, &str); 2] = [
+        (
+            |root| std::fs::write(root.join("stranger"), "not ours").unwrap(),
+            "cannot verify published recovery marker",
+        ),
+        (
+            |root| replace_with_same_bytes(&root.join(WORKTREE_ROOT_MARKER)),
+            "published marker does not belong to the reviewed recovery root",
+        ),
+    ];
+    for (change, reason) in cases {
+        let mut fixture = fresh_root_fixture(true);
+        let error = apply_tampered(
+            &mut fixture,
+            At::Checkpoint(Checkpoint::MarkerWritten),
+            |root| {
+                change(root);
+                Ok(())
+            },
+        );
+        assert!(error.contains(reason), "{error}");
+        assert!(fixture.root.join(WORKTREE_ROOT_MARKER).is_file());
+        assert_eq!(registry_rows(&fixture), Some(0));
+        assert_eq!(
+            binding_state(&mut fixture),
+            RepositoryWorktreeBindingState::FreshReserved
+        );
+    }
+}
+
+/// Once the row is durable, a root or marker that no longer matches it is not
+/// bound; the row stays for the operator.
+#[test]
+fn a_root_that_no_longer_matches_its_row_is_not_bound() {
+    type Change = fn(&Path);
+    let cases: [(Change, &str); 3] = [
+        (
+            |root| {
+                replace_root_with_empty_directory(root);
+            },
+            "reserved root changed after registry record",
+        ),
+        (
+            |root| std::fs::write(root.join("stranger"), "not ours").unwrap(),
+            "cannot verify recovery root after registry record",
+        ),
+        (
+            |root| std::fs::remove_file(root.join(WORKTREE_ROOT_MARKER)).unwrap(),
+            "durable registry row does not match the reviewed root marker and identity",
+        ),
+    ];
+    for (change, reason) in cases {
+        let mut fixture = fresh_root_fixture(true);
+        let error = apply_tampered(
+            &mut fixture,
+            At::Checkpoint(Checkpoint::RegistryRecorded),
+            |root| {
+                change(root);
+                Ok(())
+            },
+        );
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(registry_rows(&fixture), Some(1));
+        assert_eq!(
+            binding_state(&mut fixture),
+            RepositoryWorktreeBindingState::FreshReserved
+        );
+    }
+}
+
+/// A directory that refuses writes stops the apply with nothing half made, and
+/// the same reservation binds once it is writable.
+#[test]
+fn a_root_or_parent_that_refuses_writes_is_retried_cleanly() {
+    let mut fixture = fresh_root_fixture(false);
+    let parent = fixture.root.parent().unwrap().to_path_buf();
+    set_mode(&parent, 0o500);
+    let plan = fixture.broker.fresh_worktree_root_recovery_plan().unwrap();
+    let error = apply_refused(&mut fixture, &plan.digest);
+    set_mode(&parent, 0o700);
+    assert!(
+        error.contains("cannot create reserved root without replacement"),
+        "{error}"
+    );
+    assert!(!fixture.root.exists());
+    assert_reserved_and_unregistered(&mut fixture);
+    assert_next_apply_binds(&mut fixture);
+
+    let mut fixture = fresh_root_fixture(true);
+    set_mode(&fixture.root, 0o500);
+    let plan = fixture.broker.fresh_worktree_root_recovery_plan().unwrap();
+    let error = apply_refused(&mut fixture, &plan.digest);
+    set_mode(&fixture.root, 0o700);
+    assert!(
+        error.contains("cannot create marker without replacement"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_dir(&fixture.root).unwrap().count(), 0);
+    assert_reserved_and_unregistered(&mut fixture);
+    assert_next_apply_binds(&mut fixture);
+}
+
+#[test]
+fn an_apply_that_cannot_plan_or_lock_changes_nothing() {
+    let mut fixture = fresh_root_fixture(true);
+    let plan = fixture.broker.fresh_worktree_root_recovery_plan().unwrap();
+
+    std::fs::write(fixture.root.join("stranger"), "not ours").unwrap();
+    let error = apply_refused(&mut fixture, &plan.digest);
+    assert!(
+        error.contains("cannot inspect reserved root for recovery"),
+        "{error}"
+    );
+    std::fs::remove_file(fixture.root.join("stranger")).unwrap();
+
+    let mut stage = fixture
+        .broker
+        .store_ref()
+        .db_path()
+        .as_os_str()
+        .to_os_string();
+    stage.push(".fresh-stage");
+    std::fs::write(&stage, "unfinished").unwrap();
+    let error = apply_refused(&mut fixture, &plan.digest);
+    assert!(
+        error.contains("refuses an unfinished fresh database stage"),
+        "{error}"
+    );
+    std::fs::remove_file(stage).unwrap();
+
+    assert_eq!(std::fs::read_dir(&fixture.root).unwrap().count(), 0);
+    assert_eq!(registry_rows(&fixture), None);
+    assert_reserved_and_unregistered(&mut fixture);
+}
+
+/// An initialized registry whose lock file is gone cannot be held exclusively,
+/// so nothing is written under the root.
+#[test]
+fn a_registry_that_cannot_be_held_exclusively_takes_no_marker() {
+    let mut fixture = fresh_root_fixture(true);
+    apply_tampered(
+        &mut fixture,
+        At::Checkpoint(Checkpoint::AfterRegistryInitializationBeforeMarker),
+        |_| Err("leave an empty registry behind".into()),
+    );
+    let lock = crate::worktree_registry::registry_path(&fixture.host_operation_database)
+        .unwrap()
+        .with_extension("lock");
+    std::fs::remove_file(lock).unwrap();
+    let plan = fixture.broker.fresh_worktree_root_recovery_plan().unwrap();
+
+    let error = apply_refused(&mut fixture, &plan.digest);
+
+    assert!(
+        error.contains("recovery preflight refused before root writes")
+            && error.contains("exclusion is not held"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_dir(&fixture.root).unwrap().count(), 0);
+    assert_eq!(registry_rows(&fixture), Some(0));
+    assert_reserved_and_unregistered(&mut fixture);
+}
+
+/// An apply stopped between publishing and tidying the Cargo defaults leaves
+/// them for the next apply to finish.
+#[test]
+fn a_cargo_publication_that_cannot_finish_is_completed_by_a_later_apply() {
+    let mut fixture = fresh_root_fixture(true);
+    apply_tampered(
+        &mut fixture,
+        At::Checkpoint(Checkpoint::RegistryRowDurablyRecordedBeforeBinding),
+        |_| Err("stop after the row".into()),
+    );
+    let cargo = fixture.root.join(".cargo");
+    create_private_directory(&cargo);
+    let temporary = cargo.join(".config.toml-abc123");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)
+        .unwrap()
+        .write_all(crate::broker::WORKTREE_CARGO_CONFIG.as_bytes())
+        .unwrap();
+    set_mode(&cargo, 0o500);
+    let plan = fixture.broker.fresh_worktree_root_recovery_plan().unwrap();
+
+    let error = apply_refused(&mut fixture, &plan.digest);
+
+    set_mode(&cargo, 0o700);
+    assert!(
+        error.contains("cannot finalize reviewed Cargo defaults before binding"),
+        "{error}"
+    );
+    assert!(temporary.is_file());
+    assert!(!cargo.join("config.toml").exists());
+    assert_eq!(
+        binding_state(&mut fixture),
+        RepositoryWorktreeBindingState::FreshReserved
+    );
+    assert_next_apply_binds(&mut fixture);
+    assert!(!temporary.exists());
+    assert_eq!(
+        std::fs::read(cargo.join("config.toml")).unwrap(),
+        crate::broker::WORKTREE_CARGO_CONFIG.as_bytes()
+    );
+}
