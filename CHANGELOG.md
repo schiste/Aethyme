@@ -10,6 +10,7 @@ artifacts and their exact source revision are recorded in each signed
 
 - Under coordinated maintenance, a queued `git gc` is stopped after 30 minutes instead of holding up every other repository without limit.
 - Under coordinated maintenance, a damaged queue file no longer turns cleanup off silently. Cleanup runs without waiting its turn, and the command metrics record why.
+- **Automatic cleanup keeps an adopted checkout that holds another Git repository in an ignored folder.** The recovery snapshot does not save ignored files, so a clone there, with its unpushed commits, was deleted with the checkout. Such a checkout is now kept as `adopted_nested_repository`. Folders a package manager or Cargo can rebuild are not searched.
 
 ## [0.8.292] - 2026-12-27
 

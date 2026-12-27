@@ -182,6 +182,7 @@ use verification_slot_move::slot_is_under_temporary_root;
 pub(crate) use verification_slot_move::trash_verification_slot_in;
 
 mod adopted;
+mod adopted_nested;
 mod adopted_scope;
 mod archive_lookup;
 mod artifact_use_checks;
