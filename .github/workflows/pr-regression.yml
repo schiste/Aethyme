@@ -19,6 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      base: ${{ steps.paths.outputs.base }}
       contracts: ${{ steps.paths.outputs.contracts }}
       evaluation: ${{ steps.paths.outputs.evaluation }}
       macos: ${{ steps.paths.outputs.macos }}
@@ -30,14 +31,14 @@ jobs:
           persist-credentials: false
           fetch-depth: 2
       - run: bash .github/scripts/test-oss-checkout-credentials.sh .github/workflows/pr-regression.yml --workflow-only
-      # Compare the merge commit with its base. Include deletions and both
-      # sides of a rename, including changes beyond GitHub's 300-path filter.
+      # The event base can lag the actual merge and be absent at depth two.
+      # Use the merge's first parent for both path and Rust test selection.
       - id: paths
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
         shell: bash
         run: |
           set -euo pipefail
+          BASE=$(git rev-parse --verify HEAD^1)
+          echo "base=$BASE" >> "$GITHUB_OUTPUT"
           git diff --no-renames --name-only -z "$BASE" HEAD |
             python3 .github/scripts/pr-regression.py >> "$GITHUB_OUTPUT"
 
@@ -107,7 +108,7 @@ jobs:
           tool: cargo-nextest@0.9.146
       - if: needs.scope.outputs.rust == 'true'
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+          BASE: ${{ needs.scope.outputs.base }}
           CARGO_BUILD_JOBS: "3"
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_PROFILE_TEST_DEBUG: "0"
