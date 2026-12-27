@@ -20,7 +20,13 @@ name: macOS tests
 # waited 6-10 min for a runner and blocked every merge on it.
 #
 # A release gate since 2026-12-27: release.yml publishes nothing until this
-# suite passed on the tag. Not a required check on pull requests.
+# suite passed on the tagged commit. Not a required check on pull requests.
+#
+# Dispatch it on the release branch head before the tag (releasing.md): a
+# failing test then costs a fix and not a version number, and the tag's run
+# takes that verdict instead of repeating about 80 minutes. Only a green run
+# of this workflow on exactly the tagged commit counts
+# (find-macos-tests.sh); without one, the tag runs the suite itself.
 #
 # Runner: every macOS job runs on `macos-26-intel`. Free Apple Silicon
 # machines are too scarce: 28% of `macos-15` jobs between 2026-12-12 and
@@ -68,8 +74,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Only for a tag: a dispatched run always tests, so a verdict that is reused
+  # comes from tests that ran. A failed lookup means that the suite runs.
+  macos-tests-earlier:
+    name: macOS tests (look for an earlier run)
+    runs-on: ubuntu-latest
+    # A run still going is waited for.
+    timeout-minutes: 180
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.lookup.outputs.run }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Look for a run that tested this commit
+        id: lookup
+        if: ${{ github.event_name == 'push' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/find-macos-tests.sh >> "$GITHUB_OUTPUT"
+
   macos-tests-build:
     name: macOS tests (build)
+    needs: macos-tests-earlier
+    if: ${{ needs.macos-tests-earlier.outputs.run == '' }}
     runs-on: macos-26-intel
     defaults:
       run:
@@ -234,6 +267,8 @@ jobs:
   # nextest runs neither example targets nor doctests.
   macos-tests-examples-doctests:
     name: macOS tests (examples and doctests)
+    needs: macos-tests-earlier
+    if: ${{ needs.macos-tests-earlier.outputs.run == '' }}
     runs-on: macos-26-intel
     defaults:
       run:
@@ -268,7 +303,7 @@ jobs:
   # as unavailable.
   macos-tests:
     name: macOS tests
-    needs: [macos-tests-build, macos-tests-shard, macos-tests-examples-doctests]
+    needs: [macos-tests-earlier, macos-tests-build, macos-tests-shard, macos-tests-examples-doctests]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
@@ -279,12 +314,17 @@ jobs:
 
       - name: Require every part of the suite
         env:
+          EARLIER: ${{ needs.macos-tests-earlier.outputs.run }}
           BUILD: ${{ needs.macos-tests-build.result }}
           SHARDS: ${{ needs.macos-tests-shard.result }}
           EXAMPLES: ${{ needs.macos-tests-examples-doctests.result }}
         run: |
           set -euo pipefail
-          echo "build=$BUILD shards=$SHARDS examples=$EXAMPLES"
+          echo "earlier_run=$EARLIER build=$BUILD shards=$SHARDS examples=$EXAMPLES"
+          if [ -n "$EARLIER" ]; then
+            echo "This commit passed in https://github.com/$GITHUB_REPOSITORY/actions/runs/$EARLIER" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           [[ "$BUILD" == success && "$SHARDS" == success && "$EXAMPLES" == success ]]
 
       - name: Download the shard reports

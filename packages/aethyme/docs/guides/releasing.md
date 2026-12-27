@@ -98,6 +98,14 @@ the requested version change.
    overlap the gates and the suite. The tag run uses a build on exactly its own
    commit; without one, it starts the build itself. A build on any other commit
    is ignored, because the binaries embed their commit.
+
+   Start the macOS tests on that same commit at the same time:
+   `gh workflow run macos-tests.yml --ref <release branch>`. They take about 80
+   minutes and gate publication, so a failing test found here costs a branch
+   fix and not a version number. Tag once they pass: the tag run takes a green
+   run on exactly its own commit instead of testing again. Tagged earlier, it
+   waits for a run still going, and tests itself when there is none or it
+   failed.
 6. Once the pre-tag gates passed, create and push the matching annotated tag on the **release branch head**
    (the commit with the generated files), through the coordinated Git lane.
    Do not wait for the merge and do not run the suite on the branch first:
@@ -116,7 +124,7 @@ the requested version change.
    | `Publish the macOS release` | **Phase one.** Needs the gates, the suite, provenance, the aarch64 darwin build and the macOS tests only (not the Linux or Windows builds). Re-verifies provenance, signs the aarch64 archive (per-asset cosign bundle), and creates the GitHub release as a draft and not as the latest release (`install.sh` and self-update read `releases/latest`, which needs the manifest and installer that only phase two attaches), uploads the aarch64 archive, its `.sigstore.json` bundle and `SHA256SUMS.macos`, checks the exact asset set, waits up to 45 minutes for proof that this archive runs on Apple Silicon (step 7), and only then publishes, as its last step. A run cancelled earlier leaves a draft that a rerun finishes. |
    | `Attach the remaining targets and the manifest` | **Phase two.** Needs every job above. Checks the published aarch64 bytes against the run artifacts, builds and signs the all-targets manifest (four tarballs; self-update reads it and accepts whatever targets it names), checks that every remaining target is there, attaches everything not already on the release, and makes the release the latest one. |
    | `Homebrew tap` | After every target is attached. |
-   | `macOS tests` | After the gates, the suite and the darwin build succeeded (so it never takes a runner from it, and never keeps the run open while a cancelled build waits for its rerun). It runs on free Intel Macs (`macos-26-intel`) like the build, so it tests macOS on x86_64; the suite runs on Apple Silicon in the nightly. **A gate since 0.8.293:** nothing is published until it passes. |
+   | `macOS tests` | After the gates, the suite and the darwin build succeeded (so it never takes a runner from it, and never keeps the run open while a cancelled build waits for its rerun). It runs on free Intel Macs (`macos-26-intel`) like the build, so it tests macOS on x86_64; the suite runs on Apple Silicon in the nightly. **A gate since 0.8.293:** nothing is published until it passes. A run from before the tag that passed on the tagged commit counts (step 5), and nothing is tested again. |
 
    Everything runs on free GitHub-hosted runners; never switch a job to a
    paid or larger runner. A failure after phase one leaves a published but not
@@ -197,8 +205,9 @@ the requested version change.
    the suite and the darwin build are done. Read its verdict from the job named `macOS tests / macOS
    tests`: `gh run list --workflow release.yml --branch vX.Y.Z --json
    databaseId`, then `gh run view <id> --json jobs`. It is a release gate:
-   nothing is published, and the tap is not updated, until it passes. Expect 30
-   to 75 minutes between the darwin build and publication.
+   nothing is published, and the tap is not updated, until it passes. When it
+   did not pass before the tag (step 5), expect about 80 minutes between the
+   darwin build and publication.
    Do not rerun a macOS test job that failed on a runner: nextest already ran
    the failing test twice there. Fix the test on `main` and cut the next
    version. The reruns of 0.8.290 and 0.8.291 repeated one failure up to six

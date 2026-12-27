@@ -1367,6 +1367,7 @@ fn macos_tests_run_the_workspace_suite_per_release() {
             "    needs: [verify-release-source, fast-gates, suite, build-macos-aarch64]",
             "    if: ${{ success() && github.ref_type == 'tag' }}",
             "    permissions:",
+            "      actions: read",
             "      contents: read",
             "    uses: ./.github/workflows/macos-tests.yml",
         ]
@@ -1483,8 +1484,21 @@ fn macos_tests_run_the_workspace_suite_per_release() {
 
     let verdict = block(&macos, "  macos-tests:");
     assert!(verdict.contains(
-        &"    needs: [macos-tests-build, macos-tests-shard, macos-tests-examples-doctests]"
+        &"    needs: [macos-tests-earlier, macos-tests-build, macos-tests-shard, macos-tests-examples-doctests]"
     ));
+
+    // A tag takes the verdict of a run on the same commit from before it. Only
+    // a tag looks for one, and only an answer skips the jobs that test.
+    let earlier = block(&macos, "  macos-tests-earlier:");
+    assert!(earlier.contains(&"        if: ${{ github.event_name == 'push' }}"));
+    assert!(
+        earlier.contains(
+            &"        run: bash .github/scripts/find-macos-tests.sh >> \"$GITHUB_OUTPUT\""
+        )
+    );
+    let reused = "    if: ${{ needs.macos-tests-earlier.outputs.run == '' }}";
+    assert!(build.contains(&reused) && examples_job.contains(&reused));
+    assert!(oss.contains("bash .github/scripts/test-find-macos-tests.sh"));
     assert!(verdict.contains(
         &"          [[ \"$BUILD\" == success && \"$SHARDS\" == success && \"$EXAMPLES\" == success ]]"
     ));
