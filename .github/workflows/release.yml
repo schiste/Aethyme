@@ -19,8 +19,12 @@ name: Release binaries
 #                           the first one that release-macos-build.yml
 #                           finishes on an Apple Silicon or an Intel runner
 #   build / build-windows   the Linux and Windows archives
-#   release-macos           phase one; needs the gates, the suite and
-#                           build-macos-aarch64 only: signs the aarch64
+#   macos-tests             the workspace suite on macOS (macos-tests.yml),
+#                           once the gates, the suite and the darwin build
+#                           passed; nothing is published before it passes
+#   release-macos           phase one; needs the gates, the suite,
+#                           build-macos-aarch64 and macos-tests only: signs
+#                           the aarch64
 #                           archive, drafts the GitHub release with it and its
 #                           cosign bundle, waits for proof that this archive
 #                           ran on an Apple Silicon Mac (a commit status, see
@@ -530,8 +534,11 @@ jobs:
   # succeeded: GitHub cancels a build no macOS runner picked up in 15
   # minutes, and a job can be rerun only once its run is over, so tests started
   # after a cancelled build held up its rerun (by 66 minutes on v0.8.285).
-  # Rerunning the build starts them. Publication does not wait for it; it is no
-  # release gate.
+  # Rerunning the build starts them. `release-macos` waits for it (since
+  # 2026-12-27): v0.8.290 to v0.8.292 were public when it failed, the last one
+  # 76 minutes after publication. A failure publishes nothing and needs a
+  # fix and a new version. A job that never got a runner is rerun, and
+  # publication follows.
   macos-tests:
     name: macOS tests
     needs: [verify-release-source, fast-gates, suite, build-macos-aarch64]
@@ -541,15 +548,15 @@ jobs:
     uses: ./.github/workflows/macos-tests.yml
 
   # Phase one of publication: the signed macOS arm64 release, as soon as the
-  # gates, the suite, the provenance check and the aarch64 darwin build are
-  # done. The Linux and Windows builds are not waited for. It creates
+  # gates, the suite, the provenance check, the aarch64 darwin build and the
+  # macOS tests are done. The Linux and Windows builds are not waited for. It creates
   # the GitHub release with the aarch64 archive, its per-asset cosign bundle
   # (the manifest that self-update reads is signed by `release`, once every
   # target exists), and its checksum. It stays a draft until a commit status
   # proves that this very archive ran on an Apple Silicon Mac.
   release-macos:
     name: Publish the macOS release
-    needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos-aarch64]
+    needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos-aarch64, macos-tests]
     if: ${{ success() && github.event_name == 'push' && github.ref_type == 'tag' }}
     # Two runs for one tag never edit its draft at once.
     concurrency:

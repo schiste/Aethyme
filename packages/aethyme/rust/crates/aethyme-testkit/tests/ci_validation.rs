@@ -1105,14 +1105,14 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
         ["  actions: read", "  contents: read"]
     );
 
-    // Two-phase publication: macOS arm64 first, from the gates and the aarch64
-    // darwin build alone; the full release attaches the rest, with the signed
+    // Two-phase publication: macOS arm64 first, from the gates, the aarch64
+    // darwin build and the macOS tests alone; the full release attaches the rest, with the signed
     // manifest, once every target is built and the macOS release exists.
     let publish_if =
         &"    if: ${{ success() && github.event_name == 'push' && github.ref_type == 'tag' }}";
     let macos_release = block(&release, "  release-macos:");
     assert!(macos_release.contains(
-        &"    needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos-aarch64]"
+        &"    needs: [verify-release-source, fast-gates, cosign-installer-smoke, suite, build-macos-aarch64, macos-tests]"
     ));
     assert!(macos_release.contains(publish_if));
     assert!(
@@ -1335,7 +1335,8 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
 
 /// Every release tag runs the workspace suite on macOS, with the commands of
 /// the Linux shards. It stays off pull requests and off merges to main (each
-/// merge queued a ~55 minute run nobody read) and is no required check.
+/// merge queued a ~55 minute run nobody read). A release publishes nothing
+/// until it passed.
 ///
 /// release.yml calls it after the release builds rather than both starting on
 /// the tag push: on v0.8.185 its eight macOS jobs held the runners and a macOS
@@ -1356,8 +1357,7 @@ fn macos_tests_run_the_workspace_suite_per_release() {
         ["  workflow_call:", "  workflow_dispatch:"]
     );
     // The release calls it once the macOS build succeeded, never beside them nor
-    // after one GitHub cancelled (its rerun waits for the run to end), and
-    // publication does not wait for its verdict.
+    // after one GitHub cancelled (its rerun waits for the run to end).
     let release = workflow("release.yml");
     let call = block(&release, "  macos-tests:");
     assert_eq!(
@@ -1371,12 +1371,30 @@ fn macos_tests_run_the_workspace_suite_per_release() {
             "    uses: ./.github/workflows/macos-tests.yml",
         ]
     );
-    for job in ["  release-macos:", "  release:", "  homebrew-tap:"] {
+    // Nothing is published before it passed: the first job that publishes needs
+    // it, and every later one needs that job.
+    for (job, needed) in [
+        ("  release-macos:", "macos-tests"),
+        ("  release:", "release-macos"),
+        ("  homebrew-tap:", "release"),
+    ] {
+        let job_block = block(&release, job);
+        let needs = job_block
+            .iter()
+            .find_map(|line| line.trim().strip_prefix("needs: "))
+            .unwrap_or_else(|| panic!("{job} needs nothing"));
         assert!(
-            !block(&release, job)
-                .iter()
-                .any(|line| line.contains("needs:") && line.contains("macos-tests")),
-            "{job} must not wait for the macOS tests"
+            needs
+                .trim_matches(['[', ']'])
+                .split(", ")
+                .any(|name| name == needed),
+            "{job} must need {needed}: {needs}"
+        );
+        assert!(
+            !job_block.iter().any(|line| line.contains("always()")
+                || line.contains("!cancelled()")
+                || line.contains("failure()")),
+            "{job} must not run after a failure"
         );
     }
     assert_eq!(block(&macos, "permissions:"), ["  contents: read"]);

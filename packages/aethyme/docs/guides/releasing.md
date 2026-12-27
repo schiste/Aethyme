@@ -113,10 +113,10 @@ the requested version change.
    | `Build (aarch64-apple-darwin)` | The only darwin archive (`build-macos-aarch64`: its own job, so phase one can need it alone), uploaded as a run artifact. `release-macos-build.yml` builds it on a free Apple Silicon Mac (`macos-15`, fast but often not available) and a free Intel one (`macos-26-intel`, slow and unable to run it) at once; this job takes the first archive finished on the tagged commit and cancels the other build. The Intel build checks the architecture, the minimum macOS (11.0), the code signature, the embedded version and commit and the archive's contents, and its log says what was not run. There has been no archive for Intel Macs since 0.8.288. |
    | `Build (<linux target>)`, `Build (x86_64-pc-windows-msvc)` | The Linux and Windows archives (`build`, `build-windows`). |
    | `Cancel the release run (<job> failed)` | One small canceller per gate, suite, provenance check and build, each needing only its job, so the first failure cancels the whole run at once. |
-   | `Publish the macOS release` | **Phase one.** Needs the gates, the suite, provenance and the aarch64 darwin build only (not the Linux or Windows builds). Re-verifies provenance, signs the aarch64 archive (per-asset cosign bundle), and creates the GitHub release as a draft and not as the latest release (`install.sh` and self-update read `releases/latest`, which needs the manifest and installer that only phase two attaches), uploads the aarch64 archive, its `.sigstore.json` bundle and `SHA256SUMS.macos`, checks the exact asset set, waits up to 45 minutes for proof that this archive runs on Apple Silicon (step 7), and only then publishes, as its last step. A run cancelled earlier leaves a draft that a rerun finishes. |
+   | `Publish the macOS release` | **Phase one.** Needs the gates, the suite, provenance, the aarch64 darwin build and the macOS tests only (not the Linux or Windows builds). Re-verifies provenance, signs the aarch64 archive (per-asset cosign bundle), and creates the GitHub release as a draft and not as the latest release (`install.sh` and self-update read `releases/latest`, which needs the manifest and installer that only phase two attaches), uploads the aarch64 archive, its `.sigstore.json` bundle and `SHA256SUMS.macos`, checks the exact asset set, waits up to 45 minutes for proof that this archive runs on Apple Silicon (step 7), and only then publishes, as its last step. A run cancelled earlier leaves a draft that a rerun finishes. |
    | `Attach the remaining targets and the manifest` | **Phase two.** Needs every job above. Checks the published aarch64 bytes against the run artifacts, builds and signs the all-targets manifest (four tarballs; self-update reads it and accepts whatever targets it names), checks that every remaining target is there, attaches everything not already on the release, and makes the release the latest one. |
    | `Homebrew tap` | After every target is attached. |
-   | `macOS tests` | After the gates, the suite and the darwin build succeeded (so it never takes a runner from it, and never keeps the run open while a cancelled build waits for its rerun). It runs on free Intel Macs (`macos-26-intel`) like the build, so it tests macOS on x86_64; the suite runs on Apple Silicon in the nightly. Not a gate. |
+   | `macOS tests` | After the gates, the suite and the darwin build succeeded (so it never takes a runner from it, and never keeps the run open while a cancelled build waits for its rerun). It runs on free Intel Macs (`macos-26-intel`) like the build, so it tests macOS on x86_64; the suite runs on Apple Silicon in the nightly. **A gate since 0.8.293:** nothing is published until it passes. |
 
    Everything runs on free GitHub-hosted runners; never switch a job to a
    paid or larger runner. A failure after phase one leaves a published but not
@@ -196,13 +196,15 @@ the requested version change.
    binaries" run, as the `macOS tests` job group that starts once the gates,
    the suite and the darwin build are done. Read its verdict from the job named `macOS tests / macOS
    tests`: `gh run list --workflow release.yml --branch vX.Y.Z --json
-   databaseId`, then `gh run view <id> --json jobs`. It is not a release gate:
-   the release is attached, and the tap updated, without waiting for it.
+   databaseId`, then `gh run view <id> --json jobs`. It is a release gate:
+   nothing is published, and the tap is not updated, until it passes. Expect 30
+   to 75 minutes between the darwin build and publication.
    Do not rerun a macOS test job that failed on a runner: nextest already ran
-   the failing test twice there, so fix the test on `main` instead. The reruns
-   of 0.8.290 and 0.8.291 repeated one failure up to six times, for hours. To
-   rerun only the jobs that never got a runner, dispatch `Rerun jobs without a
-   runner` with the release's `run_id`.
+   the failing test twice there. Fix the test on `main` and cut the next
+   version. The reruns of 0.8.290 and 0.8.291 repeated one failure up to six
+   times, for hours. To rerun only the jobs that never got a runner, dispatch
+   `Rerun jobs without a runner` with the release's `run_id`; publication
+   follows without a new tag.
 7. Prove that the Apple Silicon archive runs. When `Publish the macOS release`
    reaches its step `Wait for proof that the archive runs on Apple Silicon`,
    run, on an Apple Silicon Mac, from the release worktree:
