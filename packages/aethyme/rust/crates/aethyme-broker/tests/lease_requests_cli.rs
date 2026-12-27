@@ -608,6 +608,12 @@ fn a_holder_gone_within_the_grace_is_not_granted_against() {
 
     holder.stop();
     let status = fx.json_as("0", &["status", "--full", "--json"]);
+    assert_eq!(
+        state(&status)["state"],
+        "pending",
+        "a lease that still holds is never granted against: {status}"
+    );
+    assert!(fx.holds(holding), "the holder keeps its lease");
     assert!(
         status["lease_liveness"]
             .as_array()
@@ -618,12 +624,6 @@ fn a_holder_gone_within_the_grace_is_not_granted_against() {
                 && row["liveness_evidence"]["holds"] == true),
         "the holder is seen gone, still within its grace: {status}"
     );
-    assert_eq!(
-        state(&status)["state"],
-        "pending",
-        "a lease that still holds is never granted against: {status}"
-    );
-    assert!(fx.holds(holding), "the holder keeps its lease");
 
     // Control: the same sighting, past the grace.
     std::fs::write(
