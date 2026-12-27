@@ -30,14 +30,9 @@ fn rate(event: HookEvent) -> u64 {
 }
 
 impl HookSample {
-    /// Choose this invocation or not. Any non-empty `AETHYME_MEASURE_OUTPUT`
-    /// declines: an affirmative value writes the full row instead, and a
-    /// falsey one (`0`, `off`, ...) turns hook rows off. A repository that
-    /// has never recorded a command gets no row and no new directory.
+    /// Sample only after the caller has resolved the default mode.
+    /// A checkout without prior command logs gets no row or new directory.
     pub(crate) fn draw(repo: Option<&str>, event: HookEvent) -> Option<Self> {
-        if std::env::var_os("AETHYME_MEASURE_OUTPUT").is_some_and(|value| !value.is_empty()) {
-            return None;
-        }
         let cwd = repo.map_or_else(std::env::current_dir, |path| Ok(path.into()));
         let main_root = counter::recording_checkout(&cwd.ok()?)?;
         let rate = rate(event);

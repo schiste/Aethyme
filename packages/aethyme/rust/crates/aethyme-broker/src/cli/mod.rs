@@ -30,9 +30,7 @@ pub use surface::{
     removed_spelling_message, resolve, wants_help,
 };
 use telemetry::*;
-pub(crate) use telemetry::{
-    HookSample, output_measurement_opted_in as hook_metrics_enabled, record_hook_metric,
-};
+pub(crate) use telemetry::{HookSample, record_hook_metric};
 pub use telemetry::{measure_engine_command, run_knowledge};
 use watch::*;
 

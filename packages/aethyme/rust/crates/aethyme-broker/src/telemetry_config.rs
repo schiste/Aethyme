@@ -1,5 +1,8 @@
 //! Read at invocation time so one command's choices never affect the next.
 
+mod output;
+pub(crate) use output::{OutputMode, output_mode};
+
 fn affirmative(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
@@ -8,9 +11,7 @@ fn affirmative(value: &str) -> bool {
 }
 
 pub(crate) fn output_measurement_opted_in() -> bool {
-    std::env::var("AETHYME_MEASURE_OUTPUT")
-        .as_deref()
-        .is_ok_and(affirmative)
+    output_mode() == OutputMode::Full
 }
 
 /// An explicit opt-in or opt-out wins. Otherwise CI disables recording,

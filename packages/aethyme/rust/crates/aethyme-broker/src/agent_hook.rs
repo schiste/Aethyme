@@ -151,10 +151,13 @@ fn run_with_optional_build_banner(args: &[String], running_build_banner: Option<
     };
 
     let repo = parse_repo_flag(&args[1..]);
-    // Unmeasured, some invocations still write a compact timing row.
-    let opted_in = crate::cli::hook_metrics_enabled();
-    let sample = crate::cli::HookSample::draw(repo.as_deref(), event);
-    let measurement = (opted_in || sample.is_some()).then(|| {
+    use crate::telemetry_config::OutputMode;
+    let mode = crate::telemetry_config::output_mode();
+    let sample = match mode {
+        OutputMode::SampleHooks => crate::cli::HookSample::draw(repo.as_deref(), event),
+        OutputMode::Full | OutputMode::Disabled => None,
+    };
+    let measurement = (mode == OutputMode::Full || sample.is_some()).then(|| {
         (
             std::time::Instant::now(),
             crate::phase_telemetry::Recorder::default(),
