@@ -24,3 +24,5 @@ mod commands;
 mod redb_cli;
 #[path = "source_search.rs"]
 mod source_search;
+#[path = "staleness_probe.rs"]
+mod staleness_probe;
