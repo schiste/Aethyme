@@ -6459,6 +6459,27 @@ envelope's trailing newline and is zero for no successful delivery.
 The hook's wire format and exit contract are unchanged. The row measures
 the native invocation, excluding the host's process launch and shim time.
 
+Since 2026-12-25, with `AETHYME_MEASURE_OUTPUT` unset or empty, hooks write a
+compact row to the same ledger so that releases can be compared in real use:
+every `SessionStart`, one `UserPromptSubmit` or `Stop` in 10 and one
+`PreToolUse` or `PostToolUse` in 50. Its whole field set is `ts`,
+`aethyme_version`, `command`, `duration_ms`, `exit` (always 0),
+`output_bytes`, `hook_delivery`, `sample_rate` and `phase_timings_ms` (absent
+when no span took a millisecond). It has no session id, outcome, attribution
+or counts. Estimate hooks run as the sum of `sample_rate` over these rows; a
+reader that counts `hook.*` rows as calls, such as the per-release
+scoreboard, undercounts the sampled events, while its percentiles stay
+comparable within one event.
+
+- The count is per event and repository: one byte appended to
+  `.aethyme/run/hook-sample.<event>`, emptied every thousand samples. `rate`
+  is exact when hooks do not overlap an emptying.
+- Rows are written only where `.aethyme/logs` already exists, for any checkout
+  of that repository, registered session or not.
+- `AETHYME_MEASURE_OUTPUT=0` (or `false`, `no`, `off`) writes no hook row.
+- The append waits at most 10 ms for the metrics lock. The existing GC trim
+  applies to these rows by `ts`.
+
 ### Session scratch directories
 
 Introduced 2026-11-18. Every spawned session whose checkout sits in a
@@ -8110,6 +8131,21 @@ holds the workspace lock:
 | `jj_workspace_register` | Under the lock: add a workspace without files, apart from Git, from the registrar workspace. `jj_registrar_create` inside it is the first use in a repository. |
 | `jj_workspace_git_link` | Add the Git worktree at the base and point it at the workspace. |
 | `jj_workspace_materialize` | `jj sparse reset`: import that worktree's HEAD and write the files. |
+
+Since 2026-12-25 `jj_workspace_materialize` has its own parts (nested, so do
+not add them to it):
+
+| Phase | Work |
+| --- | --- |
+| `jj_materialize_sparse_reset` | The `jj sparse reset` child, from spawn to exit. |
+| `jj_materialize_git_lock_wait` | Inside it: the wait for JJ's import/export lock, from the lock trace. |
+| `jj_materialize_git_sync` | Inside it: the snapshot, import and export under that lock, from the lock trace. |
+| `jj_materialize_parent_check` | The `jj log` child that checks the workspace is on its base. |
+
+The reset minus its two traced parts is JJ's own work, which the broker cannot
+split further. The traced parts are absent when the caller set `JJ_LOG`, under
+a millisecond, or when JJ words its trace differently. The broker runs no Git
+command inside this step.
 
 The registrar is a JJ workspace named `aethyme.registrar` in
 `.aethyme/run/jj-registrar`, without files and without `.git`. In a workspace

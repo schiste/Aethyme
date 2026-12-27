@@ -150,7 +150,14 @@ fn run_with_optional_build_banner(args: &[String], running_build_banner: Option<
         return 0;
     };
 
-    let measurement = crate::cli::hook_metrics_enabled().then(|| {
+    let repo = parse_repo_flag(&args[1..]);
+    use crate::telemetry_config::OutputMode;
+    let mode = crate::telemetry_config::output_mode();
+    let sample = match mode {
+        OutputMode::SampleHooks => crate::cli::HookSample::draw(repo.as_deref(), event),
+        OutputMode::Full | OutputMode::Disabled => None,
+    };
+    let measurement = (mode == OutputMode::Full || sample.is_some()).then(|| {
         (
             std::time::Instant::now(),
             crate::phase_telemetry::Recorder::default(),
@@ -159,7 +166,6 @@ fn run_with_optional_build_banner(args: &[String], running_build_banner: Option<
     let _recording = measurement
         .as_ref()
         .map(|(_, spans)| crate::phase_telemetry::install(spans.clone()));
-    let repo = parse_repo_flag(&args[1..]);
     let mut payload = String::new();
     // Drain stdin before any early return: the caller writes the event
     // there and an unread pipe can surface as an error on their side.
@@ -207,15 +213,18 @@ fn run_with_optional_build_banner(args: &[String], running_build_banner: Option<
         None => (0, "unavailable"),
     };
     if let Some((started, spans)) = measurement {
-        crate::cli::record_hook_metric(
-            repo.as_deref(),
-            event,
-            started,
-            bytes,
-            delivery,
-            &spans,
-            resolved,
-        );
+        match sample {
+            Some(sample) => sample.record(event, started, bytes, delivery, &spans),
+            None => crate::cli::record_hook_metric(
+                repo.as_deref(),
+                event,
+                started,
+                bytes,
+                delivery,
+                &spans,
+                resolved,
+            ),
+        }
     }
     0
 }

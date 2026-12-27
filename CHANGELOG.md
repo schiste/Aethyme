@@ -4,6 +4,13 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [Unreleased]
+
+### Internal
+
+- **Hooks now sample local timings where `.aethyme/logs` already exists.** The log includes each session start, one in ten prompts or stops, and one in fifty tool hooks. Each short row records the release, event, duration, output size, phase timings and sampling rate. Rows omit paths, identifiers and text. Set `AETHYME_MEASURE_OUTPUT=0` to disable hook timing or `=1` for full measurement on every hook.
+- The time a Jujutsu start spends writing its files is recorded in parts.
+
 ## [0.8.291] - 2026-12-25
 
 Commands start faster, knowledge publishes in a fraction of the time, and the macOS tests run on machines that are available.
@@ -25,7 +32,7 @@ Commands start faster, knowledge publishes in a fraction of the time, and the ma
 
 ### Internal
 
-- Large broker files were split into smaller modules without a change in behaviour (#2672, #2676, #2678, #2687, #2689, #2690, #2691, #2695, #2698), with review and guidance rules following them (#2682, #2694).
+- Large broker files were split into smaller modules without a change in behaviour (#2672, #2676, #2678, #2687, #2689, #2690, #2691, #2695, #2696, #2698, #2699), with review and guidance rules following them (#2682, #2694).
 
 ### Release process
 

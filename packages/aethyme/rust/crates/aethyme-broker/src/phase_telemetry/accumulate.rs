@@ -29,12 +29,17 @@ impl Accumulated {
         }
     }
 
-    pub(super) fn add(&mut self, name: &'static str, start: Instant, end: Instant) {
+    pub(super) fn add_total(&mut self, name: &'static str, micros: u64) {
         let entry = self.totals.entry(name).or_default();
-        entry.micros = entry
-            .micros
-            .saturating_add(end.saturating_duration_since(start).as_micros() as u64);
+        entry.micros = entry.micros.saturating_add(micros);
         entry.count += 1;
+    }
+
+    pub(super) fn add(&mut self, name: &'static str, start: Instant, end: Instant) {
+        self.add_total(
+            name,
+            end.saturating_duration_since(start).as_micros() as u64,
+        );
         if matches!(
             name,
             "subprocess_git"
