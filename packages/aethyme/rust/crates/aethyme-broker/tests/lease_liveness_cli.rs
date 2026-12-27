@@ -275,3 +275,40 @@ fn an_unidentified_holder_is_unknown_and_never_treated_as_dead() {
         "unknown liveness keeps the lease conflicting"
     );
 }
+
+#[test]
+fn a_claim_within_the_grace_still_treats_the_gone_holder_as_live() {
+    let fx = fixture("schema = 1\n");
+    let mut holder = Agent::spawn();
+    let claimant = Agent::spawn();
+    let holding = fx.holding_session(&holder.pid(), "holder");
+    let claiming = fx.json_as(&claimant.pid(), &["start", "--task", "claimant", "--json"]);
+    let claiming = claiming["id"].as_i64().unwrap().to_string();
+
+    holder.stop();
+    fx.json_as("0", &["status", "--full", "--json"]);
+    let claim = fx.json_as(
+        &claimant.pid(),
+        &[
+            "advanced",
+            "leases",
+            "claim",
+            PATH,
+            "--session",
+            &claiming,
+            "--json",
+        ],
+    );
+
+    let warning = claim["warnings"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["session_id"] == holding))
+        .unwrap_or_else(|| panic!("no overlap with the holder: {claim}"));
+    assert!(
+        warning["reason"]
+            .as_str()
+            .unwrap()
+            .contains("a lease informs rather than blocks; coordinate"),
+        "within its grace the holder is still one to coordinate with: {claim}"
+    );
+}

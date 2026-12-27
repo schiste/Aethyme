@@ -1285,6 +1285,107 @@ fn a_remote_tip_head_contains_gets_a_plain_push_even_if_this_session_never_pushe
     );
 }
 
+/// A commit this session sent to some other ref says nothing about what it
+/// may replace on its own branch.
+#[test]
+fn a_tip_this_session_pushed_to_another_ref_is_not_leased() {
+    let fixture = Fixture::new();
+    fixture.authorize(true);
+    let (session, worktree) = fixture.session_with_commit();
+    let first = json(&fixture.push(session, &[]));
+    let branch = first["branch"].as_str().unwrap().to_string();
+    fixture.commit(&worktree, "second.txt", "two\n", "feat: second step");
+    let sent = git_output(&worktree, &["rev-parse", "HEAD"]);
+    let id = session.to_string();
+    let elsewhere = fixture.run(&[
+        "advanced",
+        "git",
+        "--session",
+        &id,
+        "--repo",
+        "acme/project",
+        "--effect",
+        "write",
+        "--reason",
+        "publish under another name",
+        "--",
+        "push",
+        "origin",
+        &format!("{sent}:refs/heads/elsewhere"),
+    ]);
+    assert!(elsewhere.status.success(), "{}", stderr(&elsewhere));
+    git(&worktree, &["commit", "--amend", "-qm", "feat: rewritten"]);
+    git(
+        &fixture.remote,
+        &["update-ref", &format!("refs/heads/{branch}"), &sent],
+    );
+
+    let refused = fixture.push(session, &[]);
+
+    assert_eq!(
+        fixture.remote_branch(&branch).as_deref(),
+        Some(sent.as_str()),
+        "the remote session branch is not replaced"
+    );
+    assert_eq!(refused.status.code(), Some(3), "{}", stderr(&refused));
+    let message = json_error::message(&refused);
+    assert!(
+        message.contains(&format!("origin/{branch} is at {sent}"))
+            && message.contains("this session did not push"),
+        "{message}"
+    );
+}
+
+/// A push whose result cannot be read back is not an ordinary failure: the
+/// refusal names the operation and how to settle it, so it is not retried.
+#[test]
+fn a_push_of_unknown_outcome_is_refused_with_its_recovery() {
+    let fixture = Fixture::new();
+    fixture.authorize(true);
+    let (session, _) = fixture.session_with_commit();
+    // The connection drops after the remote has listed its refs, so the
+    // write may have been sent, and stays down for the read back.
+    std::fs::write(
+        fixture.bin.join("ssh"),
+        r#"#!/bin/sh
+case "$*" in
+  *git-upload-pack*)
+    [ -e "$AETHYME_TEST_GIT_REMOTE/lost" ] && exit 1
+    exec git-upload-pack "$AETHYME_TEST_GIT_REMOTE" ;;
+  *git-receive-pack*)
+    : > "$AETHYME_TEST_GIT_REMOTE/lost"
+    git-receive-pack "$AETHYME_TEST_GIT_REMOTE" </dev/null
+    exec 1>&-
+    cat >/dev/null
+    exit 1 ;;
+esac
+exit 64
+"#,
+    )
+    .unwrap();
+
+    let refused = fixture.push(session, &[]);
+
+    let operations = fixture.session_push_operations();
+    let operation = operations.last().expect("the push is journaled");
+    assert_eq!(
+        operation.status,
+        aethyme_broker::OperationStatus::OutcomeUnknown,
+        "{}",
+        stderr(&refused)
+    );
+    let message = json_error::message(&refused);
+    for outcome in ["succeeded", "failed"] {
+        assert!(
+            message.contains(&format!(
+                "operations reconcile --operation {} --outcome {outcome}",
+                operation.id
+            )),
+            "an unknown push names its recovery: {message}"
+        );
+    }
+}
+
 /// A remote tip the session branch does not contain and this session never
 /// pushed, already known from a fetch, is refused before anything is
 /// journaled or sent, with the commands that resolve it.

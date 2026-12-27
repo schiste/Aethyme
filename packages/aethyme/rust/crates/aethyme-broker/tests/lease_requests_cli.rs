@@ -588,3 +588,51 @@ fn compact_status_keeps_new_pending_request_after_resolved_lease_is_reclaimed() 
     assert_eq!(compact_ids, pending);
     assert_eq!(compact["lease_release_requests"]["count"], 1);
 }
+
+#[test]
+fn a_holder_gone_within_the_grace_is_not_granted_against() {
+    let fx = fixture(VERIFY_ONLY);
+    let (mut holder, requester) = (Agent::spawn(), Agent::spawn());
+    let holding = fx.holder_as(&holder.pid());
+    let asking = fx.start_as(&requester.pid(), "asker");
+    let id = fx.request(&requester.pid(), asking)["request_id"].clone();
+    let state = |status: &serde_json::Value| {
+        status["lease_release_requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["request_id"] == id)
+            .cloned()
+            .unwrap()
+    };
+
+    holder.stop();
+    let status = fx.json_as("0", &["status", "--full", "--json"]);
+    assert_eq!(
+        state(&status)["state"],
+        "pending",
+        "a lease that still holds is never granted against: {status}"
+    );
+    assert!(fx.holds(holding), "the holder keeps its lease");
+    assert!(
+        status["lease_liveness"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["session_id"] == holding
+                && row["liveness"] == "stale"
+                && row["liveness_evidence"]["holds"] == true),
+        "the holder is seen gone, still within its grace: {status}"
+    );
+
+    // Control: the same sighting, past the grace.
+    std::fs::write(
+        fx.repo.join(".aethyme/config.toml"),
+        format!("{VERIFY_ONLY}[leases]\nstale_grace_minutes = 0\n"),
+    )
+    .unwrap();
+    let status = fx.json_as("0", &["status", "--full", "--json"]);
+    assert_eq!(state(&status)["state"], "granted", "{status}");
+    assert_eq!(state(&status)["resolution_reason"], "holder_stale");
+    assert!(!fx.holds(holding));
+}
