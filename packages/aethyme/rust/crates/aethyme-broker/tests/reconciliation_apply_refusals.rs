@@ -244,6 +244,7 @@ fn a_confirmation_that_is_not_a_digest_applies_nothing() {
             matches!(error, BrokerOpError::ReconciliationConfirmationNotSha256),
             "{error}"
         );
+        assert_eq!(repo.pending_intents(), 0);
         assert_eq!(repo.integration(), old);
         assert_eq!(repo.status(entry), MergeStatus::Promoted);
     }
@@ -255,6 +256,7 @@ fn a_journal_that_cannot_be_written_moves_no_ref() {
     repo.fail_statement("INSERT", "integration_reconciliation_intent");
     let error = repo.reconcile(Some(&digest), None, true).unwrap_err();
     assert!(error.to_string().contains("injected failure"), "{error}");
+    assert_eq!(repo.pending_intents(), 0);
     assert_eq!(repo.integration(), old);
     assert_eq!(repo.status(entry), MergeStatus::Promoted);
 }

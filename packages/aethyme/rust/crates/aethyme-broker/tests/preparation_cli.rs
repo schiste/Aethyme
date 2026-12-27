@@ -2027,6 +2027,7 @@ fn an_interrupted_run_resumes_after_its_last_finished_step() {
     counted.interrupt_after(1);
     let report = success_json(counted.prepare());
     assert_eq!(report["state"], "current");
+    assert_eq!(counted.state(), "current");
     assert_eq!(counted.runs(), (1, 2), "only the unfinished step ran");
 }
 
@@ -2038,6 +2039,7 @@ fn an_interrupted_run_with_a_missing_output_installs_everything_again() {
     std::fs::remove_dir_all(counted.temp.path().join("target")).unwrap();
     let report = success_json(counted.prepare());
     assert_eq!(report["state"], "current");
+    assert_eq!(counted.state(), "current");
     assert_eq!(counted.runs(), (2, 2));
 }
 

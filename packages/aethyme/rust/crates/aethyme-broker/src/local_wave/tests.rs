@@ -1865,7 +1865,8 @@ mod historical_source {
         let budget = "historical composition budget binding";
         let coverage = "historical recipe does not cover the full selected order";
         let lineage = "historical recipe input differs from its retained lineage";
-        let cases: [(fn(&mut CompositionSourcePayload), &str); 11] = [
+        type Rewrite = fn(&mut CompositionSourcePayload);
+        let cases: [(Rewrite, &str); 11] = [
             (|p| p.wave = dummy("9"), binding),
             (|p| p.revision = dummy("9"), binding),
             (
