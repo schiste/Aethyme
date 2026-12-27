@@ -202,7 +202,9 @@ the requested version change.
    Do not rerun a macOS test job that failed on a runner: nextest already ran
    the failing test twice there. Fix the test on `main` and cut the next
    version. The reruns of 0.8.290 and 0.8.291 repeated one failure up to six
-   times, for hours. To rerun only the jobs that never got a runner, dispatch
+   times, for hours. If its test step passed and only a step around it failed
+   (a checkout, a download, an upload), rerun that job: nothing in the tagged
+   commit needs a fix. To rerun only the jobs that never got a runner, dispatch
    `Rerun jobs without a runner` with the release's `run_id`; publication
    follows without a new tag.
 7. Prove that the Apple Silicon archive runs. When `Publish the macOS release`

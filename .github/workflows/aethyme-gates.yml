@@ -489,8 +489,11 @@ jobs:
             ../scripts/test-like-ci.sh --from-archive "$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst" --partition "hash:${{ matrix.shard }}/12"
           fi
 
+      # The report is telemetry: v0.8.293 stopped on a lost connection here, after
+      # every test of the shard had passed. The test step gives the verdict.
       - name: Upload the shard report
         if: ${{ always() }}
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: rust-tests-junit-shard-${{ matrix.shard }}
