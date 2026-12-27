@@ -380,3 +380,63 @@ fn a_checkout_that_cannot_be_archived_whole_is_not_planned() {
     );
     refused(&mut fixture, "nothing is retained");
 }
+
+/// The reason a resolve plan is refused with, having checked that the checkout,
+/// its work and its branch are still there and nothing was archived.
+fn disposition_refusal(fixture: &Closed, status_output_bytes: usize) -> String {
+    let error = fixture
+        .broker
+        .cleanup_resolve_plan_with_limits(
+            fixture.session.id,
+            status_output_bytes,
+            crate::git::MAX_CLEANUP_STATUS_PATH_FIELDS,
+            crate::git::MAX_CLEANUP_STATUS_OUTPUT_BYTES,
+            crate::git::MAX_CLEANUP_STATUS_PATH_FIELDS,
+        )
+        .expect_err("resolve must not plan an archive of this checkout");
+    fixture.assert_work_kept();
+    assert!(!fixture.broker.recovery_archive_root().unwrap().exists());
+    let BrokerOpError::CleanupResolveRefused { id, reason } = error else {
+        panic!("expected a resolve refusal, got {error:?}");
+    };
+    assert_eq!(id, fixture.session.id);
+    reason
+}
+
+#[test]
+fn a_checkout_with_an_unsafe_path_is_refused_with_that_disposition() {
+    // The registered path is now a link to a checkout outside the pool.
+    let fixture = Closed::new("unsafe path");
+    let moved = fixture.repository.with_file_name("moved-checkout");
+    std::fs::rename(&fixture.worktree, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &fixture.worktree).unwrap();
+
+    let reason = disposition_refusal(&fixture, crate::git::MAX_CLEANUP_STATUS_OUTPUT_BYTES);
+
+    assert!(
+        reason.starts_with("its worktree is unsafe_path (")
+            && reason.ends_with("), which resolve does not archive"),
+        "{reason}"
+    );
+    assert!(
+        std::fs::symlink_metadata(&fixture.worktree)
+            .unwrap()
+            .is_symlink()
+    );
+    assert!(moved.join("preserve.txt").is_file());
+}
+
+/// The status listing does not fit its bound, so nothing about the checkout is
+/// known.
+#[test]
+fn a_checkout_that_cannot_be_inspected_is_refused_with_that_disposition() {
+    let fixture = Closed::new("failed inspection");
+
+    let reason = disposition_refusal(&fixture, 1);
+
+    assert!(
+        reason.starts_with("its worktree is inspection_failed (")
+            && reason.ends_with("), which resolve does not archive"),
+        "{reason}"
+    );
+}

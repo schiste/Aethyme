@@ -1198,54 +1198,83 @@ mod fresh_root_recovery_inventory_tests {
         );
     }
 
+    /// Every root state whose plan is not applicable is refused with the
+    /// plan's own reason, before the root or the registry is written.
     #[test]
-    fn full_registry_refuses_before_creating_a_missing_reserved_root() {
-        let mut fixture = fresh_root_fixture(false);
-        let admission =
-            crate::worktree_registry::admit(&fixture.host_operation_database, &fixture.root)
-                .unwrap();
-        drop(admission);
-        let registry_path =
-            crate::worktree_registry::registry_path(&fixture.host_operation_database).unwrap();
-        let mut connection = rusqlite::Connection::open(&registry_path).unwrap();
-        let transaction = connection.transaction().unwrap();
-        for index in 0..crate::worktree_registry::MAX_RECORDS {
-            transaction
-                .execute(
-                    "INSERT INTO roots(key, payload) VALUES(?1, ?2)",
-                    rusqlite::params![format!("fixture-{index}"), "{}"],
-                )
-                .unwrap();
-        }
-        transaction.commit().unwrap();
+    fn a_full_registry_refuses_each_reserved_root_state_with_the_plans_reason() {
+        for (root_exists, marked) in [(false, false), (true, false), (false, true)] {
+            let mut fixture = fresh_root_fixture(root_exists);
+            if marked {
+                exact_marker_without_target_row(&mut fixture);
+            } else {
+                drop(
+                    crate::worktree_registry::admit(
+                        &fixture.host_operation_database,
+                        &fixture.root,
+                    )
+                    .unwrap(),
+                );
+            }
+            let registry_path =
+                crate::worktree_registry::registry_path(&fixture.host_operation_database).unwrap();
+            let mut connection = rusqlite::Connection::open(&registry_path).unwrap();
+            let transaction = connection.transaction().unwrap();
+            for index in 0..crate::worktree_registry::MAX_RECORDS {
+                transaction
+                    .execute(
+                        "INSERT INTO roots(key, payload) VALUES(?1, ?2)",
+                        rusqlite::params![format!("fixture-{index}"), "{}"],
+                    )
+                    .unwrap();
+            }
+            transaction.commit().unwrap();
+            let on_disk = |root: &Path| {
+                std::fs::read_dir(root).ok().map(|entries| {
+                    let mut names: Vec<_> =
+                        entries.map(|entry| entry.unwrap().file_name()).collect();
+                    names.sort();
+                    names
+                })
+            };
+            let before = on_disk(&fixture.root);
+            assert_eq!(before.is_some(), root_exists || marked);
 
-        let plan = fixture.broker.fresh_worktree_root_recovery_plan().unwrap();
-        assert!(!plan.can_apply);
-        assert_eq!(
-            plan.registry.row_count,
-            Some(crate::worktree_registry::MAX_RECORDS)
-        );
-        assert!(
-            fixture
+            let plan = fixture.broker.fresh_worktree_root_recovery_plan().unwrap();
+            assert!(!plan.can_apply);
+            assert_eq!(
+                plan.registry.row_count,
+                Some(crate::worktree_registry::MAX_RECORDS)
+            );
+            let refusal = plan.refusal.clone().unwrap();
+            assert!(
+                refusal.starts_with("worktree registry is full"),
+                "{refusal}"
+            );
+            let error = fixture
                 .broker
                 .apply_fresh_worktree_root_recovery(&plan.digest)
-                .is_err()
-        );
-        assert!(!fixture.root.exists());
-        let count: usize = rusqlite::Connection::open(&registry_path)
-            .unwrap()
-            .query_row("SELECT count(*) FROM roots", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(count, crate::worktree_registry::MAX_RECORDS);
-        assert_eq!(
-            fixture
-                .broker
-                .store()
-                .repository_worktree_binding()
+                .unwrap_err();
+            let BrokerOpError::WorktreeRootUnavailable { reason, .. } = error else {
+                panic!("expected the plan's refusal, got {error:?}");
+            };
+            assert_eq!(reason, refusal, "root_exists={root_exists} marked={marked}");
+
+            assert_eq!(on_disk(&fixture.root), before);
+            let count: usize = rusqlite::Connection::open(&registry_path)
                 .unwrap()
-                .state,
-            RepositoryWorktreeBindingState::FreshReserved
-        );
+                .query_row("SELECT count(*) FROM roots", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, crate::worktree_registry::MAX_RECORDS);
+            assert_eq!(
+                fixture
+                    .broker
+                    .store()
+                    .repository_worktree_binding()
+                    .unwrap()
+                    .state,
+                RepositoryWorktreeBindingState::FreshReserved
+            );
+        }
     }
 
     #[test]
