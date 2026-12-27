@@ -814,3 +814,124 @@ fn a_retired_package_store_that_cannot_be_removed_keeps_the_sweep_incomplete() {
         assert!(store_names(&f).is_empty(), "rotating={rotating}");
     }
 }
+
+/// The lease is given out by a database that exists. With none at the path, or
+/// a link standing in for it, nothing is removed and none is created.
+#[test]
+fn nothing_is_removed_without_a_regular_lease_database() {
+    for linked in [false, true] {
+        for store in [R.to_string(), format!("{R}{RETIRED_SUFFIX}")] {
+            let mut f = fixture();
+            let entry = filled(f.cache.join(&store).join(DEAD));
+            let path = f.root.join("lease.db");
+            if linked {
+                symlink(&f.db, &path).unwrap();
+            }
+            f.db = path;
+
+            assert_refused(f.sweep());
+
+            assert!(intact(&entry), "linked={linked} {store}");
+            assert_eq!(f.db.exists(), linked, "linked={linked} {store}");
+        }
+
+        let mut f = fixture();
+        let witnessed = f.witness_debt(R);
+        let other = filled(f.cache.join(OTHER).join(DEAD));
+        let path = f.root.join("lease.db");
+        if linked {
+            symlink(&f.db, &path).unwrap();
+        }
+        f.db = path;
+
+        assert_refused(f.sweep());
+
+        assert!(intact(&other), "linked={linked}");
+        assert!(witnessed.join("old-cache").is_file(), "linked={linked}");
+        assert!(rotation_debt::read(&f.cache, R).unwrap().is_some());
+    }
+}
+
+/// Once the captured cache root stops being the one that was bound, the sweep
+/// removes nothing more: neither the next key nor the next repository.
+#[test]
+fn a_binding_that_changes_during_a_removal_stops_every_later_removal() {
+    let second_key = "dddddddddddd";
+    let stores = [
+        [(R.to_string(), DEAD), (R.to_string(), second_key)],
+        [(R.to_string(), DEAD), (OTHER.to_string(), DEAD)],
+        [
+            (format!("{R}{RETIRED_SUFFIX}"), DEAD),
+            (format!("{OTHER}{RETIRED_SUFFIX}"), DEAD),
+        ],
+    ];
+    for entries in stores {
+        let f = fixture();
+        let outer = f.root.join("outer");
+        std::fs::create_dir(&outer).unwrap();
+        let binding = initialized_storage_cache_root_binding(&outer, &f.db);
+        let paths = entries
+            .iter()
+            .map(|(store, key)| filled(binding.path.join(store).join(key)))
+            .collect::<Vec<_>>();
+        let main = f.root.join("main");
+        let mut unlinks = 0;
+
+        let report = f.sweep_with(
+            None,
+            Some(&binding),
+            &binding.path,
+            |_| Ok(vec![main.clone()]),
+            &mut || {
+                unlinks += 1;
+                if unlinks == 1 {
+                    change_cache_root_coordinator(&binding);
+                }
+                Ok(())
+            },
+        );
+
+        assert_refused(report);
+        assert_eq!(unlinks, 1, "{entries:?}: a later entry was touched");
+        for path in paths {
+            assert!(intact(&path), "{}", path.display());
+        }
+    }
+}
+
+/// A lease that cannot be given back leaves the pass incomplete, so it is run
+/// again, even though the entry is gone.
+#[test]
+fn a_lease_that_cannot_be_released_leaves_the_sweep_incomplete() {
+    for store in [R.to_string(), format!("{R}{RETIRED_SUFFIX}")] {
+        let f = fixture();
+        let entry = filled(f.cache.join(&store).join(DEAD));
+        let main = f.root.join("main");
+        let mut superseded = false;
+
+        let report = f.sweep_with(
+            None,
+            None,
+            &f.cache,
+            |_| Ok(vec![main.clone()]),
+            &mut || {
+                if !superseded {
+                    superseded = true;
+                    let changed = rusqlite::Connection::open(&f.db)
+                        .unwrap()
+                        .execute(
+                            "UPDATE resource_leases SET generation = generation + 1000",
+                            [],
+                        )
+                        .unwrap();
+                    assert_eq!(changed, 1);
+                }
+                Ok(())
+            },
+        );
+
+        assert!(!report.complete, "{store}: {report:?}");
+        assert_eq!(report.entries_removed, 1, "{store}");
+        assert!(!entry.exists(), "{store}");
+    }
+}

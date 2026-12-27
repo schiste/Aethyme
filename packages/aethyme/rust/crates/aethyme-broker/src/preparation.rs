@@ -502,6 +502,9 @@ mod before_step_test_hook {
     }
 }
 
+#[cfg(all(test, unix))]
+mod prepare_failure_tests;
+
 #[cfg(test)]
 mod tests {
     /// The idle strip's marker makes preparation read stale until a later

@@ -2226,3 +2226,234 @@ fn a_prepare_while_the_recorded_one_is_in_progress_is_refused_and_runs_no_step()
     assert_eq!(counted.runs(), (0, 0), "a step ran");
     assert_eq!(std::fs::read(counted.record_path()).unwrap(), record);
 }
+
+fn failure_message(output: Output) -> String {
+    assert!(!output.status.success(), "{output:?}");
+    json_error::message(&output)
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn a_repository_without_preparation_steps_is_refused_and_records_nothing() {
+    let counted = Counted::new("mkdir -p node_modules");
+    std::fs::remove_file(counted.temp.path().join(".aethyme/prepare.toml")).unwrap();
+
+    let message = failure_message(counted.prepare());
+
+    assert!(
+        message.contains("repository declares no preparation steps"),
+        "{message}"
+    );
+    assert!(!counted.record_path().exists());
+}
+
+#[test]
+fn an_input_that_cannot_be_read_is_refused_before_any_step() {
+    let counted = Counted::new("mkdir -p node_modules");
+    let input = counted.temp.path().join("Cargo.lock");
+    std::fs::remove_file(&input).unwrap();
+    std::fs::create_dir(&input).unwrap();
+
+    let message = failure_message(counted.prepare());
+
+    assert!(message.contains("Cargo.lock"), "{message}");
+    assert_eq!(counted.runs(), (0, 0));
+    assert!(!counted.record_path().exists());
+}
+
+/// A verdict that cannot be written is not reported as ready, and the next
+/// run that can write it accepts the finished install.
+#[cfg(unix)]
+#[test]
+fn an_accepted_interrupted_run_that_cannot_be_recorded_stays_interrupted() {
+    let counted = Counted::new("mkdir -p node_modules");
+    success_json(counted.prepare());
+    counted.interrupt_after(2);
+    let records = counted.record_path().parent().unwrap().to_path_buf();
+    set_mode(&records, 0o500);
+
+    let refused = counted.prepare();
+    set_mode(&records, 0o700);
+
+    let message = failure_message(refused);
+    assert!(message.contains("run/preparation"), "{message}");
+    assert_eq!(counted.state(), "interrupted");
+    assert_eq!(counted.runs(), (1, 1), "nothing ran again");
+    success_json(counted.prepare());
+    assert_eq!(counted.state(), "current");
+    assert_eq!(counted.runs(), (1, 1));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_run_that_cannot_record_its_steps_is_not_ready_and_installs_again() {
+    // The first step, once, stops the record directory taking new files.
+    let counted = Counted::new(
+        "mkdir -p node_modules && { [ -e .aethyme/run/locked ] \
+         || { touch .aethyme/run/locked && chmod 500 .aethyme/run/preparation; }; }",
+    );
+    let records = counted.record_path().parent().unwrap().to_path_buf();
+
+    let refused = counted.prepare();
+    set_mode(&records, 0o700);
+
+    let message = failure_message(refused);
+    assert!(message.contains("run/preparation"), "{message}");
+    assert_eq!(counted.runs(), (1, 1));
+    assert_eq!(counted.state(), "interrupted");
+    success_json(counted.prepare());
+    assert_eq!(counted.state(), "current");
+    assert_eq!(counted.runs(), (2, 2), "no step was taken as finished");
+}
+
+#[test]
+fn a_step_log_that_cannot_be_written_does_not_fail_the_preparation() {
+    let counted = Counted::new("mkdir -p node_modules && echo installed >&2");
+    success_json(counted.prepare());
+    let mut logs = Vec::new();
+    find_step_logs(counted.temp.path(), &mut logs);
+    assert_eq!(logs.len(), 1, "where the step output is logged: {logs:?}");
+    std::fs::remove_file(&logs[0]).unwrap();
+    std::fs::create_dir(&logs[0]).unwrap();
+    std::fs::write(counted.temp.path().join("Cargo.lock"), "changed\n").unwrap();
+
+    let report = success_json(counted.prepare());
+
+    assert_eq!(report["state"], "current", "{report}");
+    assert_eq!(counted.runs(), (2, 2));
+    assert!(logs[0].is_dir());
+}
+
+fn find_step_logs(directory: &Path, found: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type().unwrap().is_dir() {
+            find_step_logs(&entry.path(), found);
+        } else if name == "preparation-output.log" || name.ends_with(".output.log") {
+            found.push(entry.path());
+        }
+    }
+}
+
+/// A runtime reinstalled with the same output keeps the preparation current,
+/// and the record takes the new executable so later reads need no probe.
+#[cfg(unix)]
+#[test]
+fn a_runtime_reinstalled_with_the_same_output_is_recorded_without_running_again() {
+    let counted = Counted::new("mkdir -p node_modules");
+    std::fs::create_dir_all(counted.temp.path().join(".aethyme/run")).unwrap();
+    let tool = counted.temp.path().join(".aethyme/run/tool");
+    let install = |body: &str| {
+        std::fs::write(&tool, format!("#!/bin/sh\necho v1\n{body}")).unwrap();
+        set_mode(&tool, 0o755);
+        std::fs::metadata(&tool).unwrap().len()
+    };
+    install("");
+    let config_path = counted.temp.path().join(".aethyme/prepare.toml");
+    let config = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(
+        &config_path,
+        format!(
+            "{config}\n[[runtimes]]\nname = \"tool\"\ncommand = [\"{}\"]\n",
+            tool.display()
+        ),
+    )
+    .unwrap();
+    success_json(counted.prepare());
+    let reinstalled = install("# reinstalled\n");
+
+    let report = success_json(counted.prepare());
+
+    assert_eq!(report["state"], "current");
+    assert_eq!(report["steps"], serde_json::json!([]));
+    assert_eq!(counted.runs(), (1, 1));
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(counted.record_path()).unwrap()).unwrap();
+    assert_eq!(record["runtimes"][0]["size"], reinstalled, "{record}");
+}
+
+/// The report states where the shared cache went and why.
+#[test]
+fn the_configured_shared_cache_root_is_reported_and_an_operator_root_wins() {
+    for (configured, operator, resolved, reason) in [
+        ("host", false, "host", "configured"),
+        ("worktree_volume", true, "host", "takes precedence"),
+        ("auto", true, "host", "takes precedence"),
+    ] {
+        let case = format!("{configured} operator={operator}");
+        let mut counted = Counted::new("mkdir -p node_modules");
+        counted.cache_root = operator.then(common::canonical_tempdir);
+        let config_path = counted.temp.path().join(".aethyme/prepare.toml");
+        let config = std::fs::read_to_string(&config_path).unwrap();
+        std::fs::write(
+            &config_path,
+            format!("{config}\n[shared_cache]\nroot = \"{configured}\"\nmax_bytes = 0\n"),
+        )
+        .unwrap();
+
+        let report = success_json(counted.prepare());
+
+        let placement = &report["package_store"]["cache_root_placement"];
+        assert_eq!(placement["resolved"], resolved, "{case}: {report}");
+        assert!(
+            placement["reason"].as_str().unwrap().contains(reason),
+            "{case}: {placement}"
+        );
+        assert_eq!(counted.runs(), (1, 1), "{case}");
+    }
+}
+
+/// Without its directory in the shared cache, no command runs and the lease is
+/// given back.
+#[test]
+fn a_cache_directory_that_cannot_be_created_runs_no_step() {
+    let mut counted = Counted::new(
+        "mkdir -p node_modules && echo \"$AETHYME_PREPARE_CACHE_DIR\" > .aethyme/run/cache-dir",
+    );
+    counted.cache_root = Some(common::canonical_tempdir());
+    success_json(counted.prepare());
+    let cache_dir =
+        std::fs::read_to_string(counted.temp.path().join(".aethyme/run/cache-dir")).unwrap();
+    let repository = Path::new(cache_dir.trim()).parent().unwrap().to_path_buf();
+    std::fs::write(counted.temp.path().join("Cargo.lock"), "changed\n").unwrap();
+    let status =
+        success_json(counted.cli(&["submit", "prepare", "status", "--session", &counted.session]));
+    let blocked = repository.join(&status["expected_digest"].as_str().unwrap()[..12]);
+    std::fs::write(&blocked, "in the way").unwrap();
+
+    let message = failure_message(counted.prepare());
+
+    assert!(
+        message.contains(blocked.file_name().unwrap().to_str().unwrap()),
+        "{message}"
+    );
+    assert_eq!(counted.runs(), (1, 1));
+    std::fs::remove_file(blocked).unwrap();
+    success_json(counted.prepare());
+    assert_eq!(counted.runs(), (2, 2));
+}
+
+#[test]
+fn a_lease_database_that_cannot_be_opened_runs_no_step() {
+    let counted = Counted::new("mkdir -p node_modules");
+    let database = counted.temp.path().join("host-state/host-resources.db");
+    if database.exists() {
+        std::fs::remove_file(&database).unwrap();
+    }
+    std::fs::create_dir_all(&database).unwrap();
+
+    let message = failure_message(counted.prepare());
+
+    assert!(
+        message.contains("host resource") || message.contains("host-resources"),
+        "{message}"
+    );
+    assert_eq!(counted.runs(), (0, 0));
+    assert!(!counted.record_path().exists());
+}

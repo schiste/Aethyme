@@ -311,6 +311,11 @@ thread_local! {
     /// rotation classified this many entries.
     pub(crate) static LISTING_STOPS_AFTER_FOR_TEST: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
+
+    /// Test hook: run once, between verifying an incomplete staging's record
+    /// and planning the checkout again to restart it.
+    pub(crate) static BEFORE_RESTART_PLAN_FOR_TEST: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 thread_local! {

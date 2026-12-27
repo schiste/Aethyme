@@ -9,6 +9,7 @@ type BundleWriter =
 /// What one apply is run with.
 struct Apply<'a> {
     retirement: bool,
+    witness: Option<&'a str>,
     sync: &'a dyn Fn(&Path) -> std::io::Result<()>,
     headroom: &'a dyn Fn(),
     writer: BundleWriter,
@@ -18,6 +19,7 @@ impl Default for Apply<'_> {
     fn default() -> Self {
         Self {
             retirement: true,
+            witness: None,
             sync: &sync_archive_directory,
             headroom: &|| {},
             writer: write_recovery_bundle_to_file,
@@ -75,7 +77,7 @@ impl Closed {
                 },
                 with.retirement,
                 false,
-                None,
+                with.witness,
                 None,
                 None,
                 RecoveryBundleWriter {
@@ -438,5 +440,173 @@ fn a_checkout_that_cannot_be_inspected_is_refused_with_that_disposition() {
         reason.starts_with("its worktree is inspection_failed (")
             && reason.ends_with("), which resolve does not archive"),
         "{reason}"
+    );
+}
+
+/// Cut an apply short after its staging directory and record exist.
+fn leave_incomplete_staging(fixture: &mut Closed, plan: &CleanupResolvePlan) {
+    let error = fixture
+        .apply(
+            &plan.digest,
+            Apply {
+                writer: interrupt_retirement_bundle_write,
+                ..Apply::default()
+            },
+        )
+        .unwrap_err();
+    assert!(error.contains("simulated interrupted"), "{error}");
+    assert!(staging(plan).is_dir());
+}
+
+#[test]
+fn a_retirement_lock_that_cannot_be_opened_refuses_the_apply() {
+    let mut fixture = Closed::new("unopenable lock");
+    let plan = fixture.retirement_plan();
+    let lock = crate::file_lock::repository_runtime_lock_path(
+        fixture.broker.main_root(),
+        &format!("checkout-retirement-{}.lock", fixture.session.id),
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(&lock);
+    std::fs::create_dir(&lock).unwrap();
+
+    let error = fixture.apply(&plan.digest, Apply::default()).unwrap_err();
+
+    assert!(
+        error.contains("cannot acquire the per-session retirement archive lock"),
+        "{error}"
+    );
+    fixture.assert_work_kept();
+    assert!(!plan.archive_root.exists());
+}
+
+/// A checkout that changes while an incomplete staging is being restarted is
+/// no longer what was confirmed: the staging is kept as it was.
+#[test]
+fn a_checkout_that_changes_before_the_restart_keeps_the_staging() {
+    let mut fixture = Closed::new("changes before restart");
+    let plan = fixture.retirement_plan();
+    leave_incomplete_staging(&mut fixture, &plan);
+    let added = fixture.worktree.join("late.txt");
+    BEFORE_RESTART_PLAN_FOR_TEST.set(Some(Box::new({
+        let added = added.clone();
+        move || std::fs::write(added, "written after the plan\n").unwrap()
+    })));
+
+    let error = fixture.apply(&plan.digest, Apply::default()).unwrap_err();
+
+    assert!(error.contains("is stale"), "{error}");
+    assert!(added.is_file());
+    fixture.assert_work_kept();
+    let partial = staging(&plan);
+    assert!(partial.join(BUNDLE_FILE).is_file(), "the staging is kept");
+    assert!(!partial.join(MANIFEST_FILE).exists());
+    assert!(!archive_path(&plan).exists());
+}
+
+/// A restarted staging must pass the same pin and durability steps as a fresh
+/// one before it is published.
+#[test]
+fn a_restarted_staging_that_cannot_be_pinned_or_synced_is_not_published() {
+    let mut fixture = Closed::new("restart pin failure");
+    let plan = fixture.retirement_plan();
+    leave_incomplete_staging(&mut fixture, &plan);
+    // A ref named like the namespace's parent blocks every pin below it.
+    git(
+        &fixture.repository,
+        &["update-ref", "refs/aethyme", &fixture.head],
+    );
+    let error = fixture.apply(&plan.digest, Apply::default()).unwrap_err();
+    assert!(error.contains("failed verification"), "{error}");
+    fixture.assert_work_kept();
+    assert!(staging(&plan).join(MANIFEST_FILE).is_file());
+    assert!(!archive_path(&plan).exists());
+
+    // The staging is synced once when written and again once pinned; the
+    // second of those fails, on a restart and on a fresh staging.
+    for restart in [true, false] {
+        let mut fixture = Closed::new("sync after pinning");
+        let plan = fixture.retirement_plan();
+        if restart {
+            leave_incomplete_staging(&mut fixture, &plan);
+        }
+        let partial = staging(&plan);
+        let syncs = std::cell::Cell::new(0);
+        let error = fixture
+            .apply(
+                &plan.digest,
+                Apply {
+                    sync: &|path: &Path| {
+                        if path.file_name() == partial.file_name() {
+                            syncs.set(syncs.get() + 1);
+                            if syncs.get() == 2 {
+                                return Err(std::io::Error::other("injected pinned sync failure"));
+                            }
+                        }
+                        sync_archive_directory(path)
+                    },
+                    ..Apply::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            error.contains("injected pinned sync failure"),
+            "restart={restart}: {error}"
+        );
+        assert_eq!(syncs.get(), 2, "restart={restart}");
+        fixture.assert_work_kept();
+        assert!(partial.join(MANIFEST_FILE).is_file());
+        assert!(!archive_path(&plan).exists(), "restart={restart}");
+
+        let outcome = fixture.apply(&plan.digest, Apply::default()).unwrap();
+        fixture.assert_removed_and_archived(&outcome);
+    }
+}
+
+/// The owner witness is part of what was confirmed, and a restart plans with
+/// the same witness.
+#[test]
+fn a_witnessed_retirement_is_confirmed_and_restarted_only_with_its_witness() {
+    let mut fixture = Closed::new("witnessed retirement");
+    let witness = "a".repeat(64);
+    let context = fixture
+        .broker
+        .cleanup_resolve_retirement_context_until(None)
+        .unwrap();
+    let plan = fixture
+        .broker
+        .cleanup_resolve_retirement_plan_with_witness_and_context(
+            fixture.session.id,
+            &witness,
+            &context,
+        )
+        .unwrap();
+
+    let error = fixture.apply(&plan.digest, Apply::default()).unwrap_err();
+    assert!(error.contains("is stale"), "{error}");
+    fixture.assert_work_kept();
+    assert!(!plan.archive_root.exists());
+
+    let witnessed = || Apply {
+        witness: Some(&witness),
+        ..Apply::default()
+    };
+    let error = fixture
+        .apply(
+            &plan.digest,
+            Apply {
+                writer: interrupt_retirement_bundle_write,
+                ..witnessed()
+            },
+        )
+        .unwrap_err();
+    assert!(error.contains("simulated interrupted"), "{error}");
+    fixture.assert_work_kept();
+
+    let outcome = fixture.apply(&plan.digest, witnessed()).unwrap();
+    fixture.assert_removed_and_archived(&outcome);
+    assert_eq!(
+        outcome.plan.retirement_witness_sha256.as_deref(),
+        Some(witness.as_str())
     );
 }

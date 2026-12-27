@@ -294,6 +294,18 @@ enum FreshRootRecoveryApplyCheckpoint {
     AfterRegistryInitializationBeforeMarker,
     MarkerDurablyPublishedBeforeRegistryRecord,
     RegistryRowDurablyRecordedBeforeBinding,
+    /// Test-only points between a step and the identity check that follows
+    /// it. Their result is ignored: they only let a test change the disk.
+    #[cfg(test)]
+    PlanConfirmed,
+    #[cfg(test)]
+    RootCreated,
+    #[cfg(test)]
+    RegistryInitialized,
+    #[cfg(test)]
+    MarkerWritten,
+    #[cfg(test)]
+    RegistryRecorded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
