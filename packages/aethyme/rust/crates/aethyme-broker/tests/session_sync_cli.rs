@@ -512,6 +512,28 @@ fn sync_refuses_a_dirty_tree_and_changes_nothing() {
 }
 
 #[test]
+fn sync_refuses_an_untracked_file_and_leaves_it_in_place() {
+    let fixture = Fixture::with_vcs("git");
+    let (session, worktree) = fixture.session_changing("tracked.txt", "session\n");
+    fixture.land_on_remote_only("other.txt", "moved on\n");
+    let before = head(&worktree);
+    std::fs::write(worktree.join("scratch.txt"), "not yet added\n").unwrap();
+
+    let output = fixture.sync(session);
+
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert!(
+        json_error::message(&output).contains("0 modified and 1 untracked"),
+        "{output:?}"
+    );
+    assert_eq!(head(&worktree), before);
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("scratch.txt")).unwrap(),
+        "not yet added\n"
+    );
+}
+
+#[test]
 fn sync_ignores_ignored_files_when_judging_the_tree_clean() {
     let fixture = Fixture::new();
     let (session, worktree) = fixture.session_changing("tracked.txt", "session\n");

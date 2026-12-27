@@ -4548,6 +4548,45 @@ mod generic_guarded_exec_tests {
             BrokerOpError::Spawn { command: ref name, .. } if name == "command"
         ));
     }
+
+    /// The recheck under the claims answers for HEAD itself; later looks at
+    /// HEAD do not stand in for it.
+    #[test]
+    fn a_commit_after_the_proof_declines_it_as_moved() {
+        let (repository, _storage, mut broker) = fixture();
+        let session = landed_by_pull_request(
+            &mut broker,
+            repository.path(),
+            "moved after the proof",
+            aethyme_testkit::MergeStyle::MergeCommit,
+        );
+        let worktree = PathBuf::from(&session.worktree_path);
+        let checkout = crate::git::GitRepo::discover(&worktree).unwrap();
+        let proof = LandedProof {
+            head: checkout.head_commit().unwrap(),
+            upstream_tip: broker.repo_handle().upstream_default().unwrap().1,
+            evidence: "ancestry",
+            memoized: false,
+        };
+        assert_eq!(
+            broker.landed_proof_still_holds(&session, &proof, None, None),
+            None,
+            "the proof holds before the commit"
+        );
+
+        std::fs::write(worktree.join("late.txt"), "late work\n").unwrap();
+        git(&worktree, &["add", "late.txt"]);
+        git(&worktree, &["commit", "-qm", "late work"]);
+        let late = checkout.head_commit().unwrap();
+
+        assert_eq!(
+            broker.landed_proof_still_holds(&session, &proof, None, None),
+            Some(LandedSessionDecline::MovedBeforeClose),
+            "a moved HEAD voids the proof"
+        );
+        assert_eq!(checkout.head_commit().unwrap(), late);
+        assert!(worktree.join("late.txt").is_file());
+    }
 }
 
 #[cfg(test)]
