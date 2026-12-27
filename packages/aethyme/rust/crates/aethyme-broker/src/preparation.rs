@@ -502,7 +502,7 @@ mod before_step_test_hook {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod prepare_failure_tests;
 
 #[cfg(test)]

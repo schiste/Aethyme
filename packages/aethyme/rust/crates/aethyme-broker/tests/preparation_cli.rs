@@ -2232,6 +2232,7 @@ fn failure_message(output: Output) -> String {
     json_error::message(&output)
 }
 
+#[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
@@ -2267,6 +2268,7 @@ fn an_input_that_cannot_be_read_is_refused_before_any_step() {
 
 /// A verdict that cannot be written is not reported as ready, and the next
 /// run that can write it accepts the finished install.
+#[cfg(unix)]
 #[test]
 fn an_accepted_interrupted_run_that_cannot_be_recorded_stays_interrupted() {
     let counted = Counted::new("mkdir -p node_modules");
@@ -2287,6 +2289,7 @@ fn an_accepted_interrupted_run_that_cannot_be_recorded_stays_interrupted() {
     assert_eq!(counted.runs(), (1, 1));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_run_that_cannot_record_its_steps_is_not_ready_and_installs_again() {
     // The first step, once, stops the record directory taking new files.
@@ -2340,6 +2343,7 @@ fn find_step_logs(directory: &Path, found: &mut Vec<std::path::PathBuf>) {
 
 /// A runtime reinstalled with the same output keeps the preparation current,
 /// and the record takes the new executable so later reads need no probe.
+#[cfg(unix)]
 #[test]
 fn a_runtime_reinstalled_with_the_same_output_is_recorded_without_running_again() {
     let counted = Counted::new("mkdir -p node_modules");
