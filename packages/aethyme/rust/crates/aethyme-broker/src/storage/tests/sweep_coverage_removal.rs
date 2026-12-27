@@ -595,7 +595,9 @@ fn an_unreadable_journal_refuses_the_whole_sweep() {
     for suffix in ["-wal", "-shm"] {
         let mut side = journal.clone().into_os_string();
         side.push(suffix);
-        let _ = std::fs::remove_file(side);
+        if let Err(error) = std::fs::remove_file(side) {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+        }
     }
     std::fs::write(&journal, vec![b'x'; 4096]).unwrap();
 

@@ -414,7 +414,9 @@ fn a_cache_in_use_or_of_unknown_use_stays_journaled() {
                 );
             }
             "unavailable" => {
-                let _ = std::fs::remove_file(&lock);
+                if let Err(error) = std::fs::remove_file(&lock) {
+                    assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+                }
                 std::fs::create_dir_all(&lock).unwrap();
             }
             "producer" => {

@@ -350,7 +350,9 @@ fn a_busy_or_unusable_lifecycle_lock_records_no_removal_intent() {
         let mut f = two();
         let lock = f.root.join(".aethyme/run/worktree-lifecycle.lock");
         let held = if unusable {
-            let _ = std::fs::remove_file(&lock);
+            if let Err(error) = std::fs::remove_file(&lock) {
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+            }
             std::fs::create_dir_all(&lock).unwrap();
             None
         } else {
