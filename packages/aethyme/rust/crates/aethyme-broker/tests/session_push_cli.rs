@@ -1467,10 +1467,11 @@ fn an_unplaced_pull_request_is_neither_adopted_nor_duplicated() {
         "an unplaced pull request was taken as an answer: {}",
         String::from_utf8_lossy(&output.stdout)
     );
+    // `--json` reports the error on stdout.
+    let error = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stderr(&output).contains("did not say whether pull request #5"),
-        "{}",
-        stderr(&output)
+        error.contains("did not say whether pull request #5"),
+        "{error}"
     );
     assert!(!fixture.gh_log().contains("pr create"));
 

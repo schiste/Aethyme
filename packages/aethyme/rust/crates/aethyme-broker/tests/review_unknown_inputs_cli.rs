@@ -41,7 +41,8 @@ case "$*" in
     printf '%s\n' "${FAKE_ASSOCIATION:-MEMBER}"
     ;;
   "api user "*) printf 'aethyme-bot\n' ;;
-  "label list "*) printf '[]\n' ;;
+  # The repository has at least the labels the pull request carries.
+  "label list "*) printf '%s\n' "${FAKE_LABELS:-[]}" ;;
   "pr view "*"--json headRefOid") printf '{"headRefOid":"%s"}\n' "$head" ;;
   "pr view "*)
     printf '{"baseRefOid":"%s","headRefOid":"%s","changedFiles":%s,"labels":%s,"comments":[],"commits":[],"files":%s}\n' \
@@ -336,8 +337,9 @@ fn an_unreadable_file_list_decides_nothing() {
     let fixture = Fixture::new(&security_when("paths = [\"docs/**\"]"));
     let output = fixture.review(&[], &[("FAKE_FILES_FAIL", "1")]);
     assert!(!output.status.success(), "decided without a file list");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("run it again"), "{stderr}");
+    // `--json` reports the error on stdout.
+    let error = String::from_utf8_lossy(&output.stdout);
+    assert!(error.contains("run it again"), "{error}");
     assert_eq!(fixture.ledger(), Vec::<Row>::new());
 
     fixture.run(&[]);
