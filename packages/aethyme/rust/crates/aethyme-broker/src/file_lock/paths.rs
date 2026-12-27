@@ -35,7 +35,7 @@ pub(crate) fn try_acquire_retirement_archive_lock(
     Ok(Some(lock))
 }
 
-pub(super) fn repository_runtime_lock_path(
+pub(crate) fn repository_runtime_lock_path(
     main_root: &Path,
     name: &str,
 ) -> io::Result<std::path::PathBuf> {

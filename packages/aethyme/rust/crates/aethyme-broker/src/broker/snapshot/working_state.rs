@@ -58,6 +58,7 @@ pub(in super::super) fn checkout_matches_snapshot(
 }
 
 fn working_state_of(folder: &Path) -> Result<WorkingState, SnapshotError> {
+    let _git_scope = crate::phase_telemetry::git_caller("snapshot");
     let _span = crate::phase_telemetry::span("checkout_snapshot_hash");
     let ctx = Ctx::new(folder, None)?;
     let born = ctx
@@ -79,9 +80,7 @@ fn working_state_of(folder: &Path) -> Result<WorkingState, SnapshotError> {
     if !unsaved.is_empty() {
         return Err(SnapshotError::SubmoduleUnsaved { paths: unsaved });
     }
-    let unmerged = !ctx
-        .bytes(&["ls-files", "-u", "-z"], Some(&index), None, true)?
-        .is_empty();
+    let unmerged = super::stage_listing::unmerged(&stage)?;
     let index_tree = if unmerged {
         None
     } else {

@@ -23,10 +23,12 @@ mod breakdown;
 mod clock;
 mod current;
 mod fields;
+mod git_calls;
 mod intervals;
 mod measurements;
 mod open_spans;
 mod recorder;
+pub(crate) use git_calls::git_caller;
 mod spans;
 mod totals;
 
@@ -43,7 +45,7 @@ pub(crate) use measurements::add_keyed;
 use measurements::record;
 pub(crate) use measurements::value;
 pub(crate) use spans::span;
-pub(crate) use spans::subprocess_span;
+pub(crate) use spans::{measured_output, subprocess_span};
 
 #[derive(Clone, Default)]
 struct Totals {
@@ -125,6 +127,7 @@ pub(crate) struct Span {
     /// A Git child's subcommand key: on drop the span's time is also added
     /// to the `git_child_by_subcommand` breakdown.
     git_subcommand: Option<&'static str>,
+    git_call: Option<String>,
     span_id: Option<u64>,
     thread_id: Option<u64>,
     parent_span_id: Option<u64>,
@@ -153,6 +156,13 @@ impl Drop for Span {
                 }
                 // The same recorder and lock as `subprocess_git`, so the
                 // breakdown and the total cannot diverge.
+                if let Some(key) = &self.git_call {
+                    accumulated.add_keyed(
+                        "git_child_by_operation",
+                        key,
+                        ended.saturating_duration_since(self.started),
+                    );
+                }
                 if let Some(key) = self.git_subcommand {
                     accumulated.add_keyed(
                         "git_child_by_subcommand",

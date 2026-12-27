@@ -27,7 +27,7 @@ pub(crate) fn try_host_artifact_worker_slot_in(directory: Option<PathBuf>) -> Ho
     if std::fs::create_dir_all(&directory).is_err() {
         return HostWorkerSlot::Unavailable;
     }
-    match crate::file_lock::open_lock_file(&directory.join(HOST_WORKER_LOCK_FILE))
+    match crate::file_lock::open_lock_file_nofollow(&directory.join(HOST_WORKER_LOCK_FILE))
         .and_then(crate::file_lock::ExclusiveFileLock::try_acquire)
     {
         Ok(Some(lock)) => HostWorkerSlot::Held(lock),

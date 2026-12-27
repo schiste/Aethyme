@@ -51,6 +51,13 @@ pub(super) fn run_artifact_sweep_continuation_worker(parsed: Parsed) -> Result<(
     let _host_worker = match crate::gc::try_host_artifact_worker_slot() {
         crate::gc::HostWorkerSlot::Busy => return Ok(()),
         crate::gc::HostWorkerSlot::Held(lock) => Some(lock),
+        crate::gc::HostWorkerSlot::Unavailable
+            if crate::host_state::default_host_state_dir()
+                .is_some_and(|host| crate::gc::coordination::enabled(&host)) =>
+        {
+            crate::gc::coordination::note("slot_unavailable");
+            return Ok(());
+        }
         crate::gc::HostWorkerSlot::Unavailable => None,
     };
     let discovered = crate::GitRepo::discover(&requested_root)?;
@@ -75,10 +82,20 @@ pub(super) fn run_artifact_sweep_continuation_worker(parsed: Parsed) -> Result<(
     // The read-only cache measurement may walk for minutes: the worker
     // releases this repository's lock before it, so the next deletion run
     // can start.
-    let result = broker.run_artifact_sweep_recovery_worker(move || drop(worker_lock));
+    let mut host_turn = _host_worker;
+    let coordinated = crate::host_state::default_host_state_dir()
+        .is_some_and(|h| crate::gc::coordination::enabled(&h));
+    let result = broker.run_artifact_sweep_recovery_worker(|| {
+        drop(worker_lock);
+        if coordinated {
+            drop(host_turn.take());
+        }
+    });
     // Opt-in host lane: archive closed agent transcripts at this worker's
     // background priority. A no-op unless the host enabled it.
-    crate::transcripts::run_worker_lane();
+    if let Ok(_archive) = crate::gc::coordination::auxiliary("transcripts.lock") {
+        crate::transcripts::run_worker_lane();
+    }
     result?;
     Ok(())
 }

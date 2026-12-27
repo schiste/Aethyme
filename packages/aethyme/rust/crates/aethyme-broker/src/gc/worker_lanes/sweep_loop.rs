@@ -24,6 +24,11 @@ impl Broker {
         let mut no_progress_passes = 0usize;
         let mut entries_reclaimed = 0usize;
         loop {
+            if passes > 0 && coordination::should_yield(started_at.elapsed()) {
+                coordination::note("yield_after_pass");
+                self.write_artifact_sweep_worker_status("yield_to_waiting_repository")?;
+                return Ok(());
+            }
             let remaining = max_duration.map(|limit| limit.saturating_sub(started_at.elapsed()));
             if remaining.is_some_and(|remaining| remaining.is_zero()) {
                 self.defer_artifact_sweep_worker(&format!(

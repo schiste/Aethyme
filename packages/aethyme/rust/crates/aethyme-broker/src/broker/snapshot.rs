@@ -48,6 +48,7 @@ mod parsing;
 mod pins;
 mod restore;
 mod restore_errors;
+mod stage_listing;
 mod state_files;
 mod submodules;
 mod take;

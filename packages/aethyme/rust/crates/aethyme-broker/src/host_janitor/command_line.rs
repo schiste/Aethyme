@@ -44,7 +44,7 @@ pub fn cli(args: &[String]) -> u8 {
                     crate::exit_status::SUCCESS
                 }
                 Err(PassError::Busy(message)) => {
-                    eprintln!("another janitor pass is running: {message}");
+                    eprintln!("janitor pass deferred: {message}");
                     if scheduled {
                         crate::exit_status::SUCCESS
                     } else {

@@ -32,6 +32,7 @@ pub use unattended_pacing::UnattendedPacingSummary;
 mod apply;
 pub(crate) mod background_priority;
 mod checkout_cleanup;
+pub(crate) mod coordination;
 mod discovery;
 pub(crate) mod due_check;
 mod journal;

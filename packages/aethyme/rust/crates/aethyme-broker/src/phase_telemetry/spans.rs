@@ -49,6 +49,7 @@ pub(crate) fn span(name: &'static str) -> Span {
         started,
         open: open.map(|(recorder, id, _, _, _)| (recorder, id)),
         git_subcommand: None,
+        git_call: None,
         span_id,
         thread_id,
         parent_span_id,
@@ -76,7 +77,11 @@ pub(crate) fn subprocess_span(command: &std::process::Command) -> Span {
     });
     let git_subcommand = args.as_ref().map(|args| {
         let words = args.iter().map(String::as_str).collect::<Vec<_>>();
-        crate::git::git_subcommand_key(&words)
+        let name = crate::git::git_subcommand_key(&words);
+        if span.open.is_some() {
+            span.git_call = Some(git_calls::key(&words, name));
+        }
+        name
     });
     span.git_subcommand = git_subcommand;
     if span.thread_id.is_some() {
@@ -97,4 +102,12 @@ pub(crate) fn subprocess_span(command: &std::process::Command) -> Span {
         open.bucket = span.bucket;
     }
     span
+}
+
+/// Direct probes which do not pass through the bounded-output runner.
+pub(crate) fn measured_output(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Output> {
+    let _span = subprocess_span(command);
+    command.output()
 }

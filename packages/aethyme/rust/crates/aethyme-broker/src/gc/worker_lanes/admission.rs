@@ -106,6 +106,7 @@ impl Broker {
             .as_ref()
             .map(|directory| directory.join("run"));
         if host_artifact_worker_is_running_in(worker_directory) {
+            coordination::note("late_host_busy");
             crate::phase_telemetry::add("worker_admission_host_worker_running", Duration::ZERO);
             return Ok(());
         }
@@ -243,6 +244,9 @@ impl Broker {
         // child (which already exists and is blocked on the same OS lock) take
         // over without a PID race.
         drop(lock);
+        // Keep the dispatch ticket through the launch gap. Only the detached
+        // checker is allowed to wait. Never wait holding the repository lock.
+        coordination::acknowledge_launch(self.storage_context().host_state_dir.as_deref());
         Ok(())
     }
 }

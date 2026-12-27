@@ -81,6 +81,14 @@ fn pass_recorded(
         return Ok(report);
     }
 
+    // A routine, expensive scheduled pass competes with the worker.
+    // Emergency disk recovery and explicit operator commands remain independent.
+    let _host_turn = if inputs.scheduled && apply && tier == Tier::Routine {
+        crate::gc::coordination::heavy(inputs.host_state)
+            .map_err(|why| PassError::Busy(why.into()))?
+    } else {
+        None
+    };
     let mut lock = if apply {
         let directory = receipt::directory(inputs.host_state);
         std::fs::create_dir_all(&directory).map_err(|error| {

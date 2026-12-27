@@ -10,47 +10,45 @@ use super::*;
 pub(crate) fn output_roots<'a>(
     worktree: &Path,
     outputs: impl IntoIterator<Item = &'a str>,
-    mut is_ignored: impl FnMut(&str) -> bool,
+    mut check: impl FnMut(&[String]) -> Option<std::collections::BTreeSet<String>>,
 ) -> Vec<String> {
-    let mut roots: Vec<String> = Vec::new();
-    for output in outputs {
-        let relative = output.trim_end_matches(['/', '\\']);
-        let components = relative
-            .split('/')
-            .filter(|component| !component.is_empty())
-            .collect::<Vec<_>>();
-        if components
-            .iter()
-            .any(|component| *component == ".." || *component == ".")
-        {
-            continue;
-        }
-        for depth in 1..=components.len() {
-            let candidate = components[..depth].join("/");
-            let Ok(metadata) = fs::symlink_metadata(worktree.join(&candidate)) else {
-                break;
-            };
-            if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                break;
+    use std::collections::BTreeSet;
+    let mut pending = outputs
+        .into_iter()
+        .filter_map(|output| {
+            let parts = output
+                .trim_end_matches(['/', '\\'])
+                .split('/')
+                .filter(|v| !v.is_empty())
+                .collect::<Vec<_>>();
+            (!parts.is_empty() && !parts.iter().any(|v| matches!(*v, "." | ".."))).then_some(parts)
+        })
+        .collect::<Vec<_>>();
+    let mut roots = BTreeSet::new();
+    let mut depth = 1;
+    while !pending.is_empty() {
+        let mut candidates = BTreeSet::new();
+        pending.retain(|parts| {
+            let name = parts[..depth].join("/");
+            let real = fs::symlink_metadata(worktree.join(&name))
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+            if real {
+                candidates.insert(name);
             }
-            if is_ignored(&candidate) {
-                roots.push(candidate);
-                break;
-            }
+            real
+        });
+        if candidates.is_empty() {
+            break;
         }
+        let Some(ignored) = check(&candidates.into_iter().collect::<Vec<_>>()) else {
+            crate::phase_telemetry::add("prepare_ignore_incomplete", Duration::ZERO);
+            return Vec::new();
+        };
+        pending.retain(|parts| parts.len() > depth && !ignored.contains(&parts[..depth].join("/")));
+        roots.extend(ignored);
+        depth += 1;
     }
-    roots.sort();
-    roots.dedup();
-    let mut outermost: Vec<String> = Vec::new();
-    for root in roots {
-        if !outermost
-            .iter()
-            .any(|outer| root.starts_with(&format!("{outer}/")))
-        {
-            outermost.push(root);
-        }
-    }
-    outermost
+    roots.into_iter().collect()
 }
 
 /// Why sharing cannot run at all, or `None` when it can.

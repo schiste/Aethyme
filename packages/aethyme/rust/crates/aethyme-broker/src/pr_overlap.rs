@@ -34,6 +34,7 @@ mod planned_paths;
 mod push;
 mod reads;
 mod recorded;
+mod shared_ranges;
 mod spans;
 mod wording;
 

@@ -91,10 +91,6 @@ pub(super) fn prepared_output_roots(root: &Path, config: &PreparationConfig) -> 
             .steps
             .iter()
             .flat_map(|step| step.outputs.iter().map(String::as_str)),
-        |candidate| {
-            repository
-                .as_ref()
-                .is_some_and(|repository| repository.path_is_ignored(candidate))
-        },
+        |candidates| repository.as_ref()?.ignored_candidates(candidates),
     )
 }

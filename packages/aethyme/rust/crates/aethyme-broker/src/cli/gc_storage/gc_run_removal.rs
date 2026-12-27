@@ -159,6 +159,22 @@ pub(in super::super) fn run_gc(parsed: Parsed) -> Result<(), UsageError> {
             )));
         }
     }
+    #[cfg(target_os = "macos")]
+    let _host_turn = if let Some(tick) = managed_tick.as_ref()
+        && let Some(host) = crate::host_state::default_host_state_dir()
+    {
+        match crate::gc::coordination::heavy(&host) {
+            Ok(permit) => permit,
+            Err(reason) => {
+                let message = format!("scheduled sweep deferred: {reason}");
+                crate::gc_sweep_service::record_managed_tick(tick, None, Some(&message))?;
+                out!("{}", serde_json::json!({"deferred":true,"reason":reason}));
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
     // A normal Broker::open resumes confirmed GC maintenance at startup. The
     // journal-recovery commands must operate on the pending journal before
     // any startup maintenance can consume it, so use its read-only DB snapshot
