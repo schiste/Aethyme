@@ -7211,7 +7211,8 @@ mod lane_tests {
     #[test]
     fn a_running_gate_keeps_a_merged_session_without_a_task_lease() {
         let (_owner, _storage, mut broker) = fixture("");
-        // No grace, so that the claim itself keeps nothing.
+        // No grace and a sighting already on record, so that the claim itself
+        // keeps nothing.
         std::fs::write(
             broker.main_root().join(".aethyme/config.toml"),
             format!("{CLASS_WINDOWS_OFF}[leases]\nstale_grace_minutes = 0\n"),
@@ -7224,6 +7225,19 @@ mod lane_tests {
             .claim_lease(session.id, "base.txt", None)
             .unwrap();
         quiet(&mut broker, &session, 3);
+        let holder = crate::session_holder::AgentProcess {
+            pid: i64::MAX,
+            started: "Mon Jan 1 00:00:00 2024".into(),
+            command: "fixture-agent".into(),
+        };
+        broker
+            .store()
+            .append_event(
+                crate::events::SESSION_HOLDER_GONE,
+                Some(session.id),
+                Some(&crate::events::session_holder_gone_payload(&holder)),
+            )
+            .unwrap();
         let run_dir = crate::gates::running_dir(broker.main_root());
         std::fs::create_dir_all(&run_dir).unwrap();
         // SAFETY: getpgrp only reads this process's group id.

@@ -1343,7 +1343,8 @@ fn a_push_of_unknown_outcome_is_refused_with_its_recovery() {
     let fixture = Fixture::new();
     fixture.authorize(true);
     let (session, _) = fixture.session_with_commit();
-    // The connection drops on the write and stays down for the read back.
+    // The connection drops after the remote has listed its refs, so the
+    // write may have been sent, and stays down for the read back.
     std::fs::write(
         fixture.bin.join("ssh"),
         r#"#!/bin/sh
@@ -1351,7 +1352,12 @@ case "$*" in
   *git-upload-pack*)
     [ -e "$AETHYME_TEST_GIT_REMOTE/lost" ] && exit 1
     exec git-upload-pack "$AETHYME_TEST_GIT_REMOTE" ;;
-  *git-receive-pack*) : > "$AETHYME_TEST_GIT_REMOTE/lost"; exit 1 ;;
+  *git-receive-pack*)
+    : > "$AETHYME_TEST_GIT_REMOTE/lost"
+    git-receive-pack "$AETHYME_TEST_GIT_REMOTE" </dev/null
+    exec 1>&-
+    cat >/dev/null
+    exit 1 ;;
 esac
 exit 64
 "#,
