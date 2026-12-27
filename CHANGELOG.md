@@ -6,6 +6,10 @@ artifacts and their exact source revision are recorded in each signed
 
 ## [Unreleased]
 
+### Security
+
+- **The local operation journal no longer stores some credentials passed to `broker advanced git` and `broker advanced gh`.** It kept values behind bundled flags (`gh api -if token=...`), in headers such as `Cookie` and `X-Api-Key`, in the user part of URLs in Git settings, and in query parameters. Existing journal rows are not rewritten: replace any credential passed that way.
+
 ### Fixed
 
 - Under coordinated maintenance, a queued `git gc` is stopped after 30 minutes instead of holding up every other repository without limit.
