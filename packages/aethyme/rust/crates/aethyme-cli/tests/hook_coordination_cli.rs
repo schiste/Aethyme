@@ -540,12 +540,17 @@ fn unmeasured_hooks_write_sampled_compact_rows_unless_switched_off() {
         }
     }
 
-    // A repository that never recorded a command is left as it is.
+    // A tool hook stays read-only. SessionStart may bootstrap broker.db
+    // even with measurement disabled, but sampling must leave no artifacts.
     let plain = fixture.tmp.path().join("plain");
     std::fs::create_dir(&plain).unwrap();
     git(&plain, &["init", "-q"]);
-    invoke(&plain, "SessionStart", None);
+    invoke(&plain, "PostToolUse", None);
     assert!(!plain.join(".aethyme").exists());
+    invoke(&plain, "SessionStart", None);
+    invoke(&plain, "PostToolUse", None);
+    assert!(!plain.join(".aethyme/logs").exists());
+    assert!(!plain.join(".aethyme/run/hook-sample.PostToolUse").exists());
 }
 
 #[test]

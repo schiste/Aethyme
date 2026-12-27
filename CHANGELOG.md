@@ -8,7 +8,7 @@ artifacts and their exact source revision are recorded in each signed
 
 ### Internal
 
-- **Hooks now leave timings in normal use.** Every session start, one prompt or stop in 10 and one tool hook in 50 write a short row to `.aethyme/logs/command-metrics.jsonl`: release, event, duration, output size and phase timings, with the sampling rate and no path, id or text. `AETHYME_MEASURE_OUTPUT=0` turns it off; `=1` still writes the full row for every hook.
+- **Hooks now sample local timings where `.aethyme/logs` already exists.** The log includes each session start, one in ten prompts or stops, and one in fifty tool hooks. Each short row records the release, event, duration, output size, phase timings and sampling rate. Rows omit paths, identifiers and text. Set `AETHYME_MEASURE_OUTPUT=0` to disable hook timing or `=1` for full measurement on every hook.
 - The time a Jujutsu start spends writing its files is recorded in parts.
 
 ## [0.8.291] - 2026-12-25

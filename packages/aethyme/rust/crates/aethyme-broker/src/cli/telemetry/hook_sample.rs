@@ -80,3 +80,14 @@ impl HookSample {
         }
     }
 }
+
+#[test]
+fn drawing_a_sample_does_not_initialize_a_checkout() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    let repo = dir.path().to_str().unwrap();
+    for event in [HookEvent::SessionStart, HookEvent::PostToolUse] {
+        assert!(HookSample::draw(Some(repo), event).is_none());
+        assert!(!dir.path().join(".aethyme").exists());
+    }
+}
