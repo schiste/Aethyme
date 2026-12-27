@@ -8,7 +8,6 @@ mod shortening;
 mod units;
 mod warnings;
 
-pub(super) use git_reads::git_lines;
 pub(super) use git_reads::git_output;
 pub(super) use git_reads::short_commit;
 pub(super) use output::print_json;

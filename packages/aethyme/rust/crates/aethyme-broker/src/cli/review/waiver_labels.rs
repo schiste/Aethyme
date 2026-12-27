@@ -22,11 +22,35 @@ pub(super) fn auto_waived_reviews(actions: &crate::RuleActions) -> Vec<crate::Pr
         .collect()
 }
 
-/// The labels matching rules asked for, in rule order.
-pub(super) fn rule_labels(actions: &crate::RuleActions) -> Vec<String> {
+/// Turn every planned waiver into a refused one.
+pub(super) fn refuse_waivers(actions: &mut crate::RuleActions, why: &str) {
+    let refused = actions
+        .waivers
+        .drain(..)
+        .map(|planned| crate::RefusedWaiver {
+            review_type: planned.review_type,
+            rule: planned.rule,
+            why: why.to_string(),
+        });
+    actions.refused_waivers.extend(refused);
+}
+
+/// The labels matching rules asked for, in rule order, and those of rules left
+/// undetermined that the pull request already carries in `current`: not
+/// knowing neither adds a label nor takes one away.
+pub(super) fn rule_labels(
+    actions: &crate::RuleActions,
+    prefix: &str,
+    current: &[String],
+) -> Vec<String> {
+    let kept = actions
+        .undetermined_labels
+        .iter()
+        .filter(|wanted| current.contains(&format!("{prefix}{}", wanted.label)));
     actions
         .labels
         .iter()
+        .chain(kept)
         .map(|label| label.label.clone())
         .collect()
 }

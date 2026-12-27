@@ -21,6 +21,22 @@ const HEAD: &str = "cccccccccccccccccccccccccccccccccccccccc";
 /// answers the labels this fake has created; other reads answer empty; every
 /// write is logged with its exact argv and succeeds.
 const FAKE_GH: &str = r#"#!/bin/sh
+case "$*" in
+  "api --paginate repos/"*"/files?per_page=100 "*)
+    if [ -n "$AETHYME_CHANGE_BARRIER" ]; then
+      touch "$AETHYME_CHANGE_BARRIER/files-started"
+      i=0
+      while [ ! -f "$AETHYME_CHANGE_BARRIER/diff-started" ] && [ "$i" -lt 200 ]; do sleep 0.02; i=$((i + 1)); done
+      [ -f "$AETHYME_CHANGE_BARRIER/diff-started" ] && touch "$AETHYME_CHANGE_BARRIER/files-overlapped"
+    fi
+    printf '[{"filename":"docs/a.md","previous_filename":null,"additions":3,"deletions":0}]\n'
+    exit 0
+    ;;
+  *" --jq .author_association")
+    printf 'MEMBER\n'
+    exit 0
+    ;;
+esac
 if [ "$1" = "api" ] && [ "$2" = "graphql" ] && [ "${4#query=query AethymeReviewSnapshot}" != "$4" ]; then
   printf '{"data":{"repository":{"pullRequest":{"headRefOid":"%s","baseRefName":"main","baseRef":{"name":"main","target":{"oid":"%s"}},"isDraft":%s,"state":"OPEN","isCrossRepository":%s,"reviews":{"totalCount":0}}}}}\n' "${AETHYME_SNAPSHOT_PR_HEAD-$AETHYME_FAKE_PR_HEAD}" "${AETHYME_LIVE_PR_BASE-$AETHYME_FAKE_PR_BASE}" "false" "false"
   exit 0
@@ -31,12 +47,6 @@ if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
     i=0
     while [ ! -f "$AETHYME_READ_BARRIER/labels-started" ] && [ "$i" -lt 200 ]; do sleep 0.02; i=$((i + 1)); done
     [ -f "$AETHYME_READ_BARRIER/labels-started" ] && touch "$AETHYME_READ_BARRIER/view-overlapped"
-  fi
-  if [ -n "$AETHYME_CHANGE_BARRIER" ] && [ "$7" = "files,commits,headRefOid,baseRefOid,changedFiles" ]; then
-    touch "$AETHYME_CHANGE_BARRIER/change-started"
-    i=0
-    while [ ! -f "$AETHYME_CHANGE_BARRIER/diff-started" ] && [ "$i" -lt 200 ]; do sleep 0.02; i=$((i + 1)); done
-    [ -f "$AETHYME_CHANGE_BARRIER/diff-started" ] && touch "$AETHYME_CHANGE_BARRIER/change-overlapped"
   fi
   case "$*" in
     *"--json headRefOid")
@@ -51,8 +61,8 @@ if [ "$1" = "pr" ] && [ "$2" = "diff" ]; then
   if [ -n "$AETHYME_CHANGE_BARRIER" ]; then
     touch "$AETHYME_CHANGE_BARRIER/diff-started"
     i=0
-    while [ ! -f "$AETHYME_CHANGE_BARRIER/change-started" ] && [ "$i" -lt 200 ]; do sleep 0.02; i=$((i + 1)); done
-    [ -f "$AETHYME_CHANGE_BARRIER/change-started" ] && touch "$AETHYME_CHANGE_BARRIER/diff-overlapped"
+    while [ ! -f "$AETHYME_CHANGE_BARRIER/files-started" ] && [ "$i" -lt 200 ]; do sleep 0.02; i=$((i + 1)); done
+    [ -f "$AETHYME_CHANGE_BARRIER/files-started" ] && touch "$AETHYME_CHANGE_BARRIER/diff-overlapped"
   fi
   exit 0
 fi
@@ -269,11 +279,11 @@ fn review_fetches_pr_and_repository_labels_concurrently() {
     }
 }
 
-/// The change read, the diff, the snapshot and the projection facts were
-/// sequential `gh` calls; they are independent, so the run overlaps them and
-/// records each one's time.
+/// The file list and the diff describe one head, so both wait for the read that
+/// names it. They do not depend on each other: the run overlaps them and
+/// records each read's time.
 #[test]
-fn review_overlaps_the_change_read_with_the_other_provider_reads() {
+fn review_overlaps_the_file_list_with_the_diff() {
     let fixture = Fixture::new();
     let barrier = fixture.bin.path().to_str().unwrap();
     let output = fixture.cli(
@@ -298,7 +308,7 @@ fn review_overlaps_the_change_read_with_the_other_provider_reads() {
         stderr(&output),
         String::from_utf8_lossy(&output.stdout)
     );
-    for marker in ["change-overlapped", "diff-overlapped"] {
+    for marker in ["files-overlapped", "diff-overlapped"] {
         assert!(
             fixture.bin.path().join(marker).exists(),
             "provider reads did not overlap: {marker}"
@@ -340,6 +350,7 @@ fn review_overlaps_the_change_read_with_the_other_provider_reads() {
         "review_run_change_read",
         "review_run_snapshot_read",
         "review_run_pr_facts_read",
+        "review_run_files_read",
         "review_run_diff_read",
         "review_run_prefetch_wait",
         "review_run_classify",

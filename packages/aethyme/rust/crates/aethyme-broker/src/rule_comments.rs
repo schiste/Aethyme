@@ -121,6 +121,15 @@ pub struct RetiredComment {
     pub rule: String,
 }
 
+/// A comment whose rule may match, on a fact nobody read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UndecidedComment {
+    pub key: String,
+    pub rule: String,
+    /// What was not read.
+    pub unread: String,
+}
+
 /// The comments the rules want, and the ones they want gone.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct RuleCommentWants {
@@ -128,6 +137,7 @@ pub struct RuleCommentWants {
     pub retire: Vec<RetiredComment>,
     /// A rule that matched but whose comment could not be rendered.
     pub unrendered: Vec<RetiredComment>,
+    pub undecided: Vec<UndecidedComment>,
 }
 
 /// One write a rule comment needs.
@@ -191,7 +201,8 @@ mod tests {
                     deleted: Some(20),
                 }],
                 files_complete: true,
-                provenance_known: true,
+                from_fork: Some(false),
+                first_time_contributor: Some(false),
                 ..Default::default()
             },
         )
@@ -299,6 +310,7 @@ mod tests {
             }],
             retire: Vec::new(),
             unrendered: Vec::new(),
+            undecided: Vec::new(),
         }
     }
 

@@ -21,12 +21,3 @@ pub(in super::super) fn git_output(root: &Path, args: &[&str]) -> Result<String,
     }
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
-
-pub(in super::super) fn git_lines(root: &Path, args: &[&str]) -> Result<Vec<String>, UsageError> {
-    Ok(git_output(root, args)?
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(String::from)
-        .collect())
-}

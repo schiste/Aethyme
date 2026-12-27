@@ -12,6 +12,9 @@ artifacts and their exact source revision are recorded in each signed
 
 ### Fixed
 
+- **`broker advanced review run` no longer decides on answers GitHub did not give.** An unread fork status makes the review wait, an unread author gets the reviews a new contributor gets, and an incomplete file list no longer clears a path rule. File lists are read past 100 files. A renamed file counts under both its paths, locally too. A waiver is written only if the head did not move while the change was read.
+- **`broker push --pr` never takes a fork's pull request on the same branch name for the session's own.** When GitHub does not say where a pull request comes from, the command fails without opening another; run it again.
+- Commands printed by `broker start` work when a path or a task contains spaces, quotes or `$`.
 - Under coordinated maintenance, a queued `git gc` is stopped after 30 minutes instead of holding up every other repository without limit.
 - Under coordinated maintenance, a damaged queue file no longer turns cleanup off silently. Cleanup runs without waiting its turn, and the command metrics record why.
 - **Automatic cleanup keeps an adopted checkout that holds another Git repository in an ignored folder.** The recovery snapshot does not save ignored files, so a clone there, with its unpushed commits, was deleted with the checkout. Such a checkout is now kept as `adopted_nested_repository`. Folders a package manager or Cargo can rebuild are not searched.

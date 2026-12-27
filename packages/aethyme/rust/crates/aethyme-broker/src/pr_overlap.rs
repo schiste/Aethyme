@@ -206,6 +206,10 @@ struct OpenPr {
     /// was requested, which therefore never stand in for a PR lookup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     draft: Option<bool>,
+    /// `isCrossRepository` as GitHub reported it; absent when it did not say,
+    /// or in listings cached before it was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cross_repository: Option<bool>,
 }
 
 /// The session's own open pull request, read from an open-PR listing that
@@ -466,7 +470,7 @@ diff --git a/f b/f
         let mine = listing(
             r#"[
             {"number":3,"url":"u3","state":"OPEN","headRefName":"agent/other","isDraft":false},
-            {"number":7,"url":"u7","state":"OPEN","headRefName":"agent/mine","isDraft":true}
+            {"number":7,"url":"u7","state":"OPEN","headRefName":"agent/mine","isDraft":true,"isCrossRepository":false}
         ]"#,
         );
         assert_eq!(
@@ -488,8 +492,9 @@ diff --git a/f b/f
             None,
             "absence is not evidence: the PR may target another base"
         );
-        let no_draft_flag =
-            listing(r#"[{"number":7,"url":"u7","state":"OPEN","headRefName":"agent/mine"}]"#);
+        let no_draft_flag = listing(
+            r#"[{"number":7,"url":"u7","state":"OPEN","headRefName":"agent/mine","isCrossRepository":false}]"#,
+        );
         assert_eq!(
             listed_session_pr(&no_draft_flag, "agent/mine", true),
             None,
@@ -497,8 +502,8 @@ diff --git a/f b/f
         );
         let twice = listing(
             r#"[
-            {"number":7,"url":"u7","state":"OPEN","headRefName":"agent/mine","isDraft":false},
-            {"number":8,"url":"u8","state":"OPEN","headRefName":"agent/mine","isDraft":false}
+            {"number":7,"url":"u7","state":"OPEN","headRefName":"agent/mine","isDraft":false,"isCrossRepository":false},
+            {"number":8,"url":"u8","state":"OPEN","headRefName":"agent/mine","isDraft":false,"isCrossRepository":false}
         ]"#,
         );
         assert_eq!(listed_session_pr(&twice, "agent/mine", true), None);
@@ -507,6 +512,26 @@ diff --git a/f b/f
         )
         .unwrap();
         assert_eq!(old_cache.prs[0].draft, None);
+    }
+
+    #[test]
+    fn a_fork_listed_first_never_stands_in_for_the_session_pr() {
+        let listing = |prs: &str| OpenPrListing {
+            repository: Some("o/r".into()),
+            fetched_at_ms: 42_000,
+            base: "main".into(),
+            prs: parse_open_prs(prs),
+        };
+        let fork = r#"{"number":5,"url":"u5","state":"OPEN","headRefName":"agent/mine","isDraft":false,"isCrossRepository":true}"#;
+        let ours = r#"{"number":7,"url":"u7","state":"OPEN","headRefName":"agent/mine","isDraft":false,"isCrossRepository":false}"#;
+        let silent =
+            r#"{"number":6,"url":"u6","state":"OPEN","headRefName":"agent/mine","isDraft":false}"#;
+        let found = |prs: String| {
+            listed_session_pr(&listing(&prs), "agent/mine", true).map(|listed| listed.number)
+        };
+        assert_eq!(found(format!("[{fork}]")), None);
+        assert_eq!(found(format!("[{fork},{ours}]")), Some(7));
+        assert_eq!(found(format!("[{silent}]")), None);
     }
 
     #[test]

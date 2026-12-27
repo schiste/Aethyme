@@ -41,6 +41,13 @@ pub fn schedule(
                     why: why.clone(),
                 };
             }
+            if let Some(why) = &candidate.undetermined {
+                return ReviewTriggerDecision::Defer {
+                    review_type: candidate.review_type.clone(),
+                    why: why.clone(),
+                    retry_after_ms: None,
+                };
+            }
             let schedule = policy.schedule_for(&candidate.review_type);
             let spent = spend
                 .get(&candidate.review_type)

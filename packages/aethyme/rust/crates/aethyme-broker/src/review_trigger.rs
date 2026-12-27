@@ -32,6 +32,7 @@ mod eligibility;
 mod matching;
 mod policy_check;
 mod policy_load;
+mod rule_match;
 mod rule_terms;
 
 pub use actions::rule_actions;
@@ -43,6 +44,7 @@ pub use decide::schedule;
 use defaults::default_trigger_schema_version;
 pub use eligibility::eligible_types;
 pub(crate) use policy_check::path_matches;
+pub(crate) use rule_match::RuleMatch;
 
 /// Current shape of the `[review.trigger]` table.
 ///
@@ -160,14 +162,20 @@ pub enum ReviewTrigger {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChangeFacts {
     pub trigger: Option<ReviewTrigger>,
-    /// Repository-relative paths touched by the change.
+    /// Repository-relative paths touched by the change, a rename's source and
+    /// destination both.
     pub paths: Vec<String>,
+    /// Whether `paths` is every path the change touches. `false` (the default)
+    /// means a path rule that matched none of them may still apply.
+    pub paths_complete: bool,
     /// What the author declared, merged across the change's commits.
     pub classification: CommitClassification,
     /// A pull request from a fork, which is the classic untrusted-input case.
-    pub from_fork: bool,
-    /// The author has not previously landed a change here.
-    pub first_time_contributor: bool,
+    /// `None` when that was not read, which is never "ours".
+    pub from_fork: Option<bool>,
+    /// The author has not previously landed a change here. `None` when that
+    /// was not read, which is never "established".
+    pub first_time_contributor: Option<bool>,
     /// Model that authored the change, when Aethyme recorded one.
     ///
     /// Carried so a rule can require a reviewer that is not the author: a
@@ -386,6 +394,13 @@ pub const FORK_EXCLUDED_WHY: &str = "pull request is from a fork; fork pull requ
      reviewed unless `[review.trigger] include_forks = true`, because their diff is untrusted \
      input to a reviewer running on this machine";
 
+/// Why a review waits when the provider did not say whether the pull request is
+/// a fork's: reviewing it as ours or settling it as a fork's would both be
+/// guesses, and the next run that reads the answer decides.
+pub const FORK_UNKNOWN_WHY: &str = "whether the pull request comes from a fork could not be read, \
+     and fork pull requests are not reviewed unless `[review.trigger] include_forks = true`; run \
+     the review again";
+
 /// Why a policy could not be used. Each names what an operator must change.
 #[derive(Debug, thiserror::Error)]
 pub enum ReviewTriggerError {
@@ -455,6 +470,10 @@ pub struct EligibleReview {
     /// stay visible next to the reason nothing was spent on them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excluded: Option<String>,
+    /// Needed, and waiting because the fact that decides whether policy
+    /// withholds it was not read. [`schedule`] turns it into a `Defer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undetermined: Option<String>,
 }
 
 /// Signals that forbid an automatic waiver, whatever a rule says (#584).
@@ -504,6 +523,10 @@ pub struct RuleActions {
     pub waivers: Vec<PlannedWaiver>,
     pub refused_waivers: Vec<RefusedWaiver>,
     pub labels: Vec<RuleLabel>,
+    /// Labels of rules that may match, on a fact nobody read. Kept where the
+    /// pull request already carries them and not added where it does not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undetermined_labels: Vec<RuleLabel>,
 }
 
 /// A declared classification that its own diff does not support.
@@ -583,8 +606,9 @@ mod tests {
             trigger: Some(ReviewTrigger::PullRequestOpened),
             paths: paths.iter().map(|p| p.to_string()).collect(),
             classification: CommitClassification::default(),
-            from_fork: false,
-            first_time_contributor: false,
+            paths_complete: true,
+            from_fork: Some(false),
+            first_time_contributor: Some(false),
             authored_by_model: None,
             change: None,
         }
@@ -815,7 +839,7 @@ mod tests {
         policy.include_forks = true;
 
         let mut change = facts(&["src/auth/login.rs"]);
-        change.from_fork = true;
+        change.from_fork = Some(true);
         let found = eligible_types(&policy, &change);
         assert_eq!(found.len(), 1, "one type, not one per rule");
         assert_eq!(
@@ -842,7 +866,8 @@ mod tests {
                 .collect(),
             contract_symbols: Some(Vec::new()),
             generated: Some(BTreeSet::new()),
-            provenance_known: true,
+            from_fork: Some(false),
+            first_time_contributor: Some(false),
             files_complete: true,
             ..Default::default()
         };
@@ -850,6 +875,7 @@ mod tests {
         let mut change = facts(&paths.iter().map(|(path, _)| *path).collect::<Vec<_>>());
         change.from_fork = inputs.from_fork;
         change.first_time_contributor = inputs.first_time_contributor;
+        change.paths_complete = inputs.files_complete;
         let policy = crate::ChangeClassificationPolicy {
             sensitive_paths: vec!["src/auth/**".into()],
             ..Default::default()
@@ -883,7 +909,8 @@ mod tests {
                 .collect(),
             contract_symbols: Some(Vec::new()),
             generated: Some(BTreeSet::new()),
-            provenance_known: true,
+            from_fork: Some(false),
+            first_time_contributor: Some(false),
             files_complete: true,
             boundary_evidence: evidence,
             ..Default::default()
@@ -935,17 +962,24 @@ mod tests {
     }
 
     #[test]
-    fn group_conditions_never_match_an_unmeasured_or_unconfigured_change() {
+    fn group_conditions_need_boundaries_and_stay_open_on_a_short_file_list() {
         let policy = enabled(vec![groups_rule(&["backend"], &[])]);
         assert!(eligible_types(&policy, &facts(&["backend/a.rs"])).is_empty());
         // Measured, but no `[review.boundaries]`: nothing to condition on.
         let plain = measured(&[("backend/a.rs", 1)], |_| {});
         assert!(eligible_types(&policy, &plain).is_empty());
-        // Incomplete file list: unknown, never a match.
+        // Incomplete file list: another group may be touched, so the review is
+        // asked for and says why.
         let mut partial = measured_with_boundaries(&[("backend/a.rs", 1)], Default::default());
         let change = partial.change.as_mut().unwrap();
         change.boundary.as_mut().unwrap().status = crate::BoundaryStatus::Unknown;
-        assert!(eligible_types(&policy, &partial).is_empty());
+        partial.paths_complete = false;
+        let eligible = eligible_types(&policy, &partial);
+        assert_eq!(eligible.len(), 1, "{eligible:?}");
+        assert!(
+            eligible[0].because[0].contains("its complete file list"),
+            "{eligible:?}"
+        );
     }
 
     #[test]
@@ -1110,11 +1144,13 @@ mod tests {
         let cases: Vec<(&str, ChangeFacts)> = vec![
             (
                 "from_fork",
-                measured(&[("docs/a.md", 1)], |i| i.from_fork = true),
+                measured(&[("docs/a.md", 1)], |i| i.from_fork = Some(true)),
             ),
             (
                 "first_time_contributor",
-                measured(&[("docs/a.md", 1)], |i| i.first_time_contributor = true),
+                measured(&[("docs/a.md", 1)], |i| {
+                    i.first_time_contributor = Some(true)
+                }),
             ),
             (
                 "contract_surface",
@@ -1157,7 +1193,7 @@ mod tests {
         for (what, change) in [
             (
                 "from_fork",
-                measured(&[("docs/a.md", 1)], |i| i.provenance_known = false),
+                measured(&[("docs/a.md", 1)], |i| i.from_fork = None),
             ),
             (
                 "workflows",
@@ -1283,7 +1319,7 @@ mod tests {
 
     fn fork_change() -> ChangeFacts {
         let mut change = facts(&["src/auth/login.rs"]);
-        change.from_fork = true;
+        change.from_fork = Some(true);
         change.classification.requested.insert("code".to_string());
         change
     }
@@ -1316,12 +1352,105 @@ mod tests {
 
         // The same change from a branch in this repository is reviewed.
         let mut local = fork_change();
-        local.from_fork = false;
+        local.from_fork = Some(false);
         assert!(
             decide(&policy, &local, &BTreeMap::new(), "h", None, 0)
                 .iter()
                 .all(|decision| matches!(decision, ReviewTriggerDecision::Request { .. }))
         );
+    }
+
+    /// Not knowing whose pull request it is neither spends a review on it nor
+    /// settles it: the decision waits, and the read that answers decides.
+    #[test]
+    fn an_unread_fork_status_defers_the_review_until_it_is_read() {
+        let mut change = fork_change();
+        change.from_fork = None;
+        let mut policy = enabled(vec![rule("always", &["code"])]);
+        let decisions = decide(&policy, &change, &BTreeMap::new(), "h", None, 0);
+        assert!(
+            matches!(
+                &decisions[..],
+                [ReviewTriggerDecision::Defer { why, .. }] if why.contains("run the review again")
+            ),
+            "{decisions:?}"
+        );
+
+        policy.include_forks = true;
+        let decisions = decide(&policy, &change, &BTreeMap::new(), "h", None, 0);
+        assert!(
+            matches!(&decisions[..], [ReviewTriggerDecision::Request { .. }]),
+            "{decisions:?}"
+        );
+    }
+
+    /// Every condition a missing fact can decide: a rule that requires a
+    /// review keeps requiring it, and the same rule never waives or labels.
+    #[test]
+    fn a_rule_an_unread_fact_decides_requires_but_never_waives_or_labels() {
+        type Rule = ReviewTriggerRule;
+        let conditions: Vec<(&str, Rule, ChangeFacts)> = vec![
+            (
+                "author",
+                Rule {
+                    first_time_contributor: Some(true),
+                    ..Default::default()
+                },
+                measured(&[("docs/a.md", 1)], |i| i.first_time_contributor = None),
+            ),
+            (
+                "path",
+                Rule {
+                    paths: vec!["src/auth/**".into()],
+                    ..Default::default()
+                },
+                measured(&[("docs/a.md", 1)], |i| i.files_complete = false),
+            ),
+            (
+                "size",
+                Rule {
+                    min_files: Some(2),
+                    ..Default::default()
+                },
+                measured(&[("docs/a.md", 1)], |i| i.files_complete = false),
+            ),
+            (
+                "signal",
+                Rule {
+                    none_of_signals: vec!["workflows".into()],
+                    ..Default::default()
+                },
+                measured(&[("docs/a.md", 1)], |i| i.files_complete = false),
+            ),
+        ];
+        for (what, condition, change) in conditions {
+            let policy = enabled(vec![Rule {
+                name: Some("r".into()),
+                require: vec!["security".into()],
+                waive: vec!["code".into()],
+                labels: vec!["l".into()],
+                ..condition
+            }]);
+            let eligible = eligible_types(&policy, &change);
+            assert_eq!(eligible.len(), 1, "{what}");
+            assert!(
+                eligible[0].because[0].contains("not read"),
+                "{what}: {eligible:?}"
+            );
+            let actions = rule_actions(&policy, &change, &eligible);
+            assert!(actions.waivers.is_empty(), "{what}: {actions:?}");
+            assert!(actions.labels.is_empty(), "{what}: {actions:?}");
+            assert_eq!(actions.undetermined_labels.len(), 1, "{what}: {actions:?}");
+        }
+        // A condition that certainly fails settles the rule whatever is unread.
+        let settled = enabled(vec![Rule {
+            require: vec!["security".into()],
+            paths: vec!["src/auth/**".into()],
+            first_time_contributor: Some(true),
+            ..Default::default()
+        }]);
+        let change = measured(&[("docs/a.md", 1)], |i| i.first_time_contributor = None);
+        assert!(eligible_types(&settled, &change).is_empty());
     }
 
     #[test]
@@ -1435,6 +1564,7 @@ mod tests {
             review_type: review_type.to_string(),
             because: vec!["rule".to_string()],
             excluded: None,
+            undetermined: None,
         }]
     }
 
@@ -1547,11 +1677,13 @@ mod tests {
                 review_type: "code".to_string(),
                 because: vec!["rule".to_string()],
                 excluded: None,
+                undetermined: None,
             },
             EligibleReview {
                 review_type: "security".to_string(),
                 because: vec!["rule".to_string()],
                 excluded: None,
+                undetermined: None,
             },
         ];
         let mut spend = settled("code", "head1", Some("base1"));
@@ -1814,11 +1946,13 @@ mod tests {
                 review_type: "code".to_string(),
                 because: vec!["r".to_string()],
                 excluded: None,
+                undetermined: None,
             },
             EligibleReview {
                 review_type: "security".to_string(),
                 because: vec!["r".to_string()],
                 excluded: None,
+                undetermined: None,
             },
         ];
         let mut spend = BTreeMap::new();

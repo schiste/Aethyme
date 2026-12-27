@@ -128,8 +128,8 @@ pub(in super::super) fn run_worktree_root(parsed: Parsed) -> Result<(), UsageErr
                 out!("Retained root source: {}", plan.source.as_str());
                 out!("Plan digest: {}", plan.digest);
                 out!(
-                    "Apply only after reviewing this exact root and digest: aethyme broker advanced worktree-root binding apply '{}' {} --confirm {}",
-                    plan.worktree_root.display(),
+                    "Apply only after reviewing this exact root and digest: aethyme broker advanced worktree-root binding apply {} {} --confirm {}",
+                    crate::broker::shell_quote(&plan.worktree_root.to_string_lossy()),
                     plan.layout,
                     plan.digest
                 );

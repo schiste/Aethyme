@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// Classify the change between `base` and `HEAD` in `change_root`.
+/// Classify the change between `base` and the commit `head` in `change_root`.
 ///
 /// `policy_root` is where the policy and the consumer inventory are read,
 /// matching where the review policies come from.
@@ -10,12 +10,12 @@ pub(in super::super) fn classify_local_change(
     change_root: &Path,
     policy_root: &Path,
     base: &str,
+    head: &str,
     facts: &crate::ChangeFacts,
-    provenance_known: bool,
     policy: &crate::ChangeClassificationPolicy,
     labels: &[String],
 ) -> Result<crate::ChangeClassification, UsageError> {
-    let range = format!("{base}...HEAD");
+    let range = format!("{base}...{head}");
     let files = crate::parse_numstat_z(&git_output(
         change_root,
         &["diff", "--numstat", "-z", "--no-color", &range],
@@ -35,7 +35,6 @@ pub(in super::super) fn classify_local_change(
         true,
         diff,
         facts,
-        provenance_known,
         policy,
         labels,
     ))
@@ -44,17 +43,10 @@ pub(in super::super) fn classify_local_change(
 /// Classify a pull request from what the provider reports.
 ///
 /// The diff text comes from `gh pr diff`; when it cannot be read the contract
-/// scan is reported unknown rather than clean. `diff` is
-/// [`read_pull_request_diff`]'s answer, read by the caller alongside its other
-/// provider reads.
-#[allow(clippy::too_many_arguments)]
+/// scan is reported unknown rather than clean.
 pub(in super::super) fn classify_provider_change(
     policy_root: &Path,
-    base_commit: Option<&str>,
-    files: Vec<crate::ChangedFile>,
-    files_complete: bool,
-    diff: Option<Vec<String>>,
-    provenance_known: bool,
+    change: ProviderChange,
     facts: &crate::ChangeFacts,
     policy: &crate::ChangeClassificationPolicy,
     labels: &[String],
@@ -63,12 +55,11 @@ pub(in super::super) fn classify_provider_change(
     // without it the attributes are unknown and every file counts.
     classify_with(
         policy_root,
-        base_commit.unwrap_or_default(),
-        files,
-        files_complete,
-        diff,
+        change.base_commit.as_deref().unwrap_or_default(),
+        change.files,
+        change.files_complete,
+        change.diff,
         facts,
-        provenance_known,
         policy,
         labels,
     )
@@ -82,7 +73,6 @@ fn classify_with(
     files_complete: bool,
     diff: Option<Vec<String>>,
     facts: &crate::ChangeFacts,
-    provenance_known: bool,
     policy: &crate::ChangeClassificationPolicy,
     labels: &[String],
 ) -> crate::ChangeClassification {
@@ -109,7 +99,6 @@ fn classify_with(
             from_fork: facts.from_fork,
             first_time_contributor: facts.first_time_contributor,
             authored_by_model: facts.authored_by_model.is_some(),
-            provenance_known,
             files_complete,
             extra_signal_paths,
             declared_risk: facts.classification.risk.clone(),

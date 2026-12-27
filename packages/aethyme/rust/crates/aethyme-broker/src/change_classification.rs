@@ -270,13 +270,12 @@ pub struct ChangeInputs {
     /// Tracked cross-process symbols the diff touches; `None` when no diff text
     /// was available to scan, which is reported as unknown.
     pub contract_symbols: Option<Vec<String>>,
-    pub from_fork: bool,
-    pub first_time_contributor: bool,
+    /// `None` (the default) when the provider did not say, which is reported
+    /// as unknown: a failed lookup must never read as "not a fork".
+    pub from_fork: Option<bool>,
+    /// `None` (the default) when the provider did not say, reported as unknown.
+    pub first_time_contributor: Option<bool>,
     pub authored_by_model: bool,
-    /// Whether `from_fork` and `first_time_contributor` were read from the
-    /// provider. `false` (the default) reports both as unknown: a failed
-    /// lookup must never read as "not a fork".
-    pub provenance_known: bool,
     /// Whether `files` is the whole change. The provider truncates long file
     /// lists; a partial list cannot clear any path-based signal.
     pub files_complete: bool,
@@ -447,7 +446,8 @@ mod tests {
             files,
             contract_symbols: Some(Vec::new()),
             generated: Some(BTreeSet::new()),
-            provenance_known: true,
+            from_fork: Some(false),
+            first_time_contributor: Some(false),
             files_complete: true,
             ..Default::default()
         }
@@ -730,7 +730,8 @@ mod tests {
     #[test]
     fn unknown_provenance_and_a_truncated_file_list_are_not_clear() {
         let mut i = inputs(vec![file("docs/a.md", 1, 0)]);
-        i.provenance_known = false;
+        i.from_fork = None;
+        i.first_time_contributor = None;
         i.files_complete = false;
         let c = classify(&ChangeClassificationPolicy::default(), &i);
         for name in [

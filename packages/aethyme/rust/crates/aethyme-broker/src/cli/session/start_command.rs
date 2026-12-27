@@ -83,7 +83,7 @@ pub(in super::super) fn run_start(parsed: Parsed) -> Result<(), UsageError> {
         let auto = AutoReuse {
             force_new: format!(
                 "aethyme broker start --new --task {}",
-                serde_json::to_string(&task).unwrap_or_else(|_| "\"...\"".into())
+                crate::broker::shell_quote(&task)
             ),
             candidate,
         };
@@ -322,7 +322,7 @@ pub(in super::super) fn run_start(parsed: Parsed) -> Result<(), UsageError> {
                     candidate.session_id,
                     candidate.status.as_str(),
                     candidate.describe(),
-                    candidate.worktree_path
+                    crate::broker::shell_quote(&candidate.worktree_path)
                 );
             }
         }
@@ -331,7 +331,10 @@ pub(in super::super) fn run_start(parsed: Parsed) -> Result<(), UsageError> {
         for line in crate::transcripts::start_notice_lines() {
             out!("{line}");
         }
-        out!("Worktree: cd {}", session.worktree_path);
+        out!(
+            "Worktree: cd {}",
+            crate::broker::shell_quote(&session.worktree_path)
+        );
         record_start_render_timings(&mut phase_timings_ms, render_started);
         out!(
             "Startup phase timings (ms): {}",
