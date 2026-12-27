@@ -1,11 +1,9 @@
 # Testing Guide
 
-Last Updated: 2026-12-24
+Last Updated: 2026-12-26
 
-The suite is Rust. There is no database, no services, and no Python —
-`src/` was deleted on 2026-08-01 (python-retirement Phase 6) and the dev
-pytest harness followed on 2026-08-06 (Phase 7). `cargo test` is the
-whole test story.
+The product tests run in Rust. The separate `packages/aethyme-eval`
+package runs its own Python tests with hash-locked dependencies.
 
 ## Running It
 
@@ -194,7 +192,7 @@ autofix, the deployed SessionStart hook, indexing, and the explore chain.
 
 ## Where CI Runs
 
-No test suite runs on a merge to `main` or on a pull request. Heavy tests run
+Merging to `main` does not start a test suite. Full release workflows run
 when a release is cut, on two schedules, and on request. Pushing a `v*` tag
 starts `release.yml`, which runs, in parallel, the fast gates (rustfmt,
 clippy, the `FAST_GUARD_SUITES` guards and `ci_validation`; a failure cancels
@@ -237,9 +235,24 @@ bash .github/scripts/test-nextest-shard-plan.sh
 
 Aethyme Gates and the macOS workflow still split by hash.
 
-Pull requests to `main` run two checks: the cross-process contract check,
-because it reads the PR body and its verdict is only useful before the merge,
-and the secret scan.
+Pull requests to `main` or `master` run the cross-process contract check
+and a secret scan. Once a PR is ready for review, `pr-regression.yml`
+compares its merge tree with the base commit. New commits and base changes
+replace earlier runs. Editing a title or description leaves the tests alone.
+
+- Changes to `packages/aethyme-eval` run pytest on Linux. Runner and process
+  changes also run the runner and process tests on macOS. The optional writer
+  contention test needs a separately supplied `AETHYME_WRITER_TRIAL_BINARY`.
+- Rust changes use `test-like-ci.sh --changed` and include reverse dependencies.
+  CI builds a single nextest archive and runs the selection in six hash
+  partitions. An individual partition can be empty. The build rejects a
+  selection with no runnable tests. Workspace inputs and changes to
+  `pr-regression.yml` exercise the full workspace. Changes confined to other
+  workflows, actions or regression routing run the `ci_validation` contract.
+- Changes to the Windows CLI entry point or its smoke script run the supported
+  Windows CLI smoke tests on a native runner.
+- Docs alone require no product build. A mixed change runs each applicable job.
+  The workflow uses a read-only token and never persists checkout credentials.
 
 To run the suite on a branch before merging, or on a commit with no tag:
 

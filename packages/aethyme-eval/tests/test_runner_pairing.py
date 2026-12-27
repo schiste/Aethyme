@@ -31,6 +31,9 @@ def test_unintended_setup_difference_refuses_the_comparison(tmp_path, monkeypatc
     suite = write_suite(tmp_path / "again", arms=ARMS + '\nintends = ["files"]')
     _, report, _ = run_suite(tmp_path / "again", suite)
     assert report["comparison_refused"] == []
+    for setup in report["recorded_setup"].values():
+        assert setup["cli"] == {"claude": "fake"}
+        assert set(setup["launch"]) == {"claude"}
     assert report["paired"]["treatment - control"]["input"] == {
         "pairs": 1,
         "dropped_unknown": 0,

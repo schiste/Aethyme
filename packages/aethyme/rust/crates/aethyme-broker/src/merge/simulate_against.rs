@@ -102,8 +102,7 @@ impl Broker {
             }
         };
         let main_checkout_session = Path::new(&session.worktree_path) == self.main_root_path();
-        self.store()
-            .set_merge_status(entry.id, MergeStatus::Simulating, None, None)?;
+        self.store().begin_merge_simulation(entry.id, &base)?;
 
         if !simulation.conflicts.is_empty() {
             // Conflict: reject before any gate runs, name the blocking

@@ -1,8 +1,11 @@
 """Read the sentinel and M1 report formats without importing candidate code."""
 
+import json
 import math
 
-from .quality import assess
+from ..stats import METRICS
+from ._captures import canonical
+from .quality import GUARDS, assess, measure
 
 
 def number(x):
@@ -107,3 +110,30 @@ def judge(plan, report, baseline):
         ),
         "delta": metric["delta"],
     }
+
+
+def measurements(report, primary):
+    """Identify observations, independent of paths, annotations and row order.
+
+    A new guardrail verdict on the same samples is not a second measurement.
+    Older sentinel rows carry only ratios instead of current metric medians.
+    """
+    rows = []
+    for row in report["sentinel"]["rows"]:
+        current = row.get("current") or {}
+        observed = {k: current.get(k) for k in METRICS if k in current} or {
+            key: row.get(key)
+            for key in ("cost_ratio", "duration_ratio", "token_ratio", "quality_delta")
+        }
+        key = row.get("key")
+        if isinstance(key, dict):
+            key = [key.get(k) for k in ("model", "target", "eval_type", "scenario", "condition")]
+        sample = canonical((key, row.get("current_n"), observed))
+        rows.append(json.dumps(sample, sort_keys=True, allow_nan=False))
+    retrieval = []
+    for name, metrics in report["retrieval"].items():
+        values = {key: measure(metrics.get(key)) for key in (*GUARDS, primary)}
+        # Keep aggregate and slice observations separate without trusting slice labels.
+        sample = canonical((name == "all", values))
+        retrieval.append(json.dumps(sample, sort_keys=True, allow_nan=False))
+    return {"sentinel": sorted(rows), "retrieval": sorted(retrieval)}

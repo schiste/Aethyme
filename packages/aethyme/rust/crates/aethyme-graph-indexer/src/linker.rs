@@ -200,17 +200,10 @@ fn join(directory: &str, rest: &str) -> String {
 struct ResolvedRecord {
     module: String,
     symbol: String,
-    /// Kept for future kind-aware resolution heuristics (e.g.
-    /// prefer Module over Function when the placeholder's
-    /// expected_kind is Module). Currently informational.
-    #[allow(dead_code)]
+    /// Re-export resolution excludes methods from file-level symbols.
     kind: NodeKind,
     node_id: NodeId,
-    /// Source path the record came from. Currently unused at
-    /// runtime but invaluable for debugging an ambiguous-match
-    /// scenario; preserved so the field remains available for
-    /// future tools (e.g. a `--explain-resolution` query CLI).
-    #[allow(dead_code)]
+    /// Distinguishes files that share a synthesized module name.
     file: String,
 }
 

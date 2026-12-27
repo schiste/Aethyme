@@ -1001,9 +1001,8 @@ where
             &mut artifact_use,
         );
         drop(command_span);
-        let writers_quiescent = gate_process_group_absent(
-            command_process_group.load(std::sync::atomic::Ordering::Acquire),
-        );
+        let process_group = command_process_group.load(std::sync::atomic::Ordering::Acquire);
+        let writers_quiescent = gate_process_group_absent(process_group);
         if let Some(cache) = managed_cache_runtime.as_mut() {
             let usage_after = writers_quiescent
                 .then(|| directory_usage(&cache.directory).ok())
@@ -1164,7 +1163,10 @@ where
                 status: gate_status,
                 failure_class,
                 exit_code,
-                duration_ms: Some(duration_ms),
+                // Only a successful spawn sets the group. Setup and failed
+                // spawn can take time and sample the host without running a
+                // command. Keep a measured zero for a fast child or failed wait.
+                duration_ms: (process_group != 0).then_some(duration_ms),
                 wait_duration_ms: Some(wait_duration_ms),
                 first_output_ms,
                 output_bytes,

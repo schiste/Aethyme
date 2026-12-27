@@ -41,13 +41,8 @@ pub(super) fn run_deps(rest: &[String]) -> Result<(), CliError> {
     let target = rest.get(1).ok_or_else(|| usage.to_string())?;
 
     let store = GraphStore::open_read_only(&repo).map_err(|e| e.to_string())?;
-    let edges = store
-        .neighbors(target, NeighborDirection::Outgoing, None)
-        .map_err(|e| e.to_string())?;
-    for edge in &edges {
-        if let Some(path) = file_path_from_id(edge.other.as_str()) {
-            println!("- {path}");
-        }
+    for path in dependencies::paths(&store, target)? {
+        println!("- {path}");
     }
     Ok(())
 }

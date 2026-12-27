@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
+
 from . import rows
 from .fingerprint import differences
 from .paired_stats import difference, spread
@@ -26,14 +28,15 @@ def arm_summary(mine: list, control: bool) -> dict:
 
 def contrasts(table: list, baseline: str, arms: list, seed: int) -> dict:
     """Each arm against the baseline, paired on (task, provider, repetition)."""
-    keyed = {(r["arm"], r["task"], r["provider"], r["repetition"]): r for r in table}
+    keyed = defaultdict(dict)
+    for r in table:
+        key = (r["task"], r["provider"], r["repetition"])
+        keyed[r["arm"]][key] = r
+    control = keyed[baseline]
+    metrics = rows.measured(table)
     result = {}
     for arm in (a for a in arms if a != baseline):
-        pairs = [
-            (keyed[(baseline, *key[1:])], r)
-            for key, r in keyed.items()
-            if key[0] == arm and (baseline, *key[1:]) in keyed
-        ]
+        pairs = [(control[key], r) for key, r in keyed[arm].items() if key in control]
         ended = [
             (a, b) for a, b in pairs if {a["outcome"], b["outcome"]} <= {"completed", "failed_task"}
         ]
@@ -48,7 +51,7 @@ def contrasts(table: list, baseline: str, arms: list, seed: int) -> dict:
             ),
             **{
                 k: difference([(a.get(k), b.get(k)) for a, b in ended], seed)
-                for k in rows.measured(table)
+                for k in metrics
             },
         }
     return result
@@ -68,8 +71,9 @@ def statements(run, table: list) -> list[str]:
             "Agents started in the folder above the repository: project instructions and "
             "hooks inside repo/ may not have loaded at start."
         )
+    hook_counts = Counter(r["arm"] for r in table if r["hook_ran"])
     for arm in run.suite.arms.values():
-        hooked = sum(bool(r["hook_ran"]) for r in table if r["arm"] == arm.name)
+        hooked = hook_counts[arm.name]
         if arm.control and hooked:
             said.append(
                 f"Control arm {arm.name} is not 'without Aethyme': Aethyme's own hook ran "
@@ -79,31 +83,29 @@ def statements(run, table: list) -> list[str]:
 
 
 def build(run) -> dict:
-    table = [rows.row(trial) for trial in run.state["trials"]]
-    arms = [a for a in run.suite.arms if any(r["arm"] == a for r in table)]
+    table = []
+    by_arm = defaultdict(list)
+    setups = defaultdict(list)
+    for trial in run.state["trials"]:
+        row = rows.row(trial)
+        table.append(row)
+        by_arm[row["arm"]].append(row)
+        if trial["attempts"] and (setup := trial["attempts"][-1].get("setup")):
+            setups[trial["arm"]].append(setup)
+    arms = [a for a in run.suite.arms if a in by_arm]
     baseline = next((a for a in arms if run.suite.arms[a].control), arms[0])
-    records = {
-        a: [
-            t["attempts"][-1]["setup"]
-            for t in run.state["trials"]
-            if t["arm"] == a and t["attempts"] and t["attempts"][-1].get("setup")
-        ]
-        for a in arms
-    }
-    refused = differences({a: r for a, r in records.items() if r}, run.suite.arms)
+    records = {a: setups[a] for a in arms if a in setups}
+    refused = differences(records, run.suite.arms)
     return {
         "suite": run.suite.name,
         "run_id": run.state["run_id"],
         "backend": run.state["backend"],
         "halted": run.state["halted"],
         "active_seconds": round(run.state["active_seconds"], 1),
-        "arms": {
-            a: arm_summary([r for r in table if r["arm"] == a], run.suite.arms[a].control)
-            for a in arms
-        },
+        "arms": {a: arm_summary(by_arm[a], run.suite.arms[a].control) for a in arms},
         "comparison_refused": refused,
         "paired": {} if refused else contrasts(table, baseline, arms, run.suite.seed),
         "unsuccessful": [r for r in table if r["success"] is not True],
-        "recorded_setup": {a: r[0] for a, r in records.items() if r},
+        "recorded_setup": {a: r[0] for a, r in records.items()},
         "limits_of_this_result": statements(run, table),
     }

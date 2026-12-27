@@ -7,6 +7,20 @@ use std::io;
 use std::path::Path;
 use std::time::Instant;
 
+#[path = "preparation_rotation_debt_unsupported/guarded_recovery.rs"]
+mod guarded_recovery;
+#[path = "preparation_rotation_debt_unsupported/recovery.rs"]
+mod recovery;
+#[path = "preparation_rotation_debt_unsupported/root_capture.rs"]
+mod root_capture;
+
+pub(crate) use guarded_recovery::recover_with_root_guard;
+pub(crate) use recovery::{cache_root_absent_under_observed_parent, inventory, probe, recover};
+pub(crate) use root_capture::{
+    capture_preparation_cache_root, ensure_preparation_cache_root_child,
+    initialize_preparation_cache_root, recheck_preparation_cache_root,
+};
+
 /// Platform placeholder for filesystem identity checks. Operations that need
 /// descriptor-relative identity capture fail closed through `capture`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,84 +89,10 @@ pub(crate) struct InitializedPreparationCacheRoot {
     pub(crate) coordinator_db_path: std::path::PathBuf,
 }
 
-pub(crate) fn capture_preparation_cache_root(
-    _path: &Path,
-) -> io::Result<PreparationCacheRootCapture> {
-    Err(unsupported())
-}
-
-pub(crate) fn recheck_preparation_cache_root(
-    _path: &Path,
-    _pinned_directory: &File,
-    _expected_root_identity: &[u8],
-) -> io::Result<PreparationCacheRootCaptureState> {
-    Err(unsupported())
-}
-
-pub(crate) fn ensure_preparation_cache_root_child(
-    _parent_path: &Path,
-    _child_name: &str,
-    _expected_parent_identity: &[u8],
-) -> io::Result<()> {
-    Err(unsupported())
-}
-
-pub(crate) fn initialize_preparation_cache_root(
-    _path: &Path,
-    _expected_root_identity: &[u8],
-    _pinned_directory: &File,
-    _coordinator_db_path: &Path,
-    _journal_has_rows_under_root: impl Fn() -> io::Result<bool>,
-) -> io::Result<InitializedPreparationCacheRoot> {
-    Err(unsupported())
-}
-
 #[derive(Debug)]
 pub(crate) struct RecoveryError {
     pub(crate) source: io::Error,
     pub(crate) progress: RecoveryProgress,
-}
-
-pub(crate) fn inventory(
-    _cache_root: &Path,
-    _max_entries: usize,
-    _deadline: Instant,
-) -> io::Result<DebtInventory> {
-    Err(unsupported())
-}
-
-pub(crate) fn probe(_cache_root: &Path, _max_entries: usize, _deadline: Instant) -> DebtProbe {
-    DebtProbe::Unknown
-}
-
-pub(crate) fn cache_root_absent_under_observed_parent(
-    _cache_root: &Path,
-    _deadline: Instant,
-) -> io::Result<bool> {
-    Err(unsupported())
-}
-
-pub(crate) fn recover(
-    _cache_root: &Path,
-    _repository: &str,
-    _deadline: Instant,
-) -> Result<RecoveryProgress, RecoveryError> {
-    Err(RecoveryError {
-        source: unsupported(),
-        progress: RecoveryProgress::default(),
-    })
-}
-
-pub(crate) fn recover_with_root_guard(
-    _cache_root: &Path,
-    _repository: &str,
-    _deadline: Instant,
-    _validate_root: impl FnMut() -> io::Result<()>,
-) -> Result<RecoveryProgress, RecoveryError> {
-    Err(RecoveryError {
-        source: unsupported(),
-        progress: RecoveryProgress::default(),
-    })
 }
 
 fn unsupported() -> io::Error {

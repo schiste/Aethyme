@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ..shared.usage import add_known
+from .model import ABORTING
 
 METRICS = ("turns", "input", "cached", "output", "tool_calls", "wall_seconds")
 # Numbers a task's own scorer reports, carried into the report when present.
@@ -12,7 +13,6 @@ MEASURES = (
     "conflicts_caught_before_merge",
     "broken_merges_reaching_main",
 )
-NEVER_RAN = ("infrastructure_error", "launch_failed", "blocked_trust")
 
 
 def row(trial: dict) -> dict:
@@ -30,7 +30,7 @@ def row(trial: dict) -> dict:
         hook_ran=attempt.get("hook_ran"),
         check_passed=attempt.get("check_passed"),
         success=None
-        if trial["outcome"] is None or trial["outcome"] in NEVER_RAN
+        if trial["outcome"] is None or trial["outcome"] in ABORTING
         else trial["outcome"] == "completed",
         detail=sorted({a["detail"] for a in agents if a.get("detail")}) or [attempt.get("detail")],
     )

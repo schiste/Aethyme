@@ -2,9 +2,10 @@
 
 use super::*;
 
+mod gates;
+
 /// Compute the report.
 pub fn report(query: InsightsQuery, input: &InsightsInput) -> InsightsReport {
-    let measured = turn::enabled();
     let mut accumulator = FunnelAccumulator::default();
     let mut coverage = Coverage::default();
     let mut summaries = Vec::with_capacity(input.sessions.len());
@@ -73,21 +74,35 @@ pub fn report(query: InsightsQuery, input: &InsightsInput) -> InsightsReport {
             }
         }
 
-        // Opening a PR alone does not establish a landing.
-        let open_only = measured
-            && reached == Stage::PullRequestOpened
-            && times.is_none_or(|stages| !stages.contains_key(&Stage::Landed));
+        // Stage order is for display. A PR can open before the work lands,
+        // and a later PR milestone can also mask an earlier landing.
+        let landed = times.is_some_and(|stages| {
+            stages.contains_key(&Stage::Landed) || stages.contains_key(&Stage::PullRequestMerged)
+        });
         let outcome = resolve_outcome(
-            if open_only { Stage::Submitted } else { reached },
+            landed,
             input.failure_times.get(&row.session_id),
-            row.in_flight || open_only,
+            row.in_flight || (reached == Stage::PullRequestOpened && row.closed_at.is_none()),
         );
-        accumulator.outcomes.record(outcome);
 
         match row.active_ms {
             Some(_) => coverage.sessions_with_activity += 1,
             None => coverage.sessions_without_activity += 1,
         }
+
+        // A closed submission without a terminal event has no representable
+        // outcome in v1. Keep its coverage and funnel evidence. Only emit
+        // summaries for outcomes we can substantiate.
+        if outcome == Outcome::Unsubmitted
+            && row.closed_at.is_some()
+            && matches!(
+                reached,
+                Stage::Submitted | Stage::Verified | Stage::PullRequestOpened
+            )
+        {
+            continue;
+        }
+        accumulator.outcomes.record(outcome);
 
         let wall_clock_ms = row.closed_at.map(|closed| closed - row.created_at);
         let idle_ms = match (wall_clock_ms, row.active_ms) {
@@ -114,18 +129,7 @@ pub fn report(query: InsightsQuery, input: &InsightsInput) -> InsightsReport {
     // session has already submitted, which is the common case.
     accumulator.funnel.unsubmitted = accumulator.outcomes.unsubmitted;
 
-    let gates = gate_summary(&input.gates);
-    let mut observations_by_name: BTreeMap<String, Vec<GateObservation>> = BTreeMap::new();
-    for observation in &input.gates {
-        observations_by_name
-            .entry(observation.gate_name.clone())
-            .or_default()
-            .push(observation.clone());
-    }
-    let gates_by_name = observations_by_name
-        .into_iter()
-        .map(|(name, observations)| (name, gate_summary(&observations)))
-        .collect();
+    let (gates, gates_by_name) = gates::summarize(&input.gates);
 
     let mut pull_requests: Vec<PullRequestSummary> = Vec::new();
     for observation in &input.pull_requests {
@@ -227,14 +231,11 @@ pub fn report(query: InsightsQuery, input: &InsightsInput) -> InsightsReport {
 /// Among stopping events, the *earliest* is the outcome: work that conflicted
 /// and was then superseded never got as far as being superseded.
 fn resolve_outcome(
-    reached: Stage,
+    landed: bool,
     failures: Option<&BTreeMap<Outcome, i64>>,
     in_flight: bool,
 ) -> Outcome {
-    if matches!(
-        reached,
-        Stage::Landed | Stage::PullRequestOpened | Stage::PullRequestMerged
-    ) {
+    if landed {
         return Outcome::Landed;
     }
     match failures.and_then(|failures| {
@@ -246,42 +247,5 @@ fn resolve_outcome(
         Some(outcome) => outcome,
         None if in_flight => Outcome::InFlight,
         None => Outcome::Unsubmitted,
-    }
-}
-
-/// Fold gate observations into one summary.
-fn gate_summary(observations: &[GateObservation]) -> GateSummary {
-    let mut execute = Vec::new();
-    let mut wait = Vec::new();
-    let mut first_output = Vec::new();
-    let mut passed = 0u64;
-
-    for observation in observations {
-        if observation.status == "pass" {
-            passed += 1;
-        }
-        if let Some(duration) = observation.duration_ms {
-            execute.push(duration);
-        }
-        if let Some(waited) = observation.wait_duration_ms {
-            wait.push(waited);
-        }
-        if let Some(startup) = observation.first_output_ms {
-            first_output.push(startup);
-        }
-    }
-
-    let runs = observations.len() as u64;
-    GateSummary {
-        runs,
-        passed,
-        cached: 0,
-        cache_misses: 0,
-        cache_hit_rate: None,
-        pass_rate: (runs > 0).then(|| passed as f64 / runs as f64),
-        execute_ms: DurationSummary::from_values(execute),
-        wait_ms: DurationSummary::from_values(wait),
-        first_output_ms: DurationSummary::from_values(first_output),
-        cached_saved_ms: 0,
     }
 }

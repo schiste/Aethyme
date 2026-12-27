@@ -5,10 +5,10 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from . import attempt, services, state
+from . import attempt, model, services, state
 from .finish import abort_siblings, finish
 from .fixture import values_for
-from .limits import exceeded, live_usage
+from .limits import exceeded, live_usage, tokens_used
 from .plan import agents_needed
 from .slots import free_slot
 from .watch import watch
@@ -16,19 +16,20 @@ from .watch import watch
 
 def fill_seats(run, *, launch: bool) -> None:
     """Start pending trials in plan order while there are free agents and slots."""
-    active = [t for t in run.state["trials"] if t["status"] == "running"]
-    seats = sum(agents_needed(run.suite, t) for t in active)
+    busy = set()
+    seats = 0
+    for trial in run.state["trials"]:
+        if trial["status"] in ("running", "prepared"):
+            busy.add(trial["attempts"][-1]["slot"])
+        if trial["status"] == "running":
+            seats += agents_needed(run.suite, trial)
+
     for trial in run.state["trials"]:
         if run.state["halted"] or trial["status"] not in ("pending", "prepared"):
             continue
         if trial["status"] == "prepared":
             current = trial["attempts"][-1]
         else:
-            busy = {
-                t["attempts"][-1]["slot"]
-                for t in run.state["trials"]
-                if t["status"] in ("running", "prepared")
-            }
             slot = free_slot(run.slots, trial["arm"], busy)
             if slot is None:
                 continue
@@ -36,11 +37,13 @@ def fill_seats(run, *, launch: bool) -> None:
             return
         if trial["status"] == "pending":
             current = attempt.prepare(run, trial, slot)
+            busy.add(current["slot"])
         if launch and current["outcome"] is None:
             attempt.launch(run, trial, current)
             seats += agents_needed(run.suite, trial)
         elif current["outcome"]:
             finish(run, trial)
+            busy.discard(current["slot"])
         state.save(run.directory, run.state)
 
 
@@ -74,6 +77,10 @@ def tick(run) -> None:
 def stop(run, reason: str) -> None:
     """A limit was reached: launch nothing more; over a measured limit, close what runs."""
     run.state["halted"] = reason
+    # At exact capacity, block new launches but let the final observed
+    # turn settle. An actual overrun still closes every active agent.
+    if reason == "token_limit" and tokens_used(run.state)[0] == run.suite.limits.max_tokens:
+        return
     if reason == "token_usage_unknown":
         return
     for trial in [t for t in run.state["trials"] if t["status"] == "running"]:
@@ -85,7 +92,12 @@ def stop(run, reason: str) -> None:
 
 def drive(run, *, launch: bool = True) -> None:
     """Run until nothing is left to do. `launch=False` only prepares what fits the slots."""
-    run.state["halted"] = None
+    # A trust refusal is terminal for this run. Rebuild the halt from its
+    # actual outcome even when loading state written by an older runner.
+    blocked = next((t for t in run.state["trials"] if t["outcome"] == "blocked_trust"), None)
+    run.state["halted"] = (
+        model.TRUST_HALT.format(slot=blocked["attempts"][-1]["slot"]) if blocked else None
+    )
     last, stuck = time.monotonic(), 0
     while True:
         reason = exceeded(run)

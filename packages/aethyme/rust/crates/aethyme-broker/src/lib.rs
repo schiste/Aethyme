@@ -50,6 +50,7 @@ mod clock;
 mod latency_attribution;
 mod phase_telemetry;
 pub mod service;
+mod telemetry_config;
 pub mod vcs;
 /// The shared `.aethyme` configuration loader (#1223): `<stem>.toml`,
 /// `<stem>.yaml` or `<stem>.yml`, exactly one, as one `toml::Value`.

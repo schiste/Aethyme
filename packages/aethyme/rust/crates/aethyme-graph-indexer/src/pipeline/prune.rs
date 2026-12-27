@@ -35,17 +35,13 @@ fn is_contained_relative_path(path: &str) -> bool {
             .all(|component| matches!(component, std::path::Component::Normal(_)))
 }
 
-/// Delete artifacts belonging to source paths this pass no longer indexes.
-///
-/// Deletion is driven by the previous run's own record rather than by
-/// scanning the tree for anything that looks like an artifact, so the
-/// set to reclaim is exactly `previously indexed − currently indexed`.
-/// That is precise: a hand-placed `.bin` next to the generated ones is
-/// not in the record and is never touched.
+/// Reclaim deleted sources' fragments and obsolete module shards.
+/// Keep hand-placed artifacts outside the indexer's ownership record.
 pub(in crate::pipeline) fn prune_stale_artifacts(
     repo_root: &std::path::Path,
     previously_indexed: &std::collections::HashSet<String>,
     currently_indexed: &std::collections::HashSet<String>,
+    shards_written: &[PathBuf],
 ) -> std::io::Result<Vec<PathBuf>> {
     aethyme_graph_storage::ensure_isolated_graph_write(repo_root)?;
     let graph_root = repo_root.join(".aethyme").join("graph");
@@ -61,8 +57,12 @@ pub(in crate::pipeline) fn prune_stale_artifacts(
         }
         let fragment = graph_root.join(format!("{source_path}.bin"));
         aethyme_graph_storage::write_guard::ensure_graph_write_target(repo_root, &fragment)?;
-        if fragment.is_file() && std::fs::remove_file(&fragment).is_ok() {
-            removed.push(fragment.clone());
+        // Preserve the previous ownership record on refusal. Otherwise the
+        // next refresh can no longer identify this fragment for cleanup.
+        match std::fs::remove_file(&fragment) {
+            Ok(()) => removed.push(fragment.clone()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
         stale_modules.insert(crate::linker::synthesize_module_name(source_path));
         // Drop the now-empty source directory so the tree does not
@@ -77,31 +77,50 @@ pub(in crate::pipeline) fn prune_stale_artifacts(
         }
     }
 
-    // Remove index shards for modules that no longer exist, so symbols
-    // from a deleted file cannot survive in the symbol index and keep
-    // resolving as if they were live.
-    let current_modules: std::collections::HashSet<String> = currently_indexed
-        .iter()
-        .map(|path| crate::linker::synthesize_module_name(path))
-        .collect();
-    if let Ok(entries) = std::fs::read_dir(graph_root.join("_index")) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() || path.extension().and_then(|v| v.to_str()) != Some("ndjson") {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
-                continue;
-            };
-            if current_modules.contains(stem) || !stale_modules.contains(stem) {
-                continue;
-            }
-            aethyme_graph_storage::write_guard::ensure_graph_write_target(repo_root, &path)?;
-            if std::fs::remove_file(&path).is_ok() {
-                removed.push(path);
-            }
+    let emitted: std::collections::HashSet<_> = shards_written.iter().collect();
+    let entries = match std::fs::read_dir(graph_root.join("_index")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(removed),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if emitted.contains(&path)
+            || path.extension().and_then(|v| v.to_str()) != Some("ndjson")
+            || !entry.file_type()?.is_file()
+        {
+            continue;
         }
+        let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        // Direct indexing without a revision writes no units.ndjson. In
+        // that case the shard itself must identify a still-indexed file.
+        if !stale_modules.contains(stem)
+            && !belongs_to_current_source(repo_root, stem, currently_indexed)
+        {
+            continue;
+        }
+        aethyme_graph_storage::write_guard::ensure_graph_write_target(repo_root, &path)?;
+        std::fs::remove_file(&path)?;
+        removed.push(path);
     }
 
     Ok(removed)
+}
+
+fn belongs_to_current_source(
+    repo_root: &Path,
+    module: &str,
+    currently_indexed: &std::collections::HashSet<String>,
+) -> bool {
+    aethyme_graph_storage::read_index_shard(repo_root, module).is_ok_and(|records| {
+        !records.is_empty()
+            && records.iter().all(|record| {
+                record.module.as_ref() == module
+                    && currently_indexed.contains(record.file.as_ref())
+                    && crate::linker::synthesize_module_name(&record.file) == module
+            })
+    })
 }

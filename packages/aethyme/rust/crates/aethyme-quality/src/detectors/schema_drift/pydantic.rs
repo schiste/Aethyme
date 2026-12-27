@@ -2,7 +2,7 @@
 
 use super::{SchemaDriftDetector, glob_name_matches, patterns};
 use crate::model::{Finding, Severity};
-use crate::walk::{read_file_safe, rglob_all, should_skip_file};
+use crate::walk::{detector_entries, read_file_safe};
 use std::path::Path;
 
 impl SchemaDriftDetector {
@@ -15,7 +15,7 @@ impl SchemaDriftDetector {
         let patterns = patterns();
         let mut findings = Vec::new();
 
-        for entry in rglob_all(repo_path) {
+        for entry in detector_entries(repo_path) {
             // Python iterated rglob('*.py'): an fnmatch NAME filter
             // (no is_file gate). A directory named `x.py` would have
             // crashed the Python detector (IsADirectoryError escapes
@@ -23,9 +23,6 @@ impl SchemaDriftDetector {
             // the read failure degrades to a skip — accepted divergence
             // for that pathological case.
             if !glob_name_matches(&entry.path, ".py") {
-                continue;
-            }
-            if should_skip_file(&entry.path) {
                 continue;
             }
             let Some(content) = read_file_safe(&entry.path) else {

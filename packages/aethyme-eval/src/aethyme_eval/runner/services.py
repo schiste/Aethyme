@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 from ..shared.proc import kill_group
+from .model import SuiteError
 
 
 def start(running: dict, key: str, commands, values: dict, attempt_dir: Path) -> None:
@@ -21,10 +22,17 @@ def start(running: dict, key: str, commands, values: dict, attempt_dir: Path) ->
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
-        running.setdefault(key, []).append(process)
+            running.setdefault(key, []).append(process)
 
 
-def stop(running: dict, key: str) -> None:
-    for process in running.pop(key, []):
-        kill_group(process)
-        process.wait()
+def stop(running: dict, *keys: str) -> None:
+    failures = []
+    for key in keys:
+        for process in running.pop(key, []):
+            try:
+                kill_group(process)
+                process.wait()
+            except OSError as error:
+                failures.append(error)
+    if failures:
+        raise SuiteError(f"failed to stop {len(failures)} service groups: {failures[0]}") from failures[0]

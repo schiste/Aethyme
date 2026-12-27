@@ -14,6 +14,10 @@ impl Broker {
         // A fresh database may proceed, but its root is not created until the
         // non-root preflight has passed below.
         self.check_submission_root_before_planning()?;
+        let session = self.store().session(session_id)?;
+        // Keep ownership through simulation, the verdict and the shared
+        // worktree notice. The optional CLI catch-up lock can time out.
+        let _submission = self.submission_guard(session_id)?;
 
         // Recorded from the first step: lease auditing and planning can take
         // minutes on a busy repository, and a silent submit looks hung.
@@ -22,7 +26,6 @@ impl Broker {
             session_id,
             crate::gates::heartbeat_interval(),
         );
-        let session = self.store().session(session_id)?;
         let checkout = GitRepo::discover(Path::new(&session.worktree_path))?;
         let head = require_session_checkout_identity(&session, &checkout, None)?;
         // Compare-and-swap against the caller's commit at the point the head
@@ -137,6 +140,27 @@ impl Broker {
             &mut outcome.lease_warnings,
         );
         Ok(outcome)
+    }
+
+    pub(super) fn submission_guard(
+        &self,
+        session_id: i64,
+    ) -> Result<crate::file_lock::ExclusiveFileLock, BrokerOpError> {
+        crate::file_lock::ExclusiveFileLock::for_submission(self.main_root(), session_id).map_err(
+            |source| {
+                if source.kind() == std::io::ErrorKind::WouldBlock {
+                    BrokerOpError::UnsafeSubmissionPlan {
+                        session_id,
+                        reason: "a submission is already running. Retry after it finishes".into(),
+                    }
+                } else {
+                    BrokerOpError::OperationIo {
+                        path: self.main_root_path(),
+                        source,
+                    }
+                }
+            },
+        )
     }
 
     /// A new head supersedes this session's older in-flight entries: without

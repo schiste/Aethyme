@@ -41,6 +41,8 @@ def layers(files):
             for section in ("dependencies", "build-dependencies"):
                 for key, spec in table.get(section, {}).items():
                     dep = spec.get("package", key) if isinstance(spec, dict) else key
+                    if dep == "criterion":
+                        yield f"{path}: criterion belongs in dev-dependencies"
                     if dep in names:
                         deps.add(dep)
         if (
@@ -125,8 +127,15 @@ def self_test():
         "a/Cargo.toml": b'[package]\nname="a"\n[dependencies]\nb="1"',
         "b/Cargo.toml": b'[package]\nname="b"\n[dev-dependencies]\na="1"',
     }
+    pair["b/Cargo.toml"] += b'\ncriterion = "0.5"'
     if list(audit(pair)):
         raise SystemExit("Dev-only edge rejected")
+    for section in ("dependencies", "build-dependencies", "target.'cfg(unix)'.dependencies"):
+        manifest = f'[package]\nname="app"\n[{section}]\nbench={{package="criterion",version="0.5"}}'
+        if list(layers({"app/Cargo.toml": manifest.encode()})) != [
+            "app/Cargo.toml: criterion belongs in dev-dependencies"
+        ]:
+            raise SystemExit(f"Benchmark dependency accepted in {section}")
     pair["b/Cargo.toml"] = b"""[package]
 name="b"
 [target.'cfg(unix)'.dependencies]

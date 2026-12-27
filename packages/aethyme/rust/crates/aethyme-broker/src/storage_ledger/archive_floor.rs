@@ -34,155 +34,16 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Why the floor stopped removing archives on a volume.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FloorStop {
-    /// Free space is at or above the floor (it may have been all along).
-    #[default]
-    FloorMet,
-    /// Below the floor, but every archive left is one a rule keeps.
-    ProtectedOnly,
-    /// Below the floor, and even every archive no rule kept in advance
-    /// could not have closed a quarter of the shortfall.
-    CannotClose,
-    /// Below the floor when the time budget ran out (or the worker lock
-    /// was lost); the next pass continues.
-    Deadline,
-    /// The volume's free space cannot be read: the floor is skipped.
-    Unsupported,
-}
+mod progress;
+mod progress_record;
+mod selection_verdict;
+mod stop_reasons;
 
-impl FloorStop {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::FloorMet => "floor_met",
-            Self::ProtectedOnly => "protected_only",
-            Self::CannotClose => "cannot_close",
-            Self::Deadline => "deadline",
-            Self::Unsupported => "unsupported",
-        }
-    }
-
-    /// The counter one stop adds.
-    pub fn counter(self) -> &'static str {
-        match self {
-            Self::FloorMet => "storage_archive_floor_stop_floor_met",
-            Self::ProtectedOnly => "storage_archive_floor_stop_protected_only",
-            Self::CannotClose => "storage_archive_floor_stop_cannot_close",
-            Self::Deadline => "storage_archive_floor_stop_deadline",
-            Self::Unsupported => "storage_archive_floor_stop_unsupported",
-        }
-    }
-}
-
-/// One archive on the volume, as the floor sees it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FloorArchive {
-    /// The manifest's creation time (epoch ms).
-    pub created_ms: u64,
-    /// Its measured size.
-    pub bytes: u64,
-    /// A rule known before any Git read keeps it: the owner's keep marker,
-    /// its promised minimum retention, no creation time, or still being
-    /// written.
-    pub protected: bool,
-}
-
-/// Progress towards the floor on one volume: the free space read before
-/// any removal (`None` when it cannot be read) plus the bytes removed since,
-/// and the bytes of the archives no rule kept in advance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FloorProgress {
-    free_before: Option<u64>,
-    floor: u64,
-    freed: u64,
-    removable: u64,
-}
-
-impl FloorProgress {
-    pub fn new(free_before: Option<u64>, floor: u64) -> Self {
-        Self {
-            free_before,
-            floor,
-            freed: 0,
-            removable: 0,
-        }
-    }
-
-    /// The progress on `archives`, counting what they could free at most.
-    pub fn for_archives(archives: &[FloorArchive], free_before: Option<u64>, floor: u64) -> Self {
-        Self {
-            removable: archives
-                .iter()
-                .filter(|archive| !archive.protected)
-                .fold(0, |sum: u64, archive| sum.saturating_add(archive.bytes)),
-            ..Self::new(free_before, floor)
-        }
-    }
-
-    /// Whether every archive no rule keeps in advance could not close a
-    /// quarter of the shortfall the volume started with.
-    pub fn cannot_close(&self) -> bool {
-        self.free_before.is_some_and(|free| {
-            let shortfall = self.floor.saturating_sub(free);
-            shortfall > 0 && self.removable.saturating_mul(4) < shortfall
-        })
-    }
-
-    /// Whether the projected free space is still below the floor. An
-    /// unreadable volume is never short: nothing is removed on a guess.
-    pub fn short(&self) -> bool {
-        self.free_before
-            .is_some_and(|free| free.saturating_add(self.freed) < self.floor)
-    }
-
-    /// Count one removal of `bytes`.
-    pub fn record(&mut self, bytes: u64) {
-        self.freed = self.freed.saturating_add(bytes);
-    }
-
-    /// Why removals stopped, given whether the time budget ran out.
-    pub fn stop(&self, out_of_time: bool) -> FloorStop {
-        if self.free_before.is_none() {
-            FloorStop::Unsupported
-        } else if !self.short() {
-            FloorStop::FloorMet
-        } else if self.cannot_close() {
-            FloorStop::CannotClose
-        } else if out_of_time {
-            FloorStop::Deadline
-        } else {
-            FloorStop::ProtectedOnly
-        }
-    }
-}
-
-/// The order removals are tried in: the unprotected archives, oldest first
-/// by creation (ties by position), whichever repository each belongs to.
-pub fn floor_order(archives: &[FloorArchive]) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..archives.len())
-        .filter(|&index| !archives[index].protected)
-        .collect();
-    order.sort_by_key(|&index| (archives[index].created_ms, index));
-    order
-}
-
-/// The archives the floor removes, assuming each removal frees its measured
-/// size, and why it stops: oldest first, protected ones never, and no more
-/// once the projected free space reaches the floor.
-pub fn select(archives: &[FloorArchive], free: Option<u64>, floor: u64) -> (Vec<usize>, FloorStop) {
-    let mut progress = FloorProgress::for_archives(archives, free, floor);
-    let mut chosen = Vec::new();
-    for index in floor_order(archives) {
-        if !progress.short() {
-            break;
-        }
-        chosen.push(index);
-        progress.record(archives[index].bytes);
-    }
-    (chosen, progress.stop(false))
-}
+pub use progress::FloorProgress;
+pub use selection_verdict::FloorArchive;
+pub use selection_verdict::floor_order;
+pub use selection_verdict::select;
+pub use stop_reasons::FloorStop;
 
 /// What the floor did on one volume, in the pass report.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

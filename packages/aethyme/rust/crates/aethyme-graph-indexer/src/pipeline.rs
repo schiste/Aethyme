@@ -160,7 +160,7 @@ mod write_guard_tests {
         std::fs::write(&stale, b"preserved").unwrap();
         aethyme_graph_storage::mark_broker_managed_graph(&root.join(".git")).unwrap();
         let previous = std::collections::HashSet::from(["gone.rs".to_string()]);
-        assert!(super::prune_stale_artifacts(&root, &previous, &Default::default()).is_err());
+        assert!(super::prune_stale_artifacts(&root, &previous, &Default::default(), &[]).is_err());
         assert_eq!(std::fs::read(stale).unwrap(), b"preserved");
     }
 }

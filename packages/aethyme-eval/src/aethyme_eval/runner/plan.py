@@ -22,12 +22,18 @@ def expand(suite: Suite, arms: list[str]) -> list[dict]:
     Arm orders are rotations of the arm list dealt evenly over the blocks, so
     each arm takes each position about equally often.
     """
+    if not arms:
+        raise SuiteError("no arms selected: select an opt-in arm with --arm")
+    if type(suite.repetitions) is not int or suite.repetitions <= 0:
+        raise SuiteError("suite.repetitions must be a positive integer")
     blocks = [
         (task.name, provider, repetition)
         for task in suite.tasks.values()
         for provider in (task.providers or ("slots",))
         for repetition in range(1, suite.repetitions + 1)
     ]
+    if not blocks:
+        raise SuiteError("the suite has no trials")
     rng = random.Random(suite.seed)
     rng.shuffle(blocks)
     orders = [arms[i % len(arms) :] + arms[: i % len(arms)] for i in range(len(blocks))]

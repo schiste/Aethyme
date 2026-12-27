@@ -721,6 +721,38 @@ fn submit_freshens_a_stale_branch_before_verifying() {
     assert!(is_ancestor(&worktree, "origin/main", &head(&worktree)));
     assert!(text.contains("\"freshened\""), "{text}");
     assert!(text.contains("\"applied\""), "{text}");
+    let printed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(printed["file_rules"]["head"], head(&worktree));
+    assert_eq!(
+        printed["file_rules"]["base"],
+        git_output(&worktree, &["rev-parse", "origin/main"])
+    );
+}
+
+#[test]
+fn submit_refuses_function_growth_only_visible_after_catch_up() {
+    let fixture = Fixture::new("[session_freshen]\nbehind_threshold_commits = 1\n");
+    let base = "def a(): pass\ndef b(): pass\ndef c(): pass\n";
+    let main_file = fixture.repo.join("lib.py");
+    std::fs::write(&main_file, base).unwrap();
+    git(&fixture.repo, &["add", "lib.py"]);
+    git(&fixture.repo, &["commit", "-qm", "three functions"]);
+    fixture.git_env(&["push", "-q", "origin", "main"]);
+    let (session, worktree) =
+        fixture.session_changing("lib.py", &format!("{base}def session(): pass\n"));
+
+    // Both branches have four functions independently. Their clean replay has five.
+    std::fs::write(&main_file, format!("def upstream(): pass\n{base}")).unwrap();
+    git(&fixture.repo, &["commit", "-qam", "one upstream function"]);
+    fixture.git_env(&["push", "-q", "origin", "main"]);
+    fixture.land(1, "other.txt", None);
+
+    let output = fixture.run(&["submit", "--session", &session.to_string(), "--json"]);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let printed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(printed["submitted"], false, "{printed}");
+    assert_eq!(printed["file_rules"]["head"], head(&worktree));
+    assert_eq!(printed["file_rules"]["blocked"], true, "{printed}");
 }
 
 #[test]
