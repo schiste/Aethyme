@@ -162,6 +162,7 @@ mod tests {
 /// `origin`: the merged-pull-request window and the abandonment window.
 #[cfg(all(test, unix))]
 mod lane_tests {
+    mod claim_rescue;
     mod refusal_tests;
 
     use std::collections::BTreeMap;

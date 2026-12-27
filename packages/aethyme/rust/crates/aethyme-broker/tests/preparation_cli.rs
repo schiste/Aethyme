@@ -2158,3 +2158,71 @@ fn preparation_refused_an_install_slot_records_nothing_and_runs_no_step() {
     assert_eq!(counted.runs(), (0, 0));
     assert!(!counted.record_path().exists(), "nothing was recorded");
 }
+
+#[test]
+fn preparation_under_an_untrusted_policy_is_refused_and_no_step_runs() {
+    let counted = Counted::new("mkdir -p node_modules");
+    // The workspace exports the test escape to every test process; without it
+    // nothing has approved this repository's commands.
+    let refused = common::broker_cli(
+        CLI,
+        &["submit", "prepare", "--session", &counted.session, "--json"],
+    )
+    .current_dir(counted.temp.path())
+    .env(
+        "AETHYME_HOST_STATE_DIR",
+        counted.temp.path().join("host-state"),
+    )
+    .env(
+        "AETHYME_HOST_CACHE_DIR",
+        counted.temp.path().join("host-cache"),
+    )
+    .env_remove("AETHYME_TRUST_NONINTERACTIVE_FOR_TESTS")
+    .output()
+    .unwrap();
+
+    assert!(!refused.status.success(), "{refused:?}");
+    let message = json_error::message(&refused);
+    assert!(
+        message.contains("refusing to run repository-defined commands"),
+        "{message}"
+    );
+    assert_eq!(counted.runs(), (0, 0), "a step left its marker");
+    assert!(!counted.record_path().exists(), "nothing was recorded");
+}
+
+#[test]
+fn a_prepare_while_the_recorded_one_is_in_progress_is_refused_and_runs_no_step() {
+    let counted = Counted::new("mkdir -p node_modules");
+    let status =
+        success_json(counted.cli(&["submit", "prepare", "status", "--session", &counted.session]));
+    // A record under a lease nothing has released: the run is still in progress.
+    let record = serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "session_id": counted.session.parse::<i64>().unwrap(),
+        "state": "in_progress",
+        "digest": status["expected_digest"],
+        "source_digest": status["source_digest"],
+        "started_at": 1,
+        "completed_at": null,
+        "failed_step": null,
+        "exit_code": null,
+        "host_lease_id": "lease-evidence",
+        "host_lease_generation": 3
+    }))
+    .unwrap();
+    std::fs::create_dir_all(counted.record_path().parent().unwrap()).unwrap();
+    std::fs::write(counted.record_path(), &record).unwrap();
+    assert_eq!(counted.state(), "in_progress");
+
+    let refused = counted.prepare();
+
+    assert!(!refused.status.success(), "{refused:?}");
+    let message = json_error::message(&refused);
+    assert!(
+        message.contains("is already in progress or has unresolved cleanup"),
+        "{message}"
+    );
+    assert_eq!(counted.runs(), (0, 0), "a step ran");
+    assert_eq!(std::fs::read(counted.record_path()).unwrap(), record);
+}

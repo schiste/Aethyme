@@ -261,3 +261,28 @@ fn cleanup_removes_a_clean_adopted_checkout() {
     assert!(!case.worktree.exists());
     assert!(is_cleaned(&case.broker, case.session.id));
 }
+
+/// Somebody else's `git worktree lock` is their protection: the checkout is
+/// refused before anything of it is copied into a snapshot.
+#[test]
+fn a_locked_worktree_is_refused_before_a_snapshot_is_made() {
+    let mut case = Closed::new();
+    let root = case.broker.main_root().to_path_buf();
+    let path = case.worktree.to_str().unwrap().to_owned();
+    git_ok(&root, &["worktree", "unlock", &path]);
+    git(
+        &root,
+        &["worktree", "lock", "--reason", "held elsewhere", &path],
+    );
+    let snapshot = format!("refs/aethyme/snapshots/{}", case.session.id);
+    assert!(!git_ok(&root, &["rev-parse", "--verify", "-q", &snapshot]));
+
+    case.assert_kept("worktree_locked");
+
+    assert!(
+        !git_ok(&root, &["rev-parse", "--verify", "-q", &snapshot]),
+        "a snapshot was made of a locked worktree"
+    );
+    assert!(git(&root, &["worktree", "list", "--porcelain"]).contains("locked held elsewhere"));
+    assert!(!is_cleaned(&case.broker, case.session.id));
+}

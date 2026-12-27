@@ -700,3 +700,79 @@ fn a_lease_lost_while_waiting_for_a_slot_defers_the_gate() {
     assert!(log.contains("lapsed while waiting"), "{log}");
     assert!(!fixture.root.join("ran").exists());
 }
+
+/// Run `test` again in a child process of its own, for limits that would
+/// otherwise reach every test sharing this one.
+fn ran_in_a_child(test: &str) -> bool {
+    const CHILD: &str = "AETHYME_GATE_LOG_LIMIT_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "stdout={stdout}\nstderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
+/// Refuse this process's writes past `bytes` in any file, then lift the limit.
+fn with_file_size_limit<T>(bytes: libc::rlim_t, run: impl FnOnce() -> T) -> T {
+    let mut before = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both calls take a valid pointer to one rlimit, and ignoring
+    // SIGXFSZ makes an over-limit write fail instead of killing the process.
+    unsafe {
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &raw mut before), 0);
+        let limited = libc::rlimit {
+            rlim_cur: bytes,
+            rlim_max: before.rlim_max,
+        };
+        assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &raw const limited), 0);
+    }
+    let result = run();
+    // SAFETY: restores the limit read above.
+    unsafe {
+        assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &raw const before), 0);
+    }
+    result
+}
+
+/// The command succeeds, but the broker cannot keep the whole of its output:
+/// the run reports an incomplete capture and is neither a pass nor reusable.
+#[test]
+fn a_gate_whose_log_cannot_be_stored_is_an_incomplete_capture_and_not_a_pass() {
+    if ran_in_a_child(
+        "gates::tests::run_refusals::a_gate_whose_log_cannot_be_stored_is_an_incomplete_capture_and_not_a_pass",
+    ) {
+        return;
+    }
+    let fixture = fixture();
+    let parts = Parts::new();
+    let outcome = with_file_size_limit(1024 * 1024, || {
+        run_gate_command(
+            "head -c 3000000 /dev/zero",
+            parts.context(&fixture),
+            &mut GateArtifactUseGuard::without_marker(),
+        )
+    })
+    .unwrap();
+
+    assert_eq!(outcome.exit_code, Some(0));
+    assert_eq!(
+        outcome.capture_error.as_deref(),
+        Some("gate output log could not be stored completely")
+    );
+    let (status, _, _) = classify_gate_result("head", &fixture.log, Ok(outcome));
+    assert_eq!(status, GateStatus::Error);
+    assert_eq!(cached_failure_class(status), None);
+}
