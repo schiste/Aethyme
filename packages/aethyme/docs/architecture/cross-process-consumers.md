@@ -5454,7 +5454,7 @@ Introduced 2026-11-05, opt-in with `[leases] overlap_impact = true`. The `PreToo
 
 ### Object-store maintenance
 
-Introduced 2026-11-11. `broker status --json` can carry an `advice[]` row with id `repository.loose-objects` (severity `notice`) when the repository holds about 25,000 or more loose Git objects, estimated from `objects/17` as `git gc --auto` does; its `commands` hold the manual `git -C <root> gc --no-prune`. A successful `broker finish` in such a repository starts one detached `git gc --no-prune --quiet` at most once every 24 hours, prints a `note:` line on stderr, and records a `broker.object_store.maintenance_started` event whose payload has `estimated_loose_objects`, `threshold` and `started`. `AETHYME_OBJECT_STORE_MAINTENANCE=0` turns the automatic repack off and keeps the advice. The switch accepts 0/1, false/true and off/on (case insensitive). Missing means enabled. Invalid values warn and skip the optional job. Command metric lines gain an `object_store_probe` span. No existing field, exit code or stdout shape changes.
+Introduced 2026-11-11. `broker status --json` can carry an `advice[]` row with id `repository.loose-objects` (severity `notice`) when the repository holds about 25,000 or more loose Git objects, estimated from `objects/17` as `git gc --auto` does; its `commands` hold the manual `git -C <root> gc --no-prune`. A successful `broker finish` in such a repository starts one detached `git gc --no-prune --quiet` at most once every 24 hours, prints a `note:` line on stderr (not under coordinated maintenance, which queues the repack instead), and records a `broker.object_store.maintenance_started` event whose payload has `estimated_loose_objects`, `threshold` and `started`. `AETHYME_OBJECT_STORE_MAINTENANCE=0` turns the automatic repack off and keeps the advice. The switch accepts 0/1, false/true and off/on (case insensitive). Missing means enabled. Invalid values warn and skip the optional job. Command metric lines gain an `object_store_probe` span. No existing field, exit code or stdout shape changes.
 
 ### Local promotion removed
 
@@ -9215,8 +9215,11 @@ first waiter retains the launch turn through admission. Repeated opens
 coalesce. Locks release on process death. The broker's request generations
 remain authoritative and the next open or scheduled pass can recover
 interrupted work. A disconnected mount, expired six-hour wait or failed
-handoff may need that next opportunity. Unavailable host state is reported
-as degraded. The existing worker lock still decides which worker runs.
+handoff may need that next opportunity. When the queue itself cannot be used
+(`queue_unavailable`, `ticket_unavailable`, `dispatch_unavailable`), the
+maintenance runs without waiting its turn instead of not running. The
+ticket of another repository that cannot be read is passed over
+(`ticket_unreadable`). The existing worker lock still decides which worker runs.
 
 `maintenance_wait_for_turn` measures checker wait.
 `maintenance_admission` counts coalescing, late contention, slot failures,
@@ -9227,6 +9230,8 @@ single-deleter and two judging permits stay in force. Auxiliary lanes
 retain separate locks through execution. Their runs can overlap the main
 worker. A queued non-pruning repack keeps its request in repository meta
 until serviced, and only a successful child start consumes the daily slot.
+It may hold the turn for 30 minutes, then is stopped with everything it
+started (`repack_timed_out`) and asked for again the next day.
 
 Before expanding rollout, compare matching repositories, PR counts and
 backlogs. Watch p95 Git counts per command, wait time, unknown overlap
