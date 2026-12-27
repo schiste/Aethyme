@@ -24,7 +24,7 @@ pub(crate) fn run_due_check_process(root: &Path) -> Result<(), BrokerOpError> {
             use std::os::unix::fs::MetadataExt;
             let identity =
                 |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
-            if !identity(root).is_some_and(|id| Some(id) == identity(Path::new("."))) {
+            if identity(root).is_none_or(|id| Some(id) != identity(Path::new("."))) {
                 coordination::note("binding_changed");
                 return Ok(());
             }
