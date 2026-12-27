@@ -1151,9 +1151,23 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
     // and phase one must need the aarch64 build alone), and there is no Intel
     // Mac build anywhere.
     let aarch64_build = block(&release, "  build-macos-aarch64:").join("\n");
-    assert!(aarch64_build.contains("target: aarch64-apple-darwin"));
+    assert!(aarch64_build.contains("take-macos-build.sh \"$RELEASE_TAG\" macos-archive"));
+    assert!(aarch64_build.contains("name: aethyme-aarch64-apple-darwin"));
     assert!(!aarch64_build.contains("x86_64") && !aarch64_build.contains("matrix"));
-    for name in ["release.yml", "release-cache-warm.yml"] {
+    // Both runners build the same thing, publish nothing, and a machine that
+    // is lost or missing does not stop the other one.
+    let race = workflow("release-macos-build.yml");
+    assert_eq!(block(&race, "permissions:"), ["  contents: read"]);
+    assert!(race.contains("target: aarch64-apple-darwin"));
+    assert!(race.contains("fail-fast: false"));
+    assert!(race.contains("runner: [macos-15, macos-26-intel]"));
+    assert!(race.contains("artifact: macos-archive-${{ matrix.runner }}"));
+    assert!(!race.contains("secrets.") && !race.contains(": write"));
+    for name in [
+        "release.yml",
+        "release-macos-build.yml",
+        "release-cache-warm.yml",
+    ] {
         assert!(!workflow(name).contains("x86_64-apple-darwin"), "{name}");
     }
     let phase_one = block(&release, "  release-macos:").join("\n");
@@ -1306,10 +1320,11 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
                 "{job} must not publish"
             );
         }
-        // Run-control scope is held by the suite dispatcher and the canceller only.
+        // Run-control scope is held by the jobs that dispatch or cancel a run.
         if !line.trim_start().starts_with('#') && line.contains("actions: write") {
             assert!(
                 job == "suite:"
+                    || job == "build-macos-aarch64:"
                     || job.starts_with("cancel-after-")
                     || job == "warm-caches-for-next-release:",
                 "{job} must not hold actions: write"

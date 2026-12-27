@@ -1,4 +1,4 @@
-//! The Apple Silicon release is built on an Intel Mac, which cannot run it.
+//! The Apple Silicon release may be built on an Intel Mac, which cannot run it.
 //! These tests pin what keeps that safe: nothing is published before a proof
 //! that the archive ran, and a check that was not run is never named as one
 //! that passed. The scripts' behaviour is tested by `test-*-macos-*.sh`.
@@ -65,9 +65,9 @@ fn nothing_is_published_before_the_archive_is_proven_to_run() {
 #[test]
 fn the_steps_and_the_cache_fit_the_runner_that_builds() {
     let runner = "macos-26-intel";
-    let release = repo_file(".github/workflows/release.yml");
-    let build = &release[release.find("\n  build-macos-aarch64:\n").unwrap()..];
-    assert!(build[..build.find("\n    steps:").unwrap()].contains(&format!("runs-on: {runner}\n")));
+    let build = repo_file(".github/workflows/release-macos-build.yml");
+    assert!(build.contains(&format!("runner: [macos-15, {runner}]\n")));
+    assert!(build.contains("    runs-on: ${{ matrix.runner }}\n"));
     let warm = repo_file(".github/workflows/release-cache-warm.yml");
     assert!(warm.contains(&format!(
         "- os: {runner}\n            target: aarch64-apple-darwin\n"
