@@ -350,6 +350,10 @@ mod process_group_absence_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    mod run_refusals;
+
     #[test]
     fn content_gate_kind_disables_tree_cache_and_rejects_unsafe_configuration() {
         let base = "[[gate]]\nname='editorial'\nkind='content-gate-v1'\nmanifest='gate.json'\ntimeout_seconds=30\n";

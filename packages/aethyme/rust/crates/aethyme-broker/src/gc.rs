@@ -361,6 +361,13 @@ mod tests {
     use crate::disk_headroom::SweepUrgency;
     use std::cell::RefCell;
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod apply_refusals;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod plan_blockers;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod sweep_deadline_refusals;
+
     /// A capacity slice that ran out of time with the lap unfinished but
     /// moved it forward comes back within twenty seconds, in time for the
     /// same worker run's next cache-pass slice; only a lap that ended, or
@@ -1125,6 +1132,10 @@ mod tests {
             referent: PathBuf,
             fired: bool,
         },
+        RunBeforeRemoval {
+            path: PathBuf,
+            action: Option<Box<dyn FnOnce()>>,
+        },
     }
 
     std::thread_local! {
@@ -1788,6 +1799,15 @@ mod tests {
                     *fired = true;
                     std::fs::rename(replaced_path.as_path(), moved_to.as_path())?;
                     std::os::unix::fs::symlink(referent.as_path(), replaced_path.as_path())
+                }
+                ArtifactSweepTestMutation::RunBeforeRemoval {
+                    path: target,
+                    action,
+                } if target.as_path() == path => {
+                    if let Some(action) = action.take() {
+                        action();
+                    }
+                    Ok(())
                 }
                 _ => Ok(()),
             }

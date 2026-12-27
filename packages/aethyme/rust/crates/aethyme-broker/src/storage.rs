@@ -746,6 +746,9 @@ fn apply_preparation_candidate_with_binding_and_observer(
 mod tests {
     use super::*;
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod sweep_coverage_removal;
+
     /// An orphaned root holding a recovery archive not proven landed is not
     /// a candidate (a root blocker names the count and the location), and a
     /// plan reviewed before the archive appeared removes nothing.

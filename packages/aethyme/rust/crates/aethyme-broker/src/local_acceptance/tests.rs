@@ -1977,3 +1977,91 @@ fn independent_receipt_vector_binds_source_policy_provider_and_representation() 
         );
     }
 }
+
+/// The history of a wave that builds on an accepted completion is verified
+/// through that completion, and refused when the earlier link is not sound.
+#[test]
+fn history_built_on_an_accepted_completion_is_verified_through_it() {
+    use crate::local_wave::WaveError;
+    use crate::local_wave::prior_completion::verify_historical_source_for_test as verify;
+
+    let (mut v, wave_id) = direct_synthesized_wave_fixture();
+    let (completion, completion_id) = complete_synthesized_wave(&mut v, &wave_id);
+    assert_completion_admits_next_wave(&mut v, &completion, &completion_id);
+    let next_id: String =
+        v.f.store
+            .read_connection()
+            .query_row(
+                "SELECT wave FROM local_waves WHERE phase='verifying'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+    let next = crate::local_wave::load(&v.f.store, &RecordId::parse(&next_id).unwrap()).unwrap();
+    let commit = next.candidate_commit.clone().unwrap();
+    let mut pretended = completion.clone();
+    pretended.revision = next.spec.revision.clone();
+    pretended.wave = next_id.clone();
+    pretended.source = next.candidate_snapshot.as_ref().unwrap().as_str().into();
+    pretended.candidate_commit = commit.as_str().into();
+    pretended.candidate_tree =
+        crate::collaboration_archive::raw_commit_tree(v.f._repo.path(), &commit).unwrap();
+    v.f.store
+        .connection()
+        .execute_batch("PRAGMA foreign_keys=OFF")
+        .unwrap();
+    let accept_as = |v: &mut verifier::tests::Subject, key: &RecordId| {
+        v.f.store
+            .connection()
+            .execute(
+                "UPDATE local_waves SET phase='accepted', detail=?2 WHERE wave=?1",
+                [next_id.as_str(), key.as_str()],
+            )
+            .unwrap();
+    };
+
+    let key = RecordId::parse(&format!("sha256:{}", "a".repeat(64))).unwrap();
+    accept_as(&mut v, &key);
+    let mut required = Vec::new();
+    loop {
+        match verify(&v.f.store, &key, &pretended, &next.spec) {
+            Ok(()) => break,
+            Err(WaveError::Invalid(message)) => {
+                let missing = message
+                    .strip_prefix("historical completion does not retain ")
+                    .unwrap_or_else(|| panic!("unexpected refusal: {message}"));
+                let (kind, reference) = missing.split_once(' ').unwrap();
+                v.f.store
+                    .connection()
+                    .execute(
+                        "INSERT INTO local_controller_completion_roots
+                         (completion,kind,reference) VALUES (?1,?2,?3)",
+                        [key.as_str(), kind, reference],
+                    )
+                    .unwrap();
+                required.push(missing.to_owned());
+                assert!(required.len() < 64, "{required:?}");
+            }
+            Err(error) => panic!("unexpected refusal: {error}"),
+        }
+    }
+    assert!(!required.is_empty());
+
+    // A completion cannot be its own predecessor.
+    accept_as(&mut v, &completion_id);
+    match verify(&v.f.store, &completion_id, &pretended, &next.spec) {
+        Err(WaveError::Invalid(message)) => assert_eq!(message, "historical completion cycle"),
+        other => panic!("{other:?}"),
+    }
+
+    // The earlier acceptance no longer verifies: the later history is stale.
+    accept_as(&mut v, &key);
+    v.f.store
+        .connection()
+        .execute(
+            "UPDATE local_acceptance_receipts SET body=?1 WHERE id=?2",
+            rusqlite::params![b"{}".as_slice(), &completion.acceptance_receipt],
+        )
+        .unwrap();
+    assert!(verify(&v.f.store, &key, &pretended, &next.spec).is_err());
+}
