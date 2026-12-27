@@ -6,15 +6,24 @@ pub(super) fn default_command_remote(
     repo: &GitRepo,
     command: &str,
 ) -> Result<(String, RemoteCommandSelectionEvidence), RemoteTargetError> {
+    let _git_scope = crate::phase_telemetry::git_caller("remote_selection");
     let command = command_name(command)?;
     if command == "ls-remote" {
         return Err(RemoteTargetError::MissingCommandRemote { command });
     }
     let branch = repo.current_branch().ok();
+    let captured = branch
+        .as_deref()
+        .filter(|_| command == "push")
+        .and_then(|name| repo.push_selection_config(name));
+    let get = |i: usize, key: &str| match &captured {
+        Some(values) => values[i].clone(),
+        None => repo.config_get(key),
+    };
     if command == "push" {
         if let Some(remote) = branch
             .as_deref()
-            .and_then(|branch| repo.config_get(&format!("branch.{branch}.pushRemote")))
+            .and_then(|b| get(0, &format!("branch.{b}.pushRemote")))
         {
             return local_remote_or(
                 command,
@@ -22,7 +31,7 @@ pub(super) fn default_command_remote(
                 RemoteCommandSelectionEvidence::BranchPushRemote,
             );
         }
-        if let Some(remote) = repo.config_get("remote.pushDefault") {
+        if let Some(remote) = get(1, "remote.pushDefault") {
             return local_remote_or(
                 command,
                 remote,
@@ -32,7 +41,7 @@ pub(super) fn default_command_remote(
     }
     if let Some(remote) = branch
         .as_deref()
-        .and_then(|branch| repo.config_get(&format!("branch.{branch}.remote")))
+        .and_then(|b| get(2, &format!("branch.{b}.remote")))
     {
         return local_remote_or(
             command,

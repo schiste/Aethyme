@@ -45,13 +45,18 @@ fn claim_due_check(store: &crate::BrokerStore, now: i64) -> bool {
 
 impl Broker {
     /// What an ordinary open does about the detached worker.
-    pub(super) fn admit_worker_after_open(&mut self) -> Result<(), BrokerOpError> {
+    pub(crate) fn admit_worker_after_open(&mut self) -> Result<(), BrokerOpError> {
         if !claim_due_check(self.store_ref(), now_ms()) {
             crate::phase_telemetry::add("worker_admission_not_due", Duration::ZERO);
             return Ok(());
         }
         crate::phase_telemetry::add("worker_admission_check_claimed", Duration::ZERO);
-        if !artifact_worker_process_is_suppressed() && self.spawn_due_check() {
+        if !artifact_worker_process_is_suppressed()
+            && (coordination::before_spawn(
+                self.storage_context().host_state_dir.as_deref(),
+                self.main_root(),
+            ) || self.spawn_due_check())
+        {
             return Ok(());
         }
         // No installed pair to start, or a process that starts none: run the

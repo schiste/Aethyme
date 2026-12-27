@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod ignore_batch;
 mod ignored;
 mod ignored_command;
 mod ignored_entries;

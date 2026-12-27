@@ -10,11 +10,12 @@ pub(crate) fn git_in(root: &Path) -> Command {
 
 /// Files that differ between two commits; `None` when either is unreadable.
 pub(super) fn changed_file_count(root: &Path, from: &str, to: &str) -> Option<usize> {
-    let output = git_in(root)
-        .args(["diff-tree", "-r", "--name-only", "-z", from, to])
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let output = crate::phase_telemetry::measured_output(
+        git_in(root)
+            .args(["diff-tree", "-r", "--name-only", "-z", from, to])
+            .stderr(Stdio::null()),
+    )
+    .ok()?;
     output.status.success().then(|| {
         output
             .stdout

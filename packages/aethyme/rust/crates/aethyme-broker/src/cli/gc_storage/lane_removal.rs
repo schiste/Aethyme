@@ -59,6 +59,10 @@ pub(super) fn run_trash_catchup_lane_process(parsed: Parsed) -> Result<(), Usage
         }),
     );
     // No unrelated startup GC maintenance: this process only drains.
+    let Ok(_permit) = crate::gc::coordination::auxiliary("trash.lock") else {
+        return Ok(());
+    };
+    let _scope = crate::phase_telemetry::git_caller("trash");
     let broker = Broker::open_for_cleanup_resolve(&repository_root)?;
     let host_dir = crate::host_state::resolve_host_state_dir().map(|(dir, _)| dir);
     let worker_started_ms = std::env::var(crate::gc::TRASH_CATCHUP_WORKER_STARTED_ENV)
@@ -121,6 +125,10 @@ pub(super) fn run_checkout_retirement_lane_process(parsed: Parsed) -> Result<(),
         }),
     );
     // No unrelated startup GC maintenance: this process only retires.
+    let Ok(_permit) = crate::gc::coordination::auxiliary("retirement.lock") else {
+        return Ok(());
+    };
+    let _scope = crate::phase_telemetry::git_caller("retirement");
     let mut broker = Broker::open_for_cleanup_resolve(&repository_root)?;
     broker.run_checkout_retirement_lane_process(
         &host_dir,

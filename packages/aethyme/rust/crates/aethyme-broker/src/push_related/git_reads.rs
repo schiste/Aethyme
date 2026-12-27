@@ -3,11 +3,12 @@
 use super::*;
 
 pub(crate) fn merge_base(root: &Path, a: &str, b: &str) -> Option<String> {
-    let output = git_in(root)
-        .args(["merge-base", a, b])
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let output = crate::phase_telemetry::measured_output(
+        git_in(root)
+            .args(["merge-base", a, b])
+            .stderr(Stdio::null()),
+    )
+    .ok()?;
     output
         .status
         .success()
@@ -23,12 +24,13 @@ pub(crate) fn tree_oids(
 ) -> Result<Vec<(String, [u8; 20])>, String> {
     let mut found = Vec::with_capacity(paths.len());
     for chunk in paths.chunks(400) {
-        let output = git_in(root)
-            .args(["ls-tree", "-z", commit, "--"])
-            .args(chunk)
-            .stderr(Stdio::null())
-            .output()
-            .map_err(|error| format!("cannot run git ls-tree: {error}"))?;
+        let output = crate::phase_telemetry::measured_output(
+            git_in(root)
+                .args(["ls-tree", "-z", commit, "--"])
+                .args(chunk)
+                .stderr(Stdio::null()),
+        )
+        .map_err(|error| format!("cannot run git ls-tree: {error}"))?;
         if !output.status.success() {
             return Err(format!("git ls-tree {commit} failed"));
         }
@@ -57,11 +59,12 @@ pub(crate) fn diff_name_status(
     from: &str,
     to: &str,
 ) -> Result<Vec<(String, Change)>, String> {
-    let output = git_in(root)
-        .args(["diff-tree", "-r", "-M", "--name-status", "-z", from, to])
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|error| format!("cannot run git diff-tree: {error}"))?;
+    let output = crate::phase_telemetry::measured_output(
+        git_in(root)
+            .args(["diff-tree", "-r", "-M", "--name-status", "-z", from, to])
+            .stderr(Stdio::null()),
+    )
+    .map_err(|error| format!("cannot run git diff-tree: {error}"))?;
     if !output.status.success() {
         return Err(format!("git diff-tree {from} {to} failed"));
     }

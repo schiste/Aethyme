@@ -3,7 +3,7 @@
 use super::*;
 
 impl Broker {
-    fn loose_object_estimate(&self) -> Option<u64> {
+    pub(super) fn loose_object_estimate(&self) -> Option<u64> {
         let _span = crate::phase_telemetry::span("object_store_probe");
         let common_dir = self.repo_handle().git_common_dir().ok()?;
         estimated_loose_objects(&common_dir)
@@ -57,6 +57,20 @@ impl Broker {
             .meta_get(MAINTENANCE_STARTED_KEY)?
             .and_then(|value| value.parse::<i64>().ok());
         if !maintenance_due(estimate, last_started, now) {
+            return Ok(None);
+        }
+        if self
+            .storage_context()
+            .host_state_dir
+            .as_deref()
+            .is_some_and(crate::gc::coordination::enabled)
+        {
+            // Merely requesting a turn does not start the one-day clock.
+            self.store_ref()
+                .meta_set(PENDING_REPACK, &now.to_string())?;
+            crate::gc::due_check::request_due_check(self.store_ref());
+            self.admit_worker_after_open()?;
+            crate::gc::coordination::note("repack_queued");
             return Ok(None);
         }
         self.store()

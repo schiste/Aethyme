@@ -25,6 +25,7 @@ pub(crate) use host_deleter_slot::{
 };
 pub(crate) use host_worker_slot::{
     HostWorkerSlot, host_artifact_worker_is_running_in, try_host_artifact_worker_slot,
+    try_host_artifact_worker_slot_in,
 };
 pub(crate) use io_priority::{
     git_child_wants_ordinary_io, raise_trash_deleter_priority, set_trash_deleter_io_yield,

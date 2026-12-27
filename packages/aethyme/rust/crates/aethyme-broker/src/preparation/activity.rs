@@ -18,7 +18,7 @@ impl Broker {
         let Ok(entries) = fs::read_dir(main) else {
             return Vec::new();
         };
-        let mut absent = Vec::new();
+        let mut candidates = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
             if !path.is_dir() {
@@ -32,16 +32,22 @@ impl Broker {
             }
             // Only ignored directories: a tracked directory missing here would
             // be a checkout problem, not a preparation gap.
-            if crate::GitRepo::discover(main)
-                .ok()
-                .is_some_and(|repo| repo.path_is_ignored(name))
-            {
-                absent.push(name.to_string());
-            }
-            if absent.len() >= 5 {
-                break;
-            }
+            candidates.push(name.to_string());
         }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let Some(ignored) = crate::GitRepo::discover(main)
+            .ok()
+            .and_then(|repo| repo.ignored_candidates(&candidates))
+        else {
+            return Vec::new();
+        };
+        let mut absent: Vec<_> = candidates
+            .into_iter()
+            .filter(|p| ignored.contains(p))
+            .take(5)
+            .collect();
         absent.sort();
         absent
     }

@@ -9,6 +9,7 @@ impl Broker {
         default: &TrackedDefault,
         head: &str,
     ) -> Option<FileRanges> {
+        let _git_scope = crate::phase_telemetry::git_caller("push_overlap");
         let repo = self.repo_handle();
         // Use the captured commit, not a tracking ref that a concurrent fetch
         // can move before the result is stored under this base identity.

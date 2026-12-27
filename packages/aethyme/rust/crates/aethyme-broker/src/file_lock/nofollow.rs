@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) fn ensure_real_directory(path: &Path) -> io::Result<()> {
+pub(crate) fn ensure_real_directory(path: &Path) -> io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_dir() => Ok(()),
         Ok(_) => Err(io::Error::new(
@@ -35,7 +35,7 @@ pub(super) fn ensure_real_directory(path: &Path) -> io::Result<()> {
     }
 }
 
-pub(super) fn open_lock_file_nofollow(path: &Path) -> io::Result<File> {
+pub(crate) fn open_lock_file_nofollow(path: &Path) -> io::Result<File> {
     open_lock_file_nofollow_with(path, true)
 }
 

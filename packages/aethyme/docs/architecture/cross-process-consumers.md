@@ -9179,3 +9179,57 @@ another language that shares a module name, so some edges that pointed at a
 node now point at an `UnresolvedSymbol`. Fragments linked by an earlier
 version keep their old edges until the graph is rebuilt; the engine-version
 pin already makes `graph refresh` rebuild after an upgrade.
+
+### Git child attribution and coordinated maintenance
+
+The broker adds optional `git_child_by_operation` and `maintenance_admission`
+maps to existing command metrics. Values have count, total_ms and max_ms.
+Labels name fixed caller scopes and Git argument shapes. They contain no
+paths, ref names, session identifiers or command text. The existing
+`git_child_by_subcommand` labels and opt-in inspection policy are unchanged.
+Direct push-related and main-graph reads now contribute to the subprocess
+total. Compare equivalent command mixes and versions. Spans measure elapsed
+time, including failures and waits. A detached child can finish much later
+than its launch.
+
+`prepare_ignore_incomplete` means no output roots were selected.
+`push_overlap_exact_hit`, `push_overlap_shared_hit` and
+`push_overlap_same_head` distinguish exact cache hits, reuse following a
+concurrent computation, and same-command reuse. Local PR range cache
+entries still require the captured base and head. Provider diffs stay
+outside this cache. Repository lock stripes under `.aethyme/run` bound
+file count. Waits are budgeted per push. Lock ownership never proves a hit.
+
+**Rollout.** The default retains legacy scheduling. The opt-in is the
+single word `enforce` in the regular file `maintenance-mode` at the root of
+the user's resolved Aethyme host state. This is shared across participating
+brokers using that directory, including scheduled jobs. Different users,
+host overrides and old binaries are separate. Remove the setting to roll
+back after the current turn. No job is installed by this switch.
+
+A timestamp winner can start one repository-bound `gc __check-due` wake.
+It waits before broker open and Git discovery. Host-local, content-free
+`run/maintenance-v1/*.ticket` locks order live requests by arrival and
+opaque repository key. No process runs a path from another ticket. The
+first waiter retains the launch turn through admission. Repeated opens
+coalesce. Locks release on process death. The broker's request generations
+remain authoritative and the next open or scheduled pass can recover
+interrupted work. A disconnected mount, expired six-hour wait or failed
+handoff may need that next opportunity. Unavailable host state is reported
+as degraded. The existing worker lock still decides which worker runs.
+
+`maintenance_wait_for_turn` measures checker wait.
+`maintenance_admission` counts coalescing, late contention, slot failures,
+launch handoffs and pressure deferrals. A scheduled sweep unable to obtain
+a permit records its reason, without claiming a successful sweep. Manual
+sweeps and urgent janitor recovery retain their existing rules. The
+single-deleter and two judging permits stay in force. Auxiliary lanes
+retain separate locks through execution. Their runs can overlap the main
+worker. A queued non-pruning repack keeps its request in repository meta
+until serviced, and only a successful child start consumes the daily slot.
+
+Before expanding rollout, compare matching repositories, PR counts and
+backlogs. Watch p95 Git counts per command, wait time, unknown overlap
+results, oldest pending requests, reclaimed bytes and foreground latency.
+Roll back if any validation changes, a repository starves or the metrics
+do not improve. Never use lower process counts as proof of data safety.

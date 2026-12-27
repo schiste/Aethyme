@@ -10,6 +10,7 @@ pub(in super::super) fn run_submit(
         .session
         .ok_or(UsageError::Message("submit requires --session <id>".into()))?;
     crate::agent_hook::knowledge::refusal::checking(session);
+    let _git_scope = crate::phase_telemetry::git_caller("submit");
     let open_started = std::time::Instant::now();
     let mut broker = open_broker(parsed.read_only_snapshot)?;
     let open_ms = open_started.elapsed().as_millis() as u64;

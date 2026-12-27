@@ -221,9 +221,41 @@ mod tests {
                 "missing/dir/",
                 "../escape/",
             ],
-            |candidate| ignored.contains(&candidate),
+            |paths| {
+                Some(
+                    paths
+                        .iter()
+                        .filter(|p| ignored.contains(&p.as_str()))
+                        .cloned()
+                        .collect(),
+                )
+            },
         );
         assert_eq!(roots, vec!["backend/.venv", "node_modules"]);
+    }
+
+    #[test]
+    fn ignore_waves_share_prefixes_and_reject_incomplete_results() {
+        let tree = tempfile::tempdir().unwrap();
+        for name in ["backend/a", "backend/b", "dist/bin"] {
+            fs::create_dir_all(tree.path().join(name)).unwrap();
+        }
+        let mut waves = Vec::new();
+        let roots = output_roots(
+            tree.path(),
+            ["backend/a", "backend/b", "dist/bin"],
+            |paths| {
+                waves.push(paths.to_vec());
+                if waves.len() == 1 {
+                    Some(["dist".to_string()].into_iter().collect())
+                } else {
+                    None
+                }
+            },
+        );
+        assert!(roots.is_empty());
+        assert_eq!(waves[0], ["backend", "dist"]);
+        assert_eq!(waves[1], ["backend/a", "backend/b"]);
     }
 
     #[cfg(unix)]
@@ -232,7 +264,12 @@ mod tests {
         let worktree = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(elsewhere.path(), worktree.path().join("vendor")).unwrap();
-        assert!(output_roots(worktree.path(), ["vendor/"], |_| true).is_empty());
+        assert!(
+            output_roots(worktree.path(), ["vendor/"], |_| panic!(
+                "must not follow links"
+            ))
+            .is_empty()
+        );
     }
 
     #[test]

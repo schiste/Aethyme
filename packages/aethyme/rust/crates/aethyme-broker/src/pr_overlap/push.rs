@@ -93,19 +93,14 @@ impl Broker {
             listed_at_ms: Some(listing.fetched_at_ms),
             ..Default::default()
         };
+        let mut comparisons = super::shared_ranges::Comparisons::default();
         for pr in listing.prs.iter().filter(|pr| pr.head != branch) {
             let mut pull_request_basis = PrOverlapRangeBasis::TrackedDefaultMergeBase;
-            let ranges = match self.cached_ranges(pr, &default.commit) {
+            let ranges = match comparisons.local(self, &default, pr) {
                 Some(ranges) => Some(ranges),
                 None => {
-                    let mut fresh = {
-                        let _span = crate::phase_telemetry::span("push_overlap_local_diff");
-                        self.local_pr_ranges(&default, pr)
-                    };
-                    // Provider diffs do not prove their base matches our local
-                    // tracking ref, so only local diffs may populate this cache.
-                    let local_base_verified = fresh.is_some();
-                    if fresh.is_none() && gh_budget > 0 {
+                    let mut fresh = None;
+                    if gh_budget > 0 {
                         gh_budget -= 1;
                         let _span = crate::phase_telemetry::span("push_overlap_provider_diff");
                         fresh = self
@@ -120,19 +115,6 @@ impl Broker {
                         if fresh.is_some() {
                             pull_request_basis = PrOverlapRangeBasis::ProviderDiff;
                         }
-                    }
-                    if local_base_verified
-                        && let (Some(ranges), Some(head_oid)) = (&fresh, &pr.head_oid)
-                        && let Ok(text) = serde_json::to_string(&CachedRanges {
-                            head_oid: head_oid.clone(),
-                            base_oid: Some(default.commit.clone()),
-                            ranges: ranges.clone(),
-                        })
-                    {
-                        crate::warn_unrecorded(
-                            "cache an open pull request's changed lines",
-                            self.store_ref().meta_set(&ranges_key(pr.number), &text),
-                        );
                     }
                     fresh
                 }

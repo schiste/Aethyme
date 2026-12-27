@@ -145,6 +145,9 @@ impl Broker {
         {
             return;
         }
+        let Ok(_turn) = coordination::auxiliary("measurement.lock") else {
+            return;
+        };
         crate::warn_unrecorded(
             "measure the shared preparation cache",
             self.run_preparation_cache_measurement_lane(

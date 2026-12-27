@@ -23,6 +23,7 @@ impl Broker {
     ) -> Result<(), BrokerOpError> {
         // For `broker status`: which `[cleanup]` source this run resolved.
         crate::cleanup_config::record_active(self.store_ref(), self.main_root());
+        let _git_scope = crate::phase_telemetry::git_caller("maintenance");
         let worker_started = Instant::now();
         self.record_unattended_pass_triggers();
         let pass_start_fingerprint = self.pass_pacing_fingerprint();
