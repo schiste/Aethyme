@@ -517,8 +517,9 @@ jobs:
   # after a cancelled build held up its rerun (by 66 minutes on v0.8.285).
   # Rerunning the build starts them. `release-macos` waits for it (since
   # 2026-12-27): v0.8.290 to v0.8.292 were public when it failed, the last one
-  # 76 minutes after publication. A failure publishes nothing; rerun the
-  # failed jobs, and publication follows when they pass.
+  # 76 minutes after publication. A failure publishes nothing and needs a
+  # fix and a new version. A job that never got a runner is rerun, and
+  # publication follows.
   macos-tests:
     name: macOS tests
     needs: [verify-release-source, fast-gates, suite, build-macos-aarch64]

@@ -224,7 +224,8 @@
         "packages/aethyme/rust/crates/aethyme-engine/src/explore/",
         "packages/aethyme/rust/crates/aethyme-engine/src/explore_brief.rs",
         "packages/aethyme/rust/crates/aethyme-engine/src/explore_brief/",
-        "packages/aethyme/rust/crates/aethyme-engine/src/explore_cli.rs"
+        "packages/aethyme/rust/crates/aethyme-engine/src/explore_cli.rs",
+        "packages/aethyme/rust/crates/aethyme-engine/src/explore_cli/"
       ]
     },
     "document_area-agent-policy_3QJR0GB67J": {

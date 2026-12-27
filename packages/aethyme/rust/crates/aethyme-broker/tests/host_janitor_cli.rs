@@ -17,28 +17,9 @@ struct Fixture {
 
 /// The janitor learns which scratchpads a process still works in from
 /// `/usr/sbin/lsof`, which exists on macOS (the platform the janitor serves).
-/// Where it is absent, or did not answer within its 30 seconds on a loaded
-/// machine, the working directories are unknown and, by the documented rule,
-/// no scratchpad is proposed or removed. The pass says which one happened;
-/// the rule for known directories is proven without lsof in
-/// `host_janitor::tests`.
-fn scratch_cwds_known(pass: &serde_json::Value) -> bool {
-    let known = !skip_reasons(pass).contains(&"process_cwds_unknown");
-    assert!(
-        !known || cfg!(target_os = "macos"),
-        "directories known without lsof"
-    );
-    known
-}
-
-fn skip_reasons(pass: &serde_json::Value) -> Vec<&str> {
-    pass["skipped"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|skip| skip["reason"].as_str().unwrap())
-        .collect()
-}
+/// Where it is absent the working directories are unknown and, by the
+/// documented rule, no scratchpad is proposed or removed.
+const SCRATCH_CWDS_KNOWN: bool = cfg!(target_os = "macos");
 
 fn backdate(path: &Path, hours: u64) {
     let when = SystemTime::now() - Duration::from_secs(hours * 3600 + 60);
@@ -149,7 +130,7 @@ fn plan_and_dry_run_list_candidates_and_change_nothing() {
         assert!(paths.contains(&homebrew.display().to_string()), "{paths:?}");
         assert_eq!(
             paths.contains(&scratch.display().to_string()),
-            scratch_cwds_known(&pass),
+            SCRATCH_CWDS_KNOWN,
             "{paths:?}"
         );
         assert!(
@@ -158,15 +139,26 @@ fn plan_and_dry_run_list_candidates_and_change_nothing() {
                 .all(|path| !path.contains("Aethyme") && !path.contains("s/222")),
             "{paths:?}"
         );
-        let reasons = skip_reasons(&pass);
+        let reasons: Vec<&str> = pass["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|skip| skip["reason"].as_str().unwrap())
+            .collect();
         assert!(reasons.contains(&"excluded_cache"), "{reasons:?}");
+        // Without a process listing every idle scratchpad is kept, by rule.
+        assert_eq!(
+            reasons.contains(&"process_cwds_unknown"),
+            !SCRATCH_CWDS_KNOWN,
+            "{reasons:?}"
+        );
         // The Aethyme-owned scratchpad (s/222) is recognised by walking it,
         // which happens only after the process-cwd check has let it through.
         assert_eq!(
             reasons
                 .iter()
                 .any(|reason| reason.starts_with("aethyme_owned")),
-            scratch_cwds_known(&pass),
+            SCRATCH_CWDS_KNOWN,
             "{reasons:?}"
         );
     }
@@ -210,11 +202,25 @@ fn a_scheduled_run_applies_the_policy_writes_the_receipt_then_idles() {
             .join("Library/Caches/com.apple.Safari/old.db")
             .exists()
     );
+    // A scheduled pass runs at background priority, where `lsof` can use up its
+    // 30 s on a busy machine (0.8.292's macOS tests). The scratchpad is then
+    // kept by rule; any other reason for keeping it on macOS is a failure.
+    let unknown = pass["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|skip| skip["reason"] == "process_cwds_unknown");
+    let listing_ms = pass["phase_timings_ms"]["host_janitor_process_cwds"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        unknown != SCRATCH_CWDS_KNOWN || (unknown && listing_ms >= 30_000),
+        "unknown: {unknown} after {listing_ms} ms"
+    );
     assert_eq!(
         fixture.agent.join("s/111").exists(),
-        !scratch_cwds_known(&pass),
-        "an idle scratchpad goes only when process working directories are known: {}",
-        pass["skipped"]
+        unknown,
+        "an idle scratchpad goes only when process working directories are known"
     );
     assert!(
         fixture

@@ -189,11 +189,14 @@ the requested version change.
    the suite and the darwin build are done. Read its verdict from the job named `macOS tests / macOS
    tests`: `gh run list --workflow release.yml --branch vX.Y.Z --json
    databaseId`, then `gh run view <id> --json jobs`. It is a release gate:
-   nothing is published, and the tap is not updated, until it passes. When it
-   fails, or when GitHub never gave it a macOS runner, rerun the failed jobs of
-   the run; publication follows without a new tag. A real failure needs a fix
-   and a new version. Expect 30 to 75 minutes between the darwin build and
-   publication.
+   nothing is published, and the tap is not updated, until it passes. Expect 30
+   to 75 minutes between the darwin build and publication.
+   Do not rerun a macOS test job that failed on a runner: nextest already ran
+   the failing test twice there. Fix the test on `main` and cut the next
+   version. The reruns of 0.8.290 and 0.8.291 repeated one failure up to six
+   times, for hours. To rerun only the jobs that never got a runner, dispatch
+   `Rerun jobs without a runner` with the release's `run_id`; publication
+   follows without a new tag.
 7. Prove that the Apple Silicon archive runs. When `Publish the macOS release`
    reaches its step `Wait for proof that the archive runs on Apple Silicon`,
    run, on an Apple Silicon Mac, from the release worktree:
