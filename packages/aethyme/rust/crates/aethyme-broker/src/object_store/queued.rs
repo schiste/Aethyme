@@ -40,6 +40,7 @@ impl Broker {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
+            let owned_group = crate::bounded_output::lead_own_process_group(&mut command);
             let _span = crate::phase_telemetry::subprocess_span(&command);
             let Ok(mut child) = crate::bounded_output::spawn_serialized(&mut command) else {
                 crate::gc::coordination::note("repack_spawn_failed");
@@ -54,8 +55,12 @@ impl Broker {
                 None,
                 Some(&payload),
             );
-            if !child.wait().is_ok_and(|s| s.success()) {
-                crate::gc::coordination::note("repack_failed");
+            match repack_child::wait_within(&mut child, owned_group, repack_child::REPACK_LIMIT) {
+                repack_child::RepackEnd::Finished => {}
+                repack_child::RepackEnd::Failed => crate::gc::coordination::note("repack_failed"),
+                repack_child::RepackEnd::TimedOut => {
+                    crate::gc::coordination::note("repack_timed_out");
+                }
             }
             recorded?;
             event?;

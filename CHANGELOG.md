@@ -10,6 +10,12 @@ artifacts and their exact source revision are recorded in each signed
 
 - **The local operation journal no longer stores some credentials passed to `broker advanced git` and `broker advanced gh`.** It kept values behind bundled flags (`gh api -if token=...`), in headers such as `Cookie` and `X-Api-Key`, in the user part of URLs in Git settings, and in query parameters. Existing journal rows are not rewritten: replace any credential passed that way.
 
+### Fixed
+
+- Under coordinated maintenance, a queued `git gc` is stopped after 30 minutes instead of holding up every other repository without limit.
+- Under coordinated maintenance, a damaged queue file no longer turns cleanup off silently. Cleanup runs without waiting its turn, and the command metrics record why.
+- **Automatic cleanup keeps an adopted checkout that holds another Git repository in an ignored folder.** The recovery snapshot does not save ignored files, so a clone there, with its unpushed commits, was deleted with the checkout. Such a checkout is now kept as `adopted_nested_repository`. Folders a package manager or Cargo can rebuild are not searched.
+
 ## [0.8.292] - 2026-12-27
 
 Agents start fewer Git processes and can now share a maintenance schedule across repositories on the same host.

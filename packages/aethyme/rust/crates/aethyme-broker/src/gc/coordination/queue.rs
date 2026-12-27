@@ -45,24 +45,30 @@ pub(super) fn take(path: PathBuf) -> io::Result<Option<Ticket>> {
 }
 
 /// Only a live lock with a smaller (arrival time, key) is ahead. Never
-/// follow symlinks or read an executable path from another repository.
+/// follow symlinks or read an executable path from another repository. A
+/// ticket that cannot be read proves no live owner: it is passed over, so one
+/// broken file cannot stop every repository.
 pub(super) fn ahead(dir: &Path, me: Option<&Ticket>) -> io::Result<bool> {
     for item in std::fs::read_dir(dir)? {
         let item = item?;
         let path = item.path();
         if path.extension().is_none_or(|x| x != "ticket")
-            || !item.file_type()?.is_file()
+            || !item.file_type().is_ok_and(|kind| kind.is_file())
             || me.is_some_and(|t| t.path == path)
         {
             continue;
         }
-        let file = open_lock_file_nofollow(&path)?;
-        if let Some(t) = me
-            && (file.metadata()?.modified()?, &path) >= (t.born, &t.path)
-        {
+        let Ok((file, born)) = open_lock_file_nofollow(&path).and_then(|file| {
+            let born = file.metadata()?.modified()?;
+            Ok((file, born))
+        }) else {
+            note("ticket_unreadable");
+            continue;
+        };
+        if me.is_some_and(|t| (born, &path) >= (t.born, &t.path)) {
             continue;
         }
-        if ExclusiveFileLock::try_acquire(file)?.is_none() {
+        if matches!(ExclusiveFileLock::try_acquire(file), Ok(None)) {
             return Ok(true);
         }
     }

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 mod permits;
 mod queue;
+mod turn;
 mod wake;
 pub(crate) use permits::{auxiliary, heavy};
 pub(super) use wake::{acknowledge_launch, before_spawn, wait_turn};

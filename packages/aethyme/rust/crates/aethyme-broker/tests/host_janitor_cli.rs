@@ -202,9 +202,24 @@ fn a_scheduled_run_applies_the_policy_writes_the_receipt_then_idles() {
             .join("Library/Caches/com.apple.Safari/old.db")
             .exists()
     );
+    // A scheduled pass runs at background priority, where `lsof` can use up its
+    // 30 s on a busy machine (0.8.292's macOS tests). The scratchpad is then
+    // kept by rule; any other reason for keeping it on macOS is a failure.
+    let unknown = pass["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|skip| skip["reason"] == "process_cwds_unknown");
+    let listing_ms = pass["phase_timings_ms"]["host_janitor_process_cwds"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        unknown != SCRATCH_CWDS_KNOWN || (unknown && listing_ms >= 30_000),
+        "unknown: {unknown} after {listing_ms} ms"
+    );
     assert_eq!(
         fixture.agent.join("s/111").exists(),
-        !SCRATCH_CWDS_KNOWN,
+        unknown,
         "an idle scratchpad goes only when process working directories are known"
     );
     assert!(

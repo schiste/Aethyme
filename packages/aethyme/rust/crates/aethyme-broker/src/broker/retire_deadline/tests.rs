@@ -183,6 +183,7 @@ fn every_keep_code_is_in_the_class_the_table_gives_it() {
                 "adopted_outside_pool",
                 "adopted_unregistered",
                 "adopted_nested_worktree",
+                "adopted_nested_repository",
                 "adopted_pinned",
                 "not_owned",
                 "ownership_unknown",

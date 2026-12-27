@@ -14,7 +14,8 @@
 //!   reason, never removed by Git instead;
 //! - Git must still list it, and the registration and the folder must name
 //!   each other (an orphan is kept); see [`super::adopted_scope`];
-//! - no other registered worktree may be inside it;
+//! - no other registered worktree may be inside it, and no ignored folder may
+//!   hold a repository of its own; see [`super::adopted_nested`];
 //! - nothing about it is overridden by the three-day deadline: a lease, a
 //!   gate, an operation, a merge or rebase in progress keeps it for as long
 //!   as it lasts.
@@ -163,6 +164,9 @@ impl Broker {
             );
         match super::super::strip_idle::recent_file_activity(worktree, since, deadline) {
             Some(_) => Err("adopted_recent"),
+            None if super::adopted_nested::may_hold_repository(worktree, deadline) => {
+                Err("adopted_nested_repository")
+            }
             None => Ok(identity),
         }
     }

@@ -90,6 +90,14 @@ the requested version change.
    <release branch> --event workflow_dispatch --limit 1 --json
    databaseId,headSha,status,conclusion` (check `headSha` is the branch head),
    wait with `gh run watch <id>`, and tag only when `conclusion` is `success`.
+
+   Start the macOS build before the tag too, on the commit that will be tagged
+   (the one with the generated files), as soon as it is pushed:
+   `gh workflow run release-macos-build.yml --ref <release branch> -f version=<workspace version>`.
+   It is the longest part of a release and depends on nothing else, so it can
+   overlap the gates and the suite. The tag run uses a build on exactly its own
+   commit; without one, it starts the build itself. A build on any other commit
+   is ignored, because the binaries embed their commit.
 6. Once the pre-tag gates passed, create and push the matching annotated tag on the **release branch head**
    (the commit with the generated files), through the coordinated Git lane.
    Do not wait for the merge and do not run the suite on the branch first:
@@ -102,7 +110,7 @@ the requested version change.
    | `Verify the release signing installer` | Installs both pinned Cosign versions. |
    | `Workspace suite` | Dispatches `oss-ci.yml` on the tag, checks that the run it found is on the tagged commit, and waits for it; cancels it if it is itself cancelled. |
    | `Tagged commit is reviewed source` | Provenance, below. |
-   | `Build (aarch64-apple-darwin)` | The only darwin archive (`build-macos-aarch64`: its own job, so phase one can need it alone), uploaded as a run artifact. It is built on a free Intel Mac (`macos-26-intel`), because free Apple Silicon runners are too scarce, and that machine cannot run it. The job checks the architecture, the minimum macOS (11.0), the code signature, the embedded version and commit and the archive's contents, and its log says what was not run. There has been no archive for Intel Macs since 0.8.288. |
+   | `Build (aarch64-apple-darwin)` | The only darwin archive (`build-macos-aarch64`: its own job, so phase one can need it alone), uploaded as a run artifact. `release-macos-build.yml` builds it on a free Apple Silicon Mac (`macos-15`, fast but often not available) and a free Intel one (`macos-26-intel`, slow and unable to run it) at once; this job takes the first archive finished on the tagged commit and cancels the other build. The Intel build checks the architecture, the minimum macOS (11.0), the code signature, the embedded version and commit and the archive's contents, and its log says what was not run. There has been no archive for Intel Macs since 0.8.288. |
    | `Build (<linux target>)`, `Build (x86_64-pc-windows-msvc)` | The Linux and Windows archives (`build`, `build-windows`). |
    | `Cancel the release run (<job> failed)` | One small canceller per gate, suite, provenance check and build, each needing only its job, so the first failure cancels the whole run at once. |
    | `Publish the macOS release` | **Phase one.** Needs the gates, the suite, provenance and the aarch64 darwin build only (not the Linux or Windows builds). Re-verifies provenance, signs the aarch64 archive (per-asset cosign bundle), and creates the GitHub release as a draft and not as the latest release (`install.sh` and self-update read `releases/latest`, which needs the manifest and installer that only phase two attaches), uploads the aarch64 archive, its `.sigstore.json` bundle and `SHA256SUMS.macos`, checks the exact asset set, waits up to 45 minutes for proof that this archive runs on Apple Silicon (step 7), and only then publishes, as its last step. A run cancelled earlier leaves a draft that a rerun finishes. |
@@ -190,6 +198,11 @@ the requested version change.
    tests`: `gh run list --workflow release.yml --branch vX.Y.Z --json
    databaseId`, then `gh run view <id> --json jobs`. It is not a release gate:
    the release is attached, and the tap updated, without waiting for it.
+   Do not rerun a macOS test job that failed on a runner: nextest already ran
+   the failing test twice there, so fix the test on `main` instead. The reruns
+   of 0.8.290 and 0.8.291 repeated one failure up to six times, for hours. To
+   rerun only the jobs that never got a runner, dispatch `Rerun jobs without a
+   runner` with the release's `run_id`.
 7. Prove that the Apple Silicon archive runs. When `Publish the macOS release`
    reaches its step `Wait for proof that the archive runs on Apple Silicon`,
    run, on an Apple Silicon Mac, from the release worktree:
