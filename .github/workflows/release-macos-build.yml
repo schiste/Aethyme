@@ -14,6 +14,8 @@ name: Release macOS build
 # It publishes nothing and holds no secret. An archive is uploaded only after
 # every check of the shared build action passed.
 on:
+  push: # TEMPORARY rehearsal
+    branches: [agent/race-the-macos-release-build-on-two-runn]
   workflow_dispatch:
     inputs:
       version:
@@ -57,5 +59,26 @@ jobs:
         uses: ./.github/actions/build-release-target
         with:
           target: aarch64-apple-darwin
-          tag: v${{ inputs.version }}
+          tag: v${{ inputs.version || '0.8.292' }}
           artifact: macos-archive-${{ matrix.runner }}
+
+  # TEMPORARY rehearsal: what release.yml's build-macos-aarch64 job does.
+  take:
+    name: Take the first finished archive (rehearsal)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+          DISPATCHED_FILE: ${{ runner.temp }}/macos-build-run-id
+        run: |
+          bash .github/scripts/take-macos-build.sh v0.8.292 macos-archive
+          ls -l macos-archive
+          sha256sum macos-archive/*
