@@ -96,7 +96,14 @@ detect_target() {
     arch="$(uname -m)"
     case "$os:$arch" in
         Darwin:arm64|Darwin:aarch64) printf '%s\n' aarch64-apple-darwin ;;
-        Darwin:x86_64) printf '%s\n' x86_64-apple-darwin ;;
+        Darwin:x86_64)
+            # A shell under Rosetta 2 on Apple Silicon also reports x86_64.
+            if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = 1 ]; then
+                printf '%s\n' aarch64-apple-darwin
+            else
+                printf '%s\n' x86_64-apple-darwin
+            fi
+            ;;
         Linux:x86_64|Linux:amd64)
             case "$(linux_libc)" in
                 musl) printf '%s\n' x86_64-unknown-linux-musl ;;
@@ -208,6 +215,19 @@ case "$signature_mode" in
         printf 'install: signature verification is disabled; checksums alone do not authenticate a release\n' >&2
         ;;
 esac
+
+# Releases after 0.8.288 have no Intel Mac archive; older ones still install.
+if [ "$target" = x86_64-apple-darwin ] &&
+    jq -e --arg target "$target" 'all(.artifacts[]; .target != $target)' "$manifest" >/dev/null; then
+    printf '%s\n' \
+        "install: Aethyme $version has no build for Intel Macs. 0.8.288 is the last version with one." \
+        'An installed version keeps working. To install 0.8.288:' \
+        '  curl -fsSL https://github.com/schiste/Aethyme/releases/download/v0.8.288/install.sh | sh -s -- --version 0.8.288' \
+        'To build a newer version from source, run in a clone of https://github.com/schiste/Aethyme:' \
+        '  cargo install --locked --path packages/aethyme/rust/crates/aethyme-cli' \
+        '  cargo install --locked --path packages/aethyme/rust/crates/aethyme-engine' >&2
+    exit 1
+fi
 
 archive="aethyme-v${version}-${target}.tar.gz"
 expected="$(jq -er --arg archive "$archive" --arg target "$target" '

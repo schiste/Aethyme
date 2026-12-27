@@ -12,14 +12,23 @@
 //! table, written best effort: a failed write never fails the command that
 //! caused the event.
 
+use crate::BrokerStore;
 use std::collections::BTreeMap;
 
-use crate::BrokerStore;
+mod recording;
+mod storage;
+
+pub(crate) use recording::record;
+pub(crate) use recording::record_prepare;
+use storage::read;
+use storage::update;
 
 /// Meta key: JSON map from UTC day number to that day's [`ChurnDay`].
 pub(crate) const SESSION_CHURN_KEY: &str = "session_churn.days";
+
 /// Days kept, today included.
 const DAYS_KEPT: i64 = 7;
+
 const DAY_MS: i64 = 86_400_000;
 
 /// What one thing that happened is counted as.
@@ -87,54 +96,6 @@ pub struct SessionChurnView {
     /// The kept days together (at most seven, today included).
     pub last_7_days: ChurnDay,
     pub days_recorded: usize,
-}
-
-fn read(store: &BrokerStore) -> BTreeMap<i64, ChurnDay> {
-    store
-        .meta_get(SESSION_CHURN_KEY)
-        .ok()
-        .flatten()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
-}
-
-fn update(store: &BrokerStore, change: impl Fn(&mut ChurnDay)) {
-    let day = crate::clock::epoch_ms() / DAY_MS;
-    for _ in 0..4 {
-        let before = store.meta_get(SESSION_CHURN_KEY).ok().flatten();
-        let mut days: BTreeMap<i64, ChurnDay> = before
-            .as_deref()
-            .and_then(|text| serde_json::from_str(text).ok())
-            .unwrap_or_default();
-        days.retain(|kept, _| *kept > day - DAYS_KEPT);
-        change(days.entry(day).or_default());
-        let Ok(text) = serde_json::to_string(&days) else {
-            return;
-        };
-        match store.meta_compare_and_set(SESSION_CHURN_KEY, before.as_deref(), &text) {
-            Ok(true) | Err(_) => return,
-            Ok(false) => {}
-        }
-    }
-}
-
-/// Count `event` in the phase counters and in the durable status summary.
-pub(crate) fn record(store: &BrokerStore, event: ChurnEvent) {
-    crate::phase_telemetry::add(event.name(), std::time::Duration::ZERO);
-    update(store, |day| {
-        *day.counts.entry(event.name().to_string()).or_default() += 1;
-    });
-}
-
-/// Count how long a start spent preparing the checkout (a new allocation or
-/// a reuse's restore).
-pub(crate) fn record_prepare(store: &BrokerStore, elapsed: std::time::Duration) {
-    let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-    update(store, |day| {
-        day.prepare_count += 1;
-        day.prepare_ms_total = day.prepare_ms_total.saturating_add(ms);
-        day.prepare_ms_max = day.prepare_ms_max.max(ms);
-    });
 }
 
 /// The summary `broker status --json` carries; `None` before anything was

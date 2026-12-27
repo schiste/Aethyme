@@ -9,6 +9,9 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // A fixed test-only label: the shim's processes must recognise each other
+    // (service, install record), and no product build can match it.
+    aethyme_engine::build_identity::install("broker-cli-shim", "");
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = aethyme_broker::agent_supervisor::dispatch(&args) {
         return ExitCode::from(code);

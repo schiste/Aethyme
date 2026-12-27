@@ -41,7 +41,7 @@ def staged_blobs(root, pattern):
 
 
 def staged_files():
-    return staged_blobs(ROOT, r"[^/]+/(Cargo\.toml|build\.rs|(?:src|tests|examples|benches)/.+\.rs)")
+    return staged_blobs(ROOT, r"[^/]+/((?:src/)?Cargo\.toml|build\.rs|(?:src|tests|examples|benches)/.+\.rs)")
 
 
 def staged_rules():
@@ -64,13 +64,16 @@ def redundant_dev_dependencies(config):
 
 
 def audit(files):
-    for path in ("aethyme-broker/src/object_store.rs",
-                 "aethyme-broker/src/environments/prebuild.rs"):
-        if re.search(rb"\benv::var(?:_os)?\s*\(\s*(?:MAINTENANCE_ENV|\x22AETHYME_PREBUILD_NUDGE\x22)", files.get(path, b"")):
+    for path, data in sorted(files.items()):
+        if (path in ("aethyme-broker/src/object_store.rs", "aethyme-broker/src/environments/prebuild.rs")
+                or path.startswith(("aethyme-broker/src/object_store/",
+                                    "aethyme-broker/src/environments/prebuild/"))) \
+                and re.search(rb"\benv::var(?:_os)?\s*\(\s*(?:MAINTENANCE_ENV|\x22AETHYME_PREBUILD_NUDGE\x22)", data):
             yield f"{path}: parse job switches through background_config"
-    parser = "aethyme-enhance/src/pyjson.rs"
-    if re.search(rb"<<\s*10\s*\)\s*as\s+u32", files.get(parser, b"")):
-        yield f"{parser}: widen surrogate offsets before shifting"
+    for path, data in sorted(files.items()):
+        if (path == "aethyme-enhance/src/pyjson.rs" or path.startswith("aethyme-enhance/src/pyjson/")) \
+                and re.search(rb"<<\s*10\s*\)\s*as\s+u32", data):
+            yield f"{path}: widen surrogate offsets before shifting"
     rust = {p: data for p, data in files.items() if p.endswith(".rs")}
     manifests = {p: tomllib.loads(data.decode()) for p, data in files.items()
                  if p.endswith("/Cargo.toml")}
@@ -85,12 +88,15 @@ def audit(files):
     for path, config in manifests.items():
         crate = path.split("/")[0] + "/"
         sources = {p: s for p, s in rust.items() if p.startswith(crate)}
-        # Some binaries compile sibling crates' source modules directly.
-        for p, data in list(sources.items()):
+        # Some binaries compile sibling crates' source modules directly, and
+        # such a module may name its own children by path.
+        pending = list(sources.items())
+        for p, data in pending:
             for relative in PATH.findall(data):
                 target = os.path.normpath(os.path.join(os.path.dirname(p), os.fsdecode(relative)))
-                if target in rust:
+                if target in rust and target not in sources:
                     sources[target] = rust[target]
+                    pending.append((target, rust[target]))
         code = b"\n".join(sorted(sources.values(), key=len))
         for name in redundant_dev_dependencies(config):
             yield f"{path}: redundant dev-dependency {name}"
@@ -120,10 +126,27 @@ def audit(files):
 
 
 def self_test():
+    nested = {"a/Cargo.toml": b'[package]\nname = "a"\n[dependencies]\ndep = "1"\n',
+              "a/src/main.rs": b'#[path = "../../b/src/m.rs"]\nmod m;',
+              "b/src/m.rs": b'#[path = "m/child.rs"]\nmod child;',
+              "b/src/m/child.rs": b"dep::call();"}
+    if list(audit(nested)):
+        raise SystemExit("A dependency used by a sibling module's child was reported unused")
+    nested["b/src/m/child.rs"] = b""
+    if not list(audit(nested)):
+        raise SystemExit("An unused dependency was accepted")
     if not list(audit({"aethyme-enhance/src/pyjson.rs": b"(offset << 10) as u32"})):
         raise SystemExit("Late surrogate widening was accepted")
+    if not list(audit({"aethyme-enhance/src/pyjson/parse/scalars.rs": b"(offset << 10) as u32"})):
+        raise SystemExit("Late surrogate widening in a child module was accepted")
     if not list(audit({"aethyme-broker/src/object_store.rs": b"std::env::var(MAINTENANCE_ENV)"})):
         raise SystemExit("Unparsed background switch was accepted")
+    if not list(audit({"aethyme-broker/src/object_store/maintenance.rs":
+                       b"std::env::var(MAINTENANCE_ENV)"})):
+        raise SystemExit("Unparsed background switch in an object store child was accepted")
+    if not list(audit({"aethyme-broker/src/environments/prebuild/registration.rs":
+                       b"std::env::var_os(\x22AETHYME_PREBUILD_NUDGE\x22)"})):
+        raise SystemExit("Unparsed background switch in a child module was accepted")
     duplicate = {
         "dependencies": {"shared": {"workspace": True}, "extra": "1"},
         "dev-dependencies": {"shared": {"workspace": True},

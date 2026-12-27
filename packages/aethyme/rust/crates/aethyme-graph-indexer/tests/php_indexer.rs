@@ -74,6 +74,44 @@ fn extracts_trait_with_methods() {
     assert!(kinds.contains(&NodeKind::Method));
 }
 
+#[test]
+fn both_namespace_forms_index_the_same_declarations() {
+    let declarations = "use App\\Mail;\nconst LIMIT = 3;\nfunction send(): void {}\n\
+        interface Sender { public function go(): void; }\ntrait Logs { function log() {} }\n\
+        class Queue { public function push(): void {} }\n";
+    let kinds = |source: String| {
+        let mut kinds: Vec<String> = index_source(&source)
+            .additional_nodes
+            .iter()
+            .map(|node| format!("{:?}", node.kind()))
+            .collect();
+        kinds.sort();
+        kinds
+    };
+    let unbraced = kinds(format!("<?php\nnamespace App;\n{declarations}"));
+    for kind in ["Class", "Function", "GlobalVariable", "Interface", "Trait"] {
+        assert!(unbraced.contains(&kind.to_string()), "{kind}: {unbraced:?}");
+    }
+    assert_eq!(
+        kinds(format!("<?php\nnamespace App {{\n{declarations}}}\n")),
+        unbraced
+    );
+    // The global namespace has a body and no name.
+    assert_eq!(
+        kinds(format!("<?php\nnamespace {{\n{declarations}}}\n")),
+        unbraced
+    );
+}
+
+#[test]
+fn every_braced_namespace_of_a_file_is_indexed() {
+    let result = index_source(
+        "<?php\nnamespace A {\nfunction first() {}\n}\nnamespace B {\nfunction second() {}\n}\n",
+    );
+    let json = serde_json::to_string(&result.additional_nodes).unwrap();
+    assert!(json.contains("first") && json.contains("second"), "{json}");
+}
+
 // ─── Method modifiers ──────────────────────────────────────────────
 
 #[test]

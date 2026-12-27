@@ -8,7 +8,7 @@ use aethyme_graph_schema::knowledge::{
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-mod blob;
+pub(super) mod blob;
 mod hierarchy;
 pub(crate) mod passages;
 mod plan;
@@ -27,6 +27,13 @@ pub(super) struct Selection {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     subdomains: Vec<Subdomain>,
     documents: Vec<Document>,
+    /// Set by `publish`, whose selection is a file in the user's own checkout.
+    /// A request keeps the smaller limit.
+    #[serde(skip)]
+    pub(super) publishing: bool,
+    /// Published records to leave exactly as they are. Only `publish` sets it.
+    #[serde(skip)]
+    pub(super) held: BTreeSet<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -70,12 +77,12 @@ pub(super) fn invoke(root: &Path, snapshot: &store::Snapshot, args: &[String]) -
     let mut bytes = Vec::new();
     std::io::stdin()
         .lock()
-        .take(65537)
+        .take(limits::REQUEST_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "invalid")?;
-    if bytes.len() > 65536 {
-        return Err("invalid");
-    }
+    let action = "`aethyme knowledge publish` takes a larger selection.";
+    let (size, allowed) = (bytes.len(), limits::REQUEST_BYTES);
+    limits::check("bytes on standard input (at least)", size, allowed, action)?;
     let selection = serde_json::from_slice(&bytes).map_err(|_| "invalid")?;
     run(root, snapshot, selection, token)
 }
@@ -83,11 +90,22 @@ pub(super) fn invoke(root: &Path, snapshot: &store::Snapshot, args: &[String]) -
 pub(super) fn run(
     root: &Path,
     snapshot: &store::Snapshot,
-    mut choice: Selection,
+    choice: Selection,
     token: &str,
 ) -> Outcome<Value> {
+    run_reading(root, snapshot, choice, token, &mut Default::default())
+}
+
+/// [`run`] keeping what it read, for a caller that runs one commit twice.
+pub(super) fn run_reading(
+    root: &Path,
+    snapshot: &store::Snapshot,
+    mut choice: Selection,
+    token: &str,
+    sources: &mut source::Sources,
+) -> Outcome<Value> {
     let _span = crate::phase_spans::span("knowledge_curate");
-    let (changes, extracts) = plan::build(root, snapshot, &mut choice)?;
+    let (changes, extracts) = plan::build(root, snapshot, &mut choice, sources)?;
     let encoded = serde_json::to_vec(&(&snapshot.revision, &changes)).map_err(|_| "invalid")?;
     let request = store::Request {
         expected_revision: snapshot.revision.clone(),
@@ -115,8 +133,10 @@ pub(super) fn run(
 
 fn map_error(e: String) -> &'static str {
     if e == "revision mismatch" {
-        "stale"
-    } else {
-        "invalid"
+        return "stale";
     }
+    if e.contains("limit") || e.contains("budget") {
+        limits::note(e);
+    }
+    "invalid"
 }

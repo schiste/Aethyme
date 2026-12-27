@@ -5,6 +5,12 @@ use crate::model::analysis::{
     DeadCodeGraphCounts, DeadCodeObservability, DeadCodeQuery, DeadCodeSummary, EvidencePacket,
 };
 
+mod confidence;
+mod rationale;
+pub(super) use confidence::confidence_summary;
+use confidence::{ambiguity_for, confidence_for};
+use rationale::{degraded_reasons, rationale_for};
+
 pub fn analyze_dead_code(
     map: &RepositoryMap,
     scope: &str,
@@ -121,103 +127,6 @@ fn normalize_roots(values: &[String]) -> Vec<String> {
         .filter(|value| !value.is_empty())
         .map(|value| value.trim_end_matches('/').to_string())
         .collect()
-}
-
-fn ambiguity_for(usage: &crate::model::analysis::FunctionUsageFact) -> Vec<String> {
-    let mut ambiguity = Vec::new();
-    if usage.external_callers.is_empty() && !usage.internal_callers.is_empty() {
-        ambiguity.push("exported_but_internal_only".to_string());
-    }
-    if usage.external_callers.is_empty() && !usage.docs_config_references.is_empty() {
-        ambiguity.push("docs_config_only_references".to_string());
-    }
-    if usage.function.name == "main" {
-        ambiguity.push("entrypoint_like_name".to_string());
-    }
-    ambiguity
-}
-
-fn confidence_for(status: &AnswerStatus, usage: &crate::model::analysis::FunctionUsageFact) -> f32 {
-    match status {
-        AnswerStatus::Unused => 0.95,
-        AnswerStatus::Ambiguous => {
-            if usage.external_callers.is_empty() && !usage.docs_config_references.is_empty() {
-                0.75
-            } else if usage.external_callers.is_empty() {
-                0.65
-            } else {
-                0.4
-            }
-        }
-        AnswerStatus::Used => 0.98,
-    }
-}
-
-pub(super) fn confidence_summary<'a, I>(items: I) -> DeadCodeConfidenceSummary
-where
-    I: Iterator<Item = &'a DeadCodeCandidate>,
-{
-    let mut high = 0;
-    let mut medium = 0;
-    let mut low = 0;
-    let mut min = None::<f32>;
-    let mut max = None::<f32>;
-
-    for item in items {
-        let confidence = item.confidence;
-        if confidence >= 0.8 {
-            high += 1;
-        } else if confidence >= 0.5 {
-            medium += 1;
-        } else {
-            low += 1;
-        }
-        min = Some(min.map_or(confidence, |value| value.min(confidence)));
-        max = Some(max.map_or(confidence, |value| value.max(confidence)));
-    }
-
-    DeadCodeConfidenceSummary {
-        high,
-        medium,
-        low,
-        min,
-        max,
-    }
-}
-
-fn degraded_reasons(public_function_count: usize, summary: &DeadCodeSummary) -> Vec<String> {
-    let mut reasons = Vec::new();
-    if public_function_count == 0 {
-        reasons.push("no_public_functions_found_in_scope".to_string());
-    }
-    if summary.ambiguous > 0 {
-        reasons.push("ambiguous_no_external_caller_candidates_present".to_string());
-    }
-    reasons
-}
-
-fn rationale_for(
-    status: &AnswerStatus,
-    usage: &crate::model::analysis::FunctionUsageFact,
-    ambiguity: &[String],
-) -> String {
-    let searched = if usage.searched_roots.is_empty() {
-        "the indexed repository".to_string()
-    } else {
-        usage.searched_roots.join(", ")
-    };
-    match status {
-        AnswerStatus::Unused => format!("No external callers found under [{}].", searched),
-        AnswerStatus::Ambiguous => format!(
-            "No external callers found under [{}], but ambiguity remains: {}.",
-            searched,
-            ambiguity.join(", ")
-        ),
-        AnswerStatus::Used => format!(
-            "External callers found: {}.",
-            usage.external_callers.join(", ")
-        ),
-    }
 }
 
 #[cfg(test)]

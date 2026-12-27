@@ -55,7 +55,10 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-GIT = os.environ.get("BENCH_GIT") or ("/usr/bin/git" if Path("/usr/bin/git").exists() else "git")
+sys.path.insert(0, str(HERE.parents[1] / "src"))
+from aethyme_eval.shared import usage as agent_usage  # noqa: E402
+from aethyme_eval.shared.gitcmd import GIT  # noqa: E402
+from aethyme_eval.shared.jsonl import read_jsonl  # noqa: E402
 TEST_COMMAND = ["python3", "-m", "unittest", "discover", "-s", "tests", "-t", ".", "-q"]
 os.environ["CHAU7_CTO_OPTIM_ACTIVE"] = "1"
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -66,20 +69,6 @@ def git(*args, cwd, check=True):
     if check and proc.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} in {cwd}: {proc.stderr.strip()}")
     return proc.stdout.strip()
-
-
-def read_jsonl(path):
-    if not path or not Path(path).exists():
-        return []
-    out = []
-    for line in Path(path).read_text().splitlines():
-        line = line.strip()
-        if line:
-            try:
-                out.append(json.loads(line))
-            except json.JSONDecodeError:
-                pass
-    return out
 
 
 def parse_ts(value):
@@ -249,41 +238,17 @@ def score_operator(path):
 
 def native_usage(path):
     """Turns and tokens from a Claude Code session JSONL or a Codex rollout."""
-    claude_msgs, codex_last, codex_calls, kind = {}, None, 0, None
-    for rec in read_jsonl(path):
-        if rec.get("type") == "assistant" and isinstance(rec.get("message"), dict):
-            kind = "claude"
-            msg = rec["message"]
-            mid = msg.get("id") or rec.get("uuid")
-            if mid and msg.get("usage"):
-                claude_msgs[mid] = msg["usage"]  # blocks of one response repeat the id
-        payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
-        if rec.get("type") == "event_msg" and payload.get("type") == "token_count":
-            kind = "codex"
-            info = payload.get("info") or {}
-            if info.get("total_token_usage"):
-                codex_last = info["total_token_usage"]
-            if info.get("last_token_usage"):
-                codex_calls += 1
-    if kind == "claude":
-        tot = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
-        for u in claude_msgs.values():
-            tot["input"] += u.get("input_tokens", 0) or 0
-            tot["output"] += u.get("output_tokens", 0) or 0
-            tot["cache_read"] += u.get("cache_read_input_tokens", 0) or 0
-            tot["cache_write"] += u.get("cache_creation_input_tokens", 0) or 0
-        tot["total"] = sum(tot.values())
-        return {"kind": "claude", "model_calls": len(claude_msgs), "tokens": tot}
-    if kind == "codex" and codex_last:
-        u = codex_last
-        tot = {"input": (u.get("input_tokens", 0) or 0) - (u.get("cached_input_tokens", 0) or 0),
-               "output": u.get("output_tokens", 0) or 0,
-               "cache_read": u.get("cached_input_tokens", 0) or 0,
-               "cache_write": u.get("cache_write_input_tokens", 0) or 0,
-               "reasoning": u.get("reasoning_output_tokens", 0) or 0}
-        tot["total"] = u.get("total_tokens") or (tot["input"] + tot["output"] + tot["cache_read"])
-        return {"kind": "codex", "model_calls": codex_calls, "tokens": tot}
-    return None
+    found = agent_usage.native_usage(path)
+    if not found:
+        return None
+    fresh, written = found["input"], found["cache_write"]
+    if found["kind"] == "claude" and fresh is not None:
+        fresh -= written  # this report keeps cache writes apart from input
+    tokens = {"input": fresh, "output": found["output"], "cache_read": found["cached"],
+              "cache_write": written, "total": found["total"]}
+    if found["kind"] == "codex":
+        tokens["reasoning"] = found["reasoning"]
+    return {"kind": found["kind"], "model_calls": found["model_calls"], "tokens": tokens}
 
 
 def run_tokens(run):
@@ -301,7 +266,9 @@ def run_tokens(run):
 
     walk(run)
     total = next((v for k, v in found.items() if k.lower().endswith("totaltokens") or k.lower().endswith("total_tokens")), None)
-    return {"fields": found, "total": total if total is not None else sum(found.values())}
+    total = total if total is not None else sum(found.values())
+    # Chau7 reports zeros for usage it never read; that is unknown, not free.
+    return {"fields": found, "total": total} if total else None
 
 
 def score_telemetry(tdir, slots):
@@ -336,7 +303,8 @@ def score_telemetry(tdir, slots):
         natives = [u for u in (native_usage(p) for p in sorted((sdir / "native").glob("*.jsonl"))) if u]
         if natives:
             keys = set().union(*(u["tokens"] for u in natives))
-            entry["tokens"] = {k: sum(u["tokens"].get(k, 0) for u in natives) for k in sorted(keys)}
+            entry["tokens"] = {k: agent_usage.add_known(u["tokens"].get(k) for u in natives)
+                               for k in sorted(keys)}
             entry["model_calls_native"] = sum(u["model_calls"] for u in natives)
             entry["tokens_source"] = "native:" + ",".join(sorted({u["kind"] for u in natives}))
         elif chau7_tokens:
@@ -347,7 +315,8 @@ def score_telemetry(tdir, slots):
         "turns_chau7": sum(e["turns_chau7"] for e in out.values()),
         "assistant_turns_transcript": sum(e["assistant_turns_transcript"] for e in out.values()),
         "model_calls_native": sum(e["model_calls_native"] or 0 for e in out.values()),
-        "tokens_total": sum((e["tokens"] or {}).get("total", 0) for e in out.values()),
+        # One unknown slot makes the arm's total unknown: a partial sum looks cheap.
+        "tokens_total": agent_usage.add_known((e["tokens"] or {}).get("total") for e in out.values()),
         "slots_missing_tokens": [s for s, e in out.items() if e["tokens"] is None],
     }
     window = (min(starts), max(ends)) if starts and ends else (None, None)
@@ -385,7 +354,7 @@ def score(root, telemetry=None, operator_log=None, replay=True):
             "broken_merges_reaching_main": repo["broken_merges_replayed"],
             "operator_interventions": operator["count"],
             "agent_turns": tele["totals"]["model_calls_native"] or tele["totals"]["assistant_turns_transcript"]
-            or tele["totals"]["turns_chau7"],
+            or tele["totals"]["turns_chau7"] or None,
             "tokens_total": tele["totals"]["tokens_total"],
         },
         "repo": repo, "gatekeeping": gatekeeping, "operator": operator,

@@ -25,8 +25,8 @@ fn run_review(
     reason: Option<&str>,
     compare: bool,
 ) -> Result<Value, &'static str> {
-    if std::env::var("AETHYME_KNOWLEDGE_K6").as_deref() != Ok("1")
-        || std::env::var("AETHYME_KNOWLEDGE_K4").as_deref() != Ok("1")
+    if !crate::knowledge_service::switch::on("AETHYME_KNOWLEDGE_K6", root)
+        || !crate::knowledge_service::switch::on("AETHYME_KNOWLEDGE_K4", root)
     {
         return Err("unavailable");
     }

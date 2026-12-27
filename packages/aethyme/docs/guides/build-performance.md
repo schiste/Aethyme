@@ -1,6 +1,6 @@
 # Build Performance
 
-Last Updated: 2026-09-26
+Last Updated: 2026-12-24
 
 This guide covers two things that make local Rust builds cheaper. The first is
 a repository setting, dev debug-info trimming, which applies to everyone. The
@@ -167,3 +167,88 @@ the signal and times as indicative only. Command:
   ``crate `hashbrown` required to be available in rlib format``. The failure
   did not reproduce on either retry. If you see it, `cargo clean -p <crate>`
   or `RUSTC_WRAPPER= cargo …` works around it.
+
+## Git identity lives in the binaries only
+
+Two build scripts read Git: `aethyme-cli/build.rs` and `aethyme-engine/build.rs`.
+They rerun when HEAD, the index or a tracked file changes, and Cargo then
+recompiles every target of their package. So the two packages hold only the
+shipped binaries, their tests and examples:
+
+- the engine library is the package `aethyme-engine-core`, whose manifest is
+  `crates/aethyme-engine/src/Cargo.toml`. Dependents name it `aethyme-engine`,
+  and Rust code still uses `aethyme_engine`. Its unit tests run with
+  `cargo test -p aethyme-engine-core --lib`; `-p aethyme-engine` is the
+  `aethyme-engine-cli` binary, its integration tests and the examples.
+- each `main` first calls `aethyme_engine::build_identity::install`, and the
+  libraries read `build_identity::current()`. A process that installs nothing
+  gets an identity of its own that matches no other process.
+
+`.github/scripts/rust_checks/build_identity.py` refuses a library that embeds
+the identity again. To see what a commit still rebuilds, build twice with an
+empty commit in between, in a disposable clone:
+
+```bash
+cargo build --locked --workspace --bins
+git commit --allow-empty -m probe
+cargo build --locked --workspace --bins -v 2>&1 | grep -E '^ *(Fresh|Dirty|Compiling) aethyme-'
+```
+
+`aethyme-engine-core` and `aethyme-broker` must be `Fresh`; `aethyme-engine`
+and `aethyme-cli` are rebuilt and linked. No wall-clock gain has been measured.
+
+## Release build trials (2026-12-24)
+
+Two ideas for faster releases and smaller binaries, measured on GitHub-hosted
+free runners in Release Targets run 51550244216 (commit `380e864d3`, rustc
+1.96.0, no build cache). Neither changed the release path. The trial jobs were
+removed afterwards; that commit has them.
+
+Both built the release pair, `aethyme` and `aethyme-engine-cli`.
+
+### Cross-compiling Apple Silicon on Linux: rejected
+
+cargo-zigbuild 0.25.1 with Zig 0.15.2 on `ubuntu-latest`, without a macOS SDK.
+
+- The C code compiled (bundled SQLite, zstd, blake3, the tree-sitter grammars).
+- Linking `aethyme` failed: `unable to find framework 'CoreServices'` and
+  `'CoreFoundation'`. Zig ships neither. They come from the `notify` crate's
+  FSEvents backend. No other link error was reported.
+- The job ran 523 s of compilation before the failure. The macOS runner took
+  1037 s for the same target (run 51328093485).
+- No archive was produced, so nothing was smoke-tested on macOS. Signing,
+  minimum OS version and SQLite's patched locking are unproven for a
+  cross-built binary.
+
+This route needs Apple's SDK or a substitute, and that is a licensing decision
+for the maintainer. No SDK was downloaded. Switching `notify` to its kqueue
+backend would drop the framework dependency, but it changes how the broker
+watches worktrees; it was not tried.
+
+### ThinLTO and strip: not adopted
+
+Linux x86_64, `CARGO_PROFILE_RELEASE_LTO` and `CARGO_PROFILE_RELEASE_STRIP`,
+two runs of each. Sizes are bytes and matched between runs to within a few KB.
+
+| Variant | Build seconds (runner CPU) | `aethyme` | `aethyme-engine-cli` | `.tar.gz` of both |
+|---|---|---|---|---|
+| Baseline | 423 (EPYC 9V45), 671 (Xeon 8573C) | 96,101,904 | 16,493,984 | 40.16 MB |
+| `strip = "symbols"` | 497 (Xeon 6975P-C), 510 (EPYC 9V74) | 81,395,136 (-15.3%) | 14,017,192 (-15.0%) | 36.79 MB (-8.4%) |
+| `lto = "thin"` | 669, 682 (EPYC 7763) | 95,900,392 (-0.2%) | 15,846,440 (-3.9%) | 40.51 MB (+0.9%) |
+| thin + strip | 464 (EPYC 9V45), 510 (EPYC 9V74) | 81,800,088 (-14.9%) | 13,680,536 (-17.1%) | 37.24 MB (-7.3%) |
+
+- **ThinLTO** did not shrink `aethyme`, so it is rejected on size. Its effect
+  on run-time speed was not measured.
+- **Build times are not comparable across rows**: the runners had different
+  CPUs, and the baseline alone ranged from 423 to 671 s. Whether strip stays
+  within 5% of baseline is unproven.
+- **Strip removes backtraces.** A test program that panicked with
+  `RUST_BACKTRACE=1` kept its message and `file:line:col` in every variant.
+  Without strip the backtrace named its frames; with `strip = "symbols"` it had
+  no frames at all. Stack samples and crash reports would probably lose
+  function names too (not tested). For that reason no profile was added to `Cargo.toml`.
+- **On macOS** (not a build): stripping a copy of the installed 0.8.287
+  `aethyme` gave 79,134,240 to 68,319,736 bytes with `strip` (-13.7%, 309
+  symbols left) and to 69,443,872 with `strip -x` (-12.2%, 9,994 symbols
+  left). Both copies still passed `codesign -v`. How much of a backtrace
+  `strip -x` keeps was not tested.

@@ -2,8 +2,12 @@ import re
 
 
 def audit(files):
-    path = "aethyme-engine/src/explore/source_fallback.rs"
-    if re.search(rb"line_refs\s*:\s*Vec<serde_json::Value>|\[\x22(?:end_)?line\x22\]\.as_u64\(\)\.unwrap_or", files.get(path,b"")):
+    root = "aethyme-engine/src/explore/source_fallback"
+    for path, data in files.items():
+        if path != root + ".rs" and not path.startswith(root + "/"):
+            continue
+        if not re.search(rb"line_refs\s*:\s*Vec<serde_json::Value>|\[\x22(?:end_)?line\x22\]\.as_u64\(\)\.unwrap_or", data):
+            continue
         yield f"{path}: keep ranking ranges typed through serialization"
 
 

@@ -31,7 +31,7 @@ pub(super) fn call(root: &Path, r: Request, write: bool) -> Value {
             return error("stale");
         }
         return json!({"schema_version":1,"ok":true,"status":"ok","revision":snapshot.revision,"next_cursor":null,
-            "result":{"input_schema":schema(),"write_authorized":write && std::env::var("AETHYME_KNOWLEDGE_K2").as_deref()==Ok("1"),"max_bytes":65536,"max_candidates":32,"server":"aethyme-knowledge","collections":["public"],"features":["reading","health","telemetry","review","handoff","brief","editorial"],"editorial_authorized":write && super::editorial::enabled(root)}});
+            "result":{"input_schema":schema(),"write_authorized":write && std::env::var("AETHYME_KNOWLEDGE_K2").as_deref()==Ok("1"),"max_bytes":limits::REQUEST_BYTES,"max_candidates":32,"server":"aethyme-knowledge","collections":["public"],"features":["reading","health","telemetry","review","handoff","brief","editorial"],"editorial_authorized":write && super::editorial::enabled(root)}});
     }
     if matches!(
         r.operation.as_str(),

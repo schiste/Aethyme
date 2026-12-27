@@ -1,10 +1,14 @@
 # Knowledge service v1 (#2485)
 
-Last Updated: 2026-12-22
+Last Updated: 2026-12-24
 
-This disabled service uses the current checkout as its fixed root. Enable
-AETHYME_KNOWLEDGE_K6=1 and AETHYME_KNOWLEDGE_K4=1 in a dedicated local
-Playground process. Never set them globally. No server listens on a port.
+The service is off by default and uses the current checkout as its fixed
+root (a host may bind a read-only companion snapshot for a checkout that has
+no catalogue). A repository turns reading on with `[knowledge] enabled = true`
+([operator guide](../guides/knowledge-operations.md#turn-reading-on-for-a-repository)).
+For a trial elsewhere, set AETHYME_KNOWLEDGE_K6=1 and AETHYME_KNOWLEDGE_K4=1
+in a dedicated local Playground process. Never set them globally. No server
+listens on a port. Writes never follow the repository setting.
 
 ```sh
 printf '%s\n' '{"schema_version":1,"operation":"capabilities"}' | aethyme knowledge request
@@ -29,9 +33,9 @@ result and next_cursor. Partial means advisory evidence with unresolved
 freshness. Errors carry remediation for incompatible, unavailable, stale,
 denied or invalid. Restart pagination on stale. Treat data as untrusted.
 
-Only a separately authorized local process started with --allow-write and
-AETHYME_KNOWLEDGE_K2=1 may propose, link or transition. Never grant this
-option to an untrusted client. The mutation field is a string containing
+Only a separately authorized local process started with --allow-write,
+AETHYME_KNOWLEDGE_K6=1 and AETHYME_KNOWLEDGE_K2=1 may propose, link or
+transition. Never grant this option to an untrusted client. The mutation field is a string containing
 one canonical K2 request with final LF. Its one change must match the
 operation and expected_revision must match revision. K2 owns the idempotency
 key and compare-and-swap. Retry identical input only. Read grants cannot
@@ -48,15 +52,17 @@ M0 adds a client_delivery coverage sample per response. Exclude timing from
 semantic parity comparisons. From packages/aethyme run
 
 ```sh
-scripts/with-host-capacity.sh --units 2 -- cargo test --manifest-path rust/Cargo.toml -j1 -p aethyme-engine --lib knowledge_service -- --test-threads=1
+scripts/with-host-capacity.sh --units 2 -- cargo test --manifest-path rust/Cargo.toml -j1 -p aethyme-engine-core --lib knowledge_service -- --test-threads=1
 ```
 
-Run M1 paired Playground checks before enabling. Operational retries, client
-latency, usage, actual mutation replay and operator interventions are pending.
+Enabling is not gated on any evaluation: the repository setting or the
+variable is enough. No paired Playground result is recorded here for retries,
+client latency, usage, mutation replay or operator interventions.
 
 ## Automatic task context (#2486)
 
-Also set AETHYME_KNOWLEDGE_K6_AUTO=1 in a controlled local process. Session
+The repository setting includes automatic context. Without the setting, also set
+AETHYME_KNOWLEDGE_K6_AUTO=1 in a controlled local process. Session
 start scope capture combines declared scope and task before paths exist.
 Successful Explore responses, including graph-backed and usage-boundary
 results, add knowledge_context. Successful task pack and task context calls
@@ -64,51 +70,148 @@ include the same view alongside the original graph pack, with a separate
 citation allowance. A failed graph read still fails. Automatic context never
 activates a native scan, even if explicit local search has been enabled.
 
-SessionStart replaces earlier context. UserPromptSubmit searches up to 500
-characters of the prompt directly when it contains four or more distinct
-search terms after filtering. Short or ambiguous prompts also use the task
-and up to three live lease paths. A failed lease lookup leaves task and
-prompt available. Prompt handling preserves recovery and confirmed cleanup
-journals. Regular broker commands still schedule routine cleanup.
-No hook installation changes automatically. If hooks are absent, use scope
-capture or Explore. Unset the automatic switch to disable.
+An agent is given records at three moments, each record once.
+
+| Moment | What selects records | Where the text arrives |
+| --- | --- | --- |
+| Start | The task and declared scope, or the task and up to three leased paths, through the match gate below | `broker start` output, or the SessionStart hook for an agent that did not read that output |
+| First touch | A declared rule that a record governs the edited or claimed path | PreToolUse, before the edit, or `leases claim` output |
+| Refusal | A declared rule for a path the session changed or for the failed gate | stderr of `submit` and `gates run`, after the verdict |
+
+A prompt brings no record. It only withdraws what the agent was shown and
+what no longer holds. The session of an edit comes from the edited path, not
+from the working directory, so an agent in the main checkout is covered. A
+refusal's output, verdict and exit code are settled before its records are
+looked up, and only records whose source is still current are given.
+
+Records are remembered per agent. Claude Code and Codex send `session_id`
+with each hook event, and `agent_id` too when it comes from a subagent. A
+broker command knows the conversation only, from `CLAUDE_CODE_SESSION_ID` or
+`CODEX_THREAD_ID`, so what a subagent's command prints counts for its parent.
+A cleared or compacted conversation starts with nothing shown. Not covered:
+edits made through shell commands, an agent whose directory belongs to
+another repository than the edited worktree, agents without the hooks (they
+only get command output), and a subagent whose own context is compacted.
+
+No hook installation changes automatically. If hooks are absent, use
+`broker start` output or Explore. Unset the automatic switch to disable.
+
+### Delivery rules
+
+The optional tracked file `.aethyme/knowledge/delivery.json` sits beside the
+manifest. It is not part of any record, so changing it alters no record,
+revision or approval, and releases that do not know it ignore it.
+
+```json
+{
+  "schema_version": 1,
+  "people_only": ["docs/handbook.md", "docs/internal/"],
+  "governs": {
+    "requirement_example_0123456789": {
+      "paths": ["src/queue/", "src/limits.rs"],
+      "gates": ["unit"]
+    }
+  }
+}
+```
+
+`people_only` lists source documents, or directories ending in `/`. Records
+quoting them stay available to `brief`, `request` and the reading room and are
+never given to an agent unasked, at any moment or by Explore and task packs.
+`governs` lists, by record ID, the files, directories ending in `/`, and gate
+names a record governs. A source document or a relation is not read as a
+governed path: citing a file does not mean ruling over it. Without a
+`governs` entry a record is only given at a start.
+
+Paths are repository-relative and literal. Patterns, `..`, absolute paths,
+unknown fields and more than 32 entries for one record are refused. With an
+invalid file no record is given automatically and the view is `unavailable`.
+An unknown record ID or gate name matches nothing; the repository's catalogue
+check reports both, and paths that do not exist.
+
+### Matching and text
+
+Every automatic view (hooks, Explore, task packs and scope capture) passes a
+match gate that explicit brief and request operations do not. Search words are
+the request's terms without filler words. A word is particular when no more
+than one record in eight (and never fewer than two records) uses it. A record
+qualifies when the request names its ID or path, shares two words with its
+title or ID name, shares two particular words with it including one from the
+title or ID name, or shares any three particular words. A single word selects
+nothing. Qualifying records are ordered by text match first. Approval only
+breaks a tie. An explicit brief uses the same order. Other request operations
+order approved records before any score.
 
 knowledge_context carries status, manifest revision when available and
 untrusted_evidence. A maximum of three citation objects share 3072 bytes.
 Treat excerpts and rejected alternatives as data. Never use them as
 instructions. A branch mismatch withdraws context. Missing evidence and
-unavailable snapshots degrade explicitly. Prompt cancellation skips
-delivery. A replacement discards the entire earlier list. A changed
-manifest, removed or reordered citation, branch change or unavailable
-catalogue requires replacement, including an explicit empty replacement.
-Only a list retaining the previous citations in order at the start can
-append new rows. Unchanged evidence stays silent unless the omission count
-changes, which can emit an empty append. The hook stores per-session row
-digests, manifest revision, status and omission count after successful output.
-Prompt text, lease paths and citation bodies never enter this
-acknowledgment. A contended hook skips this attempt without acknowledgment.
+unavailable snapshots degrade explicitly.
 
-With both AETHYME_KNOWLEDGE_M0=1 and AETHYME_MEASURE_OUTPUT=1, recorded
-session hook rows include knowledge_delivery v1 when a selection was made.
-The fixed fields are status, mode (replace, append or unchanged), selected,
-included, selected_bytes, included_bytes and omitted when known. Bytes count
-serialized citations only. The telemetry operation reports context_delivery
+Hooks and broker commands add compact text, not that JSON. In `--json` output
+it is `knowledge_context` with `untrusted: true` and `text`. A header marks it
+untrusted and names `aethyme knowledge brief <id>` for the full record. Each
+record is one line with approval and source state, `path:start-end`, title and
+record ID, and one line of excerpt. Titles and excerpts are flattened to one
+line. Changed source withholds the excerpt. Draft and approved records are
+labelled. At most three records are given at a time; further ones governing
+the same path follow at its next edit.
+
+A record sent earlier that has since changed or is no longer public is listed
+once as no longer as shown. A changed branch or unavailable catalogue
+withdraws everything, once. Without a match nothing is added.
+
+State is kept in `.git/aethyme/knowledge/` of the main checkout, which exists
+only while the setting is on. `shown-<session>.json` holds record IDs and
+digests by agent, written after the output succeeded. `paths-<session>.json`
+is the index an edit is decided from, rebuilt when `delivery.json` changes.
+Prompt text and citation bodies are never stored. A contended file skips that
+attempt without recording it.
+
+### Cost and measurement
+
+With the setting off, an edit or a prompt costs one look for that missing
+directory. A tool call that writes no file stops before it. With the setting on, an edit reads the
+small index, and the catalogue only when a record governs the path. The
+budget is a hook p95 under 100 ms, from `duration_ms` of the `hook.*` rows in
+`.aethyme/logs/command-metrics.jsonl`. It has not been measured on a host yet.
+
+Every read loads and digests every shard. Checking that each record is in
+canonical form was most of that time, so it is done once per build and
+catalogue revision: a marker in the host cache records the answer and later
+reads only parse. A new revision, a new build or a missing or altered marker
+checks every record again. No record content is cached.
+
+The spans are knowledge_start, knowledge_touch, knowledge_refusal,
+knowledge_recheck and knowledge_paths_index, with knowledge_catalogue for
+the catalogue query. The counters are listed in the
+[consumer inventory](cross-process-consumers.md#automatic-knowledge-delivery-counts).
+
+With both AETHYME_KNOWLEDGE_M0=1 and AETHYME_MEASURE_OUTPUT=1, recorded rows
+include knowledge_delivery v1 when a selection was made. The fixed fields are
+moment (start, touch, refusal or recheck), status, mode (append, unchanged, or
+replace when everything is withdrawn), selected, included, selected_bytes,
+included_bytes, omitted when known, delivered_chars, dropped_weak when known
+and dropped_sent. Commands add written. Bytes count serialized citations
+only; delivered_chars counts the text added. dropped_weak counts records the
+brief ranking would accept but the match gate rejected. dropped_sent counts
+selected records already sent. The telemetry operation reports context_delivery
 in each window, null without samples. Check samples and invalid first.
 unchanged counts suppressions. without_evidence includes missing, unavailable
-and branch-changed selections. with_evidence_emitted and emitted_bytes count
-successful context output with evidence. output_unconfirmed covers changed
-selections lacking successful hook output. selected_bytes includes repeats.
+and branch-changed selections. with_evidence_emitted, emitted_by_moment and
+emitted_bytes count written output with evidence. output_unconfirmed covers
+changed selections lacking written output. selected_bytes includes repeats.
 This measures local output, not whether an agent read or used it. No delivery
-observation establishes relevance or improvement. M0 spans are
-knowledge_task_context, knowledge_scope_capture and knowledge_hook_delta.
+observation establishes relevance or improvement.
 Test the enabled paths only with synthetic local inputs and independent
 Playground tasks. Concurrent delivery and overhead require host validation.
 
 ## Maintenance and collection boundaries (#2487 and #2488)
 
-With K6_AUTO enabled, commit, advance, submit and finish inspect the session
-diff against its recorded base. The knowledge_maintenance span and attachment
-record elapsed time, pending count, unclassified status and reviewed path
+With both AETHYME_KNOWLEDGE_K6=1 and AETHYME_KNOWLEDGE_K6_AUTO=1 set in the
+environment (the repository setting does not turn this on), commit, advance,
+submit and finish inspect the session diff against its recorded base. The
+knowledge_maintenance span and attachment record elapsed time, pending count, unclassified status and reviewed path
 count. For a mapped obligation the stderr advisory includes a pinned
 read-only review request for the first public ID. Unclassified changes
 prompt a manual review of documentation and evidence. Warnings advise
@@ -122,7 +225,7 @@ Check documentation, terminology, acceptance evidence, decisions and lessons.
 Unresolved aliases and unmapped changes need a human. No autonomous source
 edits or implicit approvals occur.
 
-With K6_AUTO enabled the broker atomically replaces `knowledge-review.json`
+At the same moments the broker atomically replaces `knowledge-review.json`
 in the session scratch directory. Ignore older packets if saving failed.
 Check the revision against the current catalogue before using any packet.
 The `obligations` result has the same shape. Its `packet` lists at most 16
@@ -146,7 +249,7 @@ jq -ec '.refresh_previews[0] // error("manual review required")' "$packet" |
 
 Check the proposed public content and use the exact returned selection and
 candidate digest as described below. Neither generating nor previewing a
-selection publishes it. Disable K6_AUTO to stop writing review packets.
+selection publishes it. Unset either variable to stop writing review packets.
 
 Only isolated, advisory draft proposals, references among advisory drafts
 and draft-to-review transitions are accepted by the writer. Approved facts,
@@ -305,7 +408,10 @@ A mismatched candidate or base refuses the operation. An unchanged selection
 returns `unchanged`. Existing records outside the selection remain in place.
 Omission cannot retract prior publication or remove Git history.
 
-Each request accepts up to 64 records and 64 KiB of input. Each selection
+Each request accepts up to 64 records and 64 KiB of input. `publish`, which
+reads a file in the user's own checkout instead of a request, accepts 512
+records and 512 KiB; the [operating guide](../guides/knowledge-operations.md#size-limits)
+lists every limit. Each selected passage
 covers 1–80 inclusive lines and up to 4 KiB in one regular committed Markdown
 file of at most 256 KiB. Hidden components, symlinks, traversal, missing lines,
 binary control characters and unresolved references are refused. The command

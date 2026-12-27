@@ -7,7 +7,8 @@
 //!
 //! Everything lives under [`experimental_v0`]. Nothing here is a stable public
 //! contract: the plan keeps shared schema experimental until real consumers and
-//! its qualification gates (Q1, Q2, Q5) provide evidence. Do not persist these
-//! identities in retained records until the relevant decision (D10) is closed.
+//! its qualification gates (Q1, Q2, Q5) provide evidence. Decision D10 (identity
+//! and revision formats) closed with these formats accepted as experimental v0,
+//! not frozen (D32); see `docs/architecture/local-v3-l1-identity.md`.
 
 pub mod experimental_v0;

@@ -19,12 +19,42 @@
 //!   unknown, and every consumer that relaxes something on a clean signal must
 //!   treat unknown as set.
 
+use crate::review_trigger::{path_matches, risk_rank};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+mod child_run;
+mod classify;
+mod cleanup;
+mod default_policy;
+mod defaults;
+mod errors;
+mod git_input;
+mod policy;
+mod reaper;
+mod signals;
+mod size_report;
+mod tiers;
 
-use crate::review_trigger::{path_matches, risk_rank};
+use child_run::run_child_with_input;
+pub use classify::classify;
+use cleanup::join_reader;
+use cleanup::join_writer;
+use cleanup::terminate_after_error;
+use default_policy::default_contract_doc;
+use default_policy::default_pr_size;
+use default_policy::default_pr_size_level;
+use defaults::default_migrations;
+use defaults::default_schema_version;
+use defaults::default_trivial;
+use defaults::default_true;
+use errors::add_error_context;
+pub use git_input::linguist_generated_paths;
+pub use git_input::parse_numstat_z;
+pub use size_report::pr_size_report;
+pub use size_report::summary_line;
+use tiers::matching;
 
 /// Current shape of the `[review.classification]` table.
 pub const CHANGE_CLASSIFICATION_SCHEMA_VERSION: u32 = 1;
@@ -183,47 +213,6 @@ pub struct ChangeClassificationPolicy {
     pub boundaries: Option<crate::BoundaryPolicy>,
 }
 
-fn default_schema_version() -> u32 {
-    CHANGE_CLASSIFICATION_SCHEMA_VERSION
-}
-fn default_true() -> bool {
-    true
-}
-fn default_migrations() -> Vec<String> {
-    DEFAULT_MIGRATIONS.iter().map(|s| s.to_string()).collect()
-}
-fn default_trivial() -> SizeBounds {
-    DEFAULT_TRIVIAL
-}
-fn default_contract_doc() -> String {
-    crate::contract_check::DEFAULT_CONSUMERS_DOC.to_string()
-}
-fn default_pr_size() -> SizeBounds {
-    DEFAULT_PR_SIZE
-}
-fn default_pr_size_level() -> PrSizeLevel {
-    PrSizeLevel::Warning
-}
-
-impl Default for ChangeClassificationPolicy {
-    fn default() -> Self {
-        Self {
-            schema_version: CHANGE_CLASSIFICATION_SCHEMA_VERSION,
-            sensitive_paths: Vec::new(),
-            migration_paths: default_migrations(),
-            exclude_paths: Vec::new(),
-            exclude_lockfiles: true,
-            trivial: DEFAULT_TRIVIAL,
-            contract_doc: default_contract_doc(),
-            contract_doc_configured: false,
-            pr_size: DEFAULT_PR_SIZE,
-            pr_size_configured: false,
-            pr_size_level: PrSizeLevel::Warning,
-            boundaries: None,
-        }
-    }
-}
-
 /// Why `[review.classification]` or `[review] pr_size` could not be used.
 #[derive(Debug, thiserror::Error)]
 pub enum ChangeClassificationError {
@@ -256,114 +245,6 @@ pub enum ChangeClassificationError {
     InvalidBounds { path: String, key: &'static str },
     #[error("{path}: invalid [review.boundaries]: {message}")]
     Boundaries { path: String, message: String },
-}
-
-impl ChangeClassificationPolicy {
-    /// Load from `.aethyme/config.toml`; an absent file or table is the
-    /// documented default. A newer schema refuses rather than defaulting.
-    pub fn load(root: &Path) -> Result<Self, ChangeClassificationError> {
-        // `.aethyme/config.toml`, `.yaml` or `.yml` (#1223), as TOML text.
-        let Some((path, text)) =
-            aethyme_config::read_config_toml(&root.join(aethyme_config::CONFIG_DIR), "config")?
-        else {
-            return Ok(Self::default());
-        };
-        let display = path.display().to_string();
-        Self::from_toml_str(&text, &display)
-    }
-
-    /// Parse the policy out of a whole `.aethyme/config.toml`.
-    pub fn from_toml_str(text: &str, display: &str) -> Result<Self, ChangeClassificationError> {
-        let value: toml::Value =
-            text.parse()
-                .map_err(|source| ChangeClassificationError::Parse {
-                    path: display.to_string(),
-                    source,
-                })?;
-        let review = value.get("review");
-        let mut policy: Self = match review.and_then(|review| review.get("classification")) {
-            Some(table) => {
-                table
-                    .clone()
-                    .try_into()
-                    .map_err(|source| ChangeClassificationError::Parse {
-                        path: display.to_string(),
-                        source,
-                    })?
-            }
-            None => Self::default(),
-        };
-        policy.contract_doc_configured = review
-            .and_then(|review| review.get("classification"))
-            .and_then(|table| table.get("contract_doc"))
-            .is_some();
-        if let Some(pr_size) = review.and_then(|review| review.get("pr_size")) {
-            let pr_size: PrSizeConfig =
-                pr_size
-                    .clone()
-                    .try_into()
-                    .map_err(|source| ChangeClassificationError::Parse {
-                        path: display.to_string(),
-                        source,
-                    })?;
-            policy.pr_size = SizeBounds {
-                max_files: pr_size.max_files,
-                max_changed_lines: pr_size.max_changed_lines,
-            };
-            policy.pr_size_level = pr_size.level;
-            policy.pr_size_configured = true;
-        }
-        if let Some(table) = review.and_then(|review| review.get("boundaries")) {
-            policy.boundaries =
-                Some(crate::BoundaryPolicy::from_value(table).map_err(|message| {
-                    ChangeClassificationError::Boundaries {
-                        path: display.to_string(),
-                        message,
-                    }
-                })?);
-        }
-        policy.validate(display)?;
-        Ok(policy)
-    }
-
-    fn validate(&self, path: &str) -> Result<(), ChangeClassificationError> {
-        if self.schema_version > CHANGE_CLASSIFICATION_SCHEMA_VERSION {
-            return Err(ChangeClassificationError::UnsupportedSchema {
-                path: path.to_string(),
-                found: self.schema_version,
-                supported: CHANGE_CLASSIFICATION_SCHEMA_VERSION,
-            });
-        }
-        let positive = |bounds: SizeBounds| bounds.max_files > 0 && bounds.max_changed_lines > 0;
-        if !positive(self.pr_size) {
-            return Err(ChangeClassificationError::InvalidBounds {
-                path: path.to_string(),
-                key: "[review] pr_size",
-            });
-        }
-        if !positive(self.trivial)
-            || self.trivial.max_files > self.pr_size.max_files
-            || self.trivial.max_changed_lines > self.pr_size.max_changed_lines
-        {
-            return Err(ChangeClassificationError::InvalidBounds {
-                path: path.to_string(),
-                key: "[review.classification] trivial",
-            });
-        }
-        Ok(())
-    }
-
-    fn excluded_from_size(&self, path: &str) -> bool {
-        let lockfile = self.exclude_lockfiles
-            && DEFAULT_SIZE_EXCLUDES
-                .iter()
-                .any(|pattern| path_matches(pattern, path));
-        lockfile
-            || self
-                .exclude_paths
-                .iter()
-                .any(|pattern| path_matches(pattern, path))
-    }
 }
 
 /// One file of the change, as `git diff --numstat` or the provider reports it.
@@ -443,13 +324,6 @@ pub enum ContractSurface {
     Unknown,
 }
 
-impl ContractSurface {
-    /// Whether this can be relied on as "no contract touched".
-    pub fn is_clear(&self) -> bool {
-        matches!(self, Self::Clear)
-    }
-}
-
 /// Every risk signal, each with the evidence that set it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RiskSignals {
@@ -484,42 +358,6 @@ pub const SIGNAL_NAMES: &[&str] = &[
     "authored_by_model",
 ];
 
-impl RiskSignals {
-    /// Whether the named signal is set. An unknown contract scan counts as set:
-    /// a caller relaxing something on "no contract touched" must not do so on
-    /// a scan that never ran.
-    pub fn is_set(&self, name: &str) -> Option<bool> {
-        if !SIGNAL_NAMES.contains(&name) {
-            return None;
-        }
-        // Not determined is not clear.
-        if self.unknown.iter().any(|unknown| unknown == name) {
-            return Some(true);
-        }
-        Some(match name {
-            "sensitive_paths" => !self.sensitive_paths.is_empty(),
-            "contract_surface" => !self.contract_surface.is_clear(),
-            "gate_policy" => !self.gate_policy.is_empty(),
-            "workflows" => !self.workflows.is_empty(),
-            "migrations" => !self.migrations.is_empty(),
-            "dependency_manifest" => !self.dependency_manifest.is_empty(),
-            "from_fork" => self.from_fork,
-            "first_time_contributor" => self.first_time_contributor,
-            "authored_by_model" => self.authored_by_model,
-            _ => return None,
-        })
-    }
-
-    /// The names of every set signal, in [`SIGNAL_NAMES`] order.
-    pub fn set_names(&self) -> Vec<&'static str> {
-        SIGNAL_NAMES
-            .iter()
-            .copied()
-            .filter(|name| self.is_set(name) == Some(true))
-            .collect()
-    }
-}
-
 /// Size tier. `risky` is reported separately, not as a tier: a one-line change
 /// to a workflow is small *and* risky.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -528,25 +366,6 @@ pub enum SizeTier {
     Trivial,
     Normal,
     Large,
-}
-
-impl SizeTier {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Trivial => "trivial",
-            Self::Normal => "normal",
-            Self::Large => "large",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "trivial" => Some(Self::Trivial),
-            "normal" => Some(Self::Normal),
-            "large" => Some(Self::Large),
-            _ => None,
-        }
-    }
 }
 
 /// The measured classification of one change at one head.
@@ -577,260 +396,6 @@ pub struct Thresholds {
     pub pr_size: SizeBounds,
 }
 
-fn matching(patterns: &[impl AsRef<str>], paths: &[&str]) -> Vec<String> {
-    paths
-        .iter()
-        .filter(|path| {
-            patterns
-                .iter()
-                .any(|pattern| path_matches(pattern.as_ref(), path))
-        })
-        .map(|path| path.to_string())
-        .collect()
-}
-
-/// Measure one change.
-pub fn classify(
-    policy: &ChangeClassificationPolicy,
-    inputs: &ChangeInputs,
-) -> ChangeClassification {
-    let mut files: Vec<&ChangedFile> = inputs.files.iter().collect();
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    files.dedup_by(|a, b| a.path == b.path);
-    let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
-    // Path signals look at every path the change touches: renamed-from paths
-    // and any the caller read from the diff, not only the new names.
-    let mut signal_path_set: BTreeSet<&str> = paths.iter().copied().collect();
-    signal_path_set.extend(files.iter().filter_map(|file| file.old_path.as_deref()));
-    signal_path_set.extend(inputs.extra_signal_paths.iter().map(String::as_str));
-    let signal_paths: Vec<&str> = signal_path_set.into_iter().collect();
-
-    let mut size = ChangeSize::default();
-    for file in &files {
-        if inputs
-            .generated
-            .as_ref()
-            .is_some_and(|generated| generated.contains(&file.path))
-        {
-            size.excluded.push(ExcludedFile {
-                path: file.path.clone(),
-                why: "generated".into(),
-            });
-            continue;
-        }
-        if policy.excluded_from_size(&file.path) {
-            size.excluded.push(ExcludedFile {
-                path: file.path.clone(),
-                why: "excluded_path".into(),
-            });
-            continue;
-        }
-        size.files_changed += 1;
-        match (file.added, file.deleted) {
-            (Some(added), Some(deleted)) => {
-                size.lines_added += added;
-                size.lines_deleted += deleted;
-            }
-            _ => size.binary.push(file.path.clone()),
-        }
-    }
-    size.churn = size.lines_added + size.lines_deleted;
-
-    let contract_surface = match &inputs.contract_symbols {
-        None => ContractSurface::Unknown,
-        Some(symbols) if symbols.is_empty() => ContractSurface::Clear,
-        Some(symbols) => {
-            let mut symbols = symbols.clone();
-            symbols.sort();
-            symbols.dedup();
-            ContractSurface::Touched { symbols }
-        }
-    };
-    let signals = RiskSignals {
-        sensitive_paths: matching(&policy.sensitive_paths, &signal_paths),
-        contract_surface,
-        gate_policy: matching(GATE_POLICY, &signal_paths),
-        workflows: matching(WORKFLOWS, &signal_paths),
-        migrations: matching(&policy.migration_paths, &signal_paths),
-        dependency_manifest: matching(DEPENDENCY_MANIFESTS, &signal_paths),
-        from_fork: inputs.from_fork,
-        first_time_contributor: inputs.first_time_contributor,
-        authored_by_model: inputs.authored_by_model,
-        unknown: {
-            let mut unknown = Vec::new();
-            if inputs.contract_symbols.is_none() {
-                unknown.push("contract_surface".to_string());
-            }
-            if inputs.generated.is_none() {
-                unknown.push("generated_attributes".to_string());
-            }
-            if !inputs.provenance_known {
-                unknown.push("from_fork".to_string());
-                unknown.push("first_time_contributor".to_string());
-            }
-            if !inputs.files_complete {
-                for name in [
-                    "sensitive_paths",
-                    "gate_policy",
-                    "workflows",
-                    "migrations",
-                    "dependency_manifest",
-                ] {
-                    unknown.push(name.to_string());
-                }
-            }
-            unknown
-        },
-    };
-
-    let mut reasons = Vec::new();
-    let within = |bounds: SizeBounds| {
-        size.files_changed <= bounds.max_files && size.churn <= bounds.max_changed_lines
-    };
-    let tier = if !within(policy.pr_size) {
-        reasons.push(format!(
-            "large: {} files and {} changed lines exceed [review] pr_size ({} files, {} lines)",
-            size.files_changed,
-            size.churn,
-            policy.pr_size.max_files,
-            policy.pr_size.max_changed_lines
-        ));
-        SizeTier::Large
-    } else if within(policy.trivial) {
-        reasons.push(format!(
-            "trivial: {} files and {} changed lines are within trivial ({} files, {} lines)",
-            size.files_changed,
-            size.churn,
-            policy.trivial.max_files,
-            policy.trivial.max_changed_lines
-        ));
-        SizeTier::Trivial
-    } else {
-        reasons.push(format!(
-            "normal: {} files and {} changed lines",
-            size.files_changed, size.churn
-        ));
-        SizeTier::Normal
-    };
-
-    // High: anything that changes what others rely on, or arrives untrusted.
-    // Low: dependencies, a first-time author, or sheer size. An unknown
-    // contract scan does not raise the label -- that would flag every pull
-    // request whenever the diff text is unavailable -- but it never counts as
-    // clear for anything that relaxes review.
-    let mut high = Vec::new();
-    for (name, set) in [
-        ("sensitive_paths", !signals.sensitive_paths.is_empty()),
-        (
-            "contract_surface",
-            matches!(signals.contract_surface, ContractSurface::Touched { .. }),
-        ),
-        ("gate_policy", !signals.gate_policy.is_empty()),
-        ("workflows", !signals.workflows.is_empty()),
-        ("migrations", !signals.migrations.is_empty()),
-        ("from_fork", signals.from_fork),
-    ] {
-        if set {
-            high.push(name);
-        }
-    }
-    let mut low = Vec::new();
-    for (name, set) in [
-        (
-            "dependency_manifest",
-            !signals.dependency_manifest.is_empty(),
-        ),
-        ("first_time_contributor", signals.first_time_contributor),
-        ("large", tier == SizeTier::Large),
-    ] {
-        if set {
-            low.push(name);
-        }
-    }
-    let computed_risk = if !high.is_empty() {
-        reasons.push(format!("risk high: {}", high.join(", ")));
-        "high"
-    } else if !low.is_empty() {
-        reasons.push(format!("risk low: {}", low.join(", ")));
-        "low"
-    } else {
-        "none"
-    }
-    .to_string();
-    let risk = match &inputs.declared_risk {
-        Some(declared) if risk_rank(declared) > risk_rank(&computed_risk) => {
-            reasons.push(format!(
-                "risk raised to `{}` by a `Risk:` declaration",
-                declared.trim().to_ascii_lowercase()
-            ));
-            declared.trim().to_ascii_lowercase()
-        }
-        _ => computed_risk.clone(),
-    };
-    let risky = risk_rank(&risk) >= risk_rank("high");
-
-    // Counted paths: every path the change touches, a rename's source and
-    // destination both, minus what the size leaves out (generated files,
-    // lockfiles, `exclude_paths`).
-    let boundary = policy.boundaries.as_ref().map(|boundaries| {
-        let generated = |path: &str| {
-            inputs
-                .generated
-                .as_ref()
-                .is_some_and(|generated| generated.contains(path))
-        };
-        let counted: Vec<String> = signal_paths
-            .iter()
-            .filter(|path| !generated(path) && !policy.excluded_from_size(path))
-            .map(|path| path.to_string())
-            .collect();
-        crate::boundaries::measure(
-            boundaries,
-            &counted,
-            inputs.files_complete,
-            &inputs.boundary_evidence,
-        )
-    });
-
-    ChangeClassification {
-        size,
-        signals,
-        tier,
-        computed_risk,
-        risk,
-        risky,
-        reasons,
-        thresholds: Thresholds {
-            trivial: policy.trivial,
-            pr_size: policy.pr_size,
-        },
-        boundary,
-    }
-}
-
-/// One line for the owned comment.
-pub fn summary_line(classification: &ChangeClassification) -> String {
-    let signals = classification.signals.set_names();
-    let mut line = format!(
-        "Size **{}** ({} files, +{}/−{}); risk **{}**",
-        classification.tier.as_str(),
-        classification.size.files_changed,
-        classification.size.lines_added,
-        classification.size.lines_deleted,
-        classification.risk
-    );
-    if !signals.is_empty() {
-        line.push_str(&format!(" — signals: {}", signals.join(", ")));
-    }
-    if !classification.signals.unknown.is_empty() {
-        line.push_str(&format!(
-            " (not determined: {})",
-            classification.signals.unknown.join(", ")
-        ));
-    }
-    line
-}
-
 /// The `broker push --pr` view of `[review] pr_size` (#239).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrSizeReport {
@@ -857,378 +422,9 @@ pub struct PrDiffTotals {
     pub changed_lines: u64,
 }
 
-impl PrSizeReport {
-    /// Bind raw totals from the same diff used for classification. Policy
-    /// thresholds continue to apply to the existing filtered review counts.
-    pub fn with_diff_totals(mut self, files: &[ChangedFile]) -> Self {
-        let unique: BTreeMap<&str, &ChangedFile> = files
-            .iter()
-            .map(|file| (file.path.as_str(), file))
-            .collect();
-        self.diff_totals = Some(PrDiffTotals {
-            files: unique.len() as u64,
-            changed_lines: unique
-                .values()
-                .map(|file| match (file.added, file.deleted) {
-                    (Some(added), Some(deleted)) => added + deleted,
-                    _ => 0,
-                })
-                .sum(),
-        });
-        self
-    }
-}
-
-/// Compare a change against `[review] pr_size`.
-pub fn pr_size_report(
-    policy: &ChangeClassificationPolicy,
-    classification: &ChangeClassification,
-) -> PrSizeReport {
-    PrSizeReport {
-        max_files: policy.pr_size.max_files,
-        max_changed_lines: policy.pr_size.max_changed_lines,
-        files: classification.size.files_changed,
-        changed_lines: classification.size.churn,
-        over_threshold: classification.tier == SizeTier::Large,
-        level: policy.pr_size_level,
-        configured: policy.pr_size_configured,
-        excluded: classification.size.excluded.clone(),
-        diff_totals: None,
-    }
-}
-
-/// Parse `git diff --numstat -z` output.
-///
-/// With `-z` each record is `added\tdeleted\tpath\0`, and a rename is
-/// `added\tdeleted\t\0old\0new\0`; the new path is the one that counts. A
-/// binary file reports `-` for both counts.
-pub fn parse_numstat_z(output: &str) -> Vec<ChangedFile> {
-    let mut files = Vec::new();
-    let mut fields = output.split('\0');
-    while let Some(record) = fields.next() {
-        if record.is_empty() {
-            continue;
-        }
-        let mut parts = record.splitn(3, '\t');
-        let (Some(added), Some(deleted), Some(path)) = (parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        let (path, old_path) = if path.is_empty() {
-            // Rename: the old path, then the new one.
-            let old = fields.next().map(String::from);
-            match fields.next() {
-                Some(new) => (new.to_string(), old),
-                None => continue,
-            }
-        } else {
-            (path.to_string(), None)
-        };
-        files.push(ChangedFile {
-            path,
-            old_path,
-            added: added.parse().ok(),
-            deleted: deleted.parse().ok(),
-        });
-    }
-    files
-}
-
-/// Paths the BASE commit's `.gitattributes` marks `linguist-generated`.
-///
-/// Read from `base`, never from the change's own head: a pull request that
-/// adds or edits `.gitattributes` to mark its own files generated must not be
-/// able to shrink its size and tier. The base tree is loaded into a temporary
-/// index and queried with `check-attr --cached`, which works on every Git the
-/// broker supports (`--source` needs 2.40, above `MINIMUM_GIT_VERSION`).
-///
-/// `None` means the base attributes could not be read. The caller then counts
-/// every file toward the size -- the safe direction -- and reports the input
-/// as unknown so nothing relaxes review on it.
-pub fn linguist_generated_paths(
-    root: &Path,
-    base: &str,
-    paths: &[String],
-) -> Option<BTreeSet<String>> {
-    let mut found = BTreeSet::new();
-    if paths.is_empty() {
-        return Some(found);
-    }
-    let index_dir = tempfile::tempdir().ok()?;
-    let index = index_dir.path().join("base-index");
-    let read_tree = crate::git::git_command()
-        .current_dir(root)
-        .env("GIT_INDEX_FILE", &index)
-        .args(["read-tree", base])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .ok()?;
-    if !read_tree.success() {
-        return None;
-    }
-    let mut command = crate::git::git_command();
-    command
-        .current_dir(root)
-        .env("GIT_INDEX_FILE", &index)
-        .args([
-            "check-attr",
-            "--cached",
-            "-z",
-            "--stdin",
-            "linguist-generated",
-        ]);
-    let mut input = Vec::new();
-    for path in paths {
-        input.extend_from_slice(path.as_bytes());
-        input.push(0);
-    }
-    let max_output_bytes = input.len().checked_add(paths.len().checked_mul(64)?)?;
-    let output = run_child_with_input(command, input, max_output_bytes).ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    // `-z` output is `path\0attribute\0value\0` per path.
-    let text = String::from_utf8_lossy(&output.stdout);
-    let fields: Vec<&str> = text.split('\0').collect();
-    for record in fields.chunks(3) {
-        if let [path, _attribute, value] = record
-            && matches!(*value, "set" | "true")
-        {
-            found.insert((*path).to_string());
-        }
-    }
-    Some(found)
-}
-
-/// Own the child while stdin and stdout make progress concurrently. Writing
-/// first can deadlock when the child fills stdout before it has read all of
-/// stdin. Keep the Child available until `wait` succeeds so every error path
-/// can kill and reap it before joining workers.
-fn run_child_with_input(
-    mut command: std::process::Command,
-    input: Vec<u8>,
-    max_output_bytes: usize,
-) -> std::io::Result<std::process::Output> {
-    use std::io::{Read, Write};
-    use std::process::Stdio;
-
-    let output_limit = max_output_bytes
-        .checked_add(1)
-        .ok_or_else(|| std::io::Error::other("check-attr output limit overflow"))?;
-    let mut child = ChildReaper::new(
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?,
-    );
-    let Some(mut stdin) = child.child.stdin.take() else {
-        let error = std::io::Error::other("child stdin was not piped");
-        return Err(terminate_after_error(&mut child, error));
-    };
-    let Some(stdout) = child.child.stdout.take() else {
-        drop(stdin);
-        let error = std::io::Error::other("child stdout was not piped");
-        return Err(terminate_after_error(&mut child, error));
-    };
-    let writer = match std::thread::Builder::new()
-        .name("git check-attr stdin".into())
-        .spawn(move || stdin.write_all(&input))
-    {
-        Ok(writer) => writer,
-        Err(error) => {
-            drop(stdout);
-            return Err(terminate_after_error(&mut child, error));
-        }
-    };
-    let reader = match std::thread::Builder::new()
-        .name("git check-attr stdout".into())
-        .spawn(move || {
-            let mut bytes = Vec::new();
-            stdout
-                .take(output_limit as u64)
-                .read_to_end(&mut bytes)
-                .map(|_| bytes)
-        }) {
-        Ok(reader) => reader,
-        Err(error) => {
-            let cleanup = child.terminate();
-            let child_reaped = cleanup.is_ok();
-            let error = add_error_context(error, "reap check-attr child", cleanup);
-            if child_reaped {
-                return Err(add_error_context(
-                    error,
-                    "finish check-attr input writer",
-                    join_writer(writer),
-                ));
-            }
-            crate::warn_unrecorded(
-                "join check-attr input writer after child cleanup failed",
-                Err::<(), _>(std::io::Error::other(
-                    "writer left detached while ChildReaper retries cleanup",
-                )),
-            );
-            drop(writer);
-            return Err(error);
-        }
-    };
-
-    let status = match child.wait() {
-        Ok(status) => status,
-        Err(error) => {
-            let cleanup = child.terminate();
-            let child_reaped = cleanup.is_ok();
-            let error = add_error_context(error, "reap check-attr child", cleanup);
-            if child_reaped {
-                let error =
-                    add_error_context(error, "finish check-attr input writer", join_writer(writer));
-                return Err(add_error_context(
-                    error,
-                    "finish check-attr output reader",
-                    join_reader(reader).map(|_| ()),
-                ));
-            }
-            crate::warn_unrecorded(
-                "join check-attr input writer after child cleanup failed",
-                Err::<(), _>(std::io::Error::other(
-                    "writer left detached while ChildReaper retries cleanup",
-                )),
-            );
-            crate::warn_unrecorded(
-                "join check-attr output reader after child cleanup failed",
-                Err::<(), _>(std::io::Error::other(
-                    "reader left detached while ChildReaper retries cleanup",
-                )),
-            );
-            drop(writer);
-            drop(reader);
-            return Err(error);
-        }
-    };
-    let written = join_writer(writer);
-    let stdout = join_reader(reader);
-    let stdout = match (written, stdout) {
-        (Ok(()), Ok(stdout)) => stdout,
-        (Err(write_error), Ok(_)) => return Err(write_error),
-        (Ok(()), Err(read_error)) => return Err(read_error),
-        (Err(write_error), Err(read_error)) => {
-            return Err(std::io::Error::other(format!(
-                "check-attr stdin failed: {write_error}; stdout failed: {read_error}"
-            )));
-        }
-    };
-    if stdout.len() > max_output_bytes {
-        return Err(std::io::Error::other(
-            "git check-attr output exceeded the expected bound",
-        ));
-    }
-    Ok(std::process::Output {
-        status,
-        stdout,
-        stderr: Vec::new(),
-    })
-}
-
 struct ChildReaper {
     child: std::process::Child,
     reaped: bool,
-}
-
-impl ChildReaper {
-    fn new(child: std::process::Child) -> Self {
-        Self {
-            child,
-            reaped: false,
-        }
-    }
-
-    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        let status = self.child.wait()?;
-        self.reaped = true;
-        Ok(status)
-    }
-
-    fn terminate(&mut self) -> std::io::Result<()> {
-        match self.child.try_wait() {
-            Ok(Some(_)) => {
-                self.reaped = true;
-                Ok(())
-            }
-            Ok(None) => self.kill_and_reap(),
-            Err(inspect_error) => match self.kill_and_reap() {
-                Ok(()) => Ok(()),
-                Err(cleanup_error) => Err(std::io::Error::other(format!(
-                    "could not inspect check-attr child: {inspect_error}; cleanup failed: {cleanup_error}"
-                ))),
-            },
-        }
-    }
-
-    fn kill_and_reap(&mut self) -> std::io::Result<()> {
-        match self.child.kill() {
-            Ok(()) => {
-                self.child.wait()?;
-                self.reaped = true;
-                Ok(())
-            }
-            Err(kill_error) => match self.child.try_wait() {
-                Ok(Some(_)) => {
-                    // The child exited between the first poll and kill(); the
-                    // successful status poll has reaped it already.
-                    self.reaped = true;
-                    Ok(())
-                }
-                Ok(None) => Err(kill_error),
-                Err(inspect_error) => Err(std::io::Error::other(format!(
-                    "could not stop check-attr child: {kill_error}; could not confirm its exit: {inspect_error}"
-                ))),
-            },
-        }
-    }
-}
-
-impl Drop for ChildReaper {
-    fn drop(&mut self) {
-        if !self.reaped {
-            crate::warn_unrecorded("stop and reap check-attr child", self.terminate());
-        }
-    }
-}
-
-fn terminate_after_error(child: &mut ChildReaper, error: std::io::Error) -> std::io::Error {
-    add_error_context(error, "reap check-attr child", child.terminate())
-}
-
-fn join_writer(writer: std::thread::JoinHandle<std::io::Result<()>>) -> std::io::Result<()> {
-    writer
-        .join()
-        .map_err(|_| std::io::Error::other("child stdin writer panicked"))?
-}
-
-fn join_reader(
-    reader: std::thread::JoinHandle<std::io::Result<Vec<u8>>>,
-) -> std::io::Result<Vec<u8>> {
-    reader
-        .join()
-        .map_err(|_| std::io::Error::other("child stdout reader panicked"))?
-}
-
-fn add_error_context(
-    error: std::io::Error,
-    action: &str,
-    cleanup: std::io::Result<()>,
-) -> std::io::Error {
-    match cleanup {
-        Ok(()) => error,
-        Err(cleanup) => std::io::Error::other(format!("{error}; could not {action}: {cleanup}")),
-    }
-}
-
-impl From<aethyme_config::ConfigSourceError> for ChangeClassificationError {
-    fn from(error: aethyme_config::ConfigSourceError) -> Self {
-        Self::Config(Box::new(error))
-    }
 }
 
 #[cfg(test)]

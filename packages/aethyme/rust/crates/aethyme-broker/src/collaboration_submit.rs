@@ -29,18 +29,39 @@
 //!   Binaries that predate this module ignore the section; see
 //!   `local-v3-l2-optin.md`.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
-
-use serde::Serialize;
-use sha2::{Digest, Sha256};
-
 use crate::collaboration_archive::CommitOid;
 use crate::collaboration_capture::{
     CaptureOutcome, CapturePolicy, CaptureReceipt, CaptureRequest, OperationId, RetentionBoundary,
     capture, try_capture,
 };
 use crate::collaboration_state::{CollaborationStateError, CollaborationStore, ProjectKey};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+
+mod advisory;
+mod capture;
+mod receipt_report;
+mod report;
+mod report_lines;
+mod request;
+mod setting_text;
+mod settings;
+mod submit;
+
+use report_lines::known_paths;
+use report_lines::path_free;
+use request::inputs;
+use request::request;
+pub(crate) use setting_text::setting_from_text;
+pub(crate) use settings::mentions_collaboration;
+pub(crate) use settings::requires_capture;
+pub(crate) use settings::setting;
+pub(crate) use submit::submit;
+pub(crate) use submit::submit_queued;
+#[cfg(test)]
+use submit::submit_with;
 
 /// The schema of the `collaboration_capture` report in `submit --json`.
 pub const SUBMIT_CAPTURE_SCHEMA: &str = "aethyme.submit-capture/experimental-v0";
@@ -64,147 +85,6 @@ pub(crate) enum Setting {
         code: &'static str,
         detail: String,
     },
-}
-
-/// The setting and where the config came from (`None` without a config).
-pub(crate) fn setting(main_root: &Path) -> (Setting, Option<&'static str>) {
-    match crate::merge::repository_config_checked(main_root) {
-        Ok(Some((text, source))) => (setting_from_text(Some(&text)), Some(source)),
-        Ok(None) => (Setting::Off, None),
-        // An ambiguous or invalid configuration cannot say capture is off.
-        Err(error) => (
-            Setting::Unsupported {
-                code: "config_unresolved",
-                detail: error.to_string(),
-            },
-            None,
-        ),
-    }
-}
-
-/// Whether the raw text visibly opts in, read without parsing it: a
-/// `[collaboration...]` header or a `collaboration` key.
-pub(crate) fn mentions_collaboration(text: &str) -> bool {
-    text.lines().map(str::trim_start).any(|line| {
-        line.strip_prefix('[')
-            .map(|rest| rest.trim_start().starts_with("collaboration"))
-            .unwrap_or(false)
-            || line.strip_prefix("collaboration").is_some_and(|rest| {
-                let rest = rest.trim_start();
-                rest.starts_with('=') || rest.starts_with('.')
-            })
-    })
-}
-
-/// Whether `setting` is an explicit `capture = "required"`, the only setting
-/// that raises `broker.db`'s compatibility floor.
-pub(crate) fn requires_capture(setting: &Setting) -> bool {
-    matches!(
-        setting,
-        Setting::On {
-            policy: CapturePolicy::Required,
-            ..
-        }
-    )
-}
-
-pub(crate) fn setting_from_text(text: Option<&str>) -> Setting {
-    let Some(text) = text else {
-        return Setting::Off;
-    };
-    let value = match text.parse::<toml::Value>() {
-        Ok(value) => value,
-        // An unreadable file stays the legacy behaviour, unless it visibly
-        // opted in: a broken opt-in must not silently turn capture off.
-        Err(error) if mentions_collaboration(text) => {
-            return Setting::Unsupported {
-                code: "config_unreadable",
-                detail: format!(
-                    ".aethyme/config.toml mentions [collaboration] but is not valid TOML \
-                     ({}), so the capture policy cannot be read",
-                    error.message()
-                ),
-            };
-        }
-        Err(_) => return Setting::Off,
-    };
-    let table = match value.get("collaboration") {
-        None => return Setting::Off,
-        Some(toml::Value::Table(table)) => table,
-        Some(other) => {
-            return Setting::Unsupported {
-                code: "unsupported_policy",
-                detail: format!(
-                    "collaboration is a {}, not a [collaboration] table",
-                    other.type_str()
-                ),
-            };
-        }
-    };
-    let policy = match table.get("capture") {
-        None => return Setting::Off,
-        Some(toml::Value::String(value)) => match value.as_str() {
-            "off" => return Setting::Off,
-            "advisory" => CapturePolicy::Advisory,
-            "required" => CapturePolicy::Required,
-            other => {
-                return Setting::Unsupported {
-                    code: "unsupported_policy",
-                    detail: format!(
-                        "[collaboration] capture = {other:?} is not a policy this binary \
-                         implements, so it is treated as required and not satisfied"
-                    ),
-                };
-            }
-        },
-        Some(other) => {
-            return Setting::Unsupported {
-                code: "unsupported_policy",
-                detail: format!(
-                    "[collaboration] capture = {other} is not a policy this binary implements, \
-                     so it is treated as required and not satisfied"
-                ),
-            };
-        }
-    };
-    // A key this binary does not implement may change what the policy means
-    // (§6.7). Under required capture it is refused rather than half-applied,
-    // because required gates the submit. Under advisory it is ignored and
-    // reported: a typo, or a key a newer binary added, never stops a submit
-    // advisory capture cannot block anyway. A repository that has not
-    // enabled capture is unaffected.
-    let mut unknown: Vec<&str> = table
-        .keys()
-        .map(String::as_str)
-        .filter(|key| !KNOWN_SETTINGS.contains(key))
-        .collect();
-    unknown.sort_unstable();
-    if !unknown.is_empty() && policy == CapturePolicy::Required {
-        return Setting::Unsupported {
-            code: "unknown_setting",
-            detail: format!(
-                "[collaboration] has {} this binary does not implement ({}); only {} are \
-                 understood, so the policy is treated as required and not satisfied",
-                if unknown.len() == 1 {
-                    "a setting"
-                } else {
-                    "settings"
-                },
-                unknown.join(", "),
-                KNOWN_SETTINGS.join(" and ")
-            ),
-        };
-    }
-    let project = match table.get("project") {
-        Some(toml::Value::String(key)) => ProjectKey::parse(key).map_err(|error| error.to_string()),
-        Some(other) => Err(format!("project must be a string, not {other}")),
-        None => Err("no project is configured".into()),
-    };
-    Setting::On {
-        policy,
-        project,
-        ignored: unknown.into_iter().map(str::to_string).collect(),
-    }
 }
 
 /// The capture outcome reported beside a submit.
@@ -267,156 +147,6 @@ pub struct ReceiptReport {
     pub receipt_record: String,
 }
 
-impl From<&CaptureReceipt> for ReceiptReport {
-    fn from(receipt: &CaptureReceipt) -> Self {
-        Self {
-            status: receipt.status,
-            durability: receipt.durability.clone(),
-            contribution: receipt.contribution.as_str().to_string(),
-            base_snapshot: receipt.base.as_str().to_string(),
-            result_snapshot: receipt.result.as_str().to_string(),
-            retention: receipt.retention.describe(),
-            receipt_record: receipt.receipt_record_id.as_str().to_string(),
-        }
-    }
-}
-
-impl SubmitCaptureReport {
-    pub fn acknowledged(&self) -> bool {
-        self.status == CaptureStatus::Acknowledged
-    }
-
-    fn new(policy: &'static str, config_source: &'static str, status: CaptureStatus) -> Self {
-        Self {
-            schema: SUBMIT_CAPTURE_SCHEMA,
-            policy,
-            config_source,
-            status,
-            operation_id: None,
-            base_commit: None,
-            result_commit: None,
-            receipt: None,
-            code: None,
-            detail: None,
-            next_action: None,
-            ignored_settings: Vec::new(),
-        }
-    }
-
-    fn problem(mut self, code: &str, detail: String, next_action: &str) -> Self {
-        self.code = Some(code.to_string());
-        self.detail = Some(detail);
-        self.next_action = Some(next_action.to_string());
-        self
-    }
-
-    /// Replace host paths in `detail` with placeholders.
-    fn without_paths(mut self, known: &[(PathBuf, &str)]) -> Self {
-        self.detail = self.detail.map(|detail| path_free(&detail, known));
-        self
-    }
-
-    /// One line for the human output.
-    pub fn summary(&self) -> String {
-        let line = self.outcome_line();
-        if self.ignored_settings.is_empty() {
-            return line;
-        }
-        format!(
-            "{line}\ncollaboration capture: warning: ignored [collaboration] {} this binary \
-             does not implement: {}",
-            if self.ignored_settings.len() == 1 {
-                "setting"
-            } else {
-                "settings"
-            },
-            self.ignored_settings.join(", ")
-        )
-    }
-
-    fn outcome_line(&self) -> String {
-        let head = format!("collaboration capture ({})", self.policy);
-        match (&self.receipt, &self.code) {
-            (Some(receipt), _) => format!(
-                "{head}: retained_local ({}), contribution {}",
-                receipt.durability, receipt.contribution
-            ),
-            (None, Some(code)) => format!(
-                "{head}: {} [{code}] {}{}",
-                serde_json::to_value(self.status)
-                    .ok()
-                    .and_then(|value| value.as_str().map(str::to_string))
-                    .unwrap_or_default(),
-                self.detail.as_deref().unwrap_or(""),
-                self.next_action
-                    .as_deref()
-                    .map(|next| format!(" — next: {next}"))
-                    .unwrap_or_default()
-            ),
-            (None, None) => head,
-        }
-    }
-}
-
-/// Host paths a detail may mention, most specific first, each with the
-/// placeholder that replaces it. Both the given and the canonical spelling
-/// are listed (`/var` and `/private/var` on macOS).
-fn known_paths(main_root: &Path, worktree: Option<&Path>) -> Vec<(PathBuf, &'static str)> {
-    let mut known: Vec<(PathBuf, &'static str)> = Vec::new();
-    let mut add = |path: PathBuf, label: &'static str| {
-        if let Ok(canonical) = path.canonicalize() {
-            known.push((canonical, label));
-        }
-        known.push((path, label));
-    };
-    if let Some(worktree) = worktree {
-        add(worktree.to_path_buf(), "<session worktree>");
-    }
-    add(main_root.to_path_buf(), "<repository>");
-    let (states, caches) = crate::host_state::host_directory_candidates();
-    for state in states {
-        add(state, "<host state>");
-    }
-    for cache in caches {
-        add(cache, "<host cache>");
-    }
-    if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
-        add(PathBuf::from(home), "<home>");
-    }
-    add(std::env::temp_dir(), "<temp>");
-    // Longest first, so a nested root is replaced before its parent.
-    known.sort_by_key(|(path, _)| std::cmp::Reverse(path.as_os_str().len()));
-    known
-}
-
-/// `detail` with every known root replaced by its placeholder, then any
-/// remaining absolute path (a word starting with `/`, and the words that
-/// continue it after a space) replaced by `<path>`.
-fn path_free(detail: &str, known: &[(PathBuf, &str)]) -> String {
-    let mut text = detail.to_string();
-    for (path, label) in known {
-        let path = path.to_string_lossy();
-        if path.len() > 1 {
-            text = text.replace(path.as_ref(), label);
-        }
-    }
-    let mut out = Vec::new();
-    let mut in_path = false;
-    for word in text.split(' ') {
-        let bare = word.trim_start_matches(['"', '\'', '(', '`']);
-        if bare.starts_with('/') && bare.len() > 1 {
-            out.push("<path>".to_string());
-            in_path = true;
-        } else if in_path && word.contains('/') {
-            // The rest of a path containing a space ("Application Support/...").
-        } else {
-            out.push(word.to_string());
-            in_path = false;
-        }
-    }
-    out.join(" ")
-}
-
 /// `submit --json` with capture enabled: the legacy outcome's fields,
 /// unchanged and in order, then `collaboration_capture`.
 #[derive(Serialize)]
@@ -453,16 +183,6 @@ pub(crate) enum CaptureStep {
     Pending(AdvisoryCapture),
 }
 
-impl CaptureStep {
-    /// The report, running a pending advisory capture now.
-    pub(crate) fn finish(self, broker: &crate::Broker) -> SubmitCaptureReport {
-        match self {
-            Self::Done(report) => report,
-            Self::Pending(advisory) => advisory.run(broker),
-        }
-    }
-}
-
 type OpenStore<'a> =
     dyn FnMut(&ProjectKey) -> Result<CollaborationStore, CollaborationStateError> + 'a;
 
@@ -472,139 +192,6 @@ pub(crate) struct AdvisoryCapture {
     capture: SubmitCapture,
     base: String,
     head: String,
-}
-
-impl AdvisoryCapture {
-    pub(crate) fn run(self, broker: &crate::Broker) -> SubmitCaptureReport {
-        self.run_with(broker.main_root(), &mut |project| {
-            broker.collaboration_store(project)
-        })
-    }
-
-    /// Never returns an error, never unwinds, never waits for another
-    /// capture's lock.
-    fn run_with(self, main_root: &Path, open: &mut OpenStore<'_>) -> SubmitCaptureReport {
-        let name = self.capture.name;
-        let source = self.capture.source;
-        let worktree = self.capture.worktree().map(Path::to_path_buf);
-        catch_unwind(AssertUnwindSafe(|| {
-            self.capture.run(&self.base, &self.head, false, open)
-        }))
-        .unwrap_or_else(|_| {
-            SubmitCaptureReport::new(name, source, CaptureStatus::Failed).problem(
-                "panicked",
-                "the advisory capture stopped unexpectedly; the legacy submit is unaffected".into(),
-                "resubmit to retry the capture",
-            )
-        })
-        .without_paths(&known_paths(main_root, worktree.as_deref()))
-    }
-}
-
-/// Submit `session`, capturing it as `[collaboration]` asks.
-///
-/// The capture and the submit agree on one base and one commit:
-/// - **Required:** integration is refreshed and the submission base read
-///   first, exactly as submit does; that base and the head are captured;
-///   then [`crate::Broker::submit_expecting_head`] refuses with
-///   `CapturedHeadMoved` before any queue entry if the session moved.
-/// - **Advisory:** nothing runs before the submit. The returned
-///   [`CaptureStep::Pending`] captures the head the submit pinned against the
-///   base it verified against.
-pub(crate) fn submit(
-    broker: &mut crate::Broker,
-    session: i64,
-    cache: crate::CachePolicy,
-) -> Result<CaptureSubmit, crate::BrokerOpError> {
-    submit_with(broker, session, cache, None, None, &mut || {})
-}
-
-pub(crate) fn submit_queued(
-    broker: &mut crate::Broker,
-    session: i64,
-    cache: crate::CachePolicy,
-    coordinator: i64,
-) -> Result<CaptureSubmit, crate::BrokerOpError> {
-    submit_with(broker, session, cache, Some(coordinator), None, &mut || {})
-}
-
-/// Submit with the store opener injected, and `between` run after the
-/// capture inputs are read and before the submit pins its head, so a test
-/// can move the session there.
-fn submit_with(
-    broker: &mut crate::Broker,
-    session: i64,
-    cache: crate::CachePolicy,
-    coordinator: Option<i64>,
-    open: Option<&mut OpenStore<'_>>,
-    between: &mut dyn FnMut(),
-) -> Result<CaptureSubmit, crate::BrokerOpError> {
-    let Some(capture) = SubmitCapture::prepare(broker, session) else {
-        let outcome = broker.submit_for_queue(session, cache, None, coordinator)?;
-        return Ok(CaptureSubmit::Submitted {
-            outcome: Box::new(outcome),
-            capture: None,
-        });
-    };
-    if !capture.required {
-        between();
-        let outcome = broker.submit_for_queue(session, cache, None, coordinator)?;
-        let base = outcome
-            .verified_against
-            .as_ref()
-            .map(|base| base.commit.clone())
-            .unwrap_or_else(|| outcome.entry.base_commit.clone());
-        let head = outcome.entry.head_commit.clone();
-        return Ok(CaptureSubmit::Submitted {
-            outcome: Box::new(outcome),
-            capture: Some(CaptureStep::Pending(AdvisoryCapture {
-                capture,
-                base,
-                head,
-            })),
-        });
-    }
-    // Raise the compatibility floor before capturing, so no pre-#660 binary
-    // can submit to this repository uncaptured from here on.
-    let config = crate::merge::repository_config_with_source(broker.main_root());
-    broker.collaboration_fence_state(crate::broker::FenceTrigger::Config(config.as_ref()));
-    let main_root = broker.main_root().to_path_buf();
-    let worktree = capture.worktree().map(Path::to_path_buf);
-    let known = known_paths(&main_root, worktree.as_deref());
-    let report = match &capture.prepared {
-        Err(report) => report.clone(),
-        Ok(prepared) => {
-            // The base submit will verify against, read the way submit reads
-            // it.
-            let base = broker.submission_base()?.commit;
-            let head = prepared.head.clone();
-            match open {
-                Some(open) => capture.run(&base, &head, true, open),
-                None => capture.run(&base, &head, true, &mut |project| {
-                    broker.collaboration_store(project)
-                }),
-            }
-        }
-    }
-    .without_paths(&known);
-    let Some(head) = report
-        .acknowledged()
-        .then(|| report.result_commit.clone())
-        .flatten()
-    else {
-        return Ok(CaptureSubmit::Refused(report));
-    };
-    between();
-    match broker.submit_for_queue(session, cache, Some(&head), coordinator) {
-        Ok(outcome) => Ok(CaptureSubmit::Submitted {
-            outcome: Box::new(outcome),
-            capture: Some(CaptureStep::Done(report)),
-        }),
-        Err(error @ crate::BrokerOpError::CapturedHeadMoved { .. }) => {
-            Ok(CaptureSubmit::HeadMoved { report, error })
-        }
-        Err(error) => Err(error),
-    }
 }
 
 /// The session's worktree and head, read before the submit.
@@ -625,234 +212,6 @@ struct SubmitCapture {
     prepared: Result<Prepared, SubmitCaptureReport>,
     /// Unknown `[collaboration]` keys advisory capture ignored.
     ignored: Vec<String>,
-}
-
-impl SubmitCapture {
-    /// `None` when capture is off.
-    fn prepare(broker: &mut crate::Broker, session: i64) -> Option<Self> {
-        let (setting, source) = setting(broker.main_root());
-        let source = source.unwrap_or("working_copy");
-        let (policy, project, ignored) = match setting {
-            Setting::Off => return None,
-            Setting::Unsupported { code, detail } => {
-                return Some(Self {
-                    policy: CapturePolicy::Required,
-                    name: "unsupported",
-                    source,
-                    required: true,
-                    prepared: Err(SubmitCaptureReport::new(
-                        "unsupported",
-                        source,
-                        CaptureStatus::NotConfigured,
-                    )
-                    .problem(
-                        code,
-                        detail,
-                        "fix [collaboration] in .aethyme/config.toml: capture = \"off\", \
-                         \"advisory\" or \"required\" (or upgrade Aethyme)",
-                    )),
-                    ignored: Vec::new(),
-                });
-            }
-            Setting::On {
-                policy,
-                project,
-                ignored,
-            } => (policy, project, ignored),
-        };
-        let name = policy.as_str();
-        let prepared = match project {
-            Err(detail) => {
-                Err(
-                    SubmitCaptureReport::new(name, source, CaptureStatus::NotConfigured).problem(
-                        "no_project",
-                        detail,
-                        "set [collaboration] project = \"<key>\" in .aethyme/config.toml \
-                     (1-64 lowercase letters, digits and '-'), or capture = \"off\"",
-                    ),
-                )
-            }
-            Ok(project) => match inputs(broker, session, project) {
-                Ok(prepared) => Ok(prepared),
-                Err(detail) => Err(
-                    SubmitCaptureReport::new(name, source, CaptureStatus::Failed).problem(
-                        "inputs_unavailable",
-                        detail,
-                        "check the session worktree, then resubmit",
-                    ),
-                ),
-            },
-        };
-        Some(Self {
-            policy,
-            name,
-            source,
-            required: policy == CapturePolicy::Required,
-            prepared,
-            ignored,
-        })
-    }
-
-    fn worktree(&self) -> Option<&Path> {
-        self.prepared
-            .as_ref()
-            .ok()
-            .map(|prepared| prepared.worktree.as_path())
-    }
-
-    /// Capture `head` against `base_ref`. `wait` chooses between waiting for
-    /// another holder of the operation lock and reporting `in_progress`.
-    fn run(
-        &self,
-        base_ref: &str,
-        head: &str,
-        wait: bool,
-        open: &mut OpenStore<'_>,
-    ) -> SubmitCaptureReport {
-        let _span = crate::phase_telemetry::span("submit_collaboration_capture");
-        let mut report = self.run_capture(base_ref, head, wait, open);
-        report.ignored_settings = self.ignored.clone();
-        report
-    }
-
-    fn run_capture(
-        &self,
-        base_ref: &str,
-        head: &str,
-        wait: bool,
-        open: &mut OpenStore<'_>,
-    ) -> SubmitCaptureReport {
-        let prepared = match &self.prepared {
-            Ok(prepared) => prepared,
-            Err(report) => return report.clone(),
-        };
-        let fresh = |status| SubmitCaptureReport::new(self.name, self.source, status);
-        let request = match request(prepared, base_ref, head, self.policy) {
-            Ok(request) => request,
-            Err(detail) => {
-                return fresh(CaptureStatus::Failed).problem(
-                    "inputs_unavailable",
-                    detail,
-                    "check the session worktree, then resubmit",
-                );
-            }
-        };
-        let mut report = fresh(CaptureStatus::Failed);
-        report.operation_id = Some(request.operation_id.as_str().to_string());
-        report.base_commit = Some(request.base.as_str().to_string());
-        report.result_commit = Some(request.result.as_str().to_string());
-        let mut store = match open(&prepared.project) {
-            Ok(store) => store,
-            Err(error) => {
-                report.status = CaptureStatus::NotConfigured;
-                return report.problem(
-                    error.code(),
-                    error.to_string(),
-                    "fix the collaboration state location named in the detail, then resubmit",
-                );
-            }
-        };
-        let outcome = if wait {
-            capture(&mut store, &request).map(Some)
-        } else {
-            try_capture(&mut store, &request)
-        };
-        match outcome {
-            Ok(None) => {
-                report.status = CaptureStatus::InProgress;
-                report.problem(
-                    "in_progress",
-                    "another process is capturing this operation".into(),
-                    "resubmit later to read its receipt",
-                )
-            }
-            Ok(Some(CaptureOutcome::Acknowledged(receipt))) => {
-                report.status = CaptureStatus::Acknowledged;
-                report.receipt = Some(ReceiptReport::from(&receipt));
-                report
-            }
-            Ok(Some(CaptureOutcome::Incomplete { code, detail, .. })) => {
-                report.status = CaptureStatus::Incomplete;
-                report.problem(
-                    &code,
-                    detail,
-                    "make the full history and every object available (for example \
-                     `git fetch --unshallow`), then resubmit; the same operation resumes",
-                )
-            }
-            Err(error) => {
-                report.status = if error.code() == "refused" {
-                    CaptureStatus::Refused
-                } else {
-                    CaptureStatus::Failed
-                };
-                let next = if report.status == CaptureStatus::Refused {
-                    "the source cannot be retained as it is (see detail); change it or set \
-                     capture = \"off\" for this repository"
-                } else {
-                    "see the detail; resubmitting retries the same operation"
-                };
-                report.problem(error.code(), error.to_string(), next)
-            }
-        }
-    }
-}
-
-/// Read the session's worktree and head.
-fn inputs(
-    broker: &mut crate::Broker,
-    session: i64,
-    project: ProjectKey,
-) -> Result<Prepared, String> {
-    let info = broker
-        .store()
-        .session(session)
-        .map_err(|error| error.to_string())?;
-    let worktree = PathBuf::from(&info.worktree_path);
-    let checkout = crate::GitRepo::discover(&worktree).map_err(|error| error.to_string())?;
-    let head = checkout.head_commit().map_err(|error| error.to_string())?;
-    Ok(Prepared {
-        project,
-        session,
-        worktree,
-        head,
-    })
-}
-
-/// The exact capture request for `result`, whose base is its merge base
-/// with `base_ref`, the commit the submit verifies against.
-fn request(
-    prepared: &Prepared,
-    base_ref: &str,
-    result: &str,
-    policy: CapturePolicy,
-) -> Result<CaptureRequest, String> {
-    let checkout =
-        crate::GitRepo::discover(&prepared.worktree).map_err(|error| error.to_string())?;
-    let base = checkout
-        .merge_base(base_ref, result)
-        .map_err(|error| error.to_string())?;
-    let session = prepared.session;
-    let digest: String = Sha256::digest(
-        format!(
-            "aethyme submit capture v0\0{session}\0{base}\0{result}\0{}",
-            policy.as_str()
-        )
-        .as_bytes(),
-    )
-    .iter()
-    .take(20)
-    .map(|byte| format!("{byte:02x}"))
-    .collect();
-    Ok(CaptureRequest {
-        operation_id: OperationId::parse(&format!("submit:{digest}"))
-            .map_err(|error| error.to_string())?,
-        repository: prepared.worktree.clone(),
-        base: CommitOid::parse(&base).map_err(|error| error.to_string())?,
-        result: CommitOid::parse(result).map_err(|error| error.to_string())?,
-        policy,
-        retention: RetentionBoundary::UntilReleased,
-    })
 }
 
 #[cfg(test)]

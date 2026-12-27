@@ -43,7 +43,7 @@ jobs:
         with:
           toolchain: stable
 
-      # Restores the cache that OSS CI's `warm-rust-cache` saves from main. A
+      # Restores the cache that `release-cache-warm.yml` saves from main. A
       # release bump changes Cargo.lock, so this is a prefix hit: dependencies
       # come warm and only the workspace crates rebuild. Never saves.
       - name: Cache Rust build

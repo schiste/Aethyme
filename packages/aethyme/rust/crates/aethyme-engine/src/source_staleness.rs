@@ -14,6 +14,7 @@
 //! understates the gap rather than slowing the command down.
 
 mod probe;
+mod safety;
 
 use std::path::Path;
 use std::process::Command;
@@ -76,13 +77,7 @@ impl Staleness {
                 "suggestion": self.suggestion,
             }),
         );
-        object.insert("safe_to_use_as_answer".to_string(), Value::Bool(false));
-        if let Some(trust) = object
-            .get_mut("trust_policy")
-            .and_then(Value::as_object_mut)
-        {
-            trust.insert("safe_to_use_as_answer".to_string(), Value::Bool(false));
-        }
+        safety::withdraw(answer);
     }
 }
 
@@ -196,40 +191,4 @@ fn shell_quote(value: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn stale() -> Staleness {
-        Staleness {
-            head: "a".repeat(40),
-            reference: "aethyme/integration".to_string(),
-            behind: 3,
-            linked_worktree: false,
-            suggestion: "read elsewhere".to_string(),
-        }
-    }
-
-    // Through the CLI a graph-free answer is never safe, so only this pins
-    // that a stale tree withdraws an answer a graph would have marked safe.
-    #[test]
-    fn a_stale_tree_withdraws_an_answer_marked_safe() {
-        let mut answer = json!({
-            "safe_to_use_as_answer": true,
-            "trust_policy": {"safe_to_use_as_answer": true, "trust_policy": "answer_candidate"},
-        });
-        stale().apply(&mut answer);
-        assert_eq!(answer["safe_to_use_as_answer"], false);
-        assert_eq!(answer["trust_policy"]["safe_to_use_as_answer"], false);
-        assert_eq!(answer["source_staleness"]["behind"], 3);
-        assert_eq!(
-            answer["source_staleness"]["reference"],
-            "aethyme/integration"
-        );
-    }
-
-    #[test]
-    fn suggestions_quote_reference_names() {
-        assert_eq!(shell_quote("origin/main"), "origin/main");
-        assert_eq!(shell_quote("it's $(x)"), "'it'\\''s $(x)'");
-    }
-}
+mod tests;

@@ -17,7 +17,7 @@ description: Use when starting work in an unfamiliar repository, when the task a
 - Kind: `monorepo`
 - Languages: `rust, python, typescript, javascript`
 - Package manager: `cargo`
-- Key manifests: `packages/aethyme-eval/benchmarks/local-v3/fx08/v14-frozen/tasks/H01/a-state/package.json, packages/aethyme-eval/benchmarks/local-v3/fx08/v14-frozen/tasks/H02/a-state/package.json, packages/aethyme-eval/benchmarks/local-v3/fx08/v14-frozen/tasks/P01/a-state/package.json, packages/aethyme-eval/benchmarks/local-v3/fx08/v14-frozen/tasks/P02/a-state/package.json, packages/aethyme-eval/benchmarks/local-v3/fx08/v14-frozen/tasks/P03/a-state/package.json, packages/aethyme-eval/benchmarks/local-v3/fx08/v14-frozen/tasks/P04/a-state/package.json, packages/aethyme-eval/benchmarks/performance/fixture/package.json, packages/aethyme-eval/benchmarks/performance/fixture/pyproject.toml, packages/aethyme-eval/benchmarks/performance/fixture/src/rust/Cargo.toml, packages/aethyme-eval/pyproject.toml, packages/aethyme/rust/Cargo.toml, packages/aethyme/rust/crates/aethyme-broker/Cargo.toml, packages/aethyme/rust/crates/aethyme-cli/Cargo.toml, packages/aethyme/rust/crates/aethyme-config/Cargo.toml, packages/aethyme/rust/crates/aethyme-contract-check/Cargo.toml, packages/aethyme/rust/crates/aethyme-contracts/Cargo.toml, packages/aethyme/rust/crates/aethyme-engine/Cargo.toml, packages/aethyme/rust/crates/aethyme-enhance/Cargo.toml, packages/aethyme/rust/crates/aethyme-graph-indexer/Cargo.toml, packages/aethyme/rust/crates/aethyme-graph-schema/Cargo.toml, packages/aethyme/rust/crates/aethyme-graph-storage/Cargo.toml, packages/aethyme/rust/crates/aethyme-producers/Cargo.toml, packages/aethyme/rust/crates/aethyme-quality/Cargo.toml, packages/aethyme/rust/crates/aethyme-testkit/Cargo.toml, packages/aethyme/rust/vendor/libsqlite3-sys-0.30.1/Cargo.toml`
+- Key manifests: `packages/aethyme-eval/benchmarks/local-v3/fx08/v14-frozen/tasks/H01/a-state/package.json, packages/aethyme-eval/benchmarks/local-v3/fx08/v14-frozen/tasks/H02/a-state/package.json, packages/aethyme-eval/benchmarks/local-v3/fx08/v14-frozen/tasks/P01/a-state/package.json, packages/aethyme-eval/benchmarks/local-v3/fx08/v14-frozen/tasks/P02/a-state/package.json, packages/aethyme-eval/benchmarks/local-v3/fx08/v14-frozen/tasks/P03/a-state/package.json, packages/aethyme-eval/benchmarks/local-v3/fx08/v14-frozen/tasks/P04/a-state/package.json, packages/aethyme-eval/benchmarks/performance/fixture/package.json, packages/aethyme-eval/benchmarks/performance/fixture/pyproject.toml, packages/aethyme-eval/benchmarks/performance/fixture/src/rust/Cargo.toml, packages/aethyme-eval/pyproject.toml, packages/aethyme/rust/Cargo.toml, packages/aethyme/rust/crates/aethyme-broker/Cargo.toml, packages/aethyme/rust/crates/aethyme-cli/Cargo.toml, packages/aethyme/rust/crates/aethyme-config/Cargo.toml, packages/aethyme/rust/crates/aethyme-contract-check/Cargo.toml, packages/aethyme/rust/crates/aethyme-contracts/Cargo.toml, packages/aethyme/rust/crates/aethyme-engine/Cargo.toml, packages/aethyme/rust/crates/aethyme-engine/src/Cargo.toml, packages/aethyme/rust/crates/aethyme-enhance/Cargo.toml, packages/aethyme/rust/crates/aethyme-graph-indexer/Cargo.toml, packages/aethyme/rust/crates/aethyme-graph-schema/Cargo.toml, packages/aethyme/rust/crates/aethyme-graph-storage/Cargo.toml, packages/aethyme/rust/crates/aethyme-producers/Cargo.toml, packages/aethyme/rust/crates/aethyme-quality/Cargo.toml, packages/aethyme/rust/crates/aethyme-testkit/Cargo.toml, packages/aethyme/rust/vendor/libsqlite3-sys-0.30.1/Cargo.toml`
 
 ## Workspaces
 
@@ -62,10 +62,10 @@ description: Use when starting work in an unfamiliar repository, when the task a
   Executable: `aethyme-contract-check`
 - `packages/aethyme/rust/crates/aethyme-engine/src/bin/aethyme-engine-cli.rs` (file; role=cli; tracked Rust binary entrypoint in `packages/aethyme/rust`; high confidence)
   Executable: `aethyme-engine-cli`
-- `packages/aethyme/rust/crates/aethyme-graph-indexer/src/bin/aethyme-graph-index.rs` (file; role=cli; tracked Rust binary entrypoint in `packages/aethyme/rust`; high confidence)
-  Executable: `aethyme-graph-index`
 - `packages/aethyme/rust/crates/aethyme-graph-indexer/src/bin/aethyme-graph-link.rs` (file; role=cli; tracked Rust binary entrypoint in `packages/aethyme/rust`; high confidence)
   Executable: `aethyme-graph-link`
+- `packages/aethyme/rust/crates/aethyme-graph-indexer/src/bin/aethyme-graph-query.rs` (file; role=cli; tracked Rust binary entrypoint in `packages/aethyme/rust`; high confidence)
+  Executable: `aethyme-graph-query`
 
 ## Repo Map
 
@@ -92,11 +92,14 @@ description: Use when starting work in an unfamiliar repository, when the task a
 
 - Generated/vendor `.aethyme/generated`: tracked generated or vendored surface; verify ownership before editing
 - Generated/vendor `packages/aethyme/rust/crates/aethyme-engine/src/phase_spans/coverage`: tracked generated or vendored surface; verify ownership before editing
+- Generated/vendor `packages/aethyme/rust/crates/aethyme-graph-indexer/src/coverage`: tracked generated or vendored surface; verify ownership before editing
+- Generated/vendor `packages/aethyme/rust/crates/aethyme-graph-storage/src/coverage`: tracked generated or vendored surface; verify ownership before editing
 - Generated/vendor `packages/aethyme/rust/crates/aethyme-quality/tests/fixtures/quality_surface/src/generated`: tracked generated or vendored surface; verify ownership before editing
 - Generated/vendor `packages/aethyme/rust/vendor`: tracked generated or vendored surface; verify ownership before editing
 - Generated/vendor `target`: tracked generated or vendored surface; verify ownership before editing
 - Sensitive `.aethyme/gates.toml`: repository validation policy; changes affect every broker submission
 - Sensitive `.github/workflows`: repository automation; changes can affect publication or shared CI
+- Sensitive `packages/aethyme/rust/crates/aethyme-enhance/src/deploy`: deployment, infrastructure, or migration surface; review repository policy before editing
 
 ## Maintainer Notes
 
@@ -111,7 +114,7 @@ description: Use when starting work in an unfamiliar repository, when the task a
 
 ## Freshness
 
-- Source digest: `a747c7c233c14616b3a0da0606725b561e8f337e01f310c81afa7e6c1f29b279`
-- Tracked source files: `4776`
+- Source digest: `e0859380001dba7a3278278d055b9ad09762edecb8e8bd82888061ac01a8ba1f`
+- Tracked source files: `9366`
 - Overrides applied: `True`
 - Sections generated: `repo, workspaces, primary_workspace, commands, areas, entrypoints, caution_zones, generated_paths, dangerous_paths, navigation_recipes, summon, freshness`

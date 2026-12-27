@@ -219,7 +219,11 @@ fn emit_reports(args: &Args, report: &ScorecardReport) -> Option<u8> {
                 .clone()
                 .unwrap_or_else(|| "scorecard-report".to_string());
             let json_path = with_py_suffix(&output_base, ".json");
-            if let Err(e) = std::fs::write(&json_path, &json_output) {
+            let written = match &args.output {
+                Some(_) => std::fs::write(&json_path, &json_output),
+                None => crate::nofollow::write_default_report(&json_path, &json_output),
+            };
+            if let Err(e) = written {
                 eprintln!("Error during scan: {e}");
                 return Some(2);
             }
@@ -244,7 +248,11 @@ fn emit_reports(args: &Args, report: &ScorecardReport) -> Option<u8> {
                 .clone()
                 .unwrap_or_else(|| "scorecard-report".to_string());
             let md_path = with_py_suffix(&output_base, ".md");
-            if let Err(e) = std::fs::write(&md_path, &md_output) {
+            let written = match &args.output {
+                Some(_) => std::fs::write(&md_path, &md_output),
+                None => crate::nofollow::write_default_report(&md_path, &md_output),
+            };
+            if let Err(e) = written {
                 eprintln!("Error during scan: {e}");
                 return Some(2);
             }
@@ -307,5 +315,186 @@ mod tests {
         assert_eq!(err, "No such option '--bogus'.");
         let err = parse_args(&["--repo".to_string()]).unwrap_err();
         assert_eq!(err, "Option '--repo' requires an argument.");
+    }
+
+    use crate::testsupport::{
+        build_good_scorecard_repo, build_problematic_scorecard_repo, in_child, printed, tmpdir,
+    };
+
+    fn scorecard(flags: &[&str]) -> u8 {
+        run(&flags.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn both_spellings_of_every_option_parse() {
+        let spaced = parse_args(
+            &[
+                "--repo",
+                ".",
+                "--repo-id",
+                "r",
+                "-o",
+                "out",
+                "-f",
+                "json",
+                "--detectors",
+                "a, b",
+            ]
+            .map(String::from),
+        )
+        .unwrap()
+        .unwrap();
+        let joined = parse_args(
+            &[
+                "--repo-id=r",
+                "--repo=.",
+                "--output=out",
+                "--format=json",
+                "--detectors=a, b",
+            ]
+            .map(String::from),
+        )
+        .unwrap()
+        .unwrap();
+        for parsed in [&spaced, &joined] {
+            assert_eq!(parsed.repo_id.as_deref(), Some("r"));
+            assert_eq!(parsed.output.as_deref(), Some("out"));
+            assert_eq!(parsed.format, "json");
+            assert_eq!(
+                parsed.detectors,
+                Some(vec!["a".to_string(), "b".to_string()])
+            );
+        }
+        assert_eq!(joined.repo.as_deref(), Some("."));
+    }
+
+    #[test]
+    fn reports_are_written_and_the_exit_code_follows_the_findings() {
+        let test = concat!(
+            module_path!(),
+            "::reports_are_written_and_the_exit_code_follows_the_findings"
+        );
+        let child = in_child(
+            test,
+            |_| {},
+            "",
+            || {
+                let tmp = tmpdir("ai-ready-reports");
+                let repo = build_good_scorecard_repo(&tmp).display().to_string();
+                let repo = format!("--repo={repo}");
+                let out = |name: &str| format!("--output={}", tmp.join(name).display());
+                // Without --repo the working directory is scanned.
+                std::env::set_current_dir(tmp.join("good-scorecard-repo")).unwrap();
+                assert_eq!(scorecard(&[]), 0);
+                let problematic = build_problematic_scorecard_repo(&tmp);
+                let problematic = format!("--repo={}", problematic.display());
+                assert_eq!(scorecard(&[&problematic]), 2);
+                assert_eq!(scorecard(&["--help"]), 0);
+                assert_eq!(scorecard(&["--nope"]), 2);
+                assert_eq!(scorecard(&["--repo=/nonexistent-aq"]), 2);
+                assert_eq!(scorecard(&[&repo]), 0);
+                assert_eq!(scorecard(&[&repo, "--format=json"]), 0);
+                assert_eq!(scorecard(&[&repo, "--format=md", &out("r.md")]), 0);
+                assert_eq!(scorecard(&[&repo, "--format=json", &out("r.json")]), 0);
+                assert_eq!(scorecard(&[&repo, "--format=both", &out("pair")]), 0);
+                for written in ["r.md", "r.json", "pair.md", "pair.json"] {
+                    assert!(tmp.join(written).is_file(), "{written}");
+                }
+                // A directory in the way of each write.
+                std::fs::create_dir_all(tmp.join("taken")).unwrap();
+                std::fs::create_dir_all(tmp.join("j.json")).unwrap();
+                std::fs::create_dir_all(tmp.join("m.md")).unwrap();
+                assert_eq!(scorecard(&[&repo, "--format=md", &out("taken")]), 2);
+                assert_eq!(scorecard(&[&repo, "--format=json", &out("taken")]), 2);
+                assert_eq!(scorecard(&[&repo, "--format=both", &out("j")]), 2);
+                assert_eq!(scorecard(&[&repo, "--format=both", &out("m")]), 2);
+                // Warnings alone exit 1.
+                std::fs::write(
+                    tmp.join("good-scorecard-repo/src/api/schema.ts"),
+                    "export interface A {\n  payload: any;\n}\n",
+                )
+                .unwrap();
+                assert_eq!(scorecard(&[&repo]), 1);
+            },
+        );
+        if let Some(output) = child {
+            let (out, err) = printed(&output);
+            assert!(out.contains("Scan completed: Score "), "{out}");
+            assert!(out.contains("JSON report written to: "), "{out}");
+            assert!(out.contains("Markdown report written to: "), "{out}");
+            assert!(out.contains("Usage: aethyme ai-ready"), "{out}");
+            assert!(err.contains("Error: No such option '--nope'."), "{err}");
+            assert!(
+                err.contains("Path '/nonexistent-aq' does not exist."),
+                "{err}"
+            );
+            assert!(err.contains("Error during scan: "), "{err}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn default_report_names_do_not_write_through_links() {
+        let test = concat!(
+            module_path!(),
+            "::default_report_names_do_not_write_through_links"
+        );
+        let child = in_child(
+            test,
+            |_| {},
+            "",
+            || {
+                let tmp = tmpdir("ai-ready-links");
+                let repo = build_good_scorecard_repo(&tmp).display().to_string();
+                let repo = format!("--repo={repo}");
+                let outside = tmp.join("outside.txt");
+                std::fs::write(&outside, "keep").unwrap();
+                let work = tmp.join("work");
+                std::fs::create_dir(&work).unwrap();
+                std::env::set_current_dir(&work).unwrap();
+                for name in ["scorecard-report.json", "scorecard-report.md"] {
+                    std::os::unix::fs::symlink(&outside, work.join(name)).unwrap();
+                    assert_eq!(scorecard(&[&repo, "--format=both"]), 2, "{name}");
+                    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+                    std::fs::remove_file(work.join(name)).unwrap();
+                }
+                // Without links the default names are written, twice over.
+                for _ in 0..2 {
+                    assert_eq!(scorecard(&[&repo, "--format=both"]), 0);
+                }
+                assert!(work.join("scorecard-report.json").is_file());
+                assert!(work.join("scorecard-report.md").is_file());
+                // A path the caller chose is still followed.
+                std::os::unix::fs::symlink(&outside, work.join("mine.md")).unwrap();
+                assert_eq!(scorecard(&[&repo, "--format=both", "--output=mine"]), 0);
+                assert_ne!(std::fs::read_to_string(&outside).unwrap(), "keep");
+            },
+        );
+        if let Some(output) = child {
+            let (_, err) = printed(&output);
+            for name in ["scorecard-report.json", "scorecard-report.md"] {
+                assert!(err.contains(&format!("{name} is a symbolic link")), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_removed_working_directory_is_reported() {
+        let doomed = tmpdir("ai-ready-no-cwd");
+        let test = concat!(module_path!(), "::a_removed_working_directory_is_reported");
+        let child = in_child(
+            test,
+            |command| {
+                command.current_dir(&doomed);
+            },
+            "",
+            || {
+                std::fs::remove_dir(std::env::current_dir().unwrap()).unwrap();
+                assert_eq!(scorecard(&[]), 2);
+            },
+        );
+        if let Some(output) = child {
+            assert!(printed(&output).1.contains("Error during scan: "));
+        }
     }
 }

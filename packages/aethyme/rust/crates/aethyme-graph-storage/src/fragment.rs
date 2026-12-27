@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 
 use aethyme_graph_schema::{Edge, EdgeAttributes, Node, NodeId};
 
+mod contents;
+mod error;
+pub use error::FragmentBuildError;
+
 /// One source file's nodes and outgoing edges.
 ///
 /// Fields are public for read access. Construction goes through
@@ -125,60 +129,4 @@ impl Fragment {
     pub fn schema_version(&self) -> u32 {
         self.schema_version
     }
-
-    /// All nodes in this fragment, in canonical order (by id).
-    pub fn nodes(&self) -> &[Node] {
-        &self.nodes
-    }
-
-    /// All edges in this fragment, in canonical order (by src,
-    /// then dst, then kind).
-    pub fn edges(&self) -> &[Edge] {
-        &self.edges
-    }
-
-    /// Number of nodes.
-    pub fn node_count(&self) -> usize {
-        self.nodes.len()
-    }
-
-    /// Number of edges.
-    pub fn edge_count(&self) -> usize {
-        self.edges.len()
-    }
 }
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FragmentBuildError {
-    /// `file_path` was empty.
-    EmptyFilePath,
-    /// Two nodes in the input had the same NodeId.
-    DuplicateNodeId { id: NodeId },
-    /// Two edges in the input had the same (src, dst, kind).
-    /// Multi-edge collapsing should have happened upstream.
-    DuplicateEdge { src: NodeId, dst: NodeId },
-}
-
-impl std::fmt::Display for FragmentBuildError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::EmptyFilePath => f.write_str("Fragment: file_path must not be empty"),
-            Self::DuplicateNodeId { id } => write!(
-                f,
-                "Fragment: duplicate node id {:?}; each NodeId may \
-                 appear at most once per fragment",
-                id.as_str(),
-            ),
-            Self::DuplicateEdge { src, dst } => write!(
-                f,
-                "Fragment: duplicate edge ({:?} -> {:?}) of the same \
-                 kind; multi-edges must be collapsed to one Edge with \
-                 sites[] upstream",
-                src.as_str(),
-                dst.as_str(),
-            ),
-        }
-    }
-}
-
-impl std::error::Error for FragmentBuildError {}

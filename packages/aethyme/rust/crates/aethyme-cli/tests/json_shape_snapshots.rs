@@ -482,7 +482,9 @@ fn other_broker_json_shapes_match_snapshots() {
     std::fs::create_dir_all(repo.join(".aethyme")).unwrap();
     std::fs::write(
         repo.join(".aethyme/config.toml"),
-        "[graph]\nauthority = 'disabled'\n",
+        // The sweep budget bounds the `gc sweep` below, whose removal pass
+        // `gc plan` reports.
+        "[graph]\nauthority = 'disabled'\n\n[retention]\nartifact_sweep_budget_ms = 60000\n",
     )
     .unwrap();
     std::fs::write(
@@ -736,6 +738,10 @@ fn other_broker_json_shapes_match_snapshots() {
 
     let gc_usage = json_with_exit(&repo, &["broker", "gc", "--json"], &host_state, 1);
     entries.push(("gc-usage-refusal".to_string(), shape(&gc_usage)));
+    // `gc plan` reports the last checkout removal pass. The pass a broker
+    // open runs has at most 250 ms, so on a loaded host it lists only the
+    // checkouts it reached, possibly none. Record one that reaches them all.
+    json_with_host_state(&repo, &["broker", "gc", "sweep", "--json"], &host_state);
     let gc_plan = json_with_host_state(&repo, &["broker", "gc", "plan", "--json"], &host_state);
     entries.push(("gc-plan".to_string(), shape(&gc_plan)));
     let gc_plan_alias = json_with_host_state(

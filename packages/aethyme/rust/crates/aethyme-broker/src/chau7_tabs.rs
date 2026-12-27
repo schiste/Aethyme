@@ -10,11 +10,14 @@
 //! is not, and with several agents on one branch that is a live risk rather
 //! than a theoretical one (#150).
 
+use crate::SessionContext;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+mod resolution;
 
-use crate::SessionContext;
+pub use resolution::resolve_session_tab;
+pub use resolution::workspace_tab_ids;
 
 /// One tab as Chau7 reports it. Extra fields in the payload are ignored, so a
 /// Chau7 upgrade that adds fields does not break resolution.
@@ -119,97 +122,63 @@ pub struct Chau7Resolution {
     pub mcp_controlled: bool,
 }
 
-/// Resolve the tab running `worktree_path` on `branch`.
+/// What an adapter should do with a claimed delivery.
 ///
-/// Worktree identity carries the decision. Broker worktrees are unique per
-/// session, whereas a branch is not: several agents routinely share one branch
-/// across separate checkouts, so branch-first matching would deliver to an
-/// arbitrary sibling. Branch is checked afterwards, as a staleness guard --
-/// a tab that has moved on is no longer the right recipient.
-pub fn resolve_session_tab(
+/// The broker decides; the caller performs the transport. Keeping the decision
+/// here means the "is this tab the right one, and can it take a message now"
+/// judgement is tested without Chau7 running, and cannot drift between adapters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Chau7DispatchAction {
+    /// Send `prompt` to `tab_id`, then complete the delivery as delivered.
+    Send {
+        tab_id: String,
+        prompt: String,
+        mcp_controlled: bool,
+    },
+    /// The tab is mid-turn. Leave the delivery for a later tick.
+    Defer { tab_id: String, why: String },
+    /// The tab cannot be identified or is gone. The delivery cannot succeed.
+    Abandon { why: String },
+}
+
+/// Decide what to do with one claimed delivery for a Chau7 subscription.
+///
+/// `Defer` and `Abandon` are distinct on purpose: deferring keeps the delivery
+/// for the next tick, whereas abandoning admits it will never land. Collapsing
+/// them would either retry forever against a closed tab or discard a message
+/// because an agent happened to be busy.
+pub fn dispatch_action(
     tabs: &[Chau7Tab],
     worktree_path: &str,
     branch: &str,
-) -> Result<Chau7Resolution, Chau7ResolutionRefusal> {
-    let wanted = normalize_path(worktree_path);
-    let matches: Vec<&Chau7Tab> = tabs
-        .iter()
-        .filter(|tab| {
-            tab.cwd
-                .as_deref()
-                .map(|cwd| normalize_path(cwd) == wanted)
-                .unwrap_or(false)
-        })
-        .collect();
-
-    let tab = match matches.as_slice() {
-        [] => {
-            return Err(Chau7ResolutionRefusal::NoTabForWorktree {
-                worktree: worktree_path.to_string(),
-            });
-        }
-        [single] => *single,
-        several => {
-            return Err(Chau7ResolutionRefusal::AmbiguousWorktree {
-                worktree: worktree_path.to_string(),
-                candidates: several.iter().map(|tab| tab.tab_id.clone()).collect(),
-            });
-        }
-    };
-
-    // Only a *known, different* branch is evidence of staleness. Chau7 reports
-    // no branch at all for broker worktrees -- verified live: an ordinary
-    // checkout comes back with `git_branch: "main"`, a worktree under the host
-    // state directory comes back null. Treating absence as divergence would
-    // refuse every delivery to exactly the sessions this feature exists for.
-    // Worktree identity has already picked the session out uniquely; the branch
-    // check narrows an already-unique match, so it must not veto on silence.
-    if let Some(observed) = tab.git_branch.as_deref()
-        && observed != branch
-    {
-        return Err(Chau7ResolutionRefusal::BranchDiverged {
-            tab_id: tab.tab_id.clone(),
-            expected_branch: branch.to_string(),
-            observed_branch: Some(observed.to_string()),
-        });
+    prompt: &str,
+) -> Chau7DispatchAction {
+    match resolve_session_tab(tabs, worktree_path, branch) {
+        Ok(resolution) => match resolution.readiness {
+            Chau7TabReadiness::Ready => Chau7DispatchAction::Send {
+                tab_id: resolution.tab_id,
+                prompt: prompt.to_string(),
+                mcp_controlled: resolution.mcp_controlled,
+            },
+            Chau7TabReadiness::Busy => Chau7DispatchAction::Defer {
+                tab_id: resolution.tab_id,
+                why: "tab is mid-turn; delivering now would interrupt it".into(),
+            },
+            Chau7TabReadiness::Unavailable => Chau7DispatchAction::Abandon {
+                why: format!("tab {} is not accepting input", resolution.tab_id),
+            },
+        },
+        // A tab that is merely absent may come back -- an agent restarting
+        // between ticks is ordinary -- so this defers rather than abandons.
+        Err(Chau7ResolutionRefusal::NoTabForWorktree { worktree }) => Chau7DispatchAction::Defer {
+            tab_id: String::new(),
+            why: format!("no tab is running {worktree}"),
+        },
+        Err(refusal) => Chau7DispatchAction::Abandon {
+            why: format!("{refusal:?}"),
+        },
     }
-
-    Ok(Chau7Resolution {
-        tab_id: tab.tab_id.clone(),
-        readiness: Chau7TabReadiness::from_status(tab.status.as_deref()),
-        mcp_controlled: tab.is_mcp_controlled.unwrap_or(false),
-    })
-}
-
-/// Tabs whose working directory is `workspace`.
-///
-/// The provisioning counterpart to [`resolve_session_tab`]: before a new tab is
-/// spawned for a job, whether one is already doing that job is a question about
-/// the directory it would run in. Exposed separately so path comparison stays
-/// in this module -- it decides who receives someone else's review, and a
-/// second spelling of it elsewhere would eventually disagree with this one.
-///
-/// No branch check, deliberately. Divergence means a session's tab has moved on
-/// and is the wrong recipient; here the same fact means a tab is still occupying
-/// the directory, which is exactly the reason not to spawn another.
-pub fn workspace_tab_ids(tabs: &[Chau7Tab], workspace: &str) -> Vec<String> {
-    let wanted = normalize_path(workspace);
-    tabs.iter()
-        .filter(|tab| {
-            tab.cwd
-                .as_deref()
-                .map(|cwd| normalize_path(cwd) == wanted)
-                .unwrap_or(false)
-        })
-        .map(|tab| tab.tab_id.clone())
-        .collect()
-}
-
-/// Trailing separators only. Anything cleverer -- symlink resolution, case
-/// folding -- would compare paths the filesystem may not agree are the same,
-/// and this comparison decides who receives someone else's review.
-fn normalize_path(path: &str) -> &str {
-    path.trim_end_matches('/')
 }
 
 #[cfg(test)]
@@ -361,65 +330,6 @@ mod tests {
                 Some("codex".into())
             )
         );
-    }
-}
-
-/// What an adapter should do with a claimed delivery.
-///
-/// The broker decides; the caller performs the transport. Keeping the decision
-/// here means the "is this tab the right one, and can it take a message now"
-/// judgement is tested without Chau7 running, and cannot drift between adapters.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum Chau7DispatchAction {
-    /// Send `prompt` to `tab_id`, then complete the delivery as delivered.
-    Send {
-        tab_id: String,
-        prompt: String,
-        mcp_controlled: bool,
-    },
-    /// The tab is mid-turn. Leave the delivery for a later tick.
-    Defer { tab_id: String, why: String },
-    /// The tab cannot be identified or is gone. The delivery cannot succeed.
-    Abandon { why: String },
-}
-
-/// Decide what to do with one claimed delivery for a Chau7 subscription.
-///
-/// `Defer` and `Abandon` are distinct on purpose: deferring keeps the delivery
-/// for the next tick, whereas abandoning admits it will never land. Collapsing
-/// them would either retry forever against a closed tab or discard a message
-/// because an agent happened to be busy.
-pub fn dispatch_action(
-    tabs: &[Chau7Tab],
-    worktree_path: &str,
-    branch: &str,
-    prompt: &str,
-) -> Chau7DispatchAction {
-    match resolve_session_tab(tabs, worktree_path, branch) {
-        Ok(resolution) => match resolution.readiness {
-            Chau7TabReadiness::Ready => Chau7DispatchAction::Send {
-                tab_id: resolution.tab_id,
-                prompt: prompt.to_string(),
-                mcp_controlled: resolution.mcp_controlled,
-            },
-            Chau7TabReadiness::Busy => Chau7DispatchAction::Defer {
-                tab_id: resolution.tab_id,
-                why: "tab is mid-turn; delivering now would interrupt it".into(),
-            },
-            Chau7TabReadiness::Unavailable => Chau7DispatchAction::Abandon {
-                why: format!("tab {} is not accepting input", resolution.tab_id),
-            },
-        },
-        // A tab that is merely absent may come back -- an agent restarting
-        // between ticks is ordinary -- so this defers rather than abandons.
-        Err(Chau7ResolutionRefusal::NoTabForWorktree { worktree }) => Chau7DispatchAction::Defer {
-            tab_id: String::new(),
-            why: format!("no tab is running {worktree}"),
-        },
-        Err(refusal) => Chau7DispatchAction::Abandon {
-            why: format!("{refusal:?}"),
-        },
     }
 }
 

@@ -55,7 +55,7 @@ pub(super) fn extract_to_depth(text: &str, max_depth: usize) -> Vec<RawRef> {
 
 /// Record what `node` references; the context to read its children in, or
 /// `None` to leave them unread.
-fn visit(
+pub(super) fn visit(
     node: &SyntaxNode,
     contexts: &mut Vec<Vec<String>>,
     context: usize,

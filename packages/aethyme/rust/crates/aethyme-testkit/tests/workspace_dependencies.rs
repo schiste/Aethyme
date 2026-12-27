@@ -17,7 +17,14 @@ fn crate_manifests_take_registry_requirements_from_the_workspace() {
     let crates = workspace_root().join("crates");
     let mut manifests: Vec<_> = std::fs::read_dir(&crates)
         .unwrap()
-        .map(|entry| entry.unwrap().path().join("Cargo.toml"))
+        .flat_map(|entry| {
+            // `aethyme-engine/src` is a package inside a crate directory.
+            let directory = entry.unwrap().path();
+            [
+                directory.join("Cargo.toml"),
+                directory.join("src/Cargo.toml"),
+            ]
+        })
         .filter(|manifest| manifest.is_file())
         .collect();
     manifests.sort();

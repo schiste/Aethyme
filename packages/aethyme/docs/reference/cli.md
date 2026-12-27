@@ -1204,7 +1204,7 @@ It reads Git objects only, never a working tree, and stores the result once per
 repository under `<host cache>/main-graphs/<repository uuid>/`, two generations,
 swapped atomically. The per-repository PR-watch tick starts it detached when the
 default branch moved: one unit of the host build pool with a 5 s wait (it skips
-rather than queues), background priority, at most every ten minutes, and a failed
+rather than queues), reduced CPU priority, at most every ten minutes, and a failed
 build keeps the last good map serving. `--force` ignores the throttle and
 `--full` re-reads every file instead of only the files whose blobs changed.
 `main-graph status` shows the generation, how many commits behind the fetched
@@ -2025,6 +2025,13 @@ need no action. `AETHYME_TRUST_NONINTERACTIVE_FOR_TESTS=1` is a test-only
 escape: `trust` records without a terminal or prompt, and an untrusted policy
 runs without being recorded. This repository's `.cargo/config.toml` sets it for
 `cargo test`; never set it elsewhere.
+
+The commands of `.aethyme/environments.toml` run **without** approval by
+default. With `[environments] require_approval = true` in `.aethyme/config.toml`
+(read from the default branch; `true` in a checkout also counts), `trust` and
+`trust status` additionally list them, and starting an environment refuses with
+exit 3 and `environment_commands_not_approved` until they are approved. See
+[Who approves environment commands](../guides/environment-command-approval.md).
 
 `quick-test` is the disposable install smoke. `verify-loop` is the stronger
 operator E2E: it reports the integration commit tested and flags movement during
@@ -3011,8 +3018,9 @@ cleanup does not wait: `finish cleanup <id>` and `finish cleanup --all-cleaned`
 both skip the grace period, so for up to 1 day after a close `gc plan` can
 list fewer worktree candidates than `finish cleanup --all-cleaned` does. A closed session's checkout that a live session
 now uses is never proposed (`live_worktree`), and a closed adopted checkout is
-only reported (`adopted_worktree`): the broker did not create it and GC never
-removes it. `gc apply` rechecks the live-session guard per worktree before it
+only reported (`adopted_worktree`): the broker did not create it and `gc apply`
+never removes it (the background retirement lane does, after `[cleanup]
+retire_adopted_checkouts_after_days`, 3 by default). `gc apply` rechecks the live-session guard per worktree before it
 removes anything, and a plan whose checkouts changed after review no longer
 matches its digest.
 
@@ -4065,6 +4073,58 @@ covers the local service, private enrollment, revision-pinned queries and
 how to disable each switch. The [metrics contract](../architecture/cross-process-consumers.md)
 describes the pinned scorecard request. Missing periods or coverage prevent
 a comparison.
+
+### `aethyme knowledge coverage [--json] [<directory> ...]`
+
+Read only, and needs no switch. Reports how many tracked source files and lines a
+catalogue record governs (within the named directories, or the repository) through `.aethyme/knowledge/delivery.json`, the
+uncovered directories ranked by how many of the last 200 first-parent merges
+(commits when there are no merges) touched them, the share of those changes
+that touched a covered file, and one next step. Source is a tracked file with
+a code extension. Tests, fixtures, generated and vendored files are left out
+by path, or by the `linguist-generated` / `linguist-vendored` attributes, and
+counted. It reports the documents the selection lists and the 512 that one
+publish takes. The list shows 15 directories and reports the total. A named directory
+that holds no tracked file is an error.
+
+```
+Knowledge coverage: 3 of 4 tracked source files (75.0%), 3 of 4 lines (75.0%).
+Catalogue: 3 records, 3 tied to paths. Reading is off.
+Documents: 3 of the 512 one publish takes.
+Left out: 0 tests, 0 fixtures, 0 generated, 0 vendored, 8 not code.
+Recent changes: 1 of 1 that touched source also touched a covered file (100.0%); read the last 2 first-parent commits, limit 200.
+
+Uncovered areas, most changed first (1 of 1):
+  commits  files    lines  directory
+        1      1        1  src
+
+Next: Tie a record to `src` in .aethyme/knowledge/delivery.json, writing its note first if none exists (the aethyme skill's references/knowledge.md).
+```
+
+### `aethyme knowledge publish --allow-write [--refresh <id>] [--confirm <digest>] [--json]`
+
+Publishes `.aethyme/knowledge/selection.json` from the current commit. It needs
+`AETHYME_KNOWLEDGE_K6=1` and `AETHYME_KNOWLEDGE_K2=1`, as `curate` does. It
+clones the commit into a randomly named private directory in the session's
+scratch directory (the system temporary directory without a session), runs
+curation there and removes the clone. The preview it saves stays in this
+checkout's Git directory until confirmation, at most about a day.
+Without `--confirm` it prints the excerpts, changes and a digest, and writes
+nothing here. With the digest it applies that candidate and writes the
+selection, shards and manifest into this checkout for you to commit. The digest
+stops matching when the selection, commit or catalogue changes. It refuses a
+broker-managed main checkout, a catalogue that differs from the commit, and any
+selection that would reword an approved record. It never approves one.
+
+A published passage that moved (one copy of its text elsewhere in the file)
+takes its new lines and is reported as moved. One whose text changed, or appears
+more than once, is left as published and listed with its old and new text; name
+it with `--refresh <id>` in the preview to quote the selected lines.
+
+A confirmation holds the catalogue writer's lock from its last check until the
+manifest is replaced, and refuses if `selection.json` was edited meanwhile.
+Clones and staged files left by an interrupted run are removed after 24 hours. New entries
+publish either way. Old shard files stay in place and are counted.
 
 ## Core Commands
 

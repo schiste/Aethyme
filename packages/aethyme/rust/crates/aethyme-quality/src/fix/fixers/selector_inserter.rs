@@ -2,12 +2,16 @@
 //!
 //! Adds `data-ui` attributes to interactive JSX/Vue elements.
 
-use std::path::{Path, PathBuf};
-
-use regex::Regex;
-
 use crate::fix::fixers::base::Fixer;
 use crate::walk;
+use regex::Regex;
+use std::path::{Path, PathBuf};
+
+mod naming;
+mod report;
+mod rewrite;
+#[cfg(test)]
+use naming::kebab_from_camel;
 
 const INTERACTIVE_ELEMENTS: [&str; 10] = [
     "button", "a", "input", "select", "textarea", "Button", "Link", "Input", "Select", "TextArea",
@@ -45,138 +49,6 @@ impl SelectorInserter {
                 .collect(),
         }
     }
-
-    /// Port of `_fix_jsx`. Returns `None` where the Python raises
-    /// (see `generate_selector_name`), which `process_file` swallows
-    /// into "no fix for this file".
-    fn fix_jsx(&self, content: &str, file_path: &Path) -> Option<(String, bool)> {
-        let mut new_content = content.to_string();
-        let mut changes_made = false;
-        for caps in self.jsx_element.captures_iter(content) {
-            let element_name = caps.get(1).unwrap().as_str();
-            let attributes = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-            let closing = caps.get(3).unwrap().as_str();
-            let base_element = element_name.rsplit('.').next().unwrap_or(element_name);
-            if !INTERACTIVE_ELEMENTS.contains(&base_element) {
-                continue;
-            }
-            if attributes.contains("data-ui=") || attributes.contains("data-testid=") {
-                continue;
-            }
-
-            let selector_name = self.generate_selector_name(element_name, attributes, file_path)?;
-            let prefix = if attributes.is_empty() {
-                " ".to_string()
-            } else {
-                format!("{} ", attributes.trim_end_matches(char::is_whitespace))
-            };
-            let old_element = caps.get(0).unwrap().as_str();
-            let new_element =
-                format!("<{element_name}{prefix}data-ui=\"{selector_name}\"{closing}");
-            // Replace only the FIRST remaining occurrence, so repeated
-            // identical elements are each rewritten in turn.
-            new_content = new_content.replacen(old_element, &new_element, 1);
-            changes_made = true;
-        }
-        Some((new_content, changes_made))
-    }
-
-    /// Port of `_fix_vue`: only the first `<template>` block is
-    /// considered, and the rewritten block replaces EVERY occurrence of
-    /// the original block text.
-    fn fix_vue(&self, content: &str, file_path: &Path) -> Option<(String, bool)> {
-        let Some(caps) = self.vue_template.captures(content) else {
-            return Some((content.to_string(), false));
-        };
-        let template_content = caps.get(1).unwrap().as_str();
-        let (new_template, changed) = self.fix_jsx(template_content, file_path)?;
-        if changed {
-            Some((content.replace(template_content, &new_template), true))
-        } else {
-            Some((content.to_string(), false))
-        }
-    }
-
-    /// Port of `_generate_selector_name`.
-    ///
-    /// Returns `None` where the Python raises `IndexError`: an
-    /// attribute whose captured value is whitespace-only makes
-    /// `value.split()[0]` index an empty list. That propagates out of
-    /// `fix` and `process_file` skips the file entirely.
-    fn generate_selector_name(
-        &self,
-        element_name: &str,
-        attributes: &str,
-        file_path: &Path,
-    ) -> Option<String> {
-        let mut parts: Vec<String> = Vec::new();
-        let component_name = file_path
-            .file_stem()
-            .map(|stem| stem.to_string_lossy())
-            .unwrap_or_default();
-        if !component_name.is_empty() && component_name != "index" {
-            parts.push(kebab_from_camel(&component_name));
-        }
-
-        let base_element = element_name
-            .rsplit('.')
-            .next()
-            .unwrap_or(element_name)
-            .to_lowercase();
-        parts.push(base_element);
-
-        for pattern in &self.attr_patterns {
-            let Some(caps) = pattern.captures(attributes) else {
-                continue;
-            };
-            let raw = caps.get(1).unwrap().as_str();
-            // `value.split()[0]` — IndexError on whitespace-only.
-            let first = raw.split_whitespace().next()?;
-            let value = first.replace("btn-", "").replace("button-", "");
-            if !value.is_empty() && !parts.contains(&value) {
-                parts.push(value);
-            }
-            break;
-        }
-
-        if parts.len() == 1 {
-            parts.push("element".to_string());
-        }
-        Some(parts[..parts.len().min(3)].join("-"))
-    }
-
-    /// Port of `find_missing_selectors` (the reporting surface; the CLI
-    /// does not use it).
-    pub fn find_missing_selectors(&self) -> Vec<(String, i64, String)> {
-        let mut missing = Vec::new();
-        for entry in walk::rglob_all(&self.repo_path) {
-            if !self.can_fix(&entry.path) {
-                continue;
-            }
-            let Some(content) = walk::read_file_safe(&entry.path) else {
-                continue;
-            };
-            for caps in self.jsx_element.captures_iter(&content) {
-                let element_name = caps.get(1).unwrap().as_str();
-                let attributes = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                let base_element = element_name.rsplit('.').next().unwrap_or(element_name);
-                if !INTERACTIVE_ELEMENTS.contains(&base_element) {
-                    continue;
-                }
-                if attributes.contains("data-ui=") || attributes.contains("data-testid=") {
-                    continue;
-                }
-                let start = caps.get(0).unwrap().start();
-                let line = content[..start].matches('\n').count() as i64 + 1;
-                let rel = entry
-                    .path
-                    .strip_prefix(&self.repo_path)
-                    .unwrap_or(&entry.path);
-                missing.push((rel.display().to_string(), line, element_name.to_string()));
-            }
-        }
-        missing
-    }
 }
 
 impl Fixer for SelectorInserter {
@@ -208,20 +80,6 @@ impl Fixer for SelectorInserter {
         }
         None
     }
-}
-
-/// `re.sub(r"(?<!^)(?=[A-Z])", "-", name).lower()` — a zero-width
-/// insertion before every ASCII uppercase letter except at position
-/// zero. The `regex` crate has no lookaround, so this is done directly.
-fn kebab_from_camel(name: &str) -> String {
-    let mut out = String::with_capacity(name.len() * 2);
-    for (index, c) in name.char_indices() {
-        if index > 0 && c.is_ascii_uppercase() {
-            out.push('-');
-        }
-        out.push(c);
-    }
-    out.to_lowercase()
 }
 
 #[cfg(test)]
@@ -477,5 +335,31 @@ mod tests {
         assert_eq!(kebab_from_camel("lower"), "lower");
         assert_eq!(kebab_from_camel("aB"), "a-b");
         assert_eq!(kebab_from_camel(""), "");
+    }
+
+    #[test]
+    fn a_vue_template_with_nothing_to_change_is_left_alone() {
+        let content = "<template>\n  <div>hello</div>\n</template>\n";
+        assert_eq!(fixer().fix(Path::new("View.vue"), content), None);
+    }
+
+    #[test]
+    fn missing_selector_report_skips_what_it_cannot_or_need_not_read() {
+        let tmp = tmpdir("selectors-skips");
+        fs::write(tmp.join("notes.md"), "<button>Go</button>\n").unwrap();
+        fs::write(tmp.join("binary.tsx"), [0xff_u8, 0xfe, 0x00]).unwrap();
+        fs::write(
+            tmp.join("View.tsx"),
+            "<Card>x</Card>\n<button data-testid=\"go\">Go</button>\n<button>Stop</button>\n",
+        )
+        .unwrap();
+        let missing = SelectorInserter::new(&tmp).find_missing_selectors();
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        assert_eq!((missing[0].1, missing[0].2.as_str()), (3, "button"));
+    }
+
+    #[test]
+    fn markup_without_interactive_elements_is_not_parsed() {
+        assert_eq!(fixer().fix(Path::new("View.tsx"), "<div />\n"), None);
     }
 }

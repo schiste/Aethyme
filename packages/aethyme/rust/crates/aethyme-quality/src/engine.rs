@@ -1,15 +1,13 @@
 //! Scoring engine (port of `src/scorecard/engine.py`).
 
+use crate::detectors::{Detector, all_detectors};
+use crate::model::{DetectorResult, ScorecardReport};
+use crate::util::{now_timestamps, uuid4};
+use crate::walk::{count_files_skip, py_suffix, rglob_all};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::detectors::{Detector, all_detectors};
-use crate::model::{
-    DetectorResult, InspectionDetectorResult, QualityInspection, ScorecardReport, Severity,
-};
-use crate::snapshot::{GeneratedFiles, TrackedSnapshot};
-use crate::util::{now_timestamps, uuid4};
-use crate::walk::{count_files_skip, py_suffix, rglob_all};
+mod inspect;
 
 /// Extensions `_count_files` counts.
 const COUNT_EXTENSIONS: [&str; 11] = [
@@ -96,85 +94,8 @@ impl ScorecardEngine {
         report
     }
 
-    /// Inspect only tracked, relevant repository files. Unlike the legacy
-    /// scorecard, this surface records detector applicability and does not
-    /// interpret quality findings as operational readiness blockers.
-    pub fn inspect_tracked(
-        &self,
-        detectors: Option<&[String]>,
-    ) -> Result<QualityInspection, String> {
-        self.inspect_tracked_with(detectors, GeneratedFiles::Exclude)
-    }
-
-    /// `inspect_tracked`, choosing whether generated files are inspected.
-    pub fn inspect_tracked_with(
-        &self,
-        detectors: Option<&[String]>,
-        generated: GeneratedFiles,
-    ) -> Result<QualityInspection, String> {
-        let start = Instant::now();
-        let snapshot = TrackedSnapshot::materialize_with(&self.repo_path, generated)?;
-        let to_run: Vec<Box<dyn Detector>> = match detectors {
-            None => all_detectors(),
-            Some(names) => all_detectors()
-                .into_iter()
-                .filter(|detector| names.iter().any(|name| name == detector.name()))
-                .collect(),
-        };
-
-        let mut findings = Vec::new();
-        let mut detector_results = Vec::new();
-        for detector in to_run {
-            let applicability = detector.applicability(snapshot.root());
-            let det_start = Instant::now();
-            let detector_findings = if applicability.is_applicable() {
-                detector.inspect(snapshot.root())
-            } else {
-                Vec::new()
-            };
-            findings.extend(detector_findings.iter().cloned());
-            detector_results.push(InspectionDetectorResult {
-                detector_name: detector.name().to_string(),
-                description: detector.description().to_string(),
-                applicability,
-                findings: detector_findings,
-                execution_time_ms: det_start.elapsed().as_secs_f64() * 1000.0,
-                error: None,
-            });
-        }
-
-        let high_count = findings
-            .iter()
-            .filter(|finding| finding.severity == Severity::Blocker)
-            .count();
-        let medium_count = findings
-            .iter()
-            .filter(|finding| finding.severity == Severity::Warning)
-            .count();
-        let low_count = findings
-            .iter()
-            .filter(|finding| finding.severity == Severity::Info)
-            .count();
-
-        Ok(QualityInspection {
-            repository_path: snapshot.source_root().display().to_string(),
-            tracked_file_count: snapshot.tracked_file_count,
-            relevant_file_count: snapshot.relevant_file_count,
-            excluded_vendored_count: snapshot.excluded_vendored_count,
-            excluded_generated_count: snapshot.excluded_generated_count,
-            excluded_non_regular_count: snapshot.excluded_non_regular_count,
-            total_findings: findings.len(),
-            high_count,
-            medium_count,
-            low_count,
-            findings,
-            detector_results,
-            total_scan_time_ms: start.elapsed().as_secs_f64() * 1000.0,
-        })
-    }
-
     /// Port of `_count_files`: every file under the repo whose Python
-    /// `suffix` is in the counted set and whose path shares no
+    /// `suffix` is in the counted set and whose repo-relative path shares no
     /// component with the skip-dir list (note: NO hidden-component
     /// rule here — the engine's check differed from the detectors').
     fn count_files(&self) -> i64 {
@@ -187,10 +108,13 @@ impl ScorecardEngine {
             if !COUNT_EXTENSIONS.contains(&suffix.as_str()) {
                 continue;
             }
-            if count_files_skip(&entry.path) {
-                continue;
+            if entry
+                .path
+                .strip_prefix(&self.repo_path)
+                .is_ok_and(|relative| !count_files_skip(relative))
+            {
+                count += 1;
             }
-            count += 1;
         }
         count
     }
@@ -222,6 +146,41 @@ mod tests {
         let engine = ScorecardEngine::new(&tmp, None, None).unwrap();
         assert_eq!(engine.count_files(), 3);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn checkout_ancestors_do_not_hide_routes_schemas_or_file_counts() {
+        use crate::testsupport::{build_problematic_scorecard_repo, tmpdir};
+
+        let parent = tmpdir("api-ancestors");
+        let root = build_problematic_scorecard_repo(&parent.join("build/.cache"));
+        build_problematic_scorecard_repo(&root.join("build"));
+        fs::write(
+            root.join("src/api/schema.py"),
+            include_str!("../tests/fixtures/quality_surface/src/api/schema.py"),
+        )
+        .unwrap();
+
+        let report = ScorecardEngine::new(&root, None, None).unwrap().scan(None);
+        let findings: Vec<_> = report
+            .detector_results
+            .iter()
+            .flat_map(|result| &result.findings)
+            .map(|finding| (finding.detector.as_str(), Path::new(&finding.file_path)))
+            .collect();
+        for (detector, file) in [
+            ("route-coverage", "src/api/routes.py"),
+            ("ability-coverage", "src/api/routes.py"),
+            ("schema-drift", "src/api/schema.ts"),
+            ("schema-drift", "src/api/schema.py"),
+        ] {
+            assert!(
+                findings.contains(&(detector, Path::new(file))),
+                "{detector} skipped {file}"
+            );
+        }
+        assert_eq!(report.files_scanned, 6);
+        let _ = fs::remove_dir_all(parent);
     }
 
     #[test]

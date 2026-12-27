@@ -448,7 +448,7 @@ def test_runner_emits_stable_regression_metrics(
         )
         return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
 
-    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    monkeypatch.setattr(runner, "run_bounded", fake_run)
 
     assert runner.main() == 0
     payload = json.loads(capsys.readouterr().out)
@@ -699,7 +699,7 @@ def test_main_fails_when_command_output_leaks_aethyme_path(
         )
         return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
 
-    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    monkeypatch.setattr(runner, "run_bounded", fake_run)
 
     assert runner.main() == 3
     payload = json.loads(capsys.readouterr().out)

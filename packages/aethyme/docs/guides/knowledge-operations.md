@@ -1,11 +1,104 @@
 # Knowledge operator guide
 
-Last Updated: 2026-12-22
+Last Updated: 2026-12-23
 
 **Qualification draft for #2495.** These examples target the combined release
 candidate. Commands have been checked against source. Shipping-binary replay,
 independent Playground acceptance and unaided recovery are still pending.
 Do not enable a partial release in production.
+
+## Turn reading on for a repository
+
+Knowledge is off unless a repository turns it on:
+
+```toml
+# .aethyme/config.toml
+[knowledge]
+enabled = true
+```
+
+The broker reads it as committed on the fetched default branch, else from the
+main checkout's file, so a session branch cannot turn it on. A value that is
+not a boolean `true` leaves it off. A long-running `knowledge mcp` process
+keeps the value it first read; restart it after a change.
+
+It stands in for these variables when they are unset. A variable that is set
+wins either way: `1` is on, any other value is off.
+
+| Variable | What the setting turns on |
+| --- | --- |
+| `AETHYME_KNOWLEDGE_K4` | Declared-knowledge queries (`explore --knowledge`), exports and the obligations report |
+| `AETHYME_KNOWLEDGE_K6` | `knowledge brief`, `request`, `mcp` and `html`, read only |
+| `AETHYME_KNOWLEDGE_K6_AUTO` | Automatic delivery at session start, first touch of a governed path, a refusal, scope declaration and Explore |
+
+It never turns on curation or writes (K2), candidate gates (K5), `knowledge
+ask`, `apply`, `approve` or `reject`, the hook that records the owner's typed
+answer, the end-of-session review packet, local source search
+(`K4_NATIVE`, `K4_INDEX`) or M0 diagnostics. Those keep their variables. A
+write through `request --allow-write` still needs `AETHYME_KNOWLEDGE_K6=1` as
+well as K2. M0 is left out because it is measurement, not reading, and it grows
+the command log on every row.
+
+The setting applies to the `aethyme` command on Unix. `aethyme-engine-cli` and
+Windows follow the variables only. Releases up to 0.8.283 ignore the table;
+their `certify` warns that the key is unknown.
+
+## Set up knowledge in a repository
+
+`aethyme knowledge coverage` shows which source files have knowledge and where
+to start. `aethyme knowledge publish` previews and applies the selected
+passages. The [skill reference](../../skills/aethyme/references/knowledge.md),
+deployed to every repository, has the steps and the writing rules.
+
+### Size limits
+
+A refusal names the limit, the number found and what to do, in `detail`.
+
+| Limit | Value |
+| --- | --- |
+| Documents in a `publish` selection | 512 |
+| `selection.json`, with the ids publishing adds | 512 KiB |
+| Documents in a `curate` selection (standard input) | 64 |
+| Bytes in a request (`curate`, `request`, MCP, `editorial`) | 64 KiB |
+| Subdomains in a selection | 16 |
+| One passage | 80 lines, 4096 bytes |
+| One quoted source file | 256 KiB |
+| Title, language tag, slug | 180, 35, 80 bytes |
+| `references` and `implements` of a document | 12 |
+| `delivery.json` | 512 KiB |
+| Paths and gates of one record in `delivery.json` | 32 |
+
+`aethyme knowledge coverage` reports the documents used and allowed. Releases
+up to 0.8.288 read a catalogue of any size here, but publish at most 64
+documents and give nothing unprompted when `delivery.json` is over 64 KiB.
+Update every installation before a catalogue grows past either.
+
+Reading a catalogue loads and checks every record, so the time of a brief and
+of unprompted delivery grows with the number of records.
+
+### Which kind, and where to write
+
+Use `requirement` for a rule the product must keep: only a `requirement` or a
+`decision` can be approved and become binding. Use `document` for a
+description of how something works. A published record's kind cannot change.
+
+A passage may live in any committed `.md` file outside dot directories. The
+skill suggests `docs/knowledge/`; this repository uses `docs/areas/`.
+
+## Retire old trial bundles
+
+Each installed trial bundle takes a few hundred MB. Keep the active one and
+one to go back to:
+
+```sh
+scripts/knowledge-bundles.sh plan "$RUNTIMES/knowledge"
+```
+
+`plan` deletes nothing. It lists what stays (selected by a `--link`, the most
+recently installed other bundle, or named by a running process), what would go
+with its size, and a plan id. Run `remove <knowledge-dir> <plan-id>` to delete
+exactly that list. A shell that only has an old bundle on its `PATH` is not
+detected; close it first.
 
 ## Aethyme repository trial
 
@@ -245,7 +338,7 @@ Follow preparation's next action. Claim the real shared path in advance,
 for example `aethyme broker advanced leases claim docs/queue.md --session "$SESSION"`.
 A lease coordinates edits. It conveys no approval authority. Reconcile
 overlaps before merging. Work only in this checkout. Look for
-knowledge_context on start and changed evidence in trusted prompt hooks.
+knowledge_context on start and on the first edit of a governed path.
 A branch change withdraws context. If hooks are missing or silent, inspect
 the session and run Explore explicitly. Repeated idle status is not a
 retrieval trigger.
@@ -254,31 +347,31 @@ retrieval trigger.
 
 Use a disposable session with a reviewed public record matching its task.
 Set WORKTREE to its absolute checkout path. The following simulates a
-trusted session start and two prompts. These hooks update session activity,
+trusted session start and two edits. The edits need a record whose
+[delivery rule](../architecture/knowledge-service.md#delivery-rules) names
+`src/queue.rs`. These hooks update session activity,
 may deliver pending coordination notes and acknowledge successful output.
 Use only your own test session. Leave native search off.
 
 ```sh
 export AETHYME_KNOWLEDGE_K4=1 AETHYME_KNOWLEDGE_K6=1 AETHYME_KNOWLEDGE_K6_AUTO=1
 export AETHYME_KNOWLEDGE_M0=1 AETHYME_MEASURE_OUTPUT=1
-printf '{}\n' | aethyme hook SessionStart --repo "$WORKTREE"
-printf '%s\n' '{"prompt":"Check the retry queue limit"}' |
-  aethyme hook UserPromptSubmit --repo "$WORKTREE"
-printf '%s\n' '{"prompt":"Check the retry queue limit"}' |
-  aethyme hook UserPromptSubmit --repo "$WORKTREE"
+printf '%s\n' '{"session_id":"trial"}' | aethyme hook SessionStart --repo "$WORKTREE"
+EDIT='{"session_id":"trial","tool_name":"Edit","tool_input":{"file_path":"'"$WORKTREE"'/src/queue.rs"}}'
+printf '%s\n' "$EDIT" | aethyme hook PreToolUse --repo "$WORKTREE"
+printf '%s\n' "$EDIT" | aethyme hook PreToolUse --repo "$WORKTREE"
 ```
 
-Look for a replacement at start. The repeated prompt should add no
-knowledge payload if the selection stays the same. A prompt with no
-matching record adds nothing either, unless it withdraws earlier citations.
-A record must share two topic words with the request, or one with its own
-title or ID. A one-word request needs only that word. Other coordination
-messages may still appear. Discard all earlier citations on replacement,
-even if the new list is empty. Follow the telemetry instructions below
-in the main checkout to compare selected_bytes and emitted_bytes under
-context_delivery. A null result means the window contains no recorded
-delivery samples. Restore the original measurement environment by exiting
-the disposable shell.
+Look for a short record list at start. The first edit adds the governing
+record unless the start already did, and the repeated edit adds none. A
+prompt adds nothing, unless an earlier record has changed or been withdrawn.
+At a start a record must share two words with the task in its title or ID name, two particular words with one
+there, or three particular words anywhere, or the request must name its ID or
+path. Other coordination messages may still
+appear. Follow the telemetry instructions below in the main checkout to
+compare selected_bytes and emitted_bytes under context_delivery. A null result
+means the window contains no recorded delivery samples. Restore the original
+measurement environment by exiting the disposable shell.
 
 For the first mapped maintenance warning, pass the one JSON line printed
 by the broker to `aethyme knowledge request` on stdin in the same worktree.
@@ -400,7 +493,8 @@ tail -n 500 .aethyme/logs/command-metrics.jsonl |
 
 A slow knowledge_snapshot points to graph storage. knowledge_visibility
 and knowledge_rank belong to Explore. knowledge_native and knowledge_history
-point to source collection. knowledge_hook_delta belongs to the broker.
+point to source collection. knowledge_start, knowledge_touch and
+knowledge_refusal belong to the broker.
 Check queue and child time separately. Nested phases overlap, so adding
 them double-counts time. Missing counts, invalid rows, truncated windows
 and unknown releases limit comparisons. A low row count cannot prove low
@@ -449,7 +543,10 @@ Simulation cannot establish a verified physical gain.
 ## Disable and recover
 
 Unset switches in the affected processes, then restart the client and
-any stdio service. Leave independent repository protections in place.
+any stdio service. A repository that set `[knowledge] enabled = true` stays
+on until that line is removed on its default branch, or
+`AETHYME_KNOWLEDGE_K4`, `K6` and `K6_AUTO` are set to `0`. Leave independent
+repository protections in place.
 
 ```sh
 unset CHAU7_KNOWLEDGE_C8 CHAU7_KNOWLEDGE_BIN CHAU7_KNOWLEDGE_ROOT

@@ -25,34 +25,70 @@
 //! takes another port, while deliberately bypassing only the repository-wide
 //! singleton key.
 
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
-
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-
 use crate::git::{GitError, GitRepo};
 use crate::resources::{
     HOST_RESOURCE_REQUEST_SCHEMA_VERSION, HostResourceGrant, HostResourceKind, HostResourceLease,
     HostResourceRequest, HostResourceRequirement,
 };
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+mod config;
+mod health;
+mod holder;
+mod leases;
+mod marker;
+mod marker_read;
+mod marker_write;
+mod names;
+mod request;
+mod revision;
+mod status_names;
+
+pub use health::classify_console;
+pub use health::console_health;
+pub use holder::console_holder_identity;
+pub use holder::console_holder_replaced;
+pub use leases::console_leases;
+pub use leases::console_port;
+pub use marker_read::console_marker_for_lease;
+pub use marker_read::read_console_markers;
+pub use marker_read::remove_console_marker;
+pub use marker_write::console_marker_directory;
+use marker_write::marker_directory;
+pub use marker_write::write_console_marker;
+pub use request::console_identity;
+pub use request::console_request;
+pub use request::console_request_with_options;
+pub use revision::console_revision;
+use revision::short_fingerprint;
+pub use revision::worktree_fingerprint;
 
 /// The local runtime contract between `console run` and the server it starts.
 pub const CONSOLE_MARKER_SCHEMA_VERSION: u32 = 1;
+
 pub const CONSOLE_MARKER_ENV: &str = "AETHYME_CONSOLE_MARKER";
+
 pub const CONSOLE_MARKER_DIGEST_ENV: &str = "AETHYME_CONSOLE_MARKER_DIGEST";
+
 pub const CONSOLE_INTEGRATION_REF: &str = "aethyme/integration";
+
 const CONSOLE_MARKER_DIRECTORY: &str = "console-markers";
 
 /// Port for `singular`, and the base of the range for `per_worktree`.
 pub const DEFAULT_CONSOLE_PORT: u16 = 4173;
+
 /// Top of the default `per_worktree` range: 27 concurrent worktrees is far more
 /// than a human operates, and a bounded range keeps the allocation legible.
 pub const DEFAULT_CONSOLE_PORT_END: u16 = 4199;
+
 /// Concurrent `per_worktree` consoles before the pool refuses. The limit exists
 /// so an abandoned fleet cannot quietly exhaust the machine.
 pub const DEFAULT_CONSOLE_POOL_LIMIT: u32 = 4;
+
 /// Lease lifetime. A supervised console renews while it runs, so this only
 /// bounds how long a crashed holder's reservation survives.
 pub const DEFAULT_CONSOLE_TTL_SECONDS: u64 = 900;
@@ -61,8 +97,11 @@ pub const DEFAULT_CONSOLE_TTL_SECONDS: u64 = 900;
 /// and `_CONSOLE` in the served process, which is the contract a dev server
 /// reads to report what it is serving.
 pub const CONSOLE_PORT_KEY: &str = "port";
+
 pub const CONSOLE_NAMESPACE_KEY: &str = "namespace";
+
 pub const CONSOLE_SLOT_KEY: &str = "slot";
+
 pub const CONSOLE_EXCLUSIVE_KEY: &str = "console";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,18 +112,6 @@ pub enum ConsoleIntegrationRelation {
     Ahead,
     Diverged,
     Unavailable,
-}
-
-impl ConsoleIntegrationRelation {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Current => "current",
-            Self::Behind => "behind",
-            Self::Ahead => "ahead",
-            Self::Diverged => "diverged",
-            Self::Unavailable => "unavailable",
-        }
-    }
 }
 
 /// Exact source revision observed when a console starts.
@@ -133,48 +160,12 @@ pub struct ConsoleIdentity {
     pub behind_commits: Option<u64>,
 }
 
-impl ConsoleIdentity {
-    pub fn with_revision(mut self, revision: &ConsoleRevision) -> Self {
-        self.branch = Some(revision.branch.clone());
-        self.commit = Some(revision.commit.clone());
-        self.dirty = Some(revision.dirty);
-        self.integration_branch = Some(revision.integration_branch.clone());
-        self.integration_head = revision.integration_head.clone();
-        self.integration_relation = Some(revision.integration_relation);
-        self.ahead_commits = Some(revision.ahead_commits);
-        self.behind_commits = Some(revision.behind_commits);
-        self
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConsoleMode {
     Singular,
     PerWorktree,
     Unmanaged,
-}
-
-impl ConsoleMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Singular => "singular",
-            Self::PerWorktree => "per_worktree",
-            Self::Unmanaged => "unmanaged",
-        }
-    }
-
-    /// `per-worktree` is accepted alongside `per_worktree`: the CLI spells
-    /// multi-word names with hyphens and TOML keys with underscores, and an
-    /// operator copying between them should not have to notice.
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "singular" => Some(Self::Singular),
-            "per_worktree" | "per-worktree" => Some(Self::PerWorktree),
-            "unmanaged" => Some(Self::Unmanaged),
-            _ => None,
-        }
-    }
 }
 
 /// `[console]` section of `.aethyme/config.toml`.
@@ -185,264 +176,6 @@ pub struct ConsoleConfig {
     pub port_end: u16,
     pub pool_limit: u32,
     pub ttl_seconds: u64,
-}
-
-impl Default for ConsoleConfig {
-    /// Singular by default. The failure it prevents -- two URLs serving
-    /// different revisions -- is silent and costs real debugging time, while
-    /// the cost of defaulting wrong for a large repository is one config line.
-    fn default() -> Self {
-        Self {
-            mode: ConsoleMode::Singular,
-            port_start: DEFAULT_CONSOLE_PORT,
-            port_end: DEFAULT_CONSOLE_PORT_END,
-            pool_limit: DEFAULT_CONSOLE_POOL_LIMIT,
-            ttl_seconds: DEFAULT_CONSOLE_TTL_SECONDS,
-        }
-    }
-}
-
-impl ConsoleConfig {
-    /// Unreadable, unparseable and unrecognised values all fall back to the
-    /// default, matching `PromoteConfig::load`. A console mode is not worth
-    /// failing a command over, and a repository that has never configured one
-    /// is the common case rather than an error.
-    pub fn load(main_root: &Path) -> Self {
-        let mut config = Self::default();
-        let Ok(Some((_, text))) =
-            aethyme_config::read_config_toml(&main_root.join(aethyme_config::CONFIG_DIR), "config")
-        else {
-            return config;
-        };
-        let Ok(value) = text.parse::<toml::Value>() else {
-            return config;
-        };
-        let Some(console) = value.get("console") else {
-            return config;
-        };
-        if let Some(mode) = console
-            .get("mode")
-            .and_then(|v| v.as_str())
-            .and_then(ConsoleMode::parse)
-        {
-            config.mode = mode;
-        }
-        if let Some(port) = console.get("port").and_then(port_value) {
-            config.port_start = port;
-        }
-        if let Some(port) = console.get("port_end").and_then(port_value) {
-            config.port_end = port;
-        }
-        if let Some(limit) = console
-            .get("pool_limit")
-            .and_then(|v| v.as_integer())
-            .and_then(|v| u32::try_from(v).ok())
-            .filter(|limit| *limit > 0)
-        {
-            config.pool_limit = limit;
-        }
-        if let Some(ttl) = console
-            .get("ttl_seconds")
-            .and_then(|v| v.as_integer())
-            .and_then(|v| u64::try_from(v).ok())
-            .filter(|ttl| *ttl > 0)
-        {
-            config.ttl_seconds = ttl;
-        }
-        // A range configured backwards would otherwise reach the allocator as
-        // an empty range and refuse every console with a resource conflict,
-        // which reads as contention rather than as the typo it is.
-        if config.port_end < config.port_start {
-            config.port_end = config.port_start;
-        }
-        config
-    }
-
-    /// The range actually reserved.
-    ///
-    /// `singular` pins the single configured port rather than allocating from
-    /// the range. A stable URL is the whole point of that mode -- a console the
-    /// operator cannot bookmark has not replaced the ambiguity it was meant to
-    /// remove.
-    pub fn effective_port_range(&self) -> (u16, u16) {
-        match self.mode {
-            ConsoleMode::Singular => (self.port_start, self.port_start),
-            _ => (self.port_start, self.port_end),
-        }
-    }
-}
-
-fn port_value(value: &toml::Value) -> Option<u16> {
-    value
-        .as_integer()
-        .and_then(|v| u16::try_from(v).ok())
-        .filter(|port| *port > 0)
-}
-
-/// Opaque digest of a worktree path, matching how gates and preparation
-/// fingerprint a checkout. Absolute paths are never persisted host-side.
-pub fn worktree_fingerprint(worktree_root: &Path) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(worktree_root.to_string_lossy().as_bytes())
-    )
-}
-
-/// Short, human-facing form of a fingerprint, for namespaces and status output.
-fn short_fingerprint(fingerprint: &str) -> String {
-    fingerprint.chars().take(12).collect()
-}
-
-/// Exact source identity for a checkout, including its local integration drift.
-pub fn console_revision(repo: &GitRepo) -> Result<ConsoleRevision, GitError> {
-    let branch = repo.current_branch()?;
-    let commit = repo.head_commit()?;
-    let dirty = repo.is_dirty()?;
-    let integration_head = repo.resolve_ref(CONSOLE_INTEGRATION_REF);
-    let (integration_relation, ahead_commits, behind_commits) =
-        if let Some(integration_head) = integration_head.as_deref() {
-            let ahead_commits = repo.commit_count_between(integration_head, &commit)?;
-            let behind_commits = repo.commit_count_between(&commit, integration_head)?;
-            let relation = match (ahead_commits, behind_commits) {
-                (0, 0) => ConsoleIntegrationRelation::Current,
-                (0, _) => ConsoleIntegrationRelation::Behind,
-                (_, 0) => ConsoleIntegrationRelation::Ahead,
-                _ => ConsoleIntegrationRelation::Diverged,
-            };
-            (relation, ahead_commits, behind_commits)
-        } else {
-            (ConsoleIntegrationRelation::Unavailable, 0, 0)
-        };
-    Ok(ConsoleRevision {
-        branch,
-        commit,
-        dirty,
-        integration_branch: CONSOLE_INTEGRATION_REF.into(),
-        integration_head,
-        integration_relation,
-        ahead_commits,
-        behind_commits,
-    })
-}
-
-/// What a console would reserve, or `None` under `unmanaged`.
-///
-/// `None` is the honest answer rather than an empty request: a request with no
-/// requirements still creates a lease, and a lease that reserves nothing would
-/// appear in the inventory as a console under coordination when the repository
-/// has explicitly opted out of it.
-pub fn console_request(
-    config: &ConsoleConfig,
-    repository: &str,
-    worktree_root: &Path,
-    run_id: &str,
-    holder_pid: Option<u32>,
-) -> Option<HostResourceRequest> {
-    console_request_with_options(config, repository, worktree_root, run_id, holder_pid, false)
-}
-
-/// What a console would reserve with an explicit parallel-process escape
-/// hatch. The hatch is intentionally narrow: it bypasses only the singular
-/// repository key and allocates from the configured port range, so every
-/// parallel process remains visible in the same registry and has a distinct
-/// URL.
-pub fn console_request_with_options(
-    config: &ConsoleConfig,
-    repository: &str,
-    worktree_root: &Path,
-    run_id: &str,
-    holder_pid: Option<u32>,
-    allow_parallel: bool,
-) -> Option<HostResourceRequest> {
-    let fingerprint = worktree_fingerprint(worktree_root);
-    let (start, end) = if allow_parallel && config.mode == ConsoleMode::Singular {
-        (config.port_start, config.port_end)
-    } else {
-        config.effective_port_range()
-    };
-    let resources = match config.mode {
-        ConsoleMode::Unmanaged => return None,
-        // The exclusive key is what makes a second launch fail instead of
-        // succeeding onto another port. The port is pinned beside it so the
-        // canonical URL never moves.
-        ConsoleMode::Singular if allow_parallel => vec![HostResourceRequirement {
-            key: CONSOLE_PORT_KEY.into(),
-            resource: HostResourceKind::TcpPort { start, end },
-        }],
-        ConsoleMode::Singular => vec![
-            HostResourceRequirement {
-                key: CONSOLE_EXCLUSIVE_KEY.into(),
-                resource: HostResourceKind::ExclusiveKey {
-                    name: format!("console:{repository}"),
-                },
-            },
-            HostResourceRequirement {
-                key: CONSOLE_PORT_KEY.into(),
-                resource: HostResourceKind::TcpPort { start, end },
-            },
-        ],
-        // A port so the consoles do not collide, a namespace so their backing
-        // state does not, and a pool slot so an abandoned fleet cannot exhaust
-        // the machine. The heavy shared services stay singular under their own
-        // long-lived lease; each console namespaces inside them.
-        ConsoleMode::PerWorktree => vec![
-            HostResourceRequirement {
-                key: CONSOLE_PORT_KEY.into(),
-                resource: HostResourceKind::TcpPort { start, end },
-            },
-            HostResourceRequirement {
-                key: CONSOLE_NAMESPACE_KEY.into(),
-                resource: HostResourceKind::Namespace {
-                    prefix: format!("console-{}", short_fingerprint(&fingerprint)),
-                },
-            },
-            HostResourceRequirement {
-                key: CONSOLE_SLOT_KEY.into(),
-                resource: HostResourceKind::Capacity {
-                    pool: format!("console:{repository}"),
-                    units: 1,
-                    limit: config.pool_limit,
-                    pressure: None,
-                },
-            },
-        ],
-    };
-    Some(HostResourceRequest {
-        schema_version: HOST_RESOURCE_REQUEST_SCHEMA_VERSION,
-        request_id: format!("console-{}-{run_id}", short_fingerprint(&fingerprint)),
-        repository: repository.to_string(),
-        worktree_fingerprint: fingerprint,
-        run_id: run_id.to_string(),
-        ttl_seconds: config.ttl_seconds,
-        holder_pid,
-        resources,
-    })
-}
-
-pub fn console_identity(
-    config: &ConsoleConfig,
-    repository: &str,
-    main_root: &Path,
-    worktree_root: &Path,
-) -> ConsoleIdentity {
-    // Compare resolved paths: a symlinked or `/private`-prefixed spelling of
-    // the primary checkout is still the primary checkout, and reporting it as
-    // an agent worktree would train the operator to ignore the warning.
-    let resolve = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    ConsoleIdentity {
-        repository: repository.to_string(),
-        mode: config.mode,
-        worktree_fingerprint: worktree_fingerprint(worktree_root),
-        canonical: resolve(main_root) == resolve(worktree_root),
-        branch: None,
-        commit: None,
-        dirty: None,
-        integration_branch: None,
-        integration_head: None,
-        integration_relation: None,
-        ahead_commits: None,
-        behind_commits: None,
-    }
 }
 
 /// Content-addressed runtime identity published for the process serving a
@@ -494,283 +227,11 @@ struct ConsoleMarkerDigestInput<'a> {
     behind_commits: u64,
 }
 
-impl ConsoleRuntimeMarker {
-    pub fn for_grant(
-        grant: &HostResourceGrant,
-        repository: &str,
-        worktree_root: &Path,
-        mode: ConsoleMode,
-        canonical: bool,
-        parallel: bool,
-        revision: &ConsoleRevision,
-    ) -> io::Result<Self> {
-        let port = console_port(&grant.lease)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "console lease has no port"))?
-            .parse::<u16>()
-            .map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("console lease has an invalid port: {error}"),
-                )
-            })?;
-        let worktree = worktree_root
-            .canonicalize()
-            .unwrap_or_else(|_| worktree_root.to_path_buf())
-            .to_string_lossy()
-            .into_owned();
-        let mut marker = Self {
-            schema_version: CONSOLE_MARKER_SCHEMA_VERSION,
-            marker_digest: String::new(),
-            request_id: grant.lease.request_id.clone(),
-            lease_id: grant.lease.lease_id.clone(),
-            repository: repository.into(),
-            branch: revision.branch.clone(),
-            commit: revision.commit.clone(),
-            dirty: revision.dirty,
-            worktree,
-            worktree_fingerprint: grant.lease.worktree_fingerprint.clone(),
-            port,
-            mode,
-            canonical,
-            parallel,
-            integration_branch: revision.integration_branch.clone(),
-            integration_head: revision.integration_head.clone(),
-            integration_relation: revision.integration_relation,
-            ahead_commits: revision.ahead_commits,
-            behind_commits: revision.behind_commits,
-        };
-        marker.marker_digest = marker.content_digest();
-        Ok(marker)
-    }
-
-    fn digest_input(&self) -> ConsoleMarkerDigestInput<'_> {
-        ConsoleMarkerDigestInput {
-            schema_version: self.schema_version,
-            request_id: &self.request_id,
-            lease_id: &self.lease_id,
-            repository: &self.repository,
-            branch: &self.branch,
-            commit: &self.commit,
-            dirty: self.dirty,
-            worktree: &self.worktree,
-            worktree_fingerprint: &self.worktree_fingerprint,
-            port: self.port,
-            mode: self.mode,
-            canonical: self.canonical,
-            parallel: self.parallel,
-            integration_branch: &self.integration_branch,
-            integration_head: &self.integration_head,
-            integration_relation: self.integration_relation,
-            ahead_commits: self.ahead_commits,
-            behind_commits: self.behind_commits,
-        }
-    }
-
-    fn content_digest(&self) -> String {
-        let bytes = serde_json::to_vec(&self.digest_input())
-            .expect("console marker digest input is always serializable");
-        format!("{:x}", Sha256::digest(bytes))
-    }
-
-    pub fn is_content_addressed(&self) -> bool {
-        self.schema_version == CONSOLE_MARKER_SCHEMA_VERSION
-            && self.marker_digest == self.content_digest()
-    }
-
-    fn file_name(&self) -> String {
-        format!("console-{}.json", self.marker_digest)
-    }
-}
-
 /// A verified marker and its host-state path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsoleMarkerRecord {
     pub path: PathBuf,
     pub marker: ConsoleRuntimeMarker,
-}
-
-fn marker_directory(create: bool) -> io::Result<PathBuf> {
-    let state = crate::host_state::default_host_state_dir().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "cannot find per-user state directory; set AETHYME_HOST_STATE_DIR",
-        )
-    })?;
-    let directory = state.join(CONSOLE_MARKER_DIRECTORY);
-    if create {
-        fs::create_dir_all(&directory)?;
-    }
-    match fs::symlink_metadata(&directory) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "console marker directory is not a regular directory: {}",
-                    directory.display()
-                ),
-            ));
-        }
-        Ok(_) if create => crate::host_state::protect_host_state_path(&directory, true)?,
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound && !create => {}
-        Err(error) => return Err(error),
-    }
-    Ok(directory)
-}
-
-/// Host-state directory in which a console publishes its marker.
-pub fn console_marker_directory() -> io::Result<PathBuf> {
-    marker_directory(false)
-}
-
-/// Publish one marker atomically. The filename and the embedded digest both
-/// bind the document contents, so a consumer can reject a tampered marker.
-pub fn write_console_marker(marker: &ConsoleRuntimeMarker) -> io::Result<PathBuf> {
-    if !marker.is_content_addressed() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "refusing to publish a marker with an invalid content digest",
-        ));
-    }
-    let directory = marker_directory(true)?;
-    let path = directory.join(marker.file_name());
-    let encoded = serde_json::to_vec_pretty(marker).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("cannot encode console marker: {error}"),
-        )
-    })?;
-    let mut encoded_file = encoded.clone();
-    encoded_file.push(b'\n');
-    if let Ok(metadata) = fs::symlink_metadata(&path) {
-        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!(
-                    "console marker path is not a regular file: {}",
-                    path.display()
-                ),
-            ));
-        }
-        if fs::read(&path)? == encoded_file {
-            return Ok(path);
-        }
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("console marker digest collision: {}", path.display()),
-        ));
-    }
-
-    crate::atomic_file::with_synced_temporary(&path, &encoded_file, |temporary| {
-        match fs::hard_link(temporary, &path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let metadata = fs::symlink_metadata(&path)?;
-                if metadata.file_type().is_symlink() || !metadata.is_file() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        format!(
-                            "console marker path is not a regular file: {}",
-                            path.display()
-                        ),
-                    ));
-                }
-                if fs::read(&path)? == encoded_file {
-                } else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        format!("console marker digest collision: {}", path.display()),
-                    ));
-                }
-            }
-            Err(error) => return Err(error),
-        }
-        Ok(path.clone())
-    })
-}
-
-/// Remove a marker after its supervised process and lease have shut down.
-pub fn remove_console_marker(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-/// Read and verify all content-addressed markers without creating host state.
-/// Invalid or foreign files are ignored; a status answer never treats an
-/// unverified document as a running console.
-pub fn read_console_markers() -> io::Result<Vec<ConsoleMarkerRecord>> {
-    let directory = marker_directory(false)?;
-    if !directory.exists() {
-        return Ok(Vec::new());
-    }
-    let mut records = Vec::new();
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        if !file_type.is_file() || file_type.is_symlink() {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(marker) = serde_json::from_slice::<ConsoleRuntimeMarker>(&fs::read(&path)?) else {
-            continue;
-        };
-        if marker.is_content_addressed()
-            && path.file_name().and_then(|name| name.to_str()) == Some(marker.file_name().as_str())
-        {
-            records.push(ConsoleMarkerRecord { path, marker });
-        }
-    }
-    records.sort_by(|left, right| left.path.cmp(&right.path));
-    Ok(records)
-}
-
-pub fn console_marker_for_lease<'a>(
-    markers: &'a [ConsoleMarkerRecord],
-    lease: &HostResourceLease,
-) -> Option<&'a ConsoleMarkerRecord> {
-    let port = console_port(lease)?.parse::<u16>().ok()?;
-    markers.iter().find(|record| {
-        record.marker.lease_id == lease.lease_id
-            && record.marker.request_id == lease.request_id
-            && record.marker.port == port
-    })
-}
-
-/// The console leases this repository currently holds.
-///
-/// Selection is by resource key rather than by lease naming, so a console is
-/// whatever actually reserved a console resource -- an inventory that agreed
-/// with the naming convention but not with the reservations would be exactly
-/// the kind of plausible-looking evidence this is meant to replace.
-pub fn console_leases(
-    leases: &[crate::resources::HostResourceLease],
-    repository: &str,
-) -> Vec<crate::resources::HostResourceLease> {
-    leases
-        .iter()
-        .filter(|lease| lease.repository == repository)
-        .filter(|lease| {
-            lease.allocations.iter().any(|allocation| {
-                matches!(
-                    allocation.key.as_str(),
-                    CONSOLE_EXCLUSIVE_KEY | CONSOLE_PORT_KEY
-                )
-            })
-        })
-        .cloned()
-        .collect()
-}
-
-/// The port a console lease reserved, when it reserved one.
-pub fn console_port(lease: &crate::resources::HostResourceLease) -> Option<&str> {
-    lease
-        .allocations
-        .iter()
-        .find(|allocation| allocation.key == CONSOLE_PORT_KEY)
-        .map(|allocation| allocation.value.as_str())
 }
 
 /// Whether the checkout a console's marker recorded still exists.
@@ -781,16 +242,6 @@ pub enum ConsoleCheckoutStatus {
     Missing,
     /// No verified marker, so the served path is not known.
     Unknown,
-}
-
-impl ConsoleCheckoutStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Present => "present",
-            Self::Missing => "missing",
-            Self::Unknown => "unknown",
-        }
-    }
 }
 
 /// Why a console no longer serves what its inventory row claims (#374).
@@ -805,16 +256,6 @@ pub enum ConsoleStaleReason {
     LeaseExpired,
 }
 
-impl ConsoleStaleReason {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::WorktreeMissing => "worktree_missing",
-            Self::HolderGone => "holder_gone",
-            Self::LeaseExpired => "lease_expired",
-        }
-    }
-}
-
 /// Lifecycle evidence for one console lease, independent of worktree cleanup:
 /// a removed worktree does not stop the process serving it, so the process
 /// has to be visible on its own.
@@ -824,57 +265,6 @@ pub struct ConsoleHealth {
     /// `None` when the lease recorded no holder.
     pub holder_alive: Option<bool>,
     pub stale_reasons: Vec<ConsoleStaleReason>,
-}
-
-impl ConsoleHealth {
-    pub fn is_stale(&self) -> bool {
-        !self.stale_reasons.is_empty()
-    }
-}
-
-/// Classify a console from its lease, its marker, and a holder liveness probe.
-/// Kept free of process probing so every verdict is testable.
-pub fn classify_console(
-    lease: &HostResourceLease,
-    marker: Option<&ConsoleMarkerRecord>,
-    holder_alive: Option<bool>,
-) -> ConsoleHealth {
-    // A worktree directory without its `.git` entry is not a checkout any
-    // more: `git worktree remove` can leave ignored build output behind.
-    let checkout = marker.map_or(ConsoleCheckoutStatus::Unknown, |record| {
-        let worktree = Path::new(&record.marker.worktree);
-        if worktree.is_dir() && worktree.join(".git").exists() {
-            ConsoleCheckoutStatus::Present
-        } else {
-            ConsoleCheckoutStatus::Missing
-        }
-    });
-    let mut stale_reasons = Vec::new();
-    if checkout == ConsoleCheckoutStatus::Missing {
-        stale_reasons.push(ConsoleStaleReason::WorktreeMissing);
-    }
-    if holder_alive == Some(false) {
-        stale_reasons.push(ConsoleStaleReason::HolderGone);
-    }
-    if lease.state == crate::resources::HostLeaseState::Quarantined {
-        stale_reasons.push(ConsoleStaleReason::LeaseExpired);
-    }
-    ConsoleHealth {
-        checkout,
-        holder_alive,
-        stale_reasons,
-    }
-}
-
-/// [`classify_console`] with the holder probed on this host.
-pub fn console_health(
-    lease: &HostResourceLease,
-    marker: Option<&ConsoleMarkerRecord>,
-) -> ConsoleHealth {
-    let holder_alive = lease
-        .holder_pid
-        .map(|pid| crate::blockers::process_alive(i64::from(pid)));
-    classify_console(lease, marker, holder_alive)
 }
 
 /// Whether the live process at a lease's `holder_pid` is provably the
@@ -890,29 +280,6 @@ pub enum ConsoleHolderIdentity {
     /// No holder was recorded, or this platform cannot report a wall-clock
     /// start time for it. Not evidence of reuse, but not proof against it.
     Unproven,
-}
-
-/// Compare the holder's start time with the lease's grant time.
-pub fn console_holder_identity(lease: &HostResourceLease) -> ConsoleHolderIdentity {
-    let Some(started) = lease
-        .holder_pid
-        .and_then(|pid| crate::gates::process_started_at_ms(pid as i32))
-    else {
-        return ConsoleHolderIdentity::Unproven;
-    };
-    // One second of slack absorbs clock granularity between the two.
-    if started > lease.created_at.saturating_add(1_000) {
-        ConsoleHolderIdentity::Replaced
-    } else {
-        ConsoleHolderIdentity::Proven
-    }
-}
-
-/// Whether the holder is proven to be a reused pid. `false` does not prove
-/// the holder is the lease's process; anything that signals it must require
-/// [`ConsoleHolderIdentity::Proven`] from [`console_holder_identity`].
-pub fn console_holder_replaced(lease: &HostResourceLease) -> bool {
-    console_holder_identity(lease) == ConsoleHolderIdentity::Replaced
 }
 
 #[cfg(test)]

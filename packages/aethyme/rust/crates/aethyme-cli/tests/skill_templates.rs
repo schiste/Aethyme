@@ -92,6 +92,7 @@ fn skill_md_is_concise_auto_load_card() {
         "navigation aid, not an authority",
         "references/broker.md",
         "references/policy.md",
+        "references/knowledge.md",
     ] {
         assert!(text.contains(needle), "SKILL.md missing {needle:?}");
     }
@@ -193,6 +194,7 @@ fn generated_only_deploys_aethyme_skill_references() {
             "graph-task.md",
             "dead-code.md",
             "policy.md",
+            "knowledge.md",
             "broker.md",
         ] {
             let path = repo

@@ -1213,3 +1213,613 @@ fn import_impact_consumes_produced_symbol_targets_across_two_files() {
     assert_eq!(stale["impact"]["importers"], serde_json::json!([]));
     assert!(!repo.join(".aethyme/broker.db").exists());
 }
+
+/// Run a command that must refuse, and return what it printed on stderr.
+fn refusal(repo: &Path, args: &[&str]) -> String {
+    let output = run(repo, args);
+    assert!(
+        !output.status.success(),
+        "{args:?} succeeded: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn status_json(repo: &Path) -> Value {
+    serde_json::from_str(&success(run(
+        repo,
+        &["graph", "status", "--repo", ".", "--json"],
+    )))
+    .unwrap()
+}
+
+fn execute_plan(repo: &Path, digest: &str) -> String {
+    success(run(
+        repo,
+        &[
+            "graph",
+            "refresh",
+            "execute",
+            "--repo",
+            ".",
+            "--confirm",
+            digest,
+        ],
+    ))
+}
+
+/// A fixture whose refreshed graph fragments are committed.
+fn committed_graph_fixture() -> (tempfile::TempDir, PathBuf) {
+    let (temporary, repo) = fixture();
+    let planned = plan(&repo);
+    execute_plan(&repo, planned["plan_sha256"].as_str().unwrap());
+    commit_all(&repo, "commit graph");
+    (temporary, repo)
+}
+
+#[test]
+fn malformed_graph_invocations_name_the_mistake() {
+    let (_temporary, repo) = fixture();
+    let cases: [(&[&str], &str); 10] = [
+        (
+            &["graph", "units", "--repo", ".", "--limit", "0"],
+            "--limit must be a positive integer",
+        ),
+        (
+            &["graph", "units", "--repo", ".", "--limit", "many"],
+            "--limit must be a positive integer",
+        ),
+        (
+            &["graph", "units", "--repo", ".", "--limit", "1001"],
+            "--limit must not exceed 1000",
+        ),
+        (
+            &["graph", "refresh"],
+            "usage: aethyme graph refresh <plan|execute|recover>",
+        ),
+        (
+            &[
+                "graph", "refresh", "plan", "--repo", ".", "--json", "--diff",
+            ],
+            "--json and --diff are separate review surfaces",
+        ),
+        (
+            &[
+                "graph",
+                "refresh",
+                "execute",
+                "--repo",
+                ".",
+                "--confirm",
+                "abc",
+            ],
+            "--confirm must be the full 64-character plan SHA-256",
+        ),
+        (
+            &[
+                "graph",
+                "refresh",
+                "recover",
+                "--repo",
+                ".",
+                "--plan",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            ],
+            "no recoverable graph refresh journal",
+        ),
+        (&["graph", "status"], "--repo"),
+        (&["graph", "refresh", "execute", "--repo", "."], "--confirm"),
+        (
+            &["graph", "units", "--repo", ".", "--revision", "nowhere"],
+            "git rev-parse --verify nowhere^{commit}",
+        ),
+    ];
+    for (args, message) in cases {
+        let error = refusal(&repo, args);
+        assert!(error.contains(message), "{args:?}: {error}");
+    }
+}
+
+#[test]
+fn text_surfaces_report_the_plan_execution_units_and_materialization() {
+    let (_temporary, repo) = fixture();
+    let preview = success(run(
+        &repo,
+        &["graph", "refresh", "plan", "--repo", ".", "--diff"],
+    ));
+    for line in [
+        "Graph refresh plan for fixture",
+        "  safe: true",
+        "Graph fragment changes (hash-only; no source content):",
+        ".aethyme/graph/app.py.bin",
+    ] {
+        assert!(preview.contains(line), "missing {line}: {preview}");
+    }
+    let digest = plan(&repo)["plan_sha256"].as_str().unwrap().to_owned();
+    assert!(preview.contains(&digest), "{preview}");
+
+    let executed = execute_plan(&repo, &digest);
+    assert!(
+        executed.starts_with("Graph refresh complete for fixture at "),
+        "{executed}"
+    );
+    commit_all(&repo, "commit graph");
+
+    let current = success(run(
+        &repo,
+        &["graph", "refresh", "plan", "--repo", ".", "--diff"],
+    ));
+    assert!(current.contains("  fragment writes: 0"), "{current}");
+    assert!(current.contains("  none\n"), "{current}");
+
+    // No fragment changes: executing the plan only refreshes the derived
+    // store, which still names the earlier commit.
+    let settled = plan(&repo);
+    assert_eq!(settled["changes"], serde_json::json!([]));
+    assert_eq!(
+        settled["derived_store"]["action"],
+        "replace_after_fragment_verification"
+    );
+    let executed: Value = serde_json::from_str(&success(run(
+        &repo,
+        &[
+            "graph",
+            "refresh",
+            "execute",
+            "--repo",
+            ".",
+            "--confirm",
+            settled["plan_sha256"].as_str().unwrap(),
+            "--json",
+        ],
+    )))
+    .unwrap();
+    assert_eq!(
+        executed["performance"]["fragment_application"]["bytes_written"],
+        0
+    );
+    assert_eq!(git(&repo, &["status", "--porcelain", "--", "app.py"]), "");
+
+    let units = success(run(
+        &repo,
+        &["graph", "units", "--repo", ".", "--limit", "1"],
+    ));
+    assert!(units.starts_with("Graph units for "), "{units}");
+    // Units starting at the same byte are never split across pages.
+    assert!(units.contains("(2 item(s), coverage "), "{units}");
+    assert!(units.contains("  app.py:"), "{units}");
+
+    let store = repo.join(".aethyme/graph_store.redb");
+    fs::remove_file(&store).unwrap();
+    let materialized = success(run(&repo, &["graph", "materialize", "--repo", "."]));
+    assert!(materialized.starts_with("Graph store "), "{materialized}");
+    assert!(materialized.contains(" for fixture at "), "{materialized}");
+    assert!(store.is_file());
+}
+
+#[test]
+fn an_unreadable_store_is_replaced_from_verified_fragments() {
+    let (_temporary, repo) = committed_graph_fixture();
+    fs::write(repo.join(".aethyme/graph_store.redb"), b"not a database").unwrap();
+    let status = status_json(&repo);
+    assert_eq!(status["derived_store"]["status"], "unreadable");
+    assert_eq!(
+        status["derived_store"]["action"],
+        "replace_after_fragment_verification"
+    );
+    assert!(
+        status["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("graph materialize")
+    );
+    success(run(&repo, &["graph", "materialize", "--repo", "."]));
+    assert_eq!(status_json(&repo)["derived_store"]["status"], "current");
+}
+
+#[test]
+fn missing_pin_and_disabled_authority_block_a_plan_with_their_reason() {
+    let (_temporary, repo) = fixture();
+    git(&repo, &["rm", "-q", ".aethyme/engine-version"]);
+    commit_all(&repo, "drop pin");
+    let planned = plan(&repo);
+    assert_eq!(planned["compatibility"], "missing_engine_pin");
+    assert_eq!(planned["safe_to_execute"], false);
+    assert!(
+        planned["blockers"][0]
+            .as_str()
+            .unwrap()
+            .contains("never invent or rewrite the pin")
+    );
+    let status = status_json(&repo);
+    assert_eq!(status["fragments"]["status"], "incompatible");
+    assert!(
+        status["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("resolve the compatibility blocker")
+    );
+    assert!(
+        status["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|blocker| blocker.as_str().unwrap().contains("missing or unreadable"))
+    );
+    let digest = planned["plan_sha256"].as_str().unwrap();
+    let error = refusal(
+        &repo,
+        &[
+            "graph",
+            "refresh",
+            "execute",
+            "--repo",
+            ".",
+            "--confirm",
+            digest,
+        ],
+    );
+    assert!(error.contains("graph refresh is blocked:"), "{error}");
+    assert!(!repo.join(".aethyme/graph_store.redb").exists());
+
+    fs::remove_file(repo.join(".aethyme/config.toml")).unwrap();
+    commit_all(&repo, "drop configuration");
+    let planned = plan(&repo);
+    assert_eq!(planned["compatibility"], "authority_disabled");
+    assert_eq!(planned["fragments"]["status"], "disabled");
+    assert!(
+        planned["blockers"][0]
+            .as_str()
+            .unwrap()
+            .contains("graph authority is disabled")
+    );
+    let status = status_json(&repo);
+    assert_eq!(status["canonical_repository"], "unconfigured");
+    assert_eq!(status["compatibility"], "authority_disabled");
+}
+
+#[test]
+fn committed_coverage_that_cannot_be_trusted_is_named_and_not_paged() {
+    let (_temporary, repo) = committed_graph_fixture();
+    let path = repo.join(".aethyme/graph/coverage.json");
+    let original: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let commit_coverage = |edit: &dyn Fn(&mut Value)| {
+        let mut coverage = original.clone();
+        coverage["safe_to_use"] = serde_json::json!(false);
+        edit(&mut coverage);
+        fs::write(&path, serde_json::to_vec_pretty(&coverage).unwrap()).unwrap();
+        commit_all(&repo, "edit coverage");
+    };
+    let expect = |gap: &str, units_error: &str| {
+        let status = status_json(&repo);
+        assert_eq!(status["coverage"]["gaps"], serde_json::json!([gap]));
+        assert_eq!(status["coverage"]["safe_to_use"], false);
+        let error = refusal(&repo, &["graph", "units", "--repo", "."]);
+        assert!(error.contains(units_error), "{gap}: {error}");
+    };
+
+    commit_coverage(&|coverage| coverage["schema_version"] = serde_json::json!(999));
+    expect(
+        "coverage_artifact_invalid",
+        "validate committed graph coverage",
+    );
+    commit_coverage(&|coverage| coverage["source_revision"] = serde_json::json!("1".repeat(40)));
+    expect("coverage_revision_mismatch", "mismatched source revisions");
+    commit_coverage(&|coverage| coverage["engine_version"] = serde_json::json!("0.0.0"));
+    expect(
+        "coverage_engine_version_mismatch",
+        "produced by another engine version",
+    );
+    commit_coverage(&|coverage| {
+        coverage["source_tree_sha256"] = serde_json::json!("0".repeat(64));
+    });
+    expect(
+        "coverage_tree_mismatch",
+        "does not match the current source tree",
+    );
+
+    commit_coverage(&|coverage| {
+        coverage["available"] = serde_json::json!(false);
+        coverage["gaps"] = serde_json::json!(["indexing_failed"]);
+    });
+    expect(
+        "indexing_failed",
+        "committed graph coverage is unavailable: indexing_failed",
+    );
+
+    commit_coverage(&|coverage| {
+        let units = coverage["unit_count"].as_u64().unwrap();
+        coverage["unit_count"] = serde_json::json!(units + 1);
+    });
+    let error = refusal(&repo, &["graph", "units", "--repo", "."]);
+    assert!(error.contains("but the units artifact contains"), "{error}");
+
+    fs::write(&path, b"not json").unwrap();
+    commit_all(&repo, "corrupt coverage");
+    expect(
+        "coverage_artifact_invalid",
+        "decode committed graph coverage",
+    );
+
+    fs::write(&path, serde_json::to_vec_pretty(&original).unwrap()).unwrap();
+    git(&repo, &["rm", "-q", ".aethyme/graph/units.ndjson"]);
+    commit_all(&repo, "drop units");
+    assert_eq!(
+        status_json(&repo)["coverage"]["gaps"],
+        serde_json::json!(["units_artifact_missing"])
+    );
+}
+
+#[test]
+fn unit_cursors_that_were_not_issued_are_refused() {
+    let (_temporary, repo) = committed_graph_fixture();
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    let hex = |text: &str| {
+        text.bytes()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let stale_schema = hex(&serde_json::json!({
+        "schema_version": 9,
+        "source_revision": head,
+        "path": "app.py",
+        "start_offset": 0,
+    })
+    .to_string());
+    for (cursor, message) in [
+        ("abc", "unit cursor is malformed"),
+        ("zz", "unit cursor is not hexadecimal"),
+        ("7b7d", "decode unit cursor"),
+        (stale_schema.as_str(), "unit cursor schema is unsupported"),
+    ] {
+        let error = refusal(
+            &repo,
+            &["graph", "units", "--repo", ".", "--cursor", cursor],
+        );
+        assert!(error.contains(message), "{cursor}: {error}");
+    }
+    let parent = git(&repo, &["rev-parse", "HEAD~1"]);
+    let error = refusal(
+        &repo,
+        &["graph", "units", "--repo", ".", "--revision", &parent],
+    );
+    assert!(
+        error.contains("does not match committed graph HEAD"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_manifest_that_does_not_match_policy_or_fragments_is_diagnosed() {
+    let (_temporary, repo) = committed_graph_fixture();
+    fs::write(
+        repo.join(".aethyme/config.toml"),
+        "[graph]\nauthority='committed_fragments'\nrepository='renamed'\n",
+    )
+    .unwrap();
+    commit_all(&repo, "rename repository");
+    let diagnosis = |repo: &Path| {
+        let status = status_json(repo);
+        assert_eq!(status["fragments"]["status"], "stale");
+        status["diagnosis"].as_str().unwrap().to_owned()
+    };
+    assert!(
+        diagnosis(&repo)
+            .contains("graph manifest repository \"fixture\" does not match policy \"renamed\"")
+    );
+
+    fs::write(
+        repo.join(".aethyme/config.toml"),
+        "[graph]\nauthority='committed_fragments'\nrepository='fixture'\n",
+    )
+    .unwrap();
+    fs::write(repo.join(".aethyme/graph/app.py.bin"), b"tampered").unwrap();
+    commit_all(&repo, "tamper with a fragment");
+    assert!(diagnosis(&repo).contains("does not match fragment bytes"));
+
+    git(&repo, &["rm", "-q", ".aethyme/graph/manifest.json"]);
+    commit_all(&repo, "drop manifest");
+    assert!(diagnosis(&repo).contains("manifest is missing"));
+}
+
+/// Interrupt an execute after its first file, leaving a recovery journal.
+fn interrupt(repo: &Path) -> (String, PathBuf) {
+    let digest = plan(repo)["plan_sha256"].as_str().unwrap().to_owned();
+    let interrupted = Command::new(env!("CARGO_BIN_EXE_aethyme"))
+        .args([
+            "graph",
+            "refresh",
+            "execute",
+            "--repo",
+            ".",
+            "--confirm",
+            &digest,
+        ])
+        .current_dir(repo)
+        .env("AETHYME_TEST_GRAPH_REFRESH_CRASH_AFTER_FILES", "1")
+        .output()
+        .unwrap();
+    assert!(!interrupted.status.success());
+    let journal = fs::read_dir(repo.join(".git/aethyme-graph-refresh"))
+        .unwrap()
+        .map(|entry| {
+            entry
+                .unwrap()
+                .path()
+                .join(format!("{digest}.rollback.json"))
+        })
+        .find(|path| path.is_file())
+        .expect("recovery journal");
+    (digest, journal)
+}
+
+#[test]
+fn recovery_refuses_a_foreign_journal_a_moved_head_and_unreviewed_bytes() {
+    let (_temporary, repo) = fixture();
+    let (digest, journal) = interrupt(&repo);
+    let recover = [
+        "graph",
+        "refresh",
+        "recover",
+        "--repo",
+        ".",
+        "--plan",
+        digest.as_str(),
+    ];
+    let original = fs::read(&journal).unwrap();
+    let mut entries: Value = serde_json::from_slice(&original).unwrap();
+
+    fs::write(&journal, b"not a journal").unwrap();
+    assert!(refusal(&repo, &recover).contains("invalid graph refresh recovery journal"));
+    let mut foreign = entries.clone();
+    foreign["plan_sha256"] = serde_json::json!("0".repeat(64));
+    fs::write(&journal, serde_json::to_vec(&foreign).unwrap()).unwrap();
+    assert!(refusal(&repo, &recover).contains("does not match the requested plan"));
+    fs::write(&journal, &original).unwrap();
+
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["commit", "-qm", "moved", "--allow-empty"]);
+    let error = refusal(&repo, &recover);
+    assert!(
+        error.contains("repository HEAD moved after the interrupted refresh"),
+        "{error}"
+    );
+    git(&repo, &["reset", "-q", "--soft", &head]);
+
+    // A file the refresh has not written yet now holds someone else's bytes.
+    let pending = entries["entries"]
+        .as_array_mut()
+        .unwrap()
+        .iter()
+        .map(|entry| repo.join(entry["path"].as_str().unwrap()))
+        .find(|path| !path.exists())
+        .expect("an unapplied entry");
+    fs::create_dir_all(pending.parent().unwrap()).unwrap();
+    fs::write(&pending, b"someone else's").unwrap();
+    let error = refusal(&repo, &recover);
+    assert!(error.contains("contains unreviewed bytes"), "{error}");
+    assert_eq!(fs::read(&pending).unwrap(), b"someone else's");
+    assert!(journal.is_file(), "the journal is preserved");
+
+    fs::remove_file(&pending).unwrap();
+    fs::create_dir(&pending).unwrap();
+    let error = refusal(&repo, &recover);
+    assert!(error.contains("must be a regular file"), "{error}");
+    fs::remove_dir(&pending).unwrap();
+
+    let recovered = success(run(&repo, &recover));
+    assert!(recovered.contains("Graph refresh recovery completed"));
+    assert!(pending.is_file());
+    assert!(!journal.exists());
+}
+
+#[test]
+fn a_held_or_replaced_refresh_lock_stops_execution_before_any_write() {
+    let (_temporary, repo) = fixture();
+    let digest = plan(&repo)["plan_sha256"].as_str().unwrap().to_owned();
+    let execute = [
+        "graph",
+        "refresh",
+        "execute",
+        "--repo",
+        ".",
+        "--confirm",
+        digest.as_str(),
+    ];
+    // A wrong confirmation creates the state directory and writes nothing.
+    let wrong = "0".repeat(64);
+    refusal(
+        &repo,
+        &[
+            "graph",
+            "refresh",
+            "execute",
+            "--repo",
+            ".",
+            "--confirm",
+            &wrong,
+        ],
+    );
+    let state = fs::read_dir(repo.join(".git/aethyme-graph-refresh"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+
+    let lock = fs::File::options()
+        .write(true)
+        .open(state.join("refresh.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let error = refusal(&repo, &execute);
+    assert!(error.contains("holds the repository lock"), "{error}");
+    lock.unlock().unwrap();
+
+    fs::remove_dir_all(&state).unwrap();
+    fs::write(&state, b"not a directory").unwrap();
+    let error = refusal(&repo, &execute);
+    assert!(error.contains("must be a private directory"), "{error}");
+    assert!(!repo.join(".aethyme/graph").exists());
+}
+
+#[test]
+fn a_lease_on_graph_output_is_reported_with_the_session_that_holds_it() {
+    let (_temporary, repo) = fixture();
+    let _broker = aethyme_broker::Broker::open(&repo).unwrap();
+    let elsewhere = repo.join("other-worktree");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            elsewhere.to_str().unwrap(),
+            "-b",
+            "other",
+        ],
+    );
+    let mut broker = aethyme_broker::Broker::open(&repo).unwrap();
+    let other = broker.adopt(&elsewhere, Some("leases the graph")).unwrap();
+    let id = other.id.to_string();
+    for path in [".aethyme/graph/", "app.py"] {
+        success(run(
+            &elsewhere,
+            &[
+                "broker",
+                "advanced",
+                "leases",
+                "claim",
+                path,
+                "--session",
+                &id,
+            ],
+        ));
+    }
+    let planned = plan(&repo);
+    let leases = planned["relevant_leases"].as_array().unwrap();
+    assert_eq!(leases.len(), 1, "{planned}");
+    assert_eq!(leases[0]["session_id"], other.id);
+    assert_eq!(
+        leases[0]["path"].as_str().unwrap().trim_end_matches('/'),
+        ".aethyme/graph"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fragment_made_executable_is_an_unreviewed_change() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_temporary, repo) = committed_graph_fixture();
+    fs::write(repo.join("app.py"), "def answer():\n    return 2\n").unwrap();
+    commit_all(&repo, "source change");
+    let fragment = repo.join(".aethyme/graph/app.py.bin");
+    fs::set_permissions(&fragment, fs::Permissions::from_mode(0o755)).unwrap();
+    let planned = plan(&repo);
+    assert_eq!(planned["safe_to_execute"], false);
+    assert_eq!(
+        planned["overlapping_dirty_paths"],
+        serde_json::json!([".aethyme/graph/app.py.bin"])
+    );
+}

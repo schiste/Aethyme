@@ -45,6 +45,12 @@ use crate::model::risk::RiskFlag;
 use crate::model::surface::{SurfaceKind, SurfaceNode};
 use crate::model::unresolved::UnresolvedNode;
 
+mod database_errors;
+mod display;
+mod durability;
+mod table_errors;
+mod value_errors;
+
 /// Bumped when the on-disk format changes incompatibly. We re-create the file
 /// rather than try to migrate.
 // v11 requires section endpoints; old derived stores must be rematerialized.
@@ -209,103 +215,7 @@ pub enum GraphStoreError {
     },
 }
 
-impl std::fmt::Display for GraphStoreError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "io: {e}"),
-            Self::Db(e) => write!(f, "redb: {e}"),
-            Self::Encode(e) => write!(f, "bincode: {e}"),
-            Self::SchemaMismatch { found, expected } => {
-                write!(
-                    f,
-                    "graph store schema mismatch: found v{found}, expected v{expected}"
-                )
-            }
-            Self::MissingGraphStore { path } => write!(
-                f,
-                "graph store at {} is missing.\n\
-                 Query commands are read-only and will not create it. To build one:\n  \
-                 aethyme graph status --repo <repo>            # reports which posture applies\n  \
-                 aethyme graph refresh plan --repo <repo>       # if graph authority is disabled, \
-                 enroll first: aethyme deploy --repo <repo> --with-graph\n  \
-                 aethyme graph refresh execute --repo <repo> --confirm <plan-sha256>\n  \
-                 aethyme graph materialize --repo <repo>\n\
-                 `aethyme graph status` names the next action for the current state.",
-                path.display()
-            ),
-            Self::IncompatibleRedbFileFormat { path, found } => write!(
-                f,
-                "graph store at {} uses old redb file format v{found}; it must be regenerated. The `.aethyme/graph/` fragments are not modified.\n  \
-                 aethyme graph materialize --repo <repo>\n\
-                 If that reports a fragment mismatch, run `aethyme graph refresh plan --repo <repo>` and follow its `next:` line.",
-                path.display()
-            ),
-            Self::IndexedAtDifferentCommit { indexed, head } => write!(
-                f,
-                "graph store was built from commit {} but HEAD is now {}; it describes older source.\n  \
-                 Results may omit symbols added since. Refresh it with:\n  \
-                 aethyme graph refresh plan --repo <repo>\n  \
-                 aethyme graph refresh execute --repo <repo> --confirm <plan-sha256>\n  \
-                 aethyme graph materialize --repo <repo>",
-                short_commit(indexed),
-                short_commit(head)
-            ),
-        }
-    }
-}
-
 impl std::error::Error for GraphStoreError {}
-
-impl From<std::io::Error> for GraphStoreError {
-    fn from(e: std::io::Error) -> Self {
-        Self::Io(e)
-    }
-}
-impl From<redb::Error> for GraphStoreError {
-    fn from(e: redb::Error) -> Self {
-        Self::Db(e)
-    }
-}
-impl From<redb::DatabaseError> for GraphStoreError {
-    fn from(e: redb::DatabaseError) -> Self {
-        Self::Db(e.into())
-    }
-}
-impl From<redb::TransactionError> for GraphStoreError {
-    fn from(e: redb::TransactionError) -> Self {
-        Self::Db(e.into())
-    }
-}
-impl From<redb::TableError> for GraphStoreError {
-    fn from(e: redb::TableError) -> Self {
-        Self::Db(e.into())
-    }
-}
-impl From<redb::StorageError> for GraphStoreError {
-    fn from(e: redb::StorageError) -> Self {
-        Self::Db(e.into())
-    }
-}
-impl From<redb::CommitError> for GraphStoreError {
-    fn from(e: redb::CommitError) -> Self {
-        Self::Db(e.into())
-    }
-}
-impl From<redb::CompactionError> for GraphStoreError {
-    fn from(e: redb::CompactionError) -> Self {
-        Self::Db(e.into())
-    }
-}
-impl From<redb::SetDurabilityError> for GraphStoreError {
-    fn from(e: redb::SetDurabilityError) -> Self {
-        Self::Db(e.into())
-    }
-}
-impl From<bincode::Error> for GraphStoreError {
-    fn from(e: bincode::Error) -> Self {
-        Self::Encode(e)
-    }
-}
 
 /// Handle to a redb database holding the graph for one repository.
 ///
@@ -339,17 +249,6 @@ pub enum IndexDurability {
     /// Bulk commits may remain non-durable until followed by an immediate
     /// commit. Only use this for disposable rebuilds from committed fragments.
     None,
-}
-
-impl IndexDurability {
-    fn apply(self, txn: &mut WriteTransaction) -> Result<(), GraphStoreError> {
-        let durability = match self {
-            Self::Immediate => redb::Durability::Immediate,
-            Self::None => redb::Durability::None,
-        };
-        txn.set_durability(durability)?;
-        Ok(())
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

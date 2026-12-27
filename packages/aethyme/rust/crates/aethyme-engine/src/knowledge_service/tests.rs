@@ -1,4 +1,7 @@
 use super::*;
+mod operations;
+mod reads;
+mod surfaces;
 
 #[test]
 fn same_protocol() {

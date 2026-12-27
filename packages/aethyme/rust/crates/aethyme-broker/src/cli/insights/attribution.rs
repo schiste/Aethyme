@@ -1,10 +1,19 @@
-mod measurement;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+mod costs;
+mod measurement;
+mod windows;
+
+#[cfg(test)]
+use costs::Attribution;
+use costs::Costs;
+use costs::Record;
+use windows::TaskKey;
+use windows::TaskWindows;
 
 const MAX_HISTORY_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -29,134 +38,6 @@ struct TaskRow {
     started_at_ms: i64,
     completed: bool,
     costs: Costs,
-}
-
-type TaskKey = (i64, i64);
-
-struct TaskWindows(BTreeMap<i64, Vec<i64>>);
-
-impl TaskWindows {
-    fn new(input: &crate::insights::InsightsInput, events: &[crate::types::Event]) -> Self {
-        let mut starts: BTreeMap<_, _> = input
-            .sessions
-            .iter()
-            .map(|session| (session.session_id, vec![session.created_at]))
-            .collect();
-        for event in events
-            .iter()
-            .filter(|event| event.kind == crate::events::SESSION_REUSED)
-        {
-            if let Some(list) = event.session_id.and_then(|id| starts.get_mut(&id)) {
-                list.push(event.ts);
-            }
-        }
-        for list in starts.values_mut() {
-            list.sort_unstable();
-            list.dedup();
-        }
-        Self(starts)
-    }
-
-    fn at(&self, id: i64, timestamp: i64) -> Option<TaskKey> {
-        let starts = self.0.get(&id)?;
-        let index = starts
-            .partition_point(|start| *start <= timestamp)
-            .checked_sub(1)?;
-        Some((id, starts[index]))
-    }
-}
-
-#[derive(Default, Serialize)]
-struct Costs {
-    commands: u64,
-    wall_ms: u64,
-    child_command_ms: u64,
-    queue_wait_ms: u64,
-    broker_and_unattributed_ms: u64,
-    output_bytes: u64,
-    retries: u64,
-    outcomes: BTreeMap<String, u64>,
-    conflicts_detected: u64,
-    conflicts_resolved: u64,
-    reported_duplicate_work_avoided: u64,
-    gate_cache_hits: u64,
-    gate_execution_ms_avoided: u64,
-    shared_gate_verdicts: u64,
-    shared_gate_wait_ms: u64,
-}
-
-#[derive(Deserialize)]
-struct Record {
-    ts: i64,
-    session_id: Option<i64>,
-    duration_ms: u64,
-    output_bytes: u64,
-    outcome: String,
-    outcome_reason: Option<String>,
-    hook_delivery: Option<String>,
-    attribution: Attribution,
-}
-
-#[derive(Deserialize)]
-struct Attribution {
-    child_command_ms: u64,
-    queue_wait_ms: u64,
-    broker_and_unattributed_ms: u64,
-    retries: u64,
-}
-
-impl Costs {
-    fn add_record(&mut self, row: Record) {
-        self.commands += 1;
-        self.wall_ms += row.duration_ms;
-        self.child_command_ms += row.attribution.child_command_ms;
-        self.queue_wait_ms += row.attribution.queue_wait_ms;
-        self.broker_and_unattributed_ms += row.attribution.broker_and_unattributed_ms;
-        self.output_bytes += row.output_bytes;
-        self.retries += row.attribution.retries;
-        if matches!(
-            row.outcome.as_str(),
-            "succeeded" | "outcome_unknown" | "refused" | "environment_failure" | "failed"
-        ) {
-            *self.outcomes.entry(row.outcome).or_default() += 1;
-        }
-    }
-
-    fn add_gate_hit(&mut self, event: &crate::types::Event) {
-        self.gate_cache_hits += 1;
-        let Some(payload) = event
-            .payload_json
-            .as_deref()
-            .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
-        else {
-            return;
-        };
-        self.gate_execution_ms_avoided += payload["saved_ms"].as_u64().unwrap_or_default();
-        if let Some(wait_ms) = payload["shared_wait_ms"].as_u64() {
-            self.shared_gate_verdicts += 1;
-            self.shared_gate_wait_ms += wait_ms;
-        }
-    }
-
-    fn add(&mut self, item: &Self) {
-        self.commands += item.commands;
-        self.wall_ms += item.wall_ms;
-        self.child_command_ms += item.child_command_ms;
-        self.queue_wait_ms += item.queue_wait_ms;
-        self.broker_and_unattributed_ms += item.broker_and_unattributed_ms;
-        self.output_bytes += item.output_bytes;
-        self.retries += item.retries;
-        self.conflicts_detected += item.conflicts_detected;
-        self.conflicts_resolved += item.conflicts_resolved;
-        self.reported_duplicate_work_avoided += item.reported_duplicate_work_avoided;
-        self.gate_cache_hits += item.gate_cache_hits;
-        self.gate_execution_ms_avoided += item.gate_execution_ms_avoided;
-        self.shared_gate_verdicts += item.shared_gate_verdicts;
-        self.shared_gate_wait_ms += item.shared_gate_wait_ms;
-        for (outcome, count) in &item.outcomes {
-            *self.outcomes.entry(outcome.clone()).or_default() += count;
-        }
-    }
 }
 
 pub(super) fn collect(

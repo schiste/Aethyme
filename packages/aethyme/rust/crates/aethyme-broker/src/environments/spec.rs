@@ -6,9 +6,22 @@
 //! fields, so a misspelt key is a diagnostic rather than a silently ignored
 //! setting.
 
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+mod defaults;
+mod health_defaults;
+mod host_logs;
+mod names;
+mod prebuild_defaults;
+
+use defaults::{
+    default_idle_seconds, default_min_active_seconds, default_outcome_windows, default_route_domain,
+};
+use health_defaults::{default_health_interval, default_health_timeout};
+use prebuild_defaults::{
+    default_prebuild_keep, default_prebuild_ref, default_prebuild_timeout, default_quiet_minutes,
+};
 
 /// The only schema this binary reads.
 pub const ENVIRONMENTS_SCHEMA: u32 = 1;
@@ -19,6 +32,7 @@ pub const DEFAULT_IDLE_SECONDS: u64 = 900;
 /// Default host port range for listening components. Disjoint from the
 /// console's 4173..=4199 so the two features never compete for a port.
 pub const DEFAULT_PORT_START: u16 = 42_000;
+
 pub const DEFAULT_PORT_END: u16 = 42_999;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,24 +134,10 @@ pub enum PrebuildArtifact {
 }
 
 pub const DEFAULT_PREBUILD_QUIET_MINUTES: u64 = 15;
+
 pub const DEFAULT_PREBUILD_KEEP: usize = 2;
+
 pub const DEFAULT_PREBUILD_TIMEOUT_SECONDS: u64 = 3 * 60 * 60;
-
-fn default_prebuild_ref() -> String {
-    "default_branch".into()
-}
-
-fn default_quiet_minutes() -> u64 {
-    DEFAULT_PREBUILD_QUIET_MINUTES
-}
-
-fn default_prebuild_keep() -> usize {
-    DEFAULT_PREBUILD_KEEP
-}
-
-fn default_prebuild_timeout() -> u64 {
-    DEFAULT_PREBUILD_TIMEOUT_SECONDS
-}
 
 /// `[budgets.seconds]` per metric (`up.<profile>` for a warm up, `up.cold`
 /// for one that provisioned, `park`, `down`, `provision|start|health.<c>`,
@@ -182,32 +182,11 @@ pub struct BudgetOutcomesSpec {
 
 pub const DEFAULT_OUTCOME_WINDOWS: u32 = 3;
 
-fn default_outcome_windows() -> u32 {
-    DEFAULT_OUTCOME_WINDOWS
-}
-
-fn default_idle_seconds() -> u64 {
-    DEFAULT_IDLE_SECONDS
-}
-
-fn default_route_domain() -> String {
-    "localhost".into()
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PortRange {
     pub start: u16,
     pub end: u16,
-}
-
-impl Default for PortRange {
-    fn default() -> Self {
-        Self {
-            start: DEFAULT_PORT_START,
-            end: DEFAULT_PORT_END,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,21 +207,6 @@ pub enum Engine {
     Nerdctl,
 }
 
-impl Engine {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Docker => "docker",
-            Self::Podman => "podman",
-            Self::Container => "container",
-            Self::Nerdctl => "nerdctl",
-        }
-    }
-
-    pub fn supports_compose(self) -> bool {
-        !matches!(self, Self::Container)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PoolSpec {
@@ -261,10 +225,6 @@ pub struct PoolSpec {
 }
 
 pub const DEFAULT_MIN_ACTIVE_SECONDS: u64 = 120;
-
-fn default_min_active_seconds() -> u64 {
-    DEFAULT_MIN_ACTIVE_SECONDS
-}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -312,18 +272,6 @@ pub enum Runtime {
     Container,
     Static,
     Hooks,
-}
-
-impl Runtime {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Process => "process",
-            Self::Compose => "compose",
-            Self::Container => "container",
-            Self::Static => "static",
-            Self::Hooks => "hooks",
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -442,12 +390,6 @@ pub struct PathRouteSpec {
     pub to: String,
 }
 
-impl ComponentSpec {
-    pub fn routed(&self) -> bool {
-        self.route.unwrap_or(self.runtime == Runtime::Static)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HealthSpec {
@@ -464,14 +406,6 @@ pub struct HealthSpec {
     pub timeout_seconds: u64,
     #[serde(default = "default_health_interval")]
     pub interval_ms: u64,
-}
-
-fn default_health_timeout() -> u64 {
-    60
-}
-
-fn default_health_interval() -> u64 {
-    500
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -557,20 +491,6 @@ impl HostLogsSpec {
     /// The smallest accepted `max_bytes`: below it a single build's output
     /// would rotate away before it could be read.
     pub const MIN_BYTES: u64 = 64 * 1024;
-
-    fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-
-    pub fn retention(&self) -> super::logs::LogRetention {
-        let default = super::logs::LogRetention::default();
-        super::logs::LogRetention {
-            max_bytes: self
-                .max_bytes
-                .map_or(default.max_bytes, |bytes| bytes.max(Self::MIN_BYTES)),
-            keep: self.keep.unwrap_or(default.keep).min(100),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -62,6 +62,7 @@ fn guided_init_reports_one_post_run_readiness_snapshot() {
     assert!(stdout.contains("Validation: limited"));
     assert!(stdout.contains("Parallel execution: not ready"));
     assert!(stdout.contains("Next actions:"));
+    assert_eq!(stdout.matches("aethyme knowledge coverage").count(), 1);
 
     let json_repo = tmp_dir();
     init_repo(json_repo.path());

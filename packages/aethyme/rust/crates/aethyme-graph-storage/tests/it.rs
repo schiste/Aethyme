@@ -19,13 +19,27 @@
 
 #[path = "bootstrap.rs"]
 mod bootstrap;
+#[path = "cache.rs"]
+mod cache;
+#[path = "coverage.rs"]
+mod coverage;
 #[path = "disk.rs"]
 mod disk;
+#[path = "errors.rs"]
+mod errors;
 #[path = "fragment_binary.rs"]
 mod fragment_binary;
 #[path = "index_shard.rs"]
 mod index_shard;
 #[path = "layout.rs"]
 mod layout;
+#[path = "main_graph.rs"]
+mod main_graph;
+#[path = "manifest_policy.rs"]
+mod manifest_policy;
 #[path = "store.rs"]
 mod store;
+#[path = "store_queries.rs"]
+mod store_queries;
+#[path = "write_guard.rs"]
+mod write_guard;

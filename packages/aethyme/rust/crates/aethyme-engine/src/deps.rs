@@ -3,6 +3,11 @@ use std::path::Path;
 
 use crate::model::config::ConfigNode;
 
+mod parsers;
+mod scan;
+use parsers::{extract_npm_deps, extract_python_deps};
+use scan::{extract_json_keys, find_matching_brace};
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ExternalDep {
     pub name: String,
@@ -51,139 +56,6 @@ fn extract_cargo_deps(contents: &str, source: &str) -> Vec<ExternalDep> {
     deps
 }
 
-fn extract_npm_deps(contents: &str, source: &str) -> Vec<ExternalDep> {
-    let mut deps = Vec::new();
-    let dep_sections = ["\"dependencies\"", "\"devDependencies\""];
-    for section in dep_sections {
-        if let Some(start) = contents.find(section) {
-            let after = &contents[start + section.len()..];
-            if let Some(brace_start) = after.find('{') {
-                let obj = &after[brace_start..];
-                if let Some(brace_end) = find_matching_brace(obj) {
-                    let inner = &obj[1..brace_end];
-                    for key in extract_json_keys(inner) {
-                        deps.push(ExternalDep {
-                            name: key,
-                            dep_type: "npm".to_string(),
-                            source_config: source.to_string(),
-                        });
-                    }
-                }
-            }
-        }
-    }
-    deps
-}
-
-fn extract_python_deps(contents: &str, source: &str) -> Vec<ExternalDep> {
-    let mut deps = Vec::new();
-    if source.ends_with("requirements.txt") {
-        for line in contents.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
-                continue;
-            }
-            let name = trimmed
-                .split(&['>', '<', '=', '!', '~', '[', ';'][..])
-                .next()
-                .unwrap_or("")
-                .trim();
-            if !name.is_empty() {
-                deps.push(ExternalDep {
-                    name: name.to_string(),
-                    dep_type: "pip".to_string(),
-                    source_config: source.to_string(),
-                });
-            }
-        }
-    } else if source.ends_with("pyproject.toml") {
-        let mut in_deps = false;
-        for line in contents.lines() {
-            let trimmed = line.trim();
-            if trimmed == "dependencies = [" || trimmed.starts_with("[project.dependencies]") {
-                in_deps = true;
-                continue;
-            }
-            if in_deps {
-                if trimmed == "]" || (trimmed.starts_with('[') && trimmed.ends_with(']')) {
-                    in_deps = false;
-                    continue;
-                }
-                let cleaned = trimmed.trim_matches(|c| c == '"' || c == '\'' || c == ',');
-                let name = cleaned
-                    .split(&['>', '<', '=', '!', '~', '[', ';'][..])
-                    .next()
-                    .unwrap_or("")
-                    .trim();
-                if !name.is_empty() {
-                    deps.push(ExternalDep {
-                        name: name.to_string(),
-                        dep_type: "pip".to_string(),
-                        source_config: source.to_string(),
-                    });
-                }
-            }
-        }
-    }
-    deps
-}
-
-fn find_matching_brace(s: &str) -> Option<usize> {
-    let mut depth = 0;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (i, ch) in s.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_string => escaped = true,
-            '"' => in_string = !in_string,
-            '{' if !in_string => depth += 1,
-            '}' if !in_string => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn extract_json_keys(inner: &str) -> Vec<String> {
-    let mut keys = Vec::new();
-    let mut remaining = inner;
-    while let Some(quote_start) = remaining.find('"') {
-        let after_start = &remaining[quote_start + 1..];
-        if let Some(quote_end) = after_start.find('"') {
-            let key = &after_start[..quote_end];
-            keys.push(key.to_string());
-            let after_key = &after_start[quote_end + 1..];
-            if let Some(colon) = after_key.find(':') {
-                remaining = &after_key[colon + 1..];
-                if let Some(next_quote) = remaining.find('"') {
-                    let after_val_start = &remaining[next_quote + 1..];
-                    if let Some(val_end) = after_val_start.find('"') {
-                        remaining = &after_val_start[val_end + 1..];
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            } else {
-                break;
-            }
-        } else {
-            break;
-        }
-    }
-    keys
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,5 +88,62 @@ mod tests {
         assert!(deps.iter().any(|d| d.name == "flask"));
         assert!(deps.iter().any(|d| d.name == "requests"));
         assert!(deps.iter().any(|d| d.name == "pandas"));
+    }
+
+    fn names(deps: &[ExternalDep]) -> Vec<&str> {
+        deps.iter().map(|dep| dep.name.as_str()).collect()
+    }
+
+    #[test]
+    fn pyproject_dependencies_stop_at_the_end_of_their_list() {
+        let array = "[project]\ndependencies = [\n  \"flask>=2\",\n  'rich[all]',\n  \"\",\n]\nname = \"demo\"\n";
+        let deps = extract_python_deps(array, "sub/pyproject.toml");
+        assert_eq!(names(&deps), ["flask", "rich"]);
+        assert!(deps.iter().all(|dep| dep.dep_type == "pip"));
+        assert_eq!(deps[0].source_config, "sub/pyproject.toml");
+
+        let table = "[project.dependencies]\nhttpx~=0.27\n[tool.other]\nnot_a_dep\n";
+        assert_eq!(
+            names(&extract_python_deps(table, "pyproject.toml")),
+            ["httpx"]
+        );
+        assert!(extract_python_deps(table, "setup.py").is_empty());
+    }
+
+    #[test]
+    fn requirement_options_and_bare_markers_are_not_packages() {
+        let contents = "-r other.txt\n\n>=1\nuvicorn ; python_version > '3'\n";
+        assert_eq!(
+            names(&extract_python_deps(contents, "requirements.txt")),
+            ["uvicorn"]
+        );
+    }
+
+    #[test]
+    fn braces_inside_strings_do_not_close_an_object() {
+        let text = r#"{"a": "}\"}", "b": {}} tail"#;
+        let end = find_matching_brace(text).unwrap();
+        assert_eq!(&text[end + 1..], " tail");
+        assert_eq!(find_matching_brace(r#"{"open": 1"#), None);
+    }
+
+    #[test]
+    fn truncated_json_objects_yield_the_keys_read_so_far() {
+        for (inner, keys) in [
+            (r#""a": "1", "b": "2""#, vec!["a", "b"]),
+            (r#""a": "1", "b"#, vec!["a"]),
+            (r#""a""#, vec!["a"]),
+            (r#""a": 1"#, vec!["a"]),
+            (r#""a": "open"#, vec!["a"]),
+            ("", vec![]),
+        ] {
+            assert_eq!(extract_json_keys(inner), keys, "{inner}");
+        }
+    }
+
+    #[test]
+    fn configs_of_unknown_types_and_unreadable_files_declare_nothing() {
+        let config = ConfigNode::new("repo", "file", "absent.yaml", "yaml", None);
+        assert!(extract_external_deps(Path::new("/nonexistent"), &[config]).is_empty());
     }
 }

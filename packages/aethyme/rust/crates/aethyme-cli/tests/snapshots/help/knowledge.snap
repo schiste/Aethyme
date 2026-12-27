@@ -3,6 +3,9 @@ exit: 0
 Usage: aethyme knowledge <operation>
 
   brief <task>              Compact evidence and pinned next requests
+  coverage [--json] [<dir>] Which tracked source files have knowledge (read only)
+  publish --allow-write [--confirm <digest>]
+                            Preview, then apply, the selected passages
   ask <record-id> ...       Print the approval question to show the owner
   approve|reject <number>   Record the owner's answer; the owner runs it, not an agent
   apply                     Apply the owner's typed approvals in this checkout
@@ -14,7 +17,8 @@ Usage: aethyme knowledge <operation>
   curate --allow-write <revision> <preview|candidate-revision>
   mint-id --allow-write <revision> <kind> <slug>
 
-Set AETHYME_KNOWLEDGE_K6=1 to opt in. Writes require explicit permission.
+Reading is on with [knowledge] enabled = true in .aethyme/config.toml, or
+AETHYME_KNOWLEDGE_K6=1. Writes and approvals need the variable and permission.
 Enrollment and ID generation also require AETHYME_KNOWLEDGE_K2=1
 and an isolated Git repository. The HTML view is read-only.
 --- stderr

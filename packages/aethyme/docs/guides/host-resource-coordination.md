@@ -559,14 +559,17 @@ out-of-range file counts as unset and prints a warning.
 A renewal of the slot that fails while steps run is reported, counted in
 `renewal_failures` and phase `install_slot_renewal_failed`, and otherwise
 ignored: a running install is never stopped for its slot, at the cost of
-possibly admitting one install too many later. A preparation started from
+possibly admitting one install too many later. A replacement lease is asked
+for in the same pool as the lost one. A preparation started from
 inside a preparation step inherits `AETHYME_PREPARE_INSTALL_SLOT` (the
 parent's lease id) and, while that lease is active, runs under the parent's
 slot (`limit_source: parent_slot`) instead of waiting for one, which at limit
 1 would wait on itself.
 
-The wait shares `submit prepare --wait` with the shared-cache wait: what the
-cache wait left. A wait that ends with every slot busy fails with exit 6 and
+The wait lasts up to `submit prepare --wait`, counted from when the
+shared cache was granted. Before 2026-12-23 it got only what the cache wait
+had left, so a preparation that queued for the cache longer than `--wait`
+failed at once when the slots were busy. A wait that ends with every slot busy fails with exit 6 and
 says how many installs are running, the limit, and the next action (retry with
 a longer `--wait`, or raise `max_concurrent`); `aethyme broker advanced
 resources list` shows the holders. After the slot is granted the broker
@@ -575,6 +578,31 @@ report and the command metric's `preparation` object carry `install_slot`
 (`limit`, `limit_source` `configured`/`default`, `wait_ms`, `other_holders`,
 optional `configuration_warning`); phase telemetry records `install_slot_wait`,
 `install_slot_admitted`, `install_slot_timed_out` and `install_slot_refused`.
+
+#### The short lane
+
+The pool is served in arrival order, so an install of a few seconds can wait
+behind installs of several minutes from other repositories. A second pool,
+`aethyme-prepare-installs-short` (limit 1, not configurable), is open to a
+preparation known to be short, so the host runs at most one install more than
+the limit above.
+
+A preparation is known to be short when the latest finished preparation of the
+same repository with the same preparation input digest succeeded and its steps
+took under 30 seconds in all. The broker reads this from the 64 most recently
+written records in `.aethyme/run/preparation`. No such record, a changed
+digest, a failed run, a run resumed after an interruption, or a record that
+cannot be read means the ordinary pool.
+
+The lane is tried without waiting. When it is taken, the preparation queues in
+the ordinary pool as it would without the lane, and keeps that place even if
+the lane frees first. An install that turns out long in the lane runs to the
+end, and its recorded time sends the next one to the ordinary pool. The lane
+is closed at critical memory pressure, where the host runs one install at a
+time (counter `install_slot_short_lane_closed_by_memory`). `install_slot.lane` is `short` or `ordinary`, with `limit_source`
+`short_lane` in the lane; phase telemetry records
+`install_slot_short_lane_admitted`, `install_slot_short_lane_fallback` and the
+span `install_lane_history`.
 
 ## Tune Git For Repeated Worktree Status
 

@@ -119,7 +119,7 @@ min_redeploy_interval_seconds = 3600
     )
 }
 
-const SERVE: &str = "exec python3 -m http.server --bind 127.0.0.1 $AETHYME_ENV_PORT_API";
+const SERVE: &str = concat!(test_http_server!(), " $AETHYME_ENV_PORT_API");
 
 fn repository(port_start: u16) -> tempfile::TempDir {
     let repo = tempfile::tempdir().unwrap();
@@ -1295,7 +1295,7 @@ fn blue_green_publishes_current_owner_before_starting_second_slot() {
     std::fs::remove_file(&pointer).unwrap();
 
     let guarded_start = format!(
-        "test \"$(cat {})\" = baseline@default_branch && exec python3 -m http.server --bind 127.0.0.1 $AETHYME_ENV_PORT_API",
+        "test \"$(cat {})\" = baseline@default_branch && {SERVE}",
         pointer.display()
     );
     let guarded_config = environments(43902, &guarded_start);

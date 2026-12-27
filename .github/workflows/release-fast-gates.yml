@@ -137,13 +137,12 @@ jobs:
           BASE="$(git merge-base origin/main "$GITHUB_SHA")"
           cargo run --locked --quiet --manifest-path packages/aethyme/rust/Cargo.toml -p aethyme-contract-check -- --base "$BASE" --committed --commit-messages --merged-pr
 
-      # The `pytest-aethyme-eval` gate of .aethyme/gates.toml, same pin.
+      # The `pytest-aethyme-eval` gate of .aethyme/gates.toml, same locked venv.
       - name: Run the eval package tests
         if: matrix.check == 'eval'
         working-directory: packages/aethyme-eval
         run: |
-          python3 -m venv .venv
-          .venv/bin/python -m pip install --quiet --disable-pip-version-check pytest==9.1.1
+          sh scripts/ensure-venv.sh
           PYTHONPATH=src .venv/bin/python -m pytest -q tests
 
       - name: Verify knowledge telemetry, load profiles and rollout controls

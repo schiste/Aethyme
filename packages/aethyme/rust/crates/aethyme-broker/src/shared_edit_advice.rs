@@ -16,13 +16,24 @@
 //! Only committed work is compared. An overlap in uncommitted files is still
 //! reported as a lease overlap, but nothing can be landed from it yet.
 
-use std::collections::BTreeMap;
-
 use crate::git::GitRepo;
 use crate::{
     AgentView, Overlap, ScopeConflictSeverity, ScopeOperation, ScopeOverlap, StatusAdvice,
     StatusAdviceSeverity,
 };
+use std::collections::BTreeMap;
+
+mod lander;
+mod regions;
+mod render;
+
+pub(crate) use lander::choose_lander;
+use lander::rebase_command;
+pub(crate) use regions::hunks_collide;
+pub(crate) use regions::parse_regions;
+use render::path_evidence;
+use render::render;
+use render::rewrites;
 
 pub(crate) const ADVICE_ID: &str = "coordination.land-shared-edit-first";
 
@@ -35,65 +46,6 @@ pub(crate) struct Region {
     end: u64,
 }
 
-/// Parse the old-side ranges of a zero-context (`-U0`) unified diff.
-///
-/// Only well-formed `@@ -start[,count] +… @@` headers count. A decorated or
-/// summarized diff yields no regions, and therefore no advice, rather than
-/// advice built on text that is not a patch.
-pub(crate) fn parse_regions(diff: &str) -> Vec<Region> {
-    diff.lines()
-        .filter_map(|line| {
-            let rest = line.strip_prefix("@@ -")?;
-            let (old, rest) = rest.split_once(' ')?;
-            if !rest.starts_with('+') || !rest.contains(" @@") {
-                return None;
-            }
-            let (start, count) = match old.split_once(',') {
-                Some((start, count)) => (start.parse::<u64>().ok()?, count.parse::<u64>().ok()?),
-                None => (old.parse::<u64>().ok()?, 1),
-            };
-            Some(if count == 0 {
-                // A pure insertion after line `start`.
-                Region {
-                    start: 2 * start + 1,
-                    end: 2 * start + 1,
-                }
-            } else {
-                Region {
-                    start: 2 * start,
-                    end: 2 * (start + count - 1),
-                }
-            })
-        })
-        .collect()
-}
-
-/// Whether two changed regions would collide when merged.
-///
-/// Mirrors Git's three-way rule: changes to the same or directly adjacent
-/// lines conflict, while changes separated by at least one untouched line of
-/// the base merge cleanly. Untouched base lines sit on even coordinates, so
-/// the regions are separate exactly when an even coordinate lies strictly
-/// between them.
-fn regions_collide(a: Region, b: Region) -> bool {
-    let (first, second) = if a.start <= b.start { (a, b) } else { (b, a) };
-    if second.start <= first.end {
-        return true;
-    }
-    let next_even = if (first.end + 1) % 2 == 0 {
-        first.end + 1
-    } else {
-        first.end + 2
-    };
-    next_even >= second.start
-}
-
-/// Whether any region of one side collides with any region of the other.
-pub(crate) fn hunks_collide(a: &[Region], b: &[Region]) -> bool {
-    a.iter()
-        .any(|left| b.iter().any(|right| regions_collide(*left, *right)))
-}
-
 /// Evidence for one side of a colliding pair.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SideEvidence {
@@ -103,155 +55,12 @@ pub(crate) struct SideEvidence {
     pub rewrites: bool,
 }
 
-/// Which session should land the shared change, and why, stated so an
-/// operator can check the choice rather than trust it.
-///
-/// The session that already holds the shared change commits it with the
-/// least rework, so the earlier first commit wins; a declared rewrite or
-/// removal outranks an extension, because the extension would otherwise be
-/// built on a shape that is going away. Ties go to the lower session id, so
-/// the same pair always yields the same answer.
-pub(crate) fn choose_lander(a: (i64, &SideEvidence), b: (i64, &SideEvidence)) -> (i64, String) {
-    let ((low, low_side), (high, high_side)) = if a.0 <= b.0 { (a, b) } else { (b, a) };
-    match (low_side.first_touch, high_side.first_touch) {
-        (Some(x), Some(y)) if x != y => {
-            let (lander, other) = if x < y { (low, high) } else { (high, low) };
-            return (
-                lander,
-                format!(
-                    "session {lander} committed the shared change first, so it can land it with \
-                     the least rework; session {other} then rebases onto it"
-                ),
-            );
-        }
-        (Some(_), None) => {
-            return (
-                low,
-                format!("only session {low} has committed the shared change so far"),
-            );
-        }
-        (None, Some(_)) => {
-            return (
-                high,
-                format!("only session {high} has committed the shared change so far"),
-            );
-        }
-        _ => {}
-    }
-    if low_side.rewrites != high_side.rewrites {
-        let lander = if low_side.rewrites { low } else { high };
-        return (
-            lander,
-            format!(
-                "session {lander} rewrites or removes the shared target; landing that first \
-                 lets the other session build on the shape that will exist"
-            ),
-        );
-    }
-    (
-        low,
-        format!("neither side is further along, so the lower session id ({low}) lands it"),
-    )
-}
-
 /// Everything known about one colliding pair of sessions.
 #[derive(Debug, Default)]
 struct PairEvidence {
     paths: Vec<String>,
     symbols: Vec<String>,
     sides: BTreeMap<i64, SideEvidence>,
-}
-
-fn quote(path: &str) -> String {
-    format!("'{}'", path.replace('\'', r"'\''"))
-}
-
-fn rebase_command(worktree: &str, remote: &str, branch: &str) -> String {
-    let worktree = quote(worktree);
-    format!("git -C {worktree} fetch {remote} && git -C {worktree} rebase {remote}/{branch}")
-}
-
-fn render(
-    session_a: i64,
-    session_b: i64,
-    pair: &PairEvidence,
-    agents: &BTreeMap<i64, &AgentView>,
-    (remote, branch): (&str, &str),
-) -> Option<StatusAdvice> {
-    let default = SideEvidence::default();
-    let side = |id| pair.sides.get(&id).unwrap_or(&default);
-    let (lander, why) = choose_lander((session_a, side(session_a)), (session_b, side(session_b)));
-    let other = if lander == session_a {
-        session_b
-    } else {
-        session_a
-    };
-    let lander_view = agents.get(&lander)?;
-    let other_view = agents.get(&other)?;
-
-    let mut targets = pair.paths.clone();
-    targets.extend(pair.symbols.iter().map(|symbol| format!("symbol {symbol}")));
-    let targets = targets.join(", ");
-    let mut evidence = Vec::new();
-    for path in &pair.paths {
-        evidence.push(format!(
-            "{path}: sessions {session_a} and {session_b} committed changes to the same or adjacent lines"
-        ));
-    }
-    for symbol in &pair.symbols {
-        evidence.push(format!(
-            "symbol {symbol}: declared intents conflict (one side rewrites or removes it)"
-        ));
-    }
-    evidence.push(format!("why session {lander}: {why}"));
-    evidence.push(format!(
-        "session {lander} lands only the shared change to {targets} as its own small pull \
-         request; unrelated work stays for a follow-up, so the shared change is not held up by it"
-    ));
-    Some(StatusAdvice {
-        id: ADVICE_ID,
-        severity: StatusAdviceSeverity::Warning,
-        reason: "two live sessions change the same target",
-        summary: format!(
-            "Land the shared change first: session {lander} commits only the shared edit to \
-             {targets}, pushes it and it merges; then sessions {session_a} and {session_b} both \
-             rebase on {remote}/{branch} instead of stacking on each other"
-        ),
-        session_id: Some(lander),
-        queue_entry_id: None,
-        evidence,
-        commands: vec![
-            format!("aethyme broker push --session {lander} --pr"),
-            rebase_command(&lander_view.session.worktree_path, remote, branch),
-            rebase_command(&other_view.session.worktree_path, remote, branch),
-        ],
-    })
-}
-
-/// Collect the committed-hunk evidence for one path shared by two branches.
-fn path_evidence(
-    repo: &GitRepo,
-    heads: (&str, &str),
-    path: &str,
-) -> Option<(Option<i64>, Option<i64>)> {
-    let base = repo.merge_base(heads.0, heads.1).ok()?;
-    let a = parse_regions(&repo.zero_context_diff(&base, heads.0, path).ok()?);
-    let b = parse_regions(&repo.zero_context_diff(&base, heads.1, path).ok()?);
-    if a.is_empty() || b.is_empty() || !hunks_collide(&a, &b) {
-        return None;
-    }
-    Some((
-        repo.first_commit_time_touching(&base, heads.0, path)
-            .ok()
-            .flatten(),
-        repo.first_commit_time_touching(&base, heads.1, path)
-            .ok()
-            .flatten(),
-    ))
-}
-
-fn rewrites(operation: ScopeOperation) -> bool {
-    matches!(operation, ScopeOperation::Replace | ScopeOperation::Remove)
 }
 
 /// Advice rows for every colliding pair of live sessions, one row per pair.

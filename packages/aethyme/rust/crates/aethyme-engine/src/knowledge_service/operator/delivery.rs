@@ -1,4 +1,4 @@
-//! Receipt counts come from successful hook output, never query timing.
+//! Receipt counts come from written output, never query timing.
 //! These are observations of delivery, not claims that an agent used a citation.
 use serde_json::{Value, json};
 
@@ -11,13 +11,8 @@ pub(super) fn summary(rows: &[Value]) -> Value {
     let mut sent_bytes = 0;
     let mut selected_bytes = 0;
     let mut errors = 0;
+    let mut moments = json!({"start":0,"touch":0,"refusal":0,"recheck":0});
     for row in rows {
-        if !matches!(
-            row["command"].as_str(),
-            Some("hook.SessionStart" | "hook.UserPromptSubmit")
-        ) {
-            continue;
-        }
         let Some(data) = row.get("knowledge_delivery") else {
             continue;
         };
@@ -30,13 +25,20 @@ pub(super) fn summary(rows: &[Value]) -> Value {
         if data["status"] != "verify_revision" {
             missing += 1;
         }
+        // A hook reports its own output. A command records what it wrote.
+        let written = row["hook_delivery"] == "context" || data["written"] == true;
         if data["mode"] == "unchanged" {
             unchanged += 1;
-        } else if row["hook_delivery"] != "context" {
+        } else if !written {
             errors += 1;
         } else if included > 0 {
             emitted += 1;
             sent_bytes += included;
+            // Rows from before the moments existed name none.
+            let moment = data["moment"].as_str().unwrap_or_default();
+            if let Some(count) = moments[moment].as_u64() {
+                moments[moment] = json!(count + 1);
+            }
         }
     }
     if samples == 0 && invalid == 0 {
@@ -44,7 +46,8 @@ pub(super) fn summary(rows: &[Value]) -> Value {
     }
     json!({"samples":samples,"invalid":invalid,"unchanged":unchanged,
         "without_evidence":missing,"with_evidence_emitted":emitted,"output_unconfirmed":errors,
-        "selected_bytes":selected_bytes,"emitted_bytes":sent_bytes})
+        "selected_bytes":selected_bytes,"emitted_bytes":sent_bytes,
+        "emitted_by_moment":moments})
 }
 
 fn validate(data: &Value) -> Option<(u64, u64)> {
@@ -89,10 +92,16 @@ fn distinguish_rendered_failed_and_suppressed_context() {
     repeated["knowledge_delivery"]["included_bytes"] = json!(0);
     let mut invalid = sent.clone();
     invalid["knowledge_delivery"]["selected_bytes"] = json!(5000);
-    let v = summary(&[sent, error, repeated, invalid]);
+    let mut refusal = sent.clone();
+    refusal["command"] = json!("submit");
+    refusal["hook_delivery"] = Value::Null;
+    refusal["knowledge_delivery"]["moment"] = json!("refusal");
+    refusal["knowledge_delivery"]["written"] = json!(true);
+    let v = summary(&[sent, error, repeated, invalid, refusal]);
     assert_eq!(
         v,
-        json!({"samples":3,"invalid":1,"unchanged":1,"without_evidence":0,"with_evidence_emitted":1,"output_unconfirmed":1,"selected_bytes":36,"emitted_bytes":12})
+        json!({"samples":4,"invalid":1,"unchanged":1,"without_evidence":0,"with_evidence_emitted":2,"output_unconfirmed":1,"selected_bytes":48,"emitted_bytes":24,
+            "emitted_by_moment":{"start":0,"touch":0,"refusal":1,"recheck":0}})
     );
     assert!(summary(&[json!({"command":"status"})]).is_null());
 }

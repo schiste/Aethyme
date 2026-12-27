@@ -483,3 +483,185 @@ fn a_value_toml_cannot_serialize_is_refused_not_rendered_empty() {
     let rendered = yaml("schema: 1\n").unwrap().to_toml_string().unwrap();
     assert_eq!(rendered.trim(), "schema = 1");
 }
+
+#[test]
+fn formats_have_one_stable_name_and_extension() {
+    for (format, name) in [(ConfigFormat::Toml, "toml"), (ConfigFormat::Yaml, "yaml")] {
+        assert_eq!(format.as_str(), name);
+        assert_eq!(format.extension(), name);
+        assert_eq!(format.to_string(), name);
+    }
+    assert_eq!(
+        relpath_for("gates", ConfigFormat::Yaml),
+        ".aethyme/gates.yaml"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn metadata_errors_other_than_absence_are_reported() {
+    let dir = scratch();
+    std::fs::write(dir.join("file"), "").unwrap();
+    let below_a_file = dir.join("file").join(".aethyme");
+    let error = present_config_paths_checked(&below_a_file, "gates").unwrap_err();
+    assert_eq!(error.code(), "config_read_failed");
+    assert_eq!(error.path(), Some(below_a_file.as_path()));
+
+    // A file name longer than the filesystem allows cannot be inspected.
+    let long = "a".repeat(300);
+    let error = present_config_paths_checked(&dir, &long).unwrap_err();
+    assert_eq!(error.code(), "config_read_failed");
+    assert_eq!(
+        error.path(),
+        Some(dir.join(format!("{long}.toml")).as_path())
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_empty_directory_label_reads_bare_file_names() {
+    let mut asked = Vec::new();
+    let found: Result<_, ConfigSourceError> = read_config_text_with("", "gates", |path| {
+        asked.push(path.to_string());
+        Ok(None)
+    });
+    assert_eq!(found, Ok(None));
+    assert_eq!(asked, ["gates.toml", "gates.yaml", "gates.yml"]);
+}
+
+#[test]
+fn the_extension_selects_the_format_and_toml_is_the_fallback() {
+    let yaml_document = parse_config_text_at("x.yml", "a: 1\n").unwrap();
+    assert_eq!(yaml_document.format, ConfigFormat::Yaml);
+    let other = parse_config_text_at("x.conf", "a = 1\n").unwrap();
+    assert_eq!(other.format, ConfigFormat::Toml);
+    assert_eq!(other.table(), yaml_document.table());
+    assert_eq!(other.table()["a"], toml::Value::Integer(1));
+    assert_eq!(other.spans.len(), 1);
+    assert!(!other.spans.is_empty());
+    assert!(ConfigSpans::default().is_empty());
+}
+
+#[test]
+fn brackets_inside_a_quoted_key_are_not_array_indices() {
+    let document = toml_doc("[[\"g[1]\"]]\nname = \"x\"\n").unwrap();
+    assert_eq!(
+        document.location("\"g[1]\".name"),
+        Some(Location { line: 2, column: 1 })
+    );
+    assert_eq!(join_key_path("a", "b c\"\\"), "a.\"b c\\\"\\\\\"");
+}
+
+#[test]
+fn a_value_at_a_key_path_deserializes_or_names_where_it_failed() {
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct Flag {
+        enabled: bool,
+    }
+    let document = toml_doc("name = \"ci\"\n[review]\nenabled = \"no\"\n").unwrap();
+    assert_eq!(
+        document.deserialize_at::<String>(&["name"]),
+        Ok(Some("ci".into()))
+    );
+    assert_eq!(
+        document.deserialize_at::<String>(&["absent", "x"]),
+        Ok(None)
+    );
+    let whole = document.deserialize::<String>().unwrap_err().to_string();
+    assert!(
+        whole.starts_with("gates.toml: invalid type: map"),
+        "{whole}"
+    );
+    let scalar = document.deserialize_at::<bool>(&["name"]).unwrap_err();
+    assert_eq!(scalar.code(), "config_type");
+    assert!(
+        scalar.to_string().starts_with("gates.toml:1:1 (name): "),
+        "{scalar}"
+    );
+    let nested = document.deserialize_at::<Flag>(&["review"]).unwrap_err();
+    assert!(
+        nested
+            .to_string()
+            .starts_with("gates.toml:3:1 (review.enabled): "),
+        "{nested}"
+    );
+}
+
+#[test]
+fn datetimes_are_tagged_in_the_normalised_bytes() {
+    let document = toml_doc("at = 1979-05-27T07:32:00Z\n").unwrap();
+    assert_eq!(
+        String::from_utf8(document.normalized_bytes()).unwrap(),
+        "aethyme-config-normalized/v1\nt1{k2:atd20:1979-05-27T07:32:00Z}"
+    );
+}
+
+#[test]
+fn an_ambiguity_is_reported_against_its_first_twin() {
+    let error = ConfigSourceError::Ambiguous {
+        stem: "gates".into(),
+        paths: vec![PathBuf::from("gates.toml"), PathBuf::from("gates.yaml")],
+    };
+    assert_eq!(error.path(), Some(Path::new("gates.toml")));
+}
+
+#[test]
+fn yaml_syntax_errors_and_quoted_merge_keys_are_refused() {
+    assert_eq!(yaml("a: [\n").unwrap_err().code(), "yaml_syntax");
+    let merge = yaml("'<<': 1\n").unwrap_err();
+    assert_eq!(merge.code(), "yaml_merge_key");
+    assert!(
+        merge.to_string().starts_with("gates.yaml:1:1 (\"<<\"): "),
+        "{merge}"
+    );
+}
+
+#[test]
+fn yaml_special_floats_and_anchored_or_aliased_keys_are_judged_by_their_form() {
+    for text in [".inf: a\n", ".NaN: a\n", "a: &k x\n*k : b\n"] {
+        assert_eq!(
+            yaml(text).unwrap_err().code(),
+            "yaml_non_string_key",
+            "{text:?}"
+        );
+    }
+    for text in ["&k name: v\n", "outer: {&k name: v}\n"] {
+        assert!(yaml(text).is_ok(), "{text:?}");
+    }
+}
+
+#[test]
+fn yaml_floats_reached_through_an_alias_keep_their_type() {
+    let document = yaml("a: &x [1.5]\nb: *x\n").unwrap();
+    assert_eq!(document.value["b"], document.value["a"]);
+}
+
+#[test]
+fn a_stem_outside_the_served_list_still_recognises_its_twins() {
+    assert!(is_config_twin(".aethyme/custom.yaml", "custom"));
+    assert!(!is_config_twin(".aethyme/other.yaml", "custom"));
+}
+
+#[test]
+fn reading_from_a_directory_defaults_renders_and_reports() {
+    let dir = scratch();
+    assert_eq!(
+        config_path_or_default(&dir, "gates").unwrap(),
+        dir.join("gates.toml")
+    );
+    assert_eq!(read_config_toml(&dir, "gates").unwrap(), None);
+    std::fs::write(dir.join("gates.yaml"), "schema: 1\n").unwrap();
+    assert_eq!(
+        read_config_toml(&dir, "gates").unwrap(),
+        Some((dir.join("gates.yaml"), "schema = 1\n".to_string()))
+    );
+    // Not UTF-8: present, but unreadable as text.
+    std::fs::write(dir.join("gates.yaml"), [0xFF]).unwrap();
+    let error = read_config_text(&dir, "gates").unwrap_err();
+    assert_eq!(error.code(), "config_read_failed");
+    assert!(
+        error.to_string().starts_with("read ") && error.to_string().contains("gates.yaml: "),
+        "{error}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

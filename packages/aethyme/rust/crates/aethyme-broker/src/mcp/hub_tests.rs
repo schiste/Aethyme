@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use super::hub::{
     FIRST_START_RETRY_BUDGET, HubConfig, HubPaths, UNHEALTHY_FILE, UNHEALTHY_FOR, UpstreamRecord,
     build_identity, process_start, reap_recorded_upstreams, serve, start_retry_sleeps,
-    unhealthy_left, unhealthy_reason, write_record,
+    unhealthy_for, unhealthy_left, unhealthy_reason, write_record,
 };
 use super::jsonrpc::{self, read_message};
 use super::mux::{INVALID_REQUEST, METHOD_NOT_FOUND};
@@ -607,6 +607,12 @@ fn an_initialize_that_never_answers_marks_the_key_unhealthy() {
         unhealthy_reason(&hub.paths.directory, &key('h')).as_deref(),
         Some("initialize_timeout")
     );
+    // One slow start must not turn every client away for ten minutes.
+    let marks = std::fs::read(hub.paths.directory.join(UNHEALTHY_FILE)).unwrap();
+    let marks: Value = serde_json::from_slice(&marks).unwrap();
+    let until = marks[key('h')]["until_ms"].as_u64().unwrap();
+    assert!(until <= super::telemetry::now_ms() + 30_000);
+    assert_eq!(unhealthy_for("crashes"), UNHEALTHY_FOR);
 }
 
 #[test]

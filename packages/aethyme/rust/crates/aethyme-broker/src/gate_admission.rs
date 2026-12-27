@@ -30,9 +30,28 @@
 //! first ([`load_would_wait`]), so a wait never keeps another submit out of
 //! a slot.
 
+use crate::gates::{Gate, GateConfigError, GateProgressSink};
 use std::time::Duration;
 
-use crate::gates::{Gate, GateConfigError, GateProgressSink};
+mod admission_host;
+mod admit;
+mod idle;
+mod load_limits;
+mod load_sample;
+
+pub(crate) use admission_host::AdmissionHost;
+pub(crate) use admission_host::SystemAdmissionHost;
+pub(crate) use admit::admit;
+pub(crate) use admit::describe;
+pub(crate) use admit::describe_load;
+pub(crate) use admit::load_would_wait;
+pub(crate) use idle::IDLE_CPUS_ENV;
+pub(crate) use idle::admit_gate_with;
+pub(crate) use idle::idle_cpus;
+pub(crate) use load_limits::effective_max_load_per_cpu;
+pub(crate) use load_limits::parse_max_load_per_cpu;
+pub(crate) use load_limits::timeout_seconds_for_load;
+pub(crate) use load_sample::LoadSample;
 
 /// Gates at or above this cost are admitted by host load without opting in.
 pub(crate) const EXPENSIVE_GATE_MIN_COST: i64 = 3;
@@ -66,42 +85,6 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// How often a still-waiting gate reports progress.
 const REPORT_INTERVAL: Duration = Duration::from_secs(30);
 
-/// One reading of the host's load.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct LoadSample {
-    pub load_1m: f64,
-    pub cpus: i64,
-}
-
-impl LoadSample {
-    fn per_cpu(self) -> f64 {
-        self.load_1m / self.cpus.max(1) as f64
-    }
-}
-
-/// Where admission reads the load and how it waits. Production reads the
-/// kernel and sleeps; tests inject a scripted load and a virtual clock, so no
-/// test depends on the real host's load.
-pub(crate) trait AdmissionHost {
-    fn sample(&self) -> Option<LoadSample>;
-    fn sleep(&self, duration: Duration);
-}
-
-pub(crate) struct SystemAdmissionHost;
-
-impl AdmissionHost for SystemAdmissionHost {
-    fn sample(&self) -> Option<LoadSample> {
-        Some(LoadSample {
-            load_1m: crate::gates::load_average_1m()?,
-            cpus: crate::gates::logical_cpu_count()?,
-        })
-    }
-
-    fn sleep(&self, duration: Duration) {
-        std::thread::sleep(duration);
-    }
-}
-
 /// What admission decided, for callers and tests.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Admission {
@@ -118,193 +101,6 @@ pub(crate) enum Admission {
         last: LoadSample,
         threshold: f64,
     },
-}
-
-/// Parse the optional per-gate `max_load_per_cpu` key. Integers are accepted
-/// (`max_load_per_cpu = 4`); zero, negative, and non-finite values are not,
-/// because a threshold nothing can satisfy would only ever delay the gate.
-pub(crate) fn parse_max_load_per_cpu(
-    entry: &toml::Value,
-    gate: &str,
-) -> Result<Option<f64>, GateConfigError> {
-    let Some(value) = entry.get("max_load_per_cpu") else {
-        return Ok(None);
-    };
-    let number = value
-        .as_float()
-        .or_else(|| value.as_integer().map(|integer| integer as f64));
-    match number {
-        Some(number) if number.is_finite() && number > 0.0 => Ok(Some(number)),
-        _ => Err(GateConfigError::Parse(format!(
-            "gate {gate:?}: max_load_per_cpu must be a positive number"
-        ))),
-    }
-}
-
-/// The threshold that applies to a gate, or `None` when the gate is not
-/// admitted by load.
-pub(crate) fn effective_max_load_per_cpu(cost: i64, configured: Option<f64>) -> Option<f64> {
-    configured.or((cost >= EXPENSIVE_GATE_MIN_COST).then_some(DEFAULT_MAX_LOAD_PER_CPU))
-}
-
-/// Scale a configured deadline in proportion to the load-per-CPU reading
-/// captured as the command starts. Only load-admitted gates scale. A missing
-/// or invalid measurement preserves the configured deadline, and the hard
-/// multiplier ceiling keeps every resulting deadline bounded.
-pub(crate) fn timeout_seconds_for_load(
-    timeout_seconds: Option<u64>,
-    cost: i64,
-    configured_max_load_per_cpu: Option<f64>,
-    load_1m_start: Option<f64>,
-    cpu_count: Option<i64>,
-) -> Option<u64> {
-    let timeout_seconds = timeout_seconds?;
-    let Some(admission_limit) = effective_max_load_per_cpu(cost, configured_max_load_per_cpu)
-    else {
-        return Some(timeout_seconds);
-    };
-    let (Some(load_1m), Some(cpu_count)) = (load_1m_start, cpu_count) else {
-        return Some(timeout_seconds);
-    };
-    if !load_1m.is_finite() || load_1m < 0.0 || cpu_count <= 0 {
-        return Some(timeout_seconds);
-    }
-
-    let multiplier = (load_1m / cpu_count as f64)
-        .max(1.0)
-        .min(admission_limit.max(1.0))
-        .min(MAX_TIMEOUT_LOAD_MULTIPLIER);
-    if multiplier <= 1.0 {
-        return Some(timeout_seconds);
-    }
-
-    // Round up to the next millisecond-equivalent fraction of a second so
-    // scaling never produces a deadline shorter than the measured ratio.
-    let multiplier_millis = (multiplier * 1_000.0).ceil() as u128;
-    let scaled_millis = u128::from(timeout_seconds).saturating_mul(multiplier_millis);
-    let scaled_seconds = scaled_millis.saturating_add(999) / 1_000;
-    Some(scaled_seconds.min(u128::from(u64::MAX)) as u64)
-}
-
-/// Environment variable through which every gate command learns how many
-/// logical CPUs were idle as it started. Gates choose their own worker counts
-/// from it; the broker only reports the measurement. It is removed, not left
-/// inherited, when the load cannot be read, so a command never sizes itself
-/// on a number the broker did not measure.
-pub(crate) const IDLE_CPUS_ENV: &str = "AETHYME_GATE_IDLE_CPUS";
-
-/// Logical CPUs not covered by the one-minute load at gate start: the CPU
-/// count minus the load, rounded down and never negative. `None` when either
-/// reading is missing or invalid, so callers can tell "no capacity" from
-/// "not measured".
-pub(crate) fn idle_cpus(load_1m: Option<f64>, cpu_count: Option<i64>) -> Option<u64> {
-    let (load_1m, cpu_count) = (load_1m?, cpu_count?);
-    if !load_1m.is_finite() || load_1m < 0.0 || cpu_count <= 0 {
-        return None;
-    }
-    Some((cpu_count as f64 - load_1m).max(0.0).floor() as u64)
-}
-
-/// Resolve load admission for one configured gate using an injected host.
-/// Production supplies the system host; tests use deterministic samples.
-pub(crate) fn admit_gate_with(
-    gate: &Gate,
-    progress: &dyn GateProgressSink,
-    host: &dyn AdmissionHost,
-) -> Admission {
-    admit(
-        &gate.name,
-        effective_max_load_per_cpu(gate.cost, gate.max_load_per_cpu),
-        load_wait_bound(gate),
-        host,
-        progress,
-    )
-}
-
-/// Whether [`admit_gate_with`] would wait for this gate right now: the gate is
-/// load-admitted, has a wait budget, and one reading is above its threshold.
-/// Unreadable load never waits, as in [`admit`]. A submit verification uses
-/// this single reading to decide whether to give its slot back before waiting.
-pub(crate) fn load_would_wait(gate: &Gate, host: &dyn AdmissionHost) -> bool {
-    let Some(max) = effective_max_load_per_cpu(gate.cost, gate.max_load_per_cpu) else {
-        return false;
-    };
-    !load_wait_bound(gate).is_zero() && host.sample().is_some_and(|sample| sample.per_cpu() > max)
-}
-
-pub(crate) fn admit(
-    gate_name: &str,
-    max_load_per_cpu: Option<f64>,
-    bound: Duration,
-    host: &dyn AdmissionHost,
-    progress: &dyn GateProgressSink,
-) -> Admission {
-    let Some(max) = max_load_per_cpu else {
-        return Admission::NotApplicable;
-    };
-    if bound.is_zero() {
-        return Admission::NotApplicable;
-    }
-    let mut waited = Duration::ZERO;
-    let mut next_report = Duration::ZERO;
-    loop {
-        let Some(sample) = host.sample() else {
-            if !waited.is_zero() {
-                progress.report(&format!(
-                    "gate {gate_name} host load became unreadable after {}s; running now",
-                    waited.as_secs()
-                ));
-            }
-            return Admission::Unmeasured;
-        };
-        if sample.per_cpu() <= max {
-            if !waited.is_zero() {
-                progress.report(&format!(
-                    "gate {gate_name} admitted after {}s waiting for host load: {}",
-                    waited.as_secs(),
-                    describe(sample, max)
-                ));
-            }
-            return Admission::Admitted { waited };
-        }
-        if progress.early_verification_cancelled().is_some() || waited >= bound {
-            progress.report(&format!(
-                "gate {gate_name} host load wait bound of {}s reached ({}); deferring without starting the gate",
-                bound.as_secs(),
-                describe(sample, max)
-            ));
-            return Admission::BoundReached {
-                waited,
-                last: sample,
-                threshold: max,
-            };
-        }
-        if waited >= next_report {
-            progress.report(&format!(
-                "gate {gate_name} waiting for host load: {} (waited {}s of {}s)",
-                describe(sample, max),
-                waited.as_secs(),
-                bound.as_secs()
-            ));
-            next_report = waited + REPORT_INTERVAL;
-        }
-        let step = POLL_INTERVAL.min(bound - waited);
-        host.sleep(step);
-        waited += step;
-    }
-}
-
-pub(crate) fn describe(sample: LoadSample, max: f64) -> String {
-    format!("{}, max {:.2}", describe_load(sample), max)
-}
-
-pub(crate) fn describe_load(sample: LoadSample) -> String {
-    format!(
-        "load 1m {:.1}/{} cpus = {:.2} per cpu",
-        sample.load_1m,
-        sample.cpus,
-        sample.per_cpu()
-    )
 }
 
 #[cfg(test)]

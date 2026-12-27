@@ -20,6 +20,8 @@ from pathlib import Path
 
 from paired import HERE, MEASURES, codex_attempt, load_tasks, prepare, rep_environment, run, validate
 
+from aethyme_eval.stats import nearest_rank
+
 
 def dump(path, value):
     path.write_text(json.dumps(value, indent=2) + "\n")
@@ -419,7 +421,7 @@ def summary(rows):
         if not values:
             return {"n": 0}
         return {"n": len(values), "median": statistics.median(values),
-                "p90": values[(9 * len(values) - 1) // 10]}
+                "p90": nearest_rank(values)}
     result = {}
     for label, matches in (("all", lambda r: True), ("solo", lambda r: not r["concurrent"]),
                            ("concurrent", lambda r: r["concurrent"])):

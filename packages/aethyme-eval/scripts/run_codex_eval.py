@@ -16,6 +16,15 @@ import time
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from aethyme_eval.shared.leaks import (  # noqa: E402
+    GENERATED_ARTIFACTS,
+    PATH_LEAK_MARKERS,
+    artifacts_present,
+)
+from aethyme_eval.shared.leaks import collect_path_leaks as _collect_path_leaks  # noqa: E402
+from aethyme_eval.shared.proc import run_bounded  # noqa: E402
+
 # Checkout landmarks.
 #
 # This script lived at `packages/aethyme/scripts/eval/` until the
@@ -32,14 +41,6 @@ EVAL_PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 MONOREPO_ROOT = EVAL_PACKAGE_ROOT.parents[1]
 TOOL_PACKAGE_ROOT = MONOREPO_ROOT / "packages" / "aethyme"
 
-GENERATED_ARTIFACTS = (
-    ".codex",
-    ".aethyme",
-    ".chau7",
-    ".claude",
-    "AGENTS.md",
-    "CLAUDE.md",
-)
 COMMAND_OUTPUT_KEYS = {"aggregated_output", "output", "stdout", "stderr"}
 COMMAND_FIELD_KEYS = {"cmd", "command"}
 PLAYGROUND_FIXTURE_CADENCE = (
@@ -55,29 +56,11 @@ REQUIRED_PLAYGROUND_FIXTURES = dict(PLAYGROUND_FIXTURE_CADENCE)
 REQUIRED_PLAYGROUND_FIXTURE_ORDER = tuple(
     fixture_id for fixture_id, _label in PLAYGROUND_FIXTURE_CADENCE
 )
-GENERATED_ARTIFACT_LEAK_MARKERS = (
-    ".aethyme",
-    ".chau7",
-    ".codex",
-    ".claude",
-    "AGENTS.md",
-    "CLAUDE.md",
-    "graph_store.redb",
-)
-PATH_LEAK_MARKERS = GENERATED_ARTIFACT_LEAK_MARKERS
+GENERATED_ARTIFACT_LEAK_MARKERS = PATH_LEAK_MARKERS
 MAX_REPORTED_LEAKS = 20
 CODEX_EVAL_ENGINE_SOCKET_DIR = Path("/tmp/aethyme-codex-engine-sockets")
-_PATH_PREFIX = r"(?:^|[\s'\"`({\[<:=!,/])(?:\./)?"
-_PATH_SUFFIX = r"(?:/|$|[\s'\"`)}\]>:;,.])"
-_PATH_LEAK_PATTERNS = {
-    ".aethyme": re.compile(_PATH_PREFIX + r"\.aethyme" + _PATH_SUFFIX),
-    ".chau7": re.compile(_PATH_PREFIX + r"\.chau7" + _PATH_SUFFIX),
-    ".codex": re.compile(_PATH_PREFIX + r"\.codex" + _PATH_SUFFIX),
-    ".claude": re.compile(_PATH_PREFIX + r"\.claude" + _PATH_SUFFIX),
-    "AGENTS.md": re.compile(_PATH_PREFIX + r"AGENTS\.md" + _PATH_SUFFIX),
-    "CLAUDE.md": re.compile(_PATH_PREFIX + r"CLAUDE\.md" + _PATH_SUFFIX),
-    "graph_store.redb": re.compile(_PATH_PREFIX + r"graph_store\.redb" + _PATH_SUFFIX),
-}
+# A hung `codex exec` must end: exit 124 after this many seconds.
+DEFAULT_TIMEOUT_SECONDS = 3600
 
 
 def main() -> int:
@@ -114,9 +97,9 @@ def main() -> int:
         )
 
         started_at = time.monotonic()
-        result = subprocess.run(
+        result = run_bounded(
             command,
-            check=False,
+            timeout=float(os.environ.get("AETHYME_EVAL_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS)),
             capture_output=True,
             text=True,
             env=_codex_env(arm, tool_repo),
@@ -382,7 +365,7 @@ def _playground_roots() -> tuple[Path, ...]:
 
 
 def _assert_control_repo_clean(repo_path: Path) -> None:
-    leaked = [path for path in GENERATED_ARTIFACTS if (repo_path / path).exists()]
+    leaked = artifacts_present(repo_path)
     if leaked:
         raise ContractError(f"Control repo contains generated/tool artifacts: {', '.join(leaked)}")
 
@@ -784,45 +767,6 @@ def _collect_command_output_path_leaks_from_value(
             )
         return leaks
     return []
-
-
-def _collect_path_leaks(value: Any, source: str, *, path: str = "$") -> list[dict[str, str]]:
-    if isinstance(value, str):
-        return [
-            {
-                "source": source,
-                "path": path,
-                "marker": marker,
-                "excerpt": _leak_excerpt(value, marker),
-            }
-            for marker in _matched_path_leak_markers(value)
-        ]
-    if isinstance(value, list):
-        leaks: list[dict[str, str]] = []
-        for index, item in enumerate(value):
-            leaks.extend(_collect_path_leaks(item, source, path=f"{path}[{index}]"))
-        return leaks
-    if isinstance(value, dict):
-        leaks: list[dict[str, str]] = []
-        for item_key, item in value.items():
-            leaks.extend(_collect_path_leaks(item, source, path=f"{path}.{item_key}"))
-        return leaks
-    return []
-
-
-def _matched_path_leak_markers(value: str) -> list[str]:
-    return [marker for marker in PATH_LEAK_MARKERS if _PATH_LEAK_PATTERNS[marker].search(value)]
-
-
-def _leak_excerpt(value: str, marker: str) -> str:
-    index = value.find(marker)
-    if index < 0:
-        return value[:120]
-    start = max(0, index - 40)
-    end = min(len(value), index + len(marker) + 80)
-    prefix = "..." if start > 0 else ""
-    suffix = "..." if end < len(value) else ""
-    return f"{prefix}{value[start:end]}{suffix}"
 
 
 def _sum_command_outputs(value: Any, *, key: str | None = None) -> int:

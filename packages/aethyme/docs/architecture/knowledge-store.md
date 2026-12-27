@@ -1,6 +1,6 @@
 # Authoritative domain store (#2472)
 
-Last Updated: 2026-12-20
+Last Updated: 2026-12-23
 
 The graph-storage library exposes an experimental `knowledge` module.
 No command automatically enrolls a repository. Only isolated clones may
@@ -25,6 +25,10 @@ and safe number limits. One UTF-8 object per line, LF terminated, without
 null members. Requests and records have a 1 MiB bound. Shards have a
 32 MiB bound. The manifest inherits the 4,096 entries per map limit.
 Exhaustion stops publication and requires a reviewed format upgrade.
+
+An optional `delivery.json` beside the manifest holds
+[delivery rules](knowledge-service.md#delivery-rules). It is not a record and
+is not covered by the revision.
 
 A typed request binds expected revision, unique idempotency key and a
 sequence of Create, Link, Amend, Transition or Propose changes. Dry-run

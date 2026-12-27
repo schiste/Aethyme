@@ -29,6 +29,10 @@
 
 use std::fmt;
 
+mod accessors;
+mod constructors;
+mod conversions;
+
 /// Which class of failure occurred.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliErrorKind {
@@ -46,40 +50,6 @@ pub struct CliError {
     message: String,
 }
 
-impl CliError {
-    /// A usage error. The router exits 2 for these.
-    pub fn usage(message: impl Into<String>) -> Self {
-        Self {
-            kind: CliErrorKind::Usage,
-            message: message.into(),
-        }
-    }
-
-    /// A runtime failure. The router exits 1 for these.
-    pub fn runtime(message: impl Into<String>) -> Self {
-        Self {
-            kind: CliErrorKind::Runtime,
-            message: message.into(),
-        }
-    }
-
-    pub fn kind(&self) -> CliErrorKind {
-        self.kind
-    }
-
-    pub fn message(&self) -> &str {
-        &self.message
-    }
-
-    /// Process exit code for this error.
-    pub fn exit_code(&self) -> u8 {
-        match self.kind {
-            CliErrorKind::Usage => 2,
-            CliErrorKind::Runtime => 1,
-        }
-    }
-}
-
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
@@ -87,27 +57,6 @@ impl fmt::Display for CliError {
 }
 
 impl std::error::Error for CliError {}
-
-/// Propagating a bare message keeps its historical meaning: a runtime
-/// failure. Front ends that want the usage exit code return
-/// [`CliError::usage`] at the point where they detect misuse.
-impl From<String> for CliError {
-    fn from(message: String) -> Self {
-        Self::runtime(message)
-    }
-}
-
-impl From<&str> for CliError {
-    fn from(message: &str) -> Self {
-        Self::runtime(message.to_string())
-    }
-}
-
-impl From<std::io::Error> for CliError {
-    fn from(error: std::io::Error) -> Self {
-        Self::runtime(error.to_string())
-    }
-}
 
 #[cfg(test)]
 mod tests {

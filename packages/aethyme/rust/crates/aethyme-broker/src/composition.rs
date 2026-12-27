@@ -18,16 +18,18 @@
 //! Provisional until E1 (#650) closes D04–D06/D12: the outcome shape is
 //! internal and may change with the first composer profile.
 
-use std::path::Path;
-
-use aethyme_contracts::experimental_v0::SourceSnapshotId;
-
 use crate::collaboration_archive::{self, ArchiveError, CommitOid};
 use crate::merge::{
     PromoteConfig, SubmissionCommitOwnership, SubmissionIntegrationState,
     VERIFIED_AGAINST_INTEGRATION, VERIFIED_AGAINST_LOCAL_DEFAULT, VERIFIED_AGAINST_UPSTREAM,
 };
 use crate::{Broker, BrokerOpError};
+use aethyme_contracts::experimental_v0::SourceSnapshotId;
+use std::path::Path;
+
+mod codes;
+mod legacy;
+mod outcome;
 
 /// The profile ID of candidates the legacy Git replay produces.
 pub const LEGACY_GIT_REPLAY_PROFILE: &str = "legacy-git-replay/v0";
@@ -45,15 +47,6 @@ pub enum Producer {
     Resolver { profile: String },
 }
 
-impl Producer {
-    pub fn profile(&self) -> &str {
-        match self {
-            Self::LegacyGitReplay => LEGACY_GIT_REPLAY_PROFILE,
-            Self::Composer { profile } | Self::Resolver { profile } => profile,
-        }
-    }
-}
-
 /// How the candidate's content was actually merged, as observed, not as
 /// hoped. A producer that cannot tell whether a structural engine fell back
 /// to text reports `Hybrid` (plan §7.2).
@@ -68,18 +61,6 @@ pub enum CompositionMode {
     /// A bounded resolver wrote the content (#665). Never verified by being
     /// produced: the candidate is checked again as its own candidate.
     Synthesized,
-}
-
-impl CompositionMode {
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::Text => "text",
-            Self::Structural => "structural",
-            Self::Hybrid => "hybrid",
-            Self::Preserved => "preserved",
-            Self::Synthesized => "synthesized",
-        }
-    }
 }
 
 /// One contribution a candidate applies: its own change from `base` to
@@ -154,21 +135,6 @@ pub enum ConflictReason {
     DirectoryFile,
 }
 
-impl ConflictReason {
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::Content => "content",
-            Self::DeleteModify => "delete_modify",
-            Self::AddAdd => "add_add",
-            Self::Mode => "mode",
-            Self::Binary => "binary",
-            Self::MovedBlock => "moved_block",
-            Self::AmbiguousAnchor => "ambiguous_anchor",
-            Self::DirectoryFile => "directory_file",
-        }
-    }
-}
-
 /// Why construction was refused before any candidate could exist. The
 /// composer's codes are reserved here so every producer shares one
 /// vocabulary (plan §7.2, §7.3).
@@ -198,24 +164,6 @@ pub enum Refusal {
     OwnershipViolation,
 }
 
-impl Refusal {
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::UnknownBase => "unknown_base",
-            Self::DependencyCycle => "dependency_cycle",
-            Self::MissingInput => "missing_input",
-            Self::CompetingRevisions => "competing_revisions",
-            Self::FileNamespaceConflict => "file_namespace_conflict",
-            Self::BudgetExhausted => "budget_exhausted",
-            Self::InseparableSelection => "inseparable_selection",
-            Self::UnsafePlan => "unsafe_plan",
-            Self::UntrustedPolicy => "untrusted_policy",
-            Self::CheckoutDrift => "checkout_drift",
-            Self::OwnershipViolation => "ownership_violation",
-        }
-    }
-}
-
 /// Inputs the producer cannot represent at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unsupported {
@@ -235,18 +183,6 @@ pub enum Unsupported {
     /// The repository is a partial clone: the archive reads no source from
     /// one, so the candidate cannot be named.
     PartialClone,
-}
-
-impl Unsupported {
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::MergeCommit => "merge_commit",
-            Self::SnapshotEntry => "snapshot_entry",
-            Self::CommitShape => "commit_shape",
-            Self::TransformingAttribute => "transforming_attribute",
-            Self::PartialClone => "partial_clone",
-        }
-    }
 }
 
 /// The result of constructing one candidate.
@@ -270,209 +206,4 @@ pub enum CompositionOutcome {
         reason: Refusal,
         detail: String,
     },
-}
-
-impl CompositionOutcome {
-    /// `candidate`, `no_change`, `conflict`, or the unsupported or refusal
-    /// reason's own code.
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::Candidate(_) => "candidate",
-            Self::NoChange { .. } => "no_change",
-            Self::Conflict { .. } => "conflict",
-            Self::Unsupported { reason, .. } => reason.code(),
-            Self::Refused { reason, .. } => reason.code(),
-        }
-    }
-
-    pub fn candidate(&self) -> Option<&Candidate> {
-        match self {
-            Self::Candidate(candidate) => Some(candidate),
-            _ => None,
-        }
-    }
-}
-
-fn commit_oid(text: &str) -> Result<CommitOid, BrokerOpError> {
-    CommitOid::parse(text).map_err(BrokerOpError::CandidateSource)
-}
-
-impl Broker {
-    /// Build the candidate `submit` would gate on for `session_id`, without
-    /// queueing, gating, promoting, moving a ref or recording trust.
-    ///
-    /// The baseline is chosen as submit chooses it: the fetched default
-    /// branch under `verify-only`, otherwise the integration branch after the
-    /// follows-main refresh submit would perform (computed, not performed).
-    pub fn legacy_candidate(&self, session_id: i64) -> Result<CompositionOutcome, BrokerOpError> {
-        let session = self.store_ref().session(session_id)?;
-        let checkout = crate::git::GitRepo::discover(Path::new(&session.worktree_path))?;
-        // Submit's preflight, in submit's order: checkout identity, then
-        // lease ownership, then the baseline's policy.
-        let session_head =
-            match crate::merge::require_session_checkout_identity(&session, &checkout, None) {
-                Ok(head) => head,
-                Err(error @ BrokerOpError::SessionCheckoutDrift { .. }) => {
-                    return Ok(CompositionOutcome::Refused {
-                        reason: Refusal::CheckoutDrift,
-                        detail: error.to_string(),
-                    });
-                }
-                Err(error) => return Err(error),
-            };
-        let ownership = self.audit_submit_ownership_read_only(session_id)?;
-        if !ownership.ok {
-            return Ok(CompositionOutcome::Refused {
-                reason: Refusal::OwnershipViolation,
-                detail: ownership.failure_summary(),
-            });
-        }
-        let (baseline_source, base) = self.candidate_baseline()?;
-
-        let policy = crate::broker::gate_trust::policy_at_commit(self.repo_handle(), &base)?;
-        let main_root = self.main_root_path();
-        let host_state_dir = self.storage_context().host_state_dir.clone();
-        match crate::broker::gate_trust::assess_trusted_for_host_state(
-            &main_root,
-            host_state_dir.as_deref(),
-            &policy,
-            Some(self.store_ref()),
-        ) {
-            Ok(_) => {}
-            Err(error @ BrokerOpError::GatePolicyUntrusted { .. }) => {
-                return Ok(CompositionOutcome::Refused {
-                    reason: Refusal::UntrustedPolicy,
-                    detail: error.to_string(),
-                });
-            }
-            Err(error) => return Err(error),
-        }
-
-        let plan = self.build_submission_plan(&session, &session_head, &base)?;
-        let replay = match self.replay_submission_plan(&plan) {
-            Ok(replay) => replay,
-            Err(BrokerOpError::UnsafeSubmissionPlan { reason, .. }) => {
-                return Ok(CompositionOutcome::Refused {
-                    reason: Refusal::UnsafePlan,
-                    detail: reason,
-                });
-            }
-            Err(error @ BrokerOpError::UnsupportedSubmissionCommit { parent_count, .. }) => {
-                return Ok(CompositionOutcome::Unsupported {
-                    reason: if parent_count == 0 {
-                        Unsupported::CommitShape
-                    } else {
-                        Unsupported::MergeCommit
-                    },
-                    detail: error.to_string(),
-                });
-            }
-            Err(error) => return Err(error),
-        };
-        let baseline = commit_oid(&base)?;
-        if !replay.conflicts.is_empty() {
-            let conflicts = replay
-                .conflict_details
-                .iter()
-                .map(|detail| {
-                    Ok(CompositionConflict {
-                        path: detail.path.clone(),
-                        input: commit_oid(&detail.originating_commit)?,
-                        reason: ConflictReason::Content,
-                    })
-                })
-                .collect::<Result<_, BrokerOpError>>()?;
-            return Ok(CompositionOutcome::Conflict {
-                baseline,
-                conflicts,
-            });
-        }
-
-        let repo = self.repo_handle();
-        // Submit gates a primary-checkout session even when its tree equals
-        // the base: the follows-main refresh already moved integration onto
-        // its HEAD, and that movement is what gets verified.
-        let main_checkout_session = Path::new(&session.worktree_path) == self.main_root_path();
-        if replay.tree == repo.commit_tree_id(&base)? && !main_checkout_session {
-            return Ok(CompositionOutcome::NoChange { baseline });
-        }
-
-        let inputs = plan
-            .commits
-            .iter()
-            .filter(|commit| {
-                commit.ownership == SubmissionCommitOwnership::SessionOwned
-                    && commit.integration_state == SubmissionIntegrationState::Pending
-            })
-            .map(|commit| {
-                Ok(CandidateInput {
-                    base: commit_oid(&commit.parents[0])?,
-                    result: commit_oid(&commit.commit)?,
-                    base_snapshot: None,
-                    result_snapshot: None,
-                })
-            })
-            .collect::<Result<Vec<_>, BrokerOpError>>()?;
-        let commit = commit_oid(&repo.commit_tree(
-            &replay.tree,
-            &[&base],
-            &format!("chore(broker): candidate for session {session_id}"),
-            &crate::attribution::Attribution::broker_only(),
-        )?)?;
-        let subject =
-            match collaboration_archive::snapshot_of_commit(&self.main_root_path(), &commit) {
-                Ok(snapshot) => snapshot.id(),
-                Err(error) => {
-                    let reason = match &error {
-                        ArchiveError::UnsupportedEntry { .. }
-                        | ArchiveError::InvalidSnapshot(_) => Unsupported::SnapshotEntry,
-                        ArchiveError::UnsupportedFilter { .. } => {
-                            Unsupported::TransformingAttribute
-                        }
-                        ArchiveError::PartialClone { .. } => Unsupported::PartialClone,
-                        _ => return Err(BrokerOpError::CandidateSource(error)),
-                    };
-                    return Ok(CompositionOutcome::Unsupported {
-                        reason,
-                        detail: error.to_string(),
-                    });
-                }
-            };
-        let mode = if replay.retains_source_history() {
-            CompositionMode::Preserved
-        } else {
-            CompositionMode::Text
-        };
-        Ok(CompositionOutcome::Candidate(Candidate {
-            subject,
-            tree: replay.tree,
-            commit,
-            baseline,
-            baseline_source,
-            inputs,
-            producer: Producer::LegacyGitReplay,
-            mode,
-        }))
-    }
-
-    /// [`Broker::submission_base`] without its side effects: where the
-    /// integration branch is missing or behind the main checkout, submit
-    /// would create or fast-forward it first, so the base is the main
-    /// checkout's HEAD.
-    fn candidate_baseline(&self) -> Result<(&'static str, String), BrokerOpError> {
-        let repo = self.repo_handle();
-        if let Some((_, commit)) = repo.upstream_default() {
-            return Ok((VERIFIED_AGAINST_UPSTREAM, commit));
-        }
-        if let Some(ahead) = self.integration_ahead_of_local_default() {
-            return Ok((VERIFIED_AGAINST_LOCAL_DEFAULT, ahead.default_commit));
-        }
-        let config = PromoteConfig::load(&self.main_root_path());
-        let head = repo.head_commit()?;
-        let commit = match repo.resolve_ref(&config.branch) {
-            Some(commit) if commit == head || !repo.is_ancestor(&commit, &head) => commit,
-            _ => head,
-        };
-        Ok((VERIFIED_AGAINST_INTEGRATION, commit))
-    }
 }

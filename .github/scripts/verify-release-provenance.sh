@@ -77,17 +77,20 @@ else
   [ -n "$base" ] || fail "$SHA shares no history with main"
 fi
 
+# Here-strings, not pipes, into `grep -q`: it exits at the first match, the
+# writer can then die of SIGPIPE, and pipefail reads that as "no match". That
+# refuses an allowed file (v0.8.288) or skips a content check below.
 changed="$(git diff --no-renames --name-only "$base" "$SHA")"
 while IFS= read -r path; do
   [ -n "$path" ] || continue
-  printf '%s\n' "$ALLOWED" | grep -qxF -- "$path" || fail "release branch changes $path, which is not a release file; land it on main first"
+  grep -qxF -- "$path" <<<"$ALLOWED" || fail "release branch changes $path, which is not a release file; land it on main first"
 done <<<"$changed"
 
-if git diff --no-renames --name-only "$base" "$SHA" | grep -qx 'packages/aethyme/rust/Cargo.toml'; then
+if grep -qxF 'packages/aethyme/rust/Cargo.toml' <<<"$changed"; then
   bad="$(git diff --no-renames -U0 "$base" "$SHA" -- packages/aethyme/rust/Cargo.toml | grep '^[-+]' | grep -v '^\(+++\|---\)' | grep -v '^[-+]version = "[^"]*"$' || true)"
   [ -z "$bad" ] || fail "Cargo.toml changes more than the version line: $bad"
 fi
-if git diff --no-renames --name-only "$base" "$SHA" | grep -qx 'packages/aethyme/rust/Cargo.lock'; then
+if grep -qxF 'packages/aethyme/rust/Cargo.lock' <<<"$changed"; then
   git diff --no-renames -U1 "$base" "$SHA" -- packages/aethyme/rust/Cargo.lock | awk '
     /^(diff|index|---|\+\+\+)/ { next }
     /^@@/ { name = ""; next }

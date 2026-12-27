@@ -75,9 +75,13 @@ def apply(repo, patch, message):
 
 def main(scratch):
     scratch = Path(scratch).resolve()
+    marker = scratch / ".broker-selftest"
+    if scratch.exists() and any(scratch.iterdir()) and not marker.is_file():
+        raise SystemExit(f"refusing to delete {scratch}: not empty and not a previous selftest directory")
     if scratch.exists():
         shutil.rmtree(scratch)
     scratch.mkdir(parents=True)
+    marker.touch()
     spec = harness.load_tasks()
     tasks = {t["id"]: t for t in spec["tasks"]}
 
@@ -250,8 +254,8 @@ def main(scratch):
               "score c: integrated state passes all 12 tasks and 3 overlaps")
         check(h["broken_merges_reaching_main"] == 0, "score c: no red state on aethyme/integration")
         check(res["gatekeeping"]["broker_calls"].get("finish") == 1, "score c: broker verbs tallied")
-        check(h["tokens_total"] == 0 and h["wall_time_source"] == "missing",
-              "score c: missing telemetry degrades to zero/missing, not a crash")
+        check(h["tokens_total"] is None and h["wall_time_source"] == "missing",
+              "score c: missing telemetry stays unknown, not zero and not a crash")
 
     print(f"\n{len(FAILS)} failure(s)")
     return 1 if FAILS else 0

@@ -23,8 +23,14 @@ mod build_source_identity;
 mod composition_fixtures;
 #[path = "gate_validation.rs"]
 mod gate_validation;
+#[path = "installer_intel_mac.rs"]
+mod installer_intel_mac;
+#[path = "macos_release_proof.rs"]
+mod macos_release_proof;
 #[path = "pr_monitor_script.rs"]
 mod pr_monitor_script;
+#[path = "skill_index_size.rs"]
+mod skill_index_size;
 #[path = "skill_surface_parity.rs"]
 mod skill_surface_parity;
 #[path = "test_targets.rs"]

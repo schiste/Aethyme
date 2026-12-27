@@ -153,3 +153,21 @@ fn empty_scope_unknowns_and_expiring_exceptions() {
     ctx.now_ms = 101;
     assert!(!evaluate(&base, &next, &ctx).passes());
 }
+
+#[test]
+fn a_record_whose_domain_is_missing_has_no_effective_policy() {
+    let (mut base, context) = fixture();
+    base.entries.remove(HOME);
+    let mut next = base.clone();
+    next.entries.get_mut(ID).unwrap().node.partial = true;
+    let mut report = Report::default();
+    report.protect(&base, &next, &context);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|finding| finding.reason == "unresolved effective policy"),
+        "{:?}",
+        report.findings
+    );
+}

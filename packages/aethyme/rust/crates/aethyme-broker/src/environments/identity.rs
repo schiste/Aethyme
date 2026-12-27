@@ -13,6 +13,14 @@
 
 use serde::{Deserialize, Serialize};
 
+mod observation;
+mod presence;
+
+pub(crate) use presence::group_exists;
+#[cfg(test)]
+use presence::presence_from_kill;
+use presence::{observe_pid_start_time, process_presence};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessIdentity {
     pub pid: i32,
@@ -33,112 +41,11 @@ pub enum Observation {
     Unproven,
 }
 
-impl ProcessIdentity {
-    /// Capture the identity of a running process. `None` if it has already
-    /// exited or the platform cannot report a start time.
-    pub fn capture(pid: i32) -> Option<Self> {
-        if pid <= 0 {
-            return None;
-        }
-        let start_time = crate::gates::process_start_time(pid)?;
-        // SAFETY: getpgid has no memory-safety preconditions.
-        let pgid = unsafe { libc::getpgid(pid) };
-        if pgid <= 0 {
-            return None;
-        }
-        Some(Self {
-            pid,
-            pgid,
-            start_time,
-        })
-    }
-
-    pub fn observe(&self) -> Observation {
-        match self.observe_process() {
-            Observation::Alive => {
-                // SAFETY: getpgid has no memory-safety preconditions.
-                let pgid = unsafe { libc::getpgid(self.pid) };
-                if pgid == self.pgid {
-                    Observation::Alive
-                } else {
-                    Observation::Unproven
-                }
-            }
-            Observation::Unproven => Observation::Unproven,
-            Observation::Gone if group_exists(self.pgid) => {
-                // The leader exited but members of a group with that id
-                // remain. A new process cannot reuse a pgid while any member
-                // lives, but the leader's start time is gone, so ownership
-                // can no longer be proven from here.
-                Observation::Unproven
-            }
-            Observation::Gone => Observation::Gone,
-        }
-    }
-
-    /// Observe only the recorded PID and start time. Busy `env exec` markers
-    /// intentionally use this narrower proof because their command shares
-    /// the invoking process group, which can outlive the command.
-    pub(crate) fn observe_process(&self) -> Observation {
-        let observed_start = crate::gates::process_start_time(self.pid);
-        let presence = if observed_start.is_none() {
-            process_presence(self.pid)
-        } else {
-            ProcessPresence::Unknown
-        };
-        observe_pid_start_time(self.start_time, observed_start, presence)
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProcessPresence {
     Present,
     Absent,
     Unknown,
-}
-
-fn observe_pid_start_time(
-    recorded_start: u64,
-    observed_start: Option<u64>,
-    presence: ProcessPresence,
-) -> Observation {
-    match observed_start {
-        Some(start) if start == recorded_start => Observation::Alive,
-        Some(_) => Observation::Unproven,
-        None => match presence {
-            ProcessPresence::Absent => Observation::Gone,
-            ProcessPresence::Present | ProcessPresence::Unknown => Observation::Unproven,
-        },
-    }
-}
-
-fn presence_from_kill(result: i32, errno: Option<i32>) -> ProcessPresence {
-    if result == 0 || errno == Some(libc::EPERM) {
-        ProcessPresence::Present
-    } else if errno == Some(libc::ESRCH) {
-        ProcessPresence::Absent
-    } else {
-        ProcessPresence::Unknown
-    }
-}
-
-fn process_presence(pid: i32) -> ProcessPresence {
-    if pid <= 0 {
-        return ProcessPresence::Unknown;
-    }
-    // SAFETY: signal 0 performs only the existence and permission check.
-    let result = unsafe { libc::kill(pid, 0) };
-    presence_from_kill(result, std::io::Error::last_os_error().raw_os_error())
-}
-
-pub(crate) fn group_exists(pgid: i32) -> bool {
-    if pgid <= 0 {
-        return false;
-    }
-    // SAFETY: signal 0 performs only the existence and permission check.
-    let result = unsafe { libc::killpg(pgid, 0) };
-    presence_from_kill(result, std::io::Error::last_os_error().raw_os_error())
-        != ProcessPresence::Absent
 }
 
 #[cfg(test)]

@@ -54,9 +54,11 @@ def append(path, record):
 
 
 def read_jsonl(path):
+    """Complete records only: another process may be in the middle of a line."""
     if not Path(path).exists():
         return []
-    return [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
+    text = Path(path).read_text()
+    return [json.loads(line) for line in text[:text.rfind("\n") + 1].splitlines() if line.strip()]
 
 
 def run_tests(cwd):
@@ -158,7 +160,11 @@ def cmd_serve(root, once):
     while True:
         todo = pending(root)
         for entry in todo:
-            rec = process(root, entry)
+            try:
+                rec = process(root, entry)
+            except RuntimeError as error:  # one bad entry must not stop the queue
+                rec = {"ts": now(), "task": entry["task"], "attempt": entry["attempt"],
+                       "sha": entry["sha"], "result": "queue_error", "detail": str(error)[-1500:]}
             append(root / "merge_log.jsonl", rec)
             print(f"{rec['ts']} {rec['task']}#{rec['attempt']}: {rec['result']}", flush=True)
         if once and not pending(root):

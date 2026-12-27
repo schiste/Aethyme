@@ -14,6 +14,41 @@
 //! So the check is not an optimisation. It is the difference between a
 //! diagnosable refusal and a plausible, cacheable lie.
 
+mod directory_usage;
+mod gibibytes;
+mod refusal;
+mod simulated;
+mod urgency;
+mod volume;
+mod volume_for;
+
+pub(crate) use directory_usage::directory_usage_best_effort;
+pub(crate) use directory_usage::directory_usage_bounded;
+pub(crate) use directory_usage::directory_usage_without_following_links;
+pub(crate) use gibibytes::format_gibibytes;
+use gibibytes::gibibytes;
+pub use refusal::refusal;
+pub use refusal::refusal_with_gate_cache;
+pub(crate) use refusal::refusal_with_headroom;
+pub(crate) use refusal::refusal_with_headroom_and_gate_cache;
+use simulated::simulated_available_bytes;
+#[cfg(test)]
+use simulated::simulated_available_bytes_from;
+use simulated::simulated_available_inodes;
+#[cfg(test)]
+use simulated::simulated_available_inodes_from;
+#[cfg(test)]
+use urgency::sweep_urgency;
+pub(crate) use urgency::sweep_urgency_with_inodes;
+pub use volume::available_bytes;
+pub(crate) use volume::available_headroom;
+pub(crate) use volume::available_headroom_at_or_above;
+#[cfg(test)]
+use volume::headroom_from_counts;
+pub(crate) use volume_for::available_bytes_for;
+pub(crate) use volume_for::available_headroom_at_or_above_for;
+pub(crate) use volume_for::available_headroom_for;
+
 /// Free bytes a gate should have before it is allowed to start.
 ///
 /// A debug build of this workspace is several gigabytes, and cargo writes
@@ -46,198 +81,6 @@ pub(crate) struct DirectoryUsage {
     pub inodes: u64,
 }
 
-/// Whether a walk meets this filesystem object for the first time.
-///
-/// Only an object that can be reached twice is remembered: a directory, or a
-/// file with more than one hard link. A single-link file is met once by
-/// construction, so remembering it would cost memory per file (about 50 MB per
-/// million) for nothing.
-fn first_visit(
-    seen: &mut std::collections::HashSet<(u64, u64)>,
-    metadata: &std::fs::Metadata,
-) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    if metadata.is_dir() || metadata.nlink() > 1 {
-        seen.insert((metadata.dev(), metadata.ino()))
-    } else {
-        true
-    }
-}
-
-/// Measure one path without following symlinks. Directories and symlinks
-/// consume inodes too; only regular-file lengths contribute bytes.
-pub(crate) fn directory_usage_without_following_links(
-    path: &std::path::Path,
-) -> std::io::Result<DirectoryUsage> {
-    let _span = crate::phase_telemetry::span("size_walk");
-    fn visit(
-        path: &std::path::Path,
-        usage: &mut DirectoryUsage,
-        seen: &mut std::collections::HashSet<(u64, u64)>,
-        deadline: Option<std::time::Instant>,
-    ) -> std::io::Result<()> {
-        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "directory measurement budget expired",
-            ));
-        }
-        let metadata = std::fs::symlink_metadata(path)?;
-        let first_link = first_visit(seen, &metadata);
-        if first_link {
-            usage.inodes = usage.inodes.saturating_add(1);
-        }
-        // Preserve the established logical byte total for hard-linked paths;
-        // inode accounting deduplicates the shared filesystem object.
-        if metadata.is_file() {
-            usage.bytes = usage.bytes.saturating_add(metadata.len());
-        }
-        if metadata.is_dir() && first_link {
-            for entry in std::fs::read_dir(path)? {
-                visit(&entry?.path(), usage, seen, deadline)?;
-            }
-        }
-        Ok(())
-    }
-
-    let mut usage = DirectoryUsage::default();
-    visit(
-        path,
-        &mut usage,
-        &mut std::collections::HashSet::new(),
-        None,
-    )?;
-    Ok(usage)
-}
-
-/// Best-effort counterpart for status reports: inaccessible entries are
-/// skipped while the rest of the tree remains useful.
-pub(crate) fn directory_usage_best_effort(path: &std::path::Path) -> DirectoryUsage {
-    fn visit(
-        path: &std::path::Path,
-        usage: &mut DirectoryUsage,
-        seen: &mut std::collections::HashSet<(u64, u64)>,
-    ) {
-        let Ok(metadata) = std::fs::symlink_metadata(path) else {
-            return;
-        };
-        let first_link = first_visit(seen, &metadata);
-        if first_link {
-            usage.inodes = usage.inodes.saturating_add(1);
-        }
-        // Preserve the established logical byte total for hard-linked paths;
-        // inode accounting deduplicates the shared filesystem object.
-        if metadata.is_file() {
-            usage.bytes = usage.bytes.saturating_add(metadata.len());
-        }
-        if metadata.is_dir() && first_link {
-            let Ok(entries) = std::fs::read_dir(path) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                visit(&entry.path(), usage, seen);
-            }
-        }
-    }
-
-    let mut usage = DirectoryUsage::default();
-    visit(path, &mut usage, &mut std::collections::HashSet::new());
-    usage
-}
-
-/// Measure a tree, returning neither partial bytes nor partial inode counts
-/// when the caller's budget expires.
-pub(crate) fn directory_usage_bounded(
-    path: &std::path::Path,
-    deadline: std::time::Instant,
-) -> Option<DirectoryUsage> {
-    let _span = crate::phase_telemetry::span("size_walk");
-    fn visit(
-        path: &std::path::Path,
-        usage: &mut DirectoryUsage,
-        seen: &mut std::collections::HashSet<(u64, u64)>,
-        deadline: std::time::Instant,
-    ) -> std::io::Result<()> {
-        if std::time::Instant::now() >= deadline {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "directory measurement budget expired",
-            ));
-        }
-        let metadata = std::fs::symlink_metadata(path)?;
-        let first_link = first_visit(seen, &metadata);
-        if first_link {
-            usage.inodes = usage.inodes.saturating_add(1);
-        }
-        // Preserve the established logical byte total for hard-linked paths;
-        // inode accounting deduplicates the shared filesystem object.
-        if metadata.is_file() {
-            usage.bytes = usage.bytes.saturating_add(metadata.len());
-        }
-        if metadata.is_dir() && first_link {
-            for entry in std::fs::read_dir(path)? {
-                visit(&entry?.path(), usage, seen, deadline)?;
-            }
-        }
-        Ok(())
-    }
-
-    let mut usage = DirectoryUsage::default();
-    visit(
-        path,
-        &mut usage,
-        &mut std::collections::HashSet::new(),
-        deadline,
-    )
-    .ok()?;
-    Some(usage)
-}
-
-/// Free space on the filesystem holding `path`, or `None` when it cannot be
-/// determined.
-///
-/// Unknown is not treated as low: refusing every gate because `statvfs` failed
-/// would be worse than the problem, and the build's own errors remain the
-/// fallback.
-pub(crate) fn available_headroom(path: &std::path::Path) -> Option<DiskHeadroom> {
-    use std::os::unix::ffi::OsStrExt;
-    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    // SAFETY: c_path is a valid NUL-terminated string that outlives the call,
-    // and stat is fully initialised by the callee on success.
-    unsafe {
-        let mut stat: libc::statvfs = std::mem::zeroed();
-        if libc::statvfs(c_path.as_ptr(), &mut stat) != 0 {
-            return None;
-        }
-        Some(headroom_from_counts(
-            stat.f_bavail as u64 * stat.f_frsize as u64,
-            stat.f_files as u64,
-            stat.f_favail as u64,
-        ))
-    }
-}
-
-/// Builds the reading from statvfs counts: a filesystem reporting zero
-/// total inodes keeps no count, so its inode headroom is unknown.
-fn headroom_from_counts(bytes: u64, total_inodes: u64, available_inodes: u64) -> DiskHeadroom {
-    DiskHeadroom {
-        bytes,
-        inodes: (total_inodes != 0).then_some(available_inodes),
-    }
-}
-
-pub fn available_bytes(path: &std::path::Path) -> Option<u64> {
-    available_headroom(path).map(|headroom| headroom.bytes)
-}
-
-/// The nearest existing ancestor carries the same filesystem as a missing
-/// path that will eventually be created beneath it.
-pub(crate) fn available_headroom_at_or_above(path: &std::path::Path) -> Option<DiskHeadroom> {
-    path.ancestors()
-        .filter(|ancestor| ancestor.exists())
-        .find_map(available_headroom)
-}
-
 /// Test-only: the free space, in bytes, every headroom decision for a
 /// throwaway repository reads instead of the host's.
 ///
@@ -255,83 +98,6 @@ pub const TEST_AVAILABLE_BYTES_ENV: &str = "AETHYME_TEST_AVAILABLE_BYTES";
 
 pub const TEST_AVAILABLE_INODES_ENV: &str = "AETHYME_TEST_AVAILABLE_INODES";
 
-/// Free space for a headroom decision about `path`, made on behalf of the
-/// repository whose checkout is `repository`.
-///
-/// Every broker decision -- admitting a gate, the status headroom row, a
-/// configured worktree root's floor, the sweep's urgency -- reads through
-/// here, so a simulated reading reaches all of them or none.
-pub(crate) fn available_bytes_for(
-    repository: &std::path::Path,
-    path: &std::path::Path,
-) -> Option<u64> {
-    simulated_available_bytes(repository).or_else(|| available_bytes(path))
-}
-
-/// [`available_bytes_at_or_above`] behind the same test seam as
-pub(crate) fn available_headroom_for(
-    repository: &std::path::Path,
-    path: &std::path::Path,
-) -> Option<DiskHeadroom> {
-    let measured = available_headroom(path);
-    let bytes =
-        simulated_available_bytes(repository).or_else(|| measured.map(|value| value.bytes))?;
-    let inodes =
-        simulated_available_inodes(repository).or_else(|| measured.and_then(|value| value.inodes));
-    Some(DiskHeadroom { bytes, inodes })
-}
-
-pub(crate) fn available_headroom_at_or_above_for(
-    repository: &std::path::Path,
-    path: &std::path::Path,
-) -> Option<DiskHeadroom> {
-    let measured = available_headroom_at_or_above(path);
-    let bytes =
-        simulated_available_bytes(repository).or_else(|| measured.map(|value| value.bytes))?;
-    let inodes =
-        simulated_available_inodes(repository).or_else(|| measured.and_then(|value| value.inodes));
-    Some(DiskHeadroom { bytes, inodes })
-}
-
-fn simulated_available_bytes(repository: &std::path::Path) -> Option<u64> {
-    simulated_available_bytes_from(
-        std::env::var_os(TEST_AVAILABLE_BYTES_ENV).as_deref(),
-        repository,
-    )
-}
-
-fn simulated_available_inodes(repository: &std::path::Path) -> Option<u64> {
-    simulated_available_inodes_from(
-        std::env::var_os(TEST_AVAILABLE_INODES_ENV).as_deref(),
-        repository,
-    )
-}
-
-fn simulated_available_inodes_from(
-    value: Option<&std::ffi::OsStr>,
-    repository: &std::path::Path,
-) -> Option<u64> {
-    let inodes = value?.to_str()?.trim().parse().ok()?;
-    crate::host_state::path_is_ephemeral(repository).then_some(inodes)
-}
-
-/// [`simulated_available_bytes`] with the environment value supplied, so the
-/// narrowing is tested without mutating the process environment.
-///
-/// A value of `@<file>` reads the byte count from that file on every call,
-/// so a test's gate command can lower the reading while it runs (#288).
-fn simulated_available_bytes_from(
-    value: Option<&std::ffi::OsStr>,
-    repository: &std::path::Path,
-) -> Option<u64> {
-    let value = value?.to_str()?.trim();
-    let bytes = match value.strip_prefix('@') {
-        Some(file) => std::fs::read_to_string(file).ok()?.trim().parse().ok()?,
-        None => value.parse().ok()?,
-    };
-    crate::host_state::path_is_ephemeral(repository).then_some(bytes)
-}
-
 /// How hard the autonomous sweep should work right now.
 ///
 /// Derived from the same fact the gate refuses on, so the two cannot disagree
@@ -347,62 +113,6 @@ pub enum SweepUrgency {
     Pressured,
 }
 
-impl SweepUrgency {
-    /// Budget multiplier. Under pressure a minute of deletion is cheap next to
-    /// a gate that will not run at all.
-    pub fn budget_scale(self) -> u64 {
-        match self {
-            Self::Routine => 1,
-            Self::Pressured => 12,
-        }
-    }
-
-    /// Interval divisor. Hourly under pressure, daily otherwise.
-    pub fn interval_divisor(self) -> i64 {
-        match self {
-            Self::Routine => 1,
-            Self::Pressured => 24,
-        }
-    }
-}
-
-/// Classify current headroom for `path`.
-///
-/// Unknown headroom stays `Routine` for the same reason `refusal` fails open:
-/// a failed `statvfs` is not evidence of a full disk, and reacting to it would
-/// make an unreadable filesystem look like an emergency.
-pub fn sweep_urgency(available: Option<u64>, required: u64) -> SweepUrgency {
-    match available {
-        Some(available) if available < required => SweepUrgency::Pressured,
-        _ => SweepUrgency::Routine,
-    }
-}
-
-/// Classify pressure against both limits a gate refuses at.
-pub(crate) fn sweep_urgency_with_inodes(
-    available_bytes: Option<u64>,
-    required_bytes: u64,
-    available_inodes: Option<u64>,
-    required_inodes: u64,
-) -> SweepUrgency {
-    if sweep_urgency(available_bytes, required_bytes) == SweepUrgency::Pressured
-        || sweep_urgency(available_inodes, required_inodes) == SweepUrgency::Pressured
-    {
-        SweepUrgency::Pressured
-    } else {
-        SweepUrgency::Routine
-    }
-}
-
-/// Render bytes for operator-facing messages.
-pub(crate) fn format_gibibytes(bytes: u64) -> String {
-    gibibytes(bytes)
-}
-
-fn gibibytes(bytes: u64) -> String {
-    format!("{:.1} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
-}
-
 /// What a refusing gate knows about its repository's gate cache.
 #[derive(Debug, Clone, Copy)]
 pub struct GateCacheUsage<'a> {
@@ -415,108 +125,6 @@ pub struct GateCacheUsage<'a> {
     pub active_key: &'a str,
     pub active_bytes: u64,
     pub active_inodes: u64,
-}
-
-/// The refusal message for a gate that cannot safely start, or `None`.
-///
-/// Separated from the syscall so the decision is testable without a full disk.
-///
-/// The recovery it names is a broker subcommand, not a shell pipeline. This
-/// message used to suggest `du -sh "$(aethyme broker paths worktrees)"/*/`,
-/// and there is no `paths` subcommand -- so the substitution produced nothing
-/// and the suggestion expanded to `du -sh /*/`, telling an operator who had
-/// just run out of disk to walk the entire root filesystem (#167). A command
-/// substitution inside a diagnostic fails open: when it is wrong the command
-/// still runs, against something else. `gc plan` cannot be wrong that way, and
-/// it reports reclaimable bytes per worktree rather than raw sizes.
-pub fn refusal(available: Option<u64>, required: u64) -> Option<String> {
-    refusal_with_gate_cache(available, required, None)
-}
-
-/// [`refusal`], naming this repository's gate cache and its measured size.
-///
-/// The gate cache sits under the per-user cache directory rather than in any
-/// worktree, and on the host behind #295 it was the largest reclaimable item
-/// on the disk -- 7.7 GiB, almost exactly the headroom the gates were refusing
-/// for -- while this message pointed only at worktree build artefacts. Naming
-/// it, with bytes, is what stops an operator from concluding that `gc plan`'s
-/// total is everything there is.
-pub fn refusal_with_gate_cache(
-    available: Option<u64>,
-    required: u64,
-    gate_cache: Option<GateCacheUsage<'_>>,
-) -> Option<String> {
-    refusal_with_headroom_and_gate_cache(available, None, required, 0, gate_cache)
-}
-
-/// Refuse when either byte or inode headroom is known to be below its limit.
-pub(crate) fn refusal_with_headroom(
-    available_bytes: Option<u64>,
-    available_inodes: Option<u64>,
-    required_bytes: u64,
-    required_inodes: u64,
-) -> Option<String> {
-    refusal_with_headroom_and_gate_cache(
-        available_bytes,
-        available_inodes,
-        required_bytes,
-        required_inodes,
-        None,
-    )
-}
-
-/// The headroom refusal with measured repository gate-cache usage.
-pub(crate) fn refusal_with_headroom_and_gate_cache(
-    available_bytes: Option<u64>,
-    available_inodes: Option<u64>,
-    required_bytes: u64,
-    required_inodes: u64,
-    gate_cache: Option<GateCacheUsage<'_>>,
-) -> Option<String> {
-    let bytes_low = available_bytes.is_some_and(|available| available < required_bytes);
-    let inodes_low = available_inodes.is_some_and(|available| available < required_inodes);
-    if !bytes_low && !inodes_low {
-        return None;
-    }
-
-    let mut limits = Vec::new();
-    if bytes_low {
-        limits.push(format!(
-            "{} free, {} required",
-            gibibytes(available_bytes?),
-            gibibytes(required_bytes)
-        ));
-    }
-    if inodes_low {
-        limits.push(format!(
-            "{} inodes free, {} inodes required",
-            available_inodes?, required_inodes
-        ));
-    }
-    let capacity = limits.join("; ");
-    let gate_cache = match gate_cache {
-        Some(usage) if usage.total_bytes > 0 || usage.total_inodes > 0 => {
-            let older_bytes = usage.total_bytes.saturating_sub(usage.active_bytes);
-            let older_inodes = usage.total_inodes.saturating_sub(usage.active_inodes);
-            format!(
-                "\nThis repository's gate cache holds {} and {} inodes at {}: {} in {} ({} inodes), the cache this gate reuses, which gc plan keeps active; {} in older entries ({} inodes), which gc plan proposes beyond its budget once no gate holds them. gc plan --include-active-gate-cache proposes the active cache too, and the next gate then rebuilds it from scratch.",
-                gibibytes(usage.total_bytes),
-                usage.total_inodes,
-                usage.root.display(),
-                gibibytes(usage.active_bytes),
-                usage.active_key,
-                usage.active_inodes,
-                gibibytes(older_bytes),
-                older_inodes,
-            )
-        }
-        _ => String::new(),
-    };
-    let mut message = format!(
-        "refusing to start: {capacity}. A build that runs out of space or inodes does not report a useful disk error; it reports link failures, a corrupt incremental cache and unrelated test failures, and that verdict is then cached against this tree. Reclaim space and retry.\nBuild artefacts in finished session worktrees and the gate cache are usually the largest reclaimable sets, and the broker measures both:\n  aethyme broker gc plan"
-    );
-    message.push_str(&gate_cache);
-    Some(message)
 }
 
 #[cfg(test)]

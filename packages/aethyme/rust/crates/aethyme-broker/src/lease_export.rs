@@ -8,8 +8,17 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+mod configuration;
+mod projection;
+
+use configuration::load_routing_configuration;
+use configuration::resolve_repository_remote;
+use projection::project_lease;
+
 pub const LEASE_ROUTING_EXPORT_SCHEMA_VERSION: u32 = 1;
+
 pub const DEFAULT_LEASE_ROUTING_EXPORT_LIMIT: usize = 200;
+
 pub const MAX_LEASE_ROUTING_EXPORT_LIMIT: usize = 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -236,155 +245,7 @@ pub(crate) fn build_lease_routing_export(
     })
 }
 
-fn resolve_repository_remote(repo: &GitRepo) -> Result<String, LeaseRoutingExportError> {
-    let remotes = repo.remotes()?;
-    if remotes.iter().any(|remote| remote == "origin") {
-        return Ok("origin".into());
-    }
-    if remotes.len() == 1 {
-        return Ok(remotes[0].clone());
-    }
-    Err(LeaseRoutingExportError::RepositoryIdentity {
-        reason: if remotes.is_empty() {
-            "no Git remote is configured".into()
-        } else {
-            "multiple remotes are configured and none is named origin".into()
-        },
-    })
-}
-
 #[derive(Debug, Default)]
 struct RoutingConfiguration {
     categories: BTreeMap<String, Vec<String>>,
-}
-
-fn load_routing_configuration(
-    repo: &GitRepo,
-    source_commit: &str,
-) -> Result<RoutingConfiguration, LeaseRoutingExportError> {
-    let Some(text) = repo.config_toml_at_commit(source_commit, "config")? else {
-        return Ok(RoutingConfiguration::default());
-    };
-    let value = text.parse::<toml::Value>().map_err(|error| {
-        LeaseRoutingExportError::InvalidRoutingConfiguration {
-            reason: error.to_string(),
-        }
-    })?;
-    let Some(routing) = value.get("leases").and_then(|leases| leases.get("routing")) else {
-        return Ok(RoutingConfiguration::default());
-    };
-    let table =
-        routing
-            .as_table()
-            .ok_or_else(|| LeaseRoutingExportError::InvalidRoutingConfiguration {
-                reason: "leases.routing must be a table of category = [paths] entries".into(),
-            })?;
-    let mut categories = BTreeMap::new();
-    for (category, paths) in table {
-        validate_category(category)?;
-        let entries = paths.as_array().ok_or_else(|| {
-            LeaseRoutingExportError::InvalidRoutingConfiguration {
-                reason: format!("category {category:?} must be an array of paths"),
-            }
-        })?;
-        let mut normalized = BTreeSet::new();
-        for entry in entries {
-            let path = entry.as_str().ok_or_else(|| {
-                LeaseRoutingExportError::InvalidRoutingConfiguration {
-                    reason: format!("category {category:?} contains a non-string path"),
-                }
-            })?;
-            let path = crate::broker::normalize_lease_path(path).map_err(|error| {
-                LeaseRoutingExportError::InvalidRoutingConfiguration {
-                    reason: error.to_string(),
-                }
-            })?;
-            normalized.insert(path);
-        }
-        categories.insert(category.clone(), normalized.into_iter().collect());
-    }
-    Ok(RoutingConfiguration { categories })
-}
-
-fn validate_category(category: &str) -> Result<(), LeaseRoutingExportError> {
-    if category.is_empty()
-        || category.len() > 64
-        || !category
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
-        return Err(LeaseRoutingExportError::InvalidRoutingConfiguration {
-            reason: format!(
-                "category {category:?} must contain 1..=64 ASCII letters, digits, '.', '_' or '-'"
-            ),
-        });
-    }
-    Ok(())
-}
-
-fn project_lease(
-    lease: &Lease,
-    owner_status: SessionStatus,
-    active_leases: &[Lease],
-    routing: &BTreeMap<String, Vec<String>>,
-    source_time: i64,
-) -> LeaseRoutingItem {
-    let state = lease_state(lease, owner_status, source_time);
-    let mut conflicts = if state == LeaseExportState::Active {
-        active_leases
-            .iter()
-            .filter(|other| other.session_id != lease.session_id)
-            .filter(|other| crate::leases::paths_overlap(&lease.path, &other.path))
-            .map(|other| other.session_id)
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-    conflicts.sort_unstable();
-    conflicts.dedup();
-    let routing_categories = routing
-        .iter()
-        .filter(|(_, paths)| {
-            paths
-                .iter()
-                .any(|path| crate::leases::paths_overlap(&lease.path, path))
-        })
-        .map(|(category, _)| category.clone())
-        .collect();
-    LeaseRoutingItem {
-        lease_id: lease.id,
-        owner_session_id: lease.session_id,
-        path: lease.path.clone(),
-        path_kind: if lease.path.ends_with('/') {
-            LeaseExportPathKind::Directory
-        } else {
-            LeaseExportPathKind::Exact
-        },
-        lease_kind: lease.kind,
-        created_at: lease.created_at,
-        expires_at: lease.expires_at,
-        state,
-        conflict_state: if conflicts.is_empty() {
-            LeaseExportConflictState::None
-        } else {
-            LeaseExportConflictState::Overlapping
-        },
-        conflicting_session_ids: conflicts,
-        routing_categories,
-    }
-}
-
-fn lease_state(lease: &Lease, owner_status: SessionStatus, source_time: i64) -> LeaseExportState {
-    if lease.released_at.is_some() {
-        LeaseExportState::Released
-    } else if lease.expires_at.is_some_and(|expiry| expiry <= source_time) {
-        LeaseExportState::Expired
-    } else if matches!(
-        owner_status,
-        SessionStatus::Active | SessionStatus::Idle | SessionStatus::Stale
-    ) {
-        LeaseExportState::Active
-    } else {
-        LeaseExportState::InactiveOwner
-    }
 }

@@ -1,11 +1,9 @@
 # Testing Guide
 
-Last Updated: 2026-11-06
+Last Updated: 2026-12-26
 
-The suite is Rust. There is no database, no services, and no Python —
-`src/` was deleted on 2026-08-01 (python-retirement Phase 6) and the dev
-pytest harness followed on 2026-08-06 (Phase 7). `cargo test` is the
-whole test story.
+The product tests run in Rust. The separate `packages/aethyme-eval`
+package runs its own Python tests with hash-locked dependencies.
 
 ## Running It
 
@@ -194,26 +192,67 @@ autofix, the deployed SessionStart hook, indexing, and the explore chain.
 
 ## Where CI Runs
 
-Heavy tests run only when a release is cut, not on a merge to `main` and not on
-pull requests. Pushing a `v*` tag starts `release.yml`, which runs, in
-parallel, the fast gates (rustfmt, clippy, the `FAST_GUARD_SUITES` guards and
-`ci_validation`; a failure cancels the run), the workspace suite (it dispatches
-OSS CI on the tag and waits for it) and every platform build; the attach job
-needs all of them. Nothing merging to `main` starts it. Aethyme Gates, OSS CI
-(lint, the product path, the broker performance controls and the whole suite),
-Windows smoke and the release-targets build run on request only. The Homebrew
-rehearsal is the one thing a push to `main` still starts: a single read-only
-Ubuntu job, only when the publication path changes; it never writes to the tap.
+Merging to `main` does not start a test suite. Full release workflows run
+when a release is cut, on two schedules, and on request. Pushing a `v*` tag
+starts `release.yml`, which runs, in parallel, the fast gates (rustfmt,
+clippy, the `FAST_GUARD_SUITES` guards and `ci_validation`; a failure cancels
+the run), the workspace suite (it reuses an OSS CI run on the same commit that
+is running or passed, otherwise it dispatches one, and waits for it) and every
+platform build; the attach job needs all of them. After the suite and the
+Darwin build it also runs the macOS tests, which do not gate the release.
+
+On a schedule, `macos-nightly.yml` runs the workspace suite, examples and
+doctests on macOS, warms the cache and measures coverage on Linux, and
+`product-performance.yml` compares latency without gating anything. Aethyme
+Gates, OSS CI (lint, the product path, the broker performance controls and the
+whole suite), Windows smoke and the release-targets build otherwise run on
+request only. A push to `main` starts only the Homebrew rehearsal, a single
+read-only Ubuntu job that runs when the publication path changes and never
+writes to the tap, and the cache warm-up job described below, which runs when
+`Cargo.lock` or `rust-toolchain.toml` changes.
 
 `.github/workflows/release-cache-warm.yml` runs on `main` (dispatched by the
 last job of a successful release, or by hand; no schedule) and saves the
 Rust build caches that a release run restores (per-target release builds, the
 fast-gate builds and the workspace-suite build). It compiles and runs no tests.
 A cache saved on a tag or branch is visible to that ref alone, which is why
-only a `main` run can warm a release.
+only a `main` run can warm a release. A push to `main` that changes the
+lockfile or the toolchain saves the test build's incremental state at once, so
+branch runs on that `main` restore it. A release branch and its tag cannot:
+their version is not on `main` yet.
 
-Pull requests run one check, the cross-process contract check, because it reads
-the PR body and its verdict is only useful before the merge.
+OSS CI splits the suite into ten shards balanced by measured duration.
+`.github/nextest-shard-plan.txt` lists the heaviest test modules of shards 1 to
+9; shard 10 runs everything else, so a new or renamed test runs exactly once
+without a plan change. Rewrite the plan when the run telemetry shows one shard
+well above the others, from the shard reports of one or two runs:
+
+```bash
+gh run download <run> -p 'rust-tests-junit-shard-*' -D <dir>
+python3 .github/scripts/nextest-shard-plan.py plan <dir> [<dir>...]
+bash .github/scripts/test-nextest-shard-plan.sh
+```
+
+Aethyme Gates and the macOS workflow still split by hash.
+
+Pull requests to `main` or `master` run the cross-process contract check
+and a secret scan. Once a PR is ready for review, `pr-regression.yml`
+compares its merge tree with the base commit. New commits and base changes
+replace earlier runs. Editing a title or description leaves the tests alone.
+
+- Changes to `packages/aethyme-eval` run pytest on Linux. Runner and process
+  changes also run the runner and process tests on macOS. The optional writer
+  contention test needs a separately supplied `AETHYME_WRITER_TRIAL_BINARY`.
+- Rust changes use `test-like-ci.sh --changed` and include reverse dependencies.
+  CI builds a single nextest archive and runs the selection in six hash
+  partitions. An individual partition can be empty. The build rejects a
+  selection with no runnable tests. Workspace inputs and changes to
+  `pr-regression.yml` exercise the full workspace. Changes confined to other
+  workflows, actions or regression routing run the `ci_validation` contract.
+- Changes to the Windows CLI entry point or its smoke script run the supported
+  Windows CLI smoke tests on a native runner.
+- Docs alone require no product build. A mixed change runs each applicable job.
+  The workflow uses a read-only token and never persists checkout credentials.
 
 To run the suite on a branch before merging, or on a commit with no tag:
 
@@ -226,8 +265,8 @@ gh workflow run aethyme-gates.yml --ref <branch>
 
 A broken change that only the heavy suites catch is therefore found when the
 release tag runs them, so dispatch OSS CI on the release branch before merging
-it (see `releasing.md`). The release workflow requires the tag's Aethyme Gates
-run to have passed the full suite on the tagged commit.
+it (see `releasing.md`). The release reuses that run when it is on the tagged
+commit.
 
 ## What The Suite Proves
 

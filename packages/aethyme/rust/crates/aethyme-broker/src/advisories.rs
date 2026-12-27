@@ -3,26 +3,19 @@
 //! The SQLite rows are authoritative. This file only serializes concurrent
 //! projectors and replaces the generated Markdown in one rename.
 
+use crate::Advisory;
+use crate::file_lock::{ExclusiveFileLock, open_lock_file};
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::Advisory;
-use crate::file_lock::{ExclusiveFileLock, open_lock_file};
+mod locking;
+
+use locking::acquire_projection_lock;
+use locking::quoted;
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
-
-/// Serialize concurrent projectors; blocks until the lock is free.
-fn acquire_projection_lock(main_root: &Path) -> io::Result<ExclusiveFileLock> {
-    let run_dir = main_root.join(".aethyme/run");
-    std::fs::create_dir_all(&run_dir)?;
-    ExclusiveFileLock::acquire(open_lock_file(&run_dir.join("broker-advisory.lock"))?)
-}
-
-fn quoted(value: &str) -> String {
-    serde_json::to_string(value).expect("serializing a string cannot fail")
-}
 
 /// Concise, deterministic command/hook boundary notices for one session.
 /// Producer-controlled strings stay JSON quoted so terminal control text or

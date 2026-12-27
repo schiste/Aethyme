@@ -1,6 +1,6 @@
 # Repository quality inspection
 
-Last Updated: 2026-09-06
+Last Updated: 2026-12-26
 
 Aethyme separates operational readiness from optional repository-quality
 analysis:
@@ -26,6 +26,16 @@ dependency, build, coverage, and virtual-environment content. The active
 working-tree bytes of eligible tracked files are inspected, so maintainers can
 review quality suggestions before committing a change. The disposable view is
 removed after inspection.
+
+Detectors apply directory exclusions relative to the repository or snapshot
+root. For example, a snapshot stored under `.cache` still includes a tracked
+`README.md` at its root. A `build/` directory inside that snapshot remains
+excluded.
+
+Inspection and patching have separate safety checks. A generated directory
+in the checkout path can still block writes. When using the Rust API,
+canonicalize the checkout root once and pass it to both `collect_group` and
+`PatchGenerator::new`. Proposals already include that root.
 
 Each detector declares whether it applies to the resulting repository view.
 The report distinguishes `executed` from `skipped` detectors and explains the

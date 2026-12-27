@@ -1,14 +1,30 @@
 //! Explicit, observational memory diagnosis; never process or cleanup authority.
+
+use crate::mcp_processes::{self, BrokerEvidence, McpReport, ProcRow, ReclaimOptions};
+use crate::session_holder::{AgentProcess, ProcessTable};
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 use std::time::Duration;
 
-use crate::mcp_processes::{self, BrokerEvidence, McpReport, ProcRow, ReclaimOptions};
-use crate::session_holder::{AgentProcess, ProcessTable};
+mod footprint;
+mod report;
+mod snapshot_parse;
+mod snapshot_totals;
+
+#[cfg(target_os = "macos")]
+#[cfg(test)]
+use footprint::physical_footprint;
+#[cfg(target_os = "macos")]
+use footprint::physical_footprints;
+#[cfg(not(target_os = "macos"))]
+use footprint::physical_footprints;
 
 pub(crate) const SESSION_LIMIT: usize = 200;
+
 const GROUP_LIMIT: usize = 20;
+
 const ID_LIMIT: usize = 8;
+
 const PROCESS_LIMIT: usize = 16_384;
 
 pub(crate) struct Owner {
@@ -81,326 +97,6 @@ struct MemorySnapshot {
     // Physical footprint per pid. `None` when this platform has no such
     // ledger; a pid absent from the map could not be read.
     footprints: Option<BTreeMap<i64, u64>>,
-}
-
-/// One process's physical footprint in bytes. `Some(0)` for a process that
-/// exited after the table was sampled: it holds nothing now. `None` when the
-/// kernel refuses the read, which leaves that tree's total unknown.
-#[cfg(target_os = "macos")]
-fn physical_footprint(pid: i64) -> Option<u64> {
-    let pid = libc::c_int::try_from(pid).ok()?;
-    // SAFETY: `rusage_info_v2` is plain old data, so all-zero is a valid value.
-    let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
-    // SAFETY: `info` is a live, writable `rusage_info_v2`, the layout the
-    // kernel fills for `RUSAGE_INFO_V2`; the call writes nothing else.
-    let status = unsafe {
-        libc::proc_pid_rusage(
-            pid,
-            libc::RUSAGE_INFO_V2,
-            std::ptr::from_mut(&mut info).cast::<libc::rusage_info_t>(),
-        )
-    };
-    if status == 0 {
-        return Some(info.ri_phys_footprint);
-    }
-    (std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)).then_some(0)
-}
-
-#[cfg(target_os = "macos")]
-fn physical_footprints(pids: impl Iterator<Item = i64>) -> Option<BTreeMap<i64, u64>> {
-    Some(
-        pids.filter_map(|pid| Some((pid, physical_footprint(pid)?)))
-            .collect(),
-    )
-}
-
-#[cfg(not(target_os = "macos"))]
-fn physical_footprints(_pids: impl Iterator<Item = i64>) -> Option<BTreeMap<i64, u64>> {
-    None
-}
-
-impl MemorySnapshot {
-    fn parse(text: &str) -> Option<Self> {
-        let mut rows = BTreeMap::new();
-        let mut identities = String::new();
-        for line in text.lines().filter(|line| !line.trim().is_empty()) {
-            let fields: Vec<_> = line.split_whitespace().collect();
-            if fields.len() < 8 || rows.len() >= PROCESS_LIMIT {
-                return None;
-            }
-            let pid = fields[0].parse::<i64>().ok().filter(|pid| *pid > 0)?;
-            let ppid = fields[1].parse::<i64>().ok().filter(|pid| *pid >= 0)?;
-            let rss = fields[2].parse::<u64>().ok()?.checked_mul(1024)?;
-            if rows.insert(pid, (ppid, rss)).is_some() {
-                return None;
-            }
-            identities.push_str(&format!(
-                "{} {} {}\n",
-                fields[0],
-                fields[1],
-                fields[3..].join(" ")
-            ));
-        }
-        if rows.is_empty() {
-            return None;
-        }
-        Some(Self {
-            identities: ProcessTable::parse(&identities),
-            rows,
-            footprints: None,
-        })
-    }
-
-    fn proc_rows(&self) -> Vec<ProcRow> {
-        self.rows
-            .iter()
-            .filter_map(|(&pid, &(ppid, rss_bytes))| {
-                let identity = self.identities.process(pid)?;
-                Some(ProcRow {
-                    pid,
-                    ppid,
-                    rss_bytes,
-                    started: identity.started,
-                    command: identity.command,
-                })
-            })
-            .collect()
-    }
-
-    fn capture() -> Option<Self> {
-        let mut snapshot = Self::capture_rows()?;
-        snapshot.footprints = physical_footprints(snapshot.rows.keys().copied());
-        Some(snapshot)
-    }
-
-    fn capture_rows() -> Option<Self> {
-        let output = crate::bounded_output::output_limited(
-            Command::new(crate::system_programs::ps()).args([
-                "-A",
-                "-ww",
-                "-o",
-                "pid=,ppid=,rss=,lstart=,args=",
-            ]),
-            Duration::from_secs(2),
-            4 * 1024 * 1024,
-        )
-        .ok()?;
-        let crate::bounded_output::LimitedOutput::Completed(output) = output else {
-            return None;
-        };
-        if !output.status.success() {
-            return None;
-        }
-        Self::parse(std::str::from_utf8(&output.stdout).ok()?)
-    }
-
-    /// Footprint total per root, or `None` for a root with any process whose
-    /// footprint is unknown. Call only after `totals` accepted the ancestry.
-    fn footprint_totals(&self, roots: &BTreeSet<i64>) -> BTreeMap<i64, Option<u64>> {
-        let mut totals: BTreeMap<i64, Option<u64>> = roots
-            .iter()
-            .map(|pid| (*pid, self.footprints.as_ref().map(|_| 0)))
-            .collect();
-        let Some(footprints) = self.footprints.as_ref() else {
-            return totals;
-        };
-        for &pid in self.rows.keys() {
-            let mut cursor = pid;
-            for _ in 0..=128 {
-                if let Some(total) = totals.get_mut(&cursor) {
-                    *total = total
-                        .zip(footprints.get(&pid).copied())
-                        .and_then(|(total, bytes)| total.checked_add(bytes));
-                    break;
-                }
-                let Some(&(parent, _)) = self.rows.get(&cursor) else {
-                    break;
-                };
-                cursor = parent;
-            }
-        }
-        totals
-    }
-
-    fn totals(&self, roots: &BTreeSet<i64>) -> Option<BTreeMap<i64, u64>> {
-        let mut totals: BTreeMap<i64, u64> = roots.iter().map(|pid| (*pid, 0)).collect();
-        for (&pid, &(_, rss)) in &self.rows {
-            let mut cursor = pid;
-            let mut seen = BTreeSet::new();
-            for depth in 0..=128 {
-                if roots.contains(&cursor) {
-                    let total = totals.get_mut(&cursor)?;
-                    *total = total.checked_add(rss)?;
-                    break;
-                }
-                if cursor == 0 {
-                    break;
-                }
-                if depth == 128 || !seen.insert(cursor) {
-                    return None;
-                }
-                let Some(&(parent, _)) = self.rows.get(&cursor) else {
-                    // An incomplete ancestry cannot establish which owner holds
-                    // this RSS, so do not publish partial memory totals.
-                    return None;
-                };
-                cursor = parent;
-            }
-        }
-        Some(totals)
-    }
-}
-
-impl Report {
-    pub(crate) fn over_budget(session_count: usize) -> Self {
-        Self {
-            schema: "aethyme.resource-pressure/v1",
-            observation: "read_only_not_cleanup_authority",
-            session_count,
-            omitted_groups: 0,
-            memory_observation: "session_inventory_over_budget",
-            groups: Vec::new(),
-            mcp: None,
-            preparation_rotation_recovery: Vec::new(),
-        }
-    }
-
-    /// Attribution only: with the session inventory over budget there is no
-    /// broker evidence to protect active agents, so a reclaim is refused.
-    pub(crate) fn attach_mcp_without_broker_evidence(&mut self) {
-        self.mcp = MemorySnapshot::capture_rows()
-            .map(|snapshot| mcp_processes::build(&snapshot.proc_rows()));
-    }
-
-    pub(crate) fn capture(owners: Vec<Owner>, reclaim: Option<ReclaimOptions>) -> Self {
-        let snapshot = MemorySnapshot::capture();
-        let evidence = broker_evidence(&owners, snapshot.as_ref());
-        let mut report = Self::from_snapshot(owners, snapshot.as_ref());
-        if let Some(snapshot) = snapshot.as_ref() {
-            let mut mcp = mcp_processes::build(&snapshot.proc_rows());
-            if let Some(options) = reclaim {
-                mcp_processes::reclaim(
-                    &mut mcp,
-                    options,
-                    &evidence,
-                    &mut mcp_processes::SystemHost,
-                );
-            }
-            report.mcp = Some(mcp);
-        }
-        report
-    }
-
-    fn from_snapshot(owners: Vec<Owner>, snapshot: Option<&MemorySnapshot>) -> Self {
-        let session_count = owners.len();
-        let mut grouped: BTreeMap<(i64, String, String, i64), Vec<Owner>> = BTreeMap::new();
-        for owner in owners {
-            let key = owner.holder.as_ref().map_or_else(
-                || (0, String::new(), String::new(), owner.session_id),
-                |holder| {
-                    (
-                        holder.pid,
-                        holder.started.clone(),
-                        holder.command.clone(),
-                        0,
-                    )
-                },
-            );
-            grouped.entry(key).or_default().push(owner);
-        }
-        let mut groups = Vec::new();
-        // Include active-only roots when assigning descendants: nested active
-        // agents must not inflate an inactive ancestor's attribution.
-        let roots: BTreeSet<_> = grouped
-            .values()
-            .filter_map(|owners| {
-                let holder = owners.first()?.holder.as_ref()?;
-                (snapshot?.identities.process(holder.pid).as_ref() == Some(holder))
-                    .then_some(holder.pid)
-            })
-            .collect();
-        let totals = snapshot.and_then(|snapshot| snapshot.totals(&roots));
-        let footprints = snapshot
-            .filter(|_| totals.is_some())
-            .map(|snapshot| snapshot.footprint_totals(&roots));
-        for owners in grouped.into_values() {
-            let inactive: Vec<_> = owners.iter().filter(|owner| owner.inactive).collect();
-            if inactive.is_empty() {
-                continue;
-            }
-            let holder = owners[0].holder.clone();
-            let matched = holder.as_ref().is_some_and(|holder| {
-                roots.contains(&holder.pid)
-                    && snapshot.is_some_and(|snapshot| {
-                        snapshot.identities.process(holder.pid).as_ref() == Some(holder)
-                    })
-            });
-            let rss = holder
-                .as_ref()
-                .filter(|_| matched)
-                .and_then(|holder| totals.as_ref()?.get(&holder.pid).copied());
-            let footprint = holder
-                .as_ref()
-                .filter(|_| matched)
-                .and_then(|holder| footprints.as_ref()?.get(&holder.pid).copied().flatten());
-            let active_owner_count = owners.len() - inactive.len();
-            groups.push(Group {
-                holder_pid: holder.as_ref().map(|holder| holder.pid),
-                inactive_session_ids: inactive
-                    .iter()
-                    .take(ID_LIMIT)
-                    .map(|owner| owner.session_id)
-                    .collect(),
-                omitted_inactive_sessions: inactive.len().saturating_sub(ID_LIMIT),
-                active_owner_count,
-                oldest_idle_ms: inactive
-                    .iter()
-                    .map(|owner| owner.idle_ms)
-                    .max()
-                    .unwrap_or(0),
-                agent_tree_rss_bytes: rss,
-                agent_tree_footprint_bytes: footprint,
-                swap_bytes: None,
-                identity_observation: if holder.is_none() {
-                    "unrecorded"
-                } else if snapshot.is_none() {
-                    "unavailable"
-                } else if matched {
-                    "matched"
-                } else {
-                    "not_matched"
-                },
-                recommendation: if active_owner_count > 0 {
-                    "shared_with_active_sessions_review_individual_sessions"
-                } else {
-                    "review_inactive_sessions_no_automatic_termination"
-                },
-            });
-        }
-        groups.sort_by(|a, b| {
-            b.agent_tree_footprint_bytes
-                .cmp(&a.agent_tree_footprint_bytes)
-                .then_with(|| b.agent_tree_rss_bytes.cmp(&a.agent_tree_rss_bytes))
-                .then_with(|| b.oldest_idle_ms.cmp(&a.oldest_idle_ms))
-                .then_with(|| a.inactive_session_ids.cmp(&b.inactive_session_ids))
-        });
-        let omitted_groups = groups.len().saturating_sub(GROUP_LIMIT);
-        groups.truncate(GROUP_LIMIT);
-        Self {
-            schema: "aethyme.resource-pressure/v1",
-            observation: "read_only_not_cleanup_authority",
-            session_count,
-            omitted_groups,
-            memory_observation: if totals.is_some() {
-                "complete_process_rss_sum_not_reclaimable_memory_swap_unmeasured"
-            } else {
-                "unavailable_or_incomplete_swap_unmeasured"
-            },
-            groups,
-            mcp: None,
-            preparation_rotation_recovery: Vec::new(),
-        }
-    }
 }
 
 /// What the broker records about each agent pid whose recorded identity still

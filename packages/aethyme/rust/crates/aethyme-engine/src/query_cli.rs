@@ -20,6 +20,12 @@ use crate::graph::neighborhood::impact_frontier_redb;
 use crate::graph::search::symbol_search_redb;
 use crate::store::redb::graph_store::{GraphStore, NeighborDirection};
 
+mod dependencies;
+mod subcommands;
+#[cfg(test)]
+use subcommands::file_path_from_id;
+use subcommands::{run_deps, run_impact, run_symbol};
+
 const SYMBOL_LIMIT: usize = 20;
 
 /// Run `query <subcommand> ...`. `args` excludes the leading `query`.
@@ -62,77 +68,6 @@ fn repo_arg(rest: &[String], usage: &str) -> Result<PathBuf, String> {
     path.canonicalize().map_err(|e| e.to_string())
 }
 
-fn run_symbol(rest: &[String]) -> Result<(), CliError> {
-    let usage = "usage: aethyme query symbol <repo_path> <query> [--json-output]";
-    let repo = repo_arg(rest, usage)?;
-    let query = rest
-        .iter()
-        .skip(1)
-        .find(|a| !a.starts_with("--"))
-        .ok_or_else(|| usage.to_string())?;
-    let json_output = rest.iter().any(|a| a == "--json-output");
-
-    let store = GraphStore::open_read_only(&repo).map_err(|e| e.to_string())?;
-    let hits = symbol_search_redb(&store, query, SYMBOL_LIMIT).map_err(|e| e.to_string())?;
-
-    if json_output {
-        // Python re-emitted the engine JSON via json.dumps(..., indent=2);
-        // round-trip through serde_json::Value for the same 2-space shape.
-        let value: serde_json::Value =
-            serde_json::from_str(&crate::json::search_hits(&hits)).map_err(|e| e.to_string())?;
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
-        );
-        return Ok(());
-    }
-    for hit in &hits {
-        println!(
-            "- {} ({}) at {}:{} [score={}]",
-            hit.name, hit.kind, hit.file, hit.line, hit.score
-        );
-    }
-    Ok(())
-}
-
-fn run_deps(rest: &[String]) -> Result<(), CliError> {
-    let usage = "usage: aethyme query deps <repo_path> <target-file>";
-    let repo = repo_arg(rest, usage)?;
-    let target = rest.get(1).ok_or_else(|| usage.to_string())?;
-
-    let store = GraphStore::open_read_only(&repo).map_err(|e| e.to_string())?;
-    let edges = store
-        .neighbors(target, NeighborDirection::Outgoing, None)
-        .map_err(|e| e.to_string())?;
-    for edge in &edges {
-        if let Some(path) = file_path_from_id(edge.other.as_str()) {
-            println!("- {path}");
-        }
-    }
-    Ok(())
-}
-
-fn run_impact(rest: &[String]) -> Result<(), CliError> {
-    let usage = "usage: aethyme query impact <repo_path> <target>";
-    let repo = repo_arg(rest, usage)?;
-    let target = rest.get(1).ok_or_else(|| usage.to_string())?;
-
-    let store = GraphStore::open_read_only(&repo).map_err(|e| e.to_string())?;
-    let impact = impact_frontier_redb(&store, target).map_err(|e| e.to_string())?;
-    for item in &impact {
-        println!("- {item}");
-    }
-    Ok(())
-}
-
-/// `file:<repo>:<path>` → `<path>`; other node kinds are filtered out —
-/// the same projection the engine CLI's `deps` arm applies.
-fn file_path_from_id(id: &str) -> Option<String> {
-    let rest = id.strip_prefix("file:")?;
-    let after_repo = rest.split_once(':')?.1;
-    Some(after_repo.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::file_path_from_id;
@@ -145,5 +80,19 @@ mod tests {
         );
         assert_eq!(file_path_from_id("dir:repo:src"), None);
         assert_eq!(file_path_from_id("fn:repo:src/a.py:issue"), None);
+    }
+
+    #[test]
+    fn the_library_front_end_answers_help_and_names_a_missing_subcommand() {
+        let run = |args: &[&str]| {
+            let owned: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            super::run(&owned)
+        };
+        for flag in ["--help", "-h"] {
+            assert!(run(&[flag]).is_ok(), "{flag}");
+        }
+        let missing = run(&[]).unwrap_err();
+        assert_eq!(missing.exit_code(), 2);
+        assert!(missing.message().starts_with("missing query subcommand"));
     }
 }

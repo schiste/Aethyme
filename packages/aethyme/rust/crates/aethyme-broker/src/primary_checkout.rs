@@ -13,14 +13,27 @@
 //! Code's own) are never reported. Enrolment is the `.aethyme` directory the
 //! plugin shim already uses to decide whether the hook speaks at all.
 
+use crate::Session;
+pub(crate) use history_writes::primary_history_writes;
 use std::path::{Path, PathBuf};
 
-use crate::Session;
-
+mod branches;
+mod edits;
 mod history_writes;
+mod ignore_rules;
 pub(crate) mod shell_reading;
+mod warnings;
 
-pub(crate) use history_writes::primary_history_writes;
+pub(crate) use branches::adopted_on;
+use branches::current_branch;
+use branches::default_branch;
+pub(crate) use edits::primary_edits;
+pub(crate) use edits::primary_root;
+use ignore_rules::ignored;
+use ignore_rules::is_aethyme_owned;
+use ignore_rules::load_ignore_rules;
+pub(crate) use warnings::render_edit_warning;
+pub(crate) use warnings::render_history_warning;
 
 /// A path the agent is about to write inside a primary checkout.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,260 +51,11 @@ pub(crate) struct PrimaryHistoryWrite {
     pub(crate) branch: String,
 }
 
-/// The root of the enrolled primary checkout containing `path`, if any.
-///
-/// The nearest ancestor with a `.git` entry decides: a directory means a
-/// primary checkout, a file means a linked worktree (or submodule), which is
-/// not this module's concern.
-pub(crate) fn primary_root(path: &Path) -> Option<PathBuf> {
-    for ancestor in path.ancestors() {
-        if ancestor.as_os_str().is_empty() {
-            continue;
-        }
-        let git = ancestor.join(".git");
-        match std::fs::symlink_metadata(&git) {
-            Ok(meta) if meta.is_dir() => {
-                return ancestor.join(".aethyme").is_dir().then(|| {
-                    std::fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf())
-                });
-            }
-            Ok(_) => return None,
-            Err(_) => {}
-        }
-    }
-    None
-}
-
-/// Write targets that sit in an enrolled primary checkout and are neither
-/// Aethyme's own files nor gitignored scratch.
-pub(crate) fn primary_edits(targets: &[PathBuf]) -> Vec<PrimaryEdit> {
-    let mut found: Vec<PrimaryEdit> = Vec::new();
-    let mut ignore_cache: Vec<(PathBuf, Vec<IgnoreRule>)> = Vec::new();
-    for target in targets {
-        if !target.is_absolute() {
-            continue;
-        }
-        let Some(root) = primary_root(target) else {
-            continue;
-        };
-        // Compare against the canonical root: the target may name a symlinked
-        // spelling of it, or a file that does not exist yet.
-        let Some(relative) = relative_to_root(target, &root) else {
-            continue;
-        };
-        if is_aethyme_owned(&relative) {
-            continue;
-        }
-        let index = match ignore_cache.iter().position(|(cached, _)| *cached == root) {
-            Some(index) => index,
-            None => {
-                ignore_cache.push((root.clone(), load_ignore_rules(&root)));
-                ignore_cache.len() - 1
-            }
-        };
-        if ignored(&ignore_cache[index].1, &relative) {
-            continue;
-        }
-        let edit = PrimaryEdit { root, relative };
-        if !found.contains(&edit) {
-            found.push(edit);
-        }
-    }
-    found
-}
-
-/// Express `target` relative to the canonical `root`, resolving the deepest
-/// existing ancestor first so a symlinked or not-yet-created path still maps.
-fn relative_to_root(target: &Path, root: &Path) -> Option<String> {
-    let mut missing: Vec<&std::ffi::OsStr> = Vec::new();
-    let mut existing = target;
-    let canonical = loop {
-        if let Ok(canonical) = std::fs::canonicalize(existing) {
-            break canonical;
-        }
-        missing.push(existing.file_name()?);
-        existing = existing.parent()?;
-    };
-    let mut full = canonical;
-    full.extend(missing.iter().rev());
-    let relative = full.strip_prefix(root).ok()?;
-    let text = relative.to_string_lossy().replace('\\', "/");
-    (!text.is_empty()).then_some(text)
-}
-
-/// Paths Aethyme itself writes into the checkout.
-fn is_aethyme_owned(relative: &str) -> bool {
-    let first = relative.split('/').next().unwrap_or_default();
-    first == ".aethyme" || first == ".git"
-}
-
 #[derive(Debug)]
 struct IgnoreRule {
     matcher: globset::GlobMatcher,
     negated: bool,
     directory_only: bool,
-}
-
-/// `.gitignore` at the root plus `.git/info/exclude`, read in-process.
-///
-/// A deliberately small reading of gitignore: anchoring, directory-only
-/// patterns, negation and last-match-wins, for the two root-level files that
-/// cover scratch directories in practice. Nested `.gitignore` files and global
-/// excludes are not consulted; the failure is a warning on a file that git
-/// would ignore, never silence on one it tracks.
-fn load_ignore_rules(root: &Path) -> Vec<IgnoreRule> {
-    let mut rules = Vec::new();
-    for file in [root.join(".git/info/exclude"), root.join(".gitignore")] {
-        let Ok(text) = std::fs::read_to_string(file) else {
-            continue;
-        };
-        rules.extend(text.lines().filter_map(parse_ignore_line));
-    }
-    rules
-}
-
-fn parse_ignore_line(line: &str) -> Option<IgnoreRule> {
-    let line = line.trim_end();
-    if line.is_empty() || line.starts_with('#') {
-        return None;
-    }
-    let (negated, line) = match line.strip_prefix('!') {
-        Some(rest) => (true, rest),
-        None => (false, line),
-    };
-    let (directory_only, line) = match line.strip_suffix('/') {
-        Some(rest) => (true, rest),
-        None => (false, line),
-    };
-    if line.is_empty() {
-        return None;
-    }
-    let anchored = line.starts_with('/') || line.contains('/');
-    let line = line.strip_prefix('/').unwrap_or(line);
-    let pattern = if anchored {
-        line.to_string()
-    } else {
-        format!("**/{line}")
-    };
-    let matcher = globset::GlobBuilder::new(&pattern)
-        .literal_separator(true)
-        .build()
-        .ok()?
-        .compile_matcher();
-    Some(IgnoreRule {
-        matcher,
-        negated,
-        directory_only,
-    })
-}
-
-/// Whether `relative` (a file) is ignored: the last rule matching the path or
-/// any directory above it decides.
-fn ignored(rules: &[IgnoreRule], relative: &str) -> bool {
-    if rules.is_empty() {
-        return false;
-    }
-    let parts: Vec<&str> = relative.split('/').collect();
-    let mut verdict = false;
-    for rule in rules {
-        let hit = (0..parts.len()).any(|index| {
-            let is_file = index + 1 == parts.len();
-            if rule.directory_only && is_file {
-                return false;
-            }
-            rule.matcher.is_match(parts[..=index].join("/"))
-        });
-        if hit {
-            verdict = !rule.negated;
-        }
-    }
-    verdict
-}
-
-/// Whether a live session was adopted on this checkout. Such a session is
-/// legitimate work in the primary checkout, so nothing is said.
-pub(crate) fn adopted_on(sessions: &[Session], root: &Path) -> bool {
-    sessions.iter().any(|session| {
-        if session.status.is_closed() {
-            return false;
-        }
-        let worktree = Path::new(&session.worktree_path);
-        let worktree = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
-        worktree == root
-    })
-}
-
-/// The branch `HEAD` names, read from `.git/HEAD`. `None` when detached.
-fn current_branch(root: &Path) -> Option<String> {
-    let head = std::fs::read_to_string(root.join(".git/HEAD")).ok()?;
-    head.trim()
-        .strip_prefix("ref: refs/heads/")
-        .map(str::to_string)
-}
-
-/// The default branch from `origin/HEAD` when a clone recorded it, else
-/// whichever of `main` and `master` exists.
-fn default_branch(root: &Path) -> String {
-    if let Ok(head) = std::fs::read_to_string(root.join(".git/refs/remotes/origin/HEAD"))
-        && let Some(name) = head.trim().strip_prefix("ref: refs/remotes/origin/")
-    {
-        return name.to_string();
-    }
-    for candidate in ["main", "master"] {
-        if root.join(".git/refs/heads").join(candidate).is_file() {
-            return candidate.to_string();
-        }
-    }
-    "main".to_string()
-}
-
-/// The warning for an edit in a primary checkout.
-pub(crate) fn render_edit_warning(edits: &[PrimaryEdit]) -> String {
-    let files = edits
-        .iter()
-        .take(3)
-        .map(|edit| format!("`{}`", edit.relative))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let more = edits.len().saturating_sub(3);
-    let files = if more > 0 {
-        format!("{files} and {more} more")
-    } else {
-        files
-    };
-    format!(
-        "Aethyme warning: {files} is in this repository's PRIMARY checkout ({}), not in a \
-broker session worktree. Edits here are invisible to other sessions and, once committed or \
-left dirty, hold the main-checkout sync and strand the work.\n\
-Next: aethyme broker start --task \"<task>\" --short-name \"<short name>\" (or `--reuse` to \
-continue an existing session), then make this edit under the worktree it reports. If you \
-mean to work in this checkout, register that with `aethyme broker start --adopt --task \
-\"<task>\" --short-name \"<short name>\"`.",
-        edits[0].root.display()
-    )
-}
-
-/// The stronger warning for a history write on the primary checkout's default
-/// branch.
-pub(crate) fn render_history_warning(writes: &[PrimaryHistoryWrite]) -> String {
-    let first = &writes[0];
-    let verbs = writes
-        .iter()
-        .map(|write| format!("git {}", write.verb))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
-        "Aethyme WARNING: `{verbs}` is about to run in this repository's PRIMARY checkout ({}) \
-on its default branch `{}`. A commit made here leaves the main-checkout sync holding with \
-`local_commits` indefinitely and is not on any session branch or pull request.\n\
-Do this instead: aethyme broker start --task \"<task>\" --short-name \"<short name>\" (or \
-`--reuse`), apply the change in the worktree it reports, and commit there. If the commit \
-already exists here, cherry-pick it into a session branch, say so in your report, and leave \
-restoring the primary checkout to its owner. If this checkout is meant to be a session, \
-register it with `aethyme broker start --adopt --task \"<task>\" --short-name \"<short name>\"`.",
-        first.root.display(),
-        first.branch
-    )
 }
 
 #[cfg(test)]

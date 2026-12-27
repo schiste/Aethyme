@@ -50,6 +50,7 @@ mod clock;
 mod latency_attribution;
 mod phase_telemetry;
 pub mod service;
+mod telemetry_config;
 pub mod vcs;
 /// The shared `.aethyme` configuration loader (#1223): `<stem>.toml`,
 /// `<stem>.yaml` or `<stem>.yml`, exactly one, as one `toml::Value`.
@@ -124,6 +125,7 @@ pub mod execution_resources;
 pub mod execution_snapshot;
 pub mod execution_supervisor;
 pub mod execution_verifier;
+mod fetch_failure;
 mod foreground_io;
 mod gate_doctor;
 mod gates;
@@ -152,10 +154,12 @@ pub(crate) mod inline_exec_supervisor;
 pub mod insights;
 pub mod install_health;
 pub mod install_replacement;
+mod intel_mac;
 mod issue_form;
 mod issue_set;
 mod issue_set_apply;
 mod issue_set_github;
+pub mod knowledge_switch;
 pub mod knowledge_upgrade;
 mod lease_export;
 mod lease_wording;
@@ -232,12 +236,19 @@ pub use pr_monitoring::{
     activate as activate_pr_monitoring, active_sessions as pr_monitoring_sessions,
     deactivate as deactivate_pr_monitoring, is_active as pr_monitoring_is_active,
 };
+mod cleanup_whole_setting;
+mod dead_worktree_registrations;
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod gc_sweep_service;
 mod index_temp_files;
+mod jj_index_stats;
+mod jj_lock_phases;
 mod jj_op_history;
 mod jj_orphan_workspaces;
+mod jj_registrar;
 mod jj_workspace_add;
+mod jj_workspace_link;
+mod jj_workspace_lock;
 mod outcome_issues;
 mod outcome_report;
 mod pack_temp_files;
@@ -255,6 +266,7 @@ mod quick_test;
 mod readiness;
 mod recommendations;
 mod reconciliation;
+mod record_retention;
 mod ref_backlog;
 mod release_compatibility;
 pub mod release_manifest;
@@ -320,6 +332,7 @@ mod session_churn;
 mod session_freshen;
 mod session_push;
 mod session_rescue;
+mod session_run_files;
 mod session_scratch;
 mod session_stack;
 mod session_sync;

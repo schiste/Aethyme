@@ -4,10 +4,14 @@ use super::*;
 fn whole_lines_decide_and_the_nearest_copy_wins() {
     let text = "a\nrule\nb\nrule\nc\n";
     assert_eq!(locate(text, "rule", 2), Found::Current);
-    assert_eq!(locate(text, "rule\nc", 1), Found::Moved(4, 5));
-    assert_eq!(locate(text, "rule", 5), Found::Moved(4, 4));
+    assert_eq!(locate(text, "rule\nc", 1), Found::Moved(4, 5, 1));
+    assert_eq!(locate(text, "rule", 5), Found::Moved(4, 4, 2));
     assert_eq!(locate("a rule\n", "rule", 1), Found::Changed);
     assert_eq!(locate("", "rule", 1), Found::Changed);
+    // A passage that ends in a blank line keeps that line.
+    assert_eq!(locate("a\nrule\n\nb\n", "rule\n", 2), Found::Current);
+    assert_eq!(locate("a\nrule\n\n", "rule\n", 1), Found::Moved(2, 3, 1));
+    assert_eq!(locate("rule\nb\n", "rule\n", 1), Found::Changed);
 }
 
 fn snapshot(body: &str) -> Snapshot {

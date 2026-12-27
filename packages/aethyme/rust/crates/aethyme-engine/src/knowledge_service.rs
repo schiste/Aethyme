@@ -4,16 +4,22 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
 pub(crate) mod companion;
+mod covered;
 pub(crate) mod curate;
 mod dispatch;
 mod editorial;
 mod enrollment;
 pub mod evidence;
+mod help;
+pub(crate) mod limits;
 mod meter;
+pub mod publish;
 pub use meter::{Observer, observed};
 mod transport;
 pub mod written;
 pub use transport::{rpc, run};
+#[cfg(test)]
+pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 
@@ -60,23 +66,35 @@ fn error(status: &str) -> Value {
         "unavailable" => "Check enrollment, feature gates and snapshot integrity.",
         _ => "Check capabilities.input_schema and retry.",
     };
-    json!({"schema_version":1,"ok":false,"status":status,"remediation":remediation})
+    let mut reply =
+        json!({"schema_version":1,"ok":false,"status":status,"remediation":remediation});
+    // A detail belongs to the refusal that noted it, so take it either way.
+    if let Some(detail) = limits::take()
+        && status == "invalid"
+    {
+        reply["detail"] = json!(detail);
+    }
+    reply
 }
+
+const SEND_LESS: &str = "Send a smaller request.";
 
 pub fn handle(root: &Path, request: &str, write_authorized: bool) -> Value {
     process(root, write_authorized, || {
-        if request.len() > 65536 {
-            return None;
-        }
+        let allowed = limits::REQUEST_BYTES;
+        limits::check("bytes in the request", request.len(), allowed, SEND_LESS).ok()?;
         serde_json::from_str(request).ok()
     })
 }
 
 fn process(root: &Path, write_authorized: bool, decode: impl FnOnce() -> Option<Request>) -> Value {
     let _span = crate::phase_spans::span("knowledge_service");
-    if std::env::var("AETHYME_KNOWLEDGE_K6").as_deref() != Ok("1") {
+    if !switch::on("AETHYME_KNOWLEDGE_K6", root) {
         return error("unavailable");
     }
+    // The repository setting never grants writes: they still need the variable.
+    let write_authorized = write_authorized && switch::explicitly_on(&["AETHYME_KNOWLEDGE_K6"]);
+    drop(limits::take());
     let Some(input) = decode() else {
         return error("invalid");
     };
@@ -108,3 +126,4 @@ fn process(root: &Path, write_authorized: bool, decode: impl FnOnce() -> Option<
 pub mod context;
 mod operator;
 mod protected;
+pub mod switch;

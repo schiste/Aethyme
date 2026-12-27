@@ -167,6 +167,9 @@ fn run_with_optional_build_banner(args: &[String], running_build_banner: Option<
     let event_json: serde_json::Value =
         serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null);
 
+    if event == HookEvent::SessionStart {
+        identity::remember(repo.as_deref());
+    }
     let mut resolved = None;
     let outcome = {
         let _span = crate::phase_telemetry::span("hook_dispatch");
@@ -299,12 +302,13 @@ fn decide(
     }
 
     // PreToolUse is the highest-frequency event that reaches the broker,
-    // and it only reads. A snapshot keeps it off the write lock.
+    // and it only reads. A snapshot keeps it off the write lock. A prompt and
+    // a stop are waited for by the agent, so they leave the artifact sweep and
+    // its worker to SessionStart and regular broker commands.
     let broker = match event {
         HookEvent::PreToolUse => Broker::open_snapshot(&cwd).ok(),
-        HookEvent::UserPromptSubmit => {
+        HookEvent::UserPromptSubmit | HookEvent::Stop => {
             // Keep normal writable recovery, coordination and confirmed GC journals.
-            // SessionStart and regular broker commands still schedule autonomous GC.
             let _span = crate::phase_telemetry::span("broker_open");
             Broker::open_for_cleanup_resolve(&cwd).ok()
         }
@@ -358,7 +362,14 @@ fn decide(
                 )
             });
             let peers = scoped.and_then(|session| peer_view_update(&broker, session, true));
-            let context = scoped.and_then(|s| knowledge::update(&broker, s, event_json, true));
+            knowledge::start::reset(&broker, event_json);
+            let context = if matches!(start, HookOutcome::Deny(_)) {
+                None
+            } else {
+                scoped
+                    .or_else(|| held.first().filter(|_| session.is_none()))
+                    .and_then(|s| knowledge::start::hook(&broker, s, event_json))
+            };
             with_installation_notice(
                 append_context(
                     append_context(append_context(append_context(start, own), task), peers),
@@ -374,9 +385,11 @@ fn decide(
             } else {
                 append_context(
                     append_context(outcome, knowledge::answer(&broker, event_json)),
-                    session
-                        .as_ref()
-                        .and_then(|s| knowledge::update(&broker, s, event_json, false)),
+                    knowledge::recheck::prompt(
+                        &broker,
+                        &session.iter().chain(&held).collect::<Vec<_>>(),
+                        event_json,
+                    ),
                 )
             }
         }
@@ -386,7 +399,13 @@ fn decide(
             } else {
                 on_pre_tool_use(&mut broker, session.as_ref(), &targets)
             };
-            append_context(coordination, primary_checkout_warning(&broker, &primary))
+            let outcome = append_context(coordination, primary_checkout_warning(&broker, &primary));
+            if matches!(outcome, HookOutcome::Deny(_)) {
+                outcome
+            } else {
+                let governing = knowledge::touch::edit(&broker, event_json, &targets);
+                append_context(outcome, governing)
+            }
         }
         HookEvent::Stop => {
             if let Err(error) = touch(&mut broker, session.as_ref()) {
@@ -400,6 +419,9 @@ fn decide(
         }
         HookEvent::PostToolUse => HookOutcome::Silent,
     };
+    // Closing the last connection to a database checkpoints its WAL.
+    let _close = crate::phase_telemetry::span("hook_broker_close");
+    drop(broker);
     Some(outcome)
 }
 
@@ -2756,4 +2778,5 @@ mod tests {
         assert!(reloaded.first_time("a.rs|209|40–90"));
     }
 }
+mod identity;
 pub(crate) mod knowledge;

@@ -46,13 +46,53 @@
 //!   never a choosable disposition in the retired `main reconcile`: it is a fact
 //!   about content, and letting it be declared would make the check ceremonial.
 
+use crate::{BrokerOpError, GitRepo};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use sha2::{Digest, Sha256};
+mod cache;
+mod content;
+mod judging;
+mod landed;
+mod limits;
+mod patches;
+mod plans;
+mod queries;
+mod results;
+mod search;
+mod walk;
 
-use crate::{BrokerOpError, GitRepo};
+pub use content::content_at;
+pub use content::session_content;
+use content::tree_entries_equal;
+use judging::full_commit_oid;
+use judging::work_landed_from_base;
+use judging::work_landed_with_profile;
+pub use landed::landing_base;
+pub use landed::work_landed;
+pub(crate) use landed::work_landed_with_cache;
+pub use landed::work_landed_within;
+#[cfg(test)]
+#[cfg(test)]
+use limits::find_landing_with_limits;
+use limits::landing_search_budget_expired;
+use patches::matching_path_prefixes;
+#[cfg(test)]
+#[cfg(test)]
+use patches::patch_landing;
+use patches::patch_landing_cached;
+pub use plans::plan_digest;
+use plans::short;
+use plans::subject;
+use queries::landing_query_count;
+use search::candidate_batch_max;
+pub use search::find_landing;
+#[cfg(test)]
+use search::find_landing_within;
+use search::find_landing_within_cached;
+use walk::find_landing_with_limits_cached;
 
 pub const REPRESENTATION_PLAN_SCHEMA_VERSION: u32 = 1;
 
@@ -62,20 +102,18 @@ pub const REPRESENTATION_PLAN_SCHEMA_VERSION: u32 = 1;
 /// A search that hits the cap reports itself truncated and skips the
 /// patch-equivalence tier, whose cost grows with the same history.
 pub const DEFAULT_SEARCH_CAP: usize = 2_000;
+
 /// One shared 30-second ceiling for a landing search, not its surrounding
 /// command. A configured or caller deadline may shorten it, never lengthen it.
 const MAX_LANDING_SEARCH_BUDGET: Duration = Duration::from_secs(30);
+
 /// A large but finite complete commit listing for oldest-first search.
 const MAX_LANDING_CANDIDATE_LIST_BYTES: usize = 16 * 1024 * 1024;
+
 /// Total search work remains bounded independently of each Git batch.
 const MAX_LANDING_QUERY_COUNT: usize = 1_000_000;
-const LANDING_SEARCH_ALGORITHM_VERSION: u8 = 5;
 
-fn landing_query_count(candidate_count: usize, path_count: usize) -> Option<usize> {
-    candidate_count
-        .checked_add(1)? // the session-base comparison
-        .checked_mul(path_count)
-}
+const LANDING_SEARCH_ALGORITHM_VERSION: u8 = 5;
 
 /// The net content a session produced.
 ///
@@ -88,12 +126,6 @@ pub struct SessionContent {
     pub base: String,
     pub head: String,
     pub paths: BTreeMap<String, Option<String>>,
-}
-
-impl SessionContent {
-    pub fn is_empty(&self) -> bool {
-        self.paths.is_empty()
-    }
 }
 
 /// Whether a candidate commit carries the session's content.
@@ -111,12 +143,6 @@ pub enum ContentVerdict {
         wanted: Option<String>,
         found: Option<String>,
     },
-}
-
-impl ContentVerdict {
-    pub fn is_present(&self) -> bool {
-        matches!(self, ContentVerdict::Present)
-    }
 }
 
 /// Where a session's work was found, or why it was not.
@@ -154,17 +180,6 @@ pub enum LandingEvidence {
     NoNetChange,
 }
 
-impl LandingEvidence {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Ancestry => "ancestry",
-            Self::Content => "content",
-            Self::PatchEquivalent => "patch equivalence",
-            Self::NoNetChange => "no net change",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Landing {
     /// The commit that carried the work: the earliest holding the content, or,
@@ -196,170 +211,23 @@ pub struct LandingSearch {
     pub truncated: bool,
 }
 
-impl LandingSearch {
-    pub fn landing(&self) -> Option<&Landing> {
-        match &self.outcome {
-            LandingOutcome::Landed(landing) => Some(landing),
-            _ => None,
-        }
-    }
-
-    /// A session is closable when its work landed, or when it produced nothing
-    /// the branch does not already hold.
-    pub fn represented(&self) -> bool {
-        matches!(
-            self.outcome,
-            LandingOutcome::Landed(_) | LandingOutcome::NothingToRepresent
-        )
-    }
-}
-
-/// The net content a session produced between `base` and `head`.
-pub fn session_content(
-    repo: &GitRepo,
-    base: &str,
-    head: &str,
-) -> Result<SessionContent, BrokerOpError> {
-    let changed = repo
-        .changed_between_all_paths(base, head)
-        .map_err(|source| BrokerOpError::RepresentationUnavailable {
-            reason: format!("cannot diff {} to {}: {source}", short(base), short(head)),
-        })?;
-
-    // One `cat-file` for the whole diff, not one `rev-parse` per path. The
-    // cleanup plan behind `broker status` builds this map for every retained
-    // worktree on every call, so a repository holding thirty sessions with
-    // ~46k changed paths between them was forking ~46k processes to answer a
-    // question one process can answer. The candidate search in `find_landing`
-    // was batched for the same reason (#408); this is the other half.
-    let wanted = repo
-        .objects_at_many(
-            &changed
-                .iter()
-                .map(|path| (head, path.as_str()))
-                .collect::<Vec<_>>(),
-        )
-        .map_err(|source| BrokerOpError::RepresentationUnavailable {
-            reason: format!("cannot read session content at {}: {source}", short(head)),
-        })?;
-
-    Ok(SessionContent {
-        base: base.to_string(),
-        head: head.to_string(),
-        paths: changed.into_iter().zip(wanted).collect(),
-    })
-}
-
-/// Whether `target` — a fixed historical commit — holds the session's content.
-pub fn content_at(
-    repo: &GitRepo,
-    content: &SessionContent,
-    target: &str,
-) -> Result<ContentVerdict, BrokerOpError> {
-    let found = repo
-        .objects_at_many(
-            &content
-                .paths
-                .keys()
-                .map(|path| (target, path.as_str()))
-                .collect::<Vec<_>>(),
-        )
-        .map_err(|source| BrokerOpError::RepresentationUnavailable {
-            reason: format!("cannot read session content at {}: {source}", short(target)),
-        })?;
-
-    // Batched, so every path is read before the first mismatch is reported;
-    // the comparison still stops at the first mismatch, in the same order, so
-    // the path named in `Absent` is unchanged. A read failure propagates
-    // rather than reading as "absent": a failed read must never be able to
-    // assert that a worktree holds nothing worth keeping.
-    for ((path, wanted), found) in content.paths.iter().zip(found) {
-        if &found != wanted {
-            return Ok(ContentVerdict::Absent {
-                path: path.clone(),
-                wanted: wanted.clone(),
-                found,
-            });
-        }
-    }
-    if !tree_entries_equal(repo, content, target)? {
-        return Ok(ContentVerdict::TreeEntryMismatch {
-            paths: content.paths.keys().cloned().collect(),
-        });
-    }
-    Ok(ContentVerdict::Present)
-}
-
-/// Object identity omits executable bits and the distinction between a blob
-/// stored as a regular file or a symlink. Verify complete tree entries only
-/// after the inexpensive batched object comparison finds a prospective match.
-fn tree_entries_equal(
-    repo: &GitRepo,
-    content: &SessionContent,
-    target: &str,
-) -> Result<bool, BrokerOpError> {
-    repo.paths_equal(
-        &content.head,
-        target,
-        &content.paths.keys().cloned().collect::<Vec<_>>(),
-    )
-    .map_err(|source| {
-        if matches!(&source, crate::GitError::TimedOut { .. }) {
-            landing_search_budget_expired(format!(
-                "while verifying committed entry modes: {source}"
-            ))
-        } else {
-            BrokerOpError::RepresentationUnavailable {
-                reason: format!("cannot verify committed entry types and modes: {source}"),
-            }
-        }
-    })
-}
-
 /// Candidates asked about in the first `cat-file` batch. Most landings are
 /// found near the start of the window, so the search usually stops here.
 const CANDIDATE_BATCH: usize = 64;
+
 /// Each later batch is this many times larger, up to
 /// [`CANDIDATE_BATCH_MAX`]: the cost is the child process, not the query. The
 /// background cleanup worker paid about 0.3 s per child, so 32 equal batches
 /// ran past the time budget and the same search began again every pass.
 const CANDIDATE_BATCH_GROWTH: usize = 8;
+
 /// Candidates in one batch at most.
 const CANDIDATE_BATCH_MAX: usize = 1_024;
+
 /// Bytes a grown batch may ask about when every candidate matches the first
 /// path: half of what one Git batch accepts. A deleted path matches every
 /// commit that lacks it, so the remaining paths are then read for them all.
 const CANDIDATE_BATCH_BYTES: usize = 8 * 1024 * 1024;
-
-/// The largest batch for these paths; never below [`CANDIDATE_BATCH`].
-fn candidate_batch_max<'p>(paths: impl Iterator<Item = &'p String>) -> usize {
-    // A query is an object id (64 at most), a colon, the path and a line
-    // end; a missing entry is echoed back with ` missing`.
-    let per_candidate = paths.map(|path| path.len() + 74).sum::<usize>().max(1);
-    (CANDIDATE_BATCH_BYTES / per_candidate).clamp(CANDIDATE_BATCH, CANDIDATE_BATCH_MAX)
-}
-
-/// Find the earliest commit on `branch_tip` that carries the session's work.
-///
-/// The candidate set is exactly the commits the default branch gained since the
-/// session's base. That bound is not a budget but a fact: work cannot have
-/// landed before the session branched, so nothing older can be the landing
-/// commit. It also means the walk is short in the normal case and terminates
-/// without an arbitrary limit.
-///
-/// Content is tried first; the *earliest* match is taken rather than the latest
-/// because that is the commit that carried the work, and every later commit
-/// merely inherits it. Patch equivalence is also checked as a candidate source
-/// when no commit holds the content (see [`patch_landing`]), but never replaces
-/// the exact changed-path tree-entry comparison.
-pub fn find_landing(
-    repo: &GitRepo,
-    content: &SessionContent,
-    branch_tip: &str,
-    cap: usize,
-) -> Result<LandingSearch, BrokerOpError> {
-    find_landing_within(repo, content, branch_tip, cap, None)
-}
 
 #[cfg(test)]
 std::thread_local! {
@@ -378,428 +246,10 @@ pub(crate) fn test_landing_search_calls() -> usize {
     TEST_LANDING_SEARCH_CALLS.with(std::cell::Cell::get)
 }
 
-fn find_landing_within(
-    repo: &GitRepo,
-    content: &SessionContent,
-    branch_tip: &str,
-    cap: usize,
-    deadline: Option<std::time::Instant>,
-) -> Result<LandingSearch, BrokerOpError> {
-    find_landing_within_cached(
-        repo,
-        content,
-        branch_tip,
-        cap,
-        deadline,
-        &mut Default::default(),
-    )
-}
-
-fn find_landing_within_cached(
-    repo: &GitRepo,
-    content: &SessionContent,
-    branch_tip: &str,
-    cap: usize,
-    deadline: Option<std::time::Instant>,
-    patch_cache: &mut crate::git::PatchIdCache,
-) -> Result<LandingSearch, BrokerOpError> {
-    #[cfg(test)]
-    TEST_LANDING_SEARCH_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
-    let started = Instant::now();
-    let budget = crate::git::git_timeout().min(MAX_LANDING_SEARCH_BUDGET);
-    let requested_deadline =
-        started
-            .checked_add(budget)
-            .ok_or_else(|| BrokerOpError::RepresentationUnavailable {
-                reason: "could not establish a bounded landing-search deadline".into(),
-            })?;
-    let search_deadline =
-        deadline.map_or(requested_deadline, |caller| caller.min(requested_deadline));
-    let _git_deadline = crate::git::limit_git_until(search_deadline);
-    find_landing_with_limits_cached(
-        repo,
-        content,
-        branch_tip,
-        cap,
-        LandingSearchLimits {
-            deadline: search_deadline,
-            query_budget: MAX_LANDING_QUERY_COUNT,
-            candidate_list_byte_budget: MAX_LANDING_CANDIDATE_LIST_BYTES,
-        },
-        patch_cache,
-    )
-}
-
-fn landing_search_budget_expired(detail: impl std::fmt::Display) -> BrokerOpError {
-    BrokerOpError::RepresentationUnavailable {
-        reason: format!("landing search stopped at the time budget {detail}"),
-    }
-}
-
-#[cfg(test)]
-fn find_landing_with_limits(
-    repo: &GitRepo,
-    content: &SessionContent,
-    branch_tip: &str,
-    cap: usize,
-    deadline: Instant,
-    query_budget: usize,
-    candidate_list_byte_budget: usize,
-) -> Result<LandingSearch, BrokerOpError> {
-    find_landing_with_limits_cached(
-        repo,
-        content,
-        branch_tip,
-        cap,
-        LandingSearchLimits {
-            deadline,
-            query_budget,
-            candidate_list_byte_budget,
-        },
-        &mut Default::default(),
-    )
-}
-
 struct LandingSearchLimits {
     deadline: Instant,
     query_budget: usize,
     candidate_list_byte_budget: usize,
-}
-
-fn find_landing_with_limits_cached(
-    repo: &GitRepo,
-    content: &SessionContent,
-    branch_tip: &str,
-    cap: usize,
-    limits: LandingSearchLimits,
-    patch_cache: &mut crate::git::PatchIdCache,
-) -> Result<LandingSearch, BrokerOpError> {
-    let LandingSearchLimits {
-        deadline,
-        query_budget,
-        candidate_list_byte_budget,
-    } = limits;
-    if content.is_empty() {
-        return Ok(LandingSearch {
-            outcome: LandingOutcome::NothingToRepresent,
-            examined: 0,
-            truncated: false,
-        });
-    }
-
-    let unavailable = |what: String| BrokerOpError::RepresentationUnavailable { reason: what };
-    if Instant::now() >= deadline {
-        return Err(landing_search_budget_expired(
-            "before reading its base snapshot",
-        ));
-    }
-
-    let query_limit_error = |needed| {
-        unavailable(format!(
-            "exact-content landing search needs {needed} candidate/path queries; the limit is {query_budget}"
-        ))
-    };
-    if content.paths.len() > query_budget {
-        return Err(query_limit_error(content.paths.len()));
-    }
-    if content.paths.len() > crate::git::MAX_GIT_BATCH_QUERY_COUNT {
-        return Err(unavailable(format!(
-            "landing snapshot needs {} paths; Git batch limit is {}",
-            content.paths.len(),
-            crate::git::MAX_GIT_BATCH_QUERY_COUNT
-        )));
-    }
-
-    // Content already at the session's own base means the session changed
-    // nothing the branch lacks. Naming a landing commit here would be a lie
-    // about which commit carried the work.
-    if content_at(repo, content, &content.base)?.is_present() {
-        return Ok(LandingSearch {
-            outcome: LandingOutcome::NothingToRepresent,
-            examined: 0,
-            truncated: false,
-        });
-    }
-
-    let candidates = repo
-        .commits_between_oldest_bounded(&content.base, branch_tip, candidate_list_byte_budget)
-        .map_err(|source| {
-            unavailable(format!(
-                "cannot list commits {}..{}: {source}",
-                short(&content.base),
-                short(branch_tip)
-            ))
-        })?;
-
-    let truncated = candidates.len() > cap;
-    let window = &candidates[..candidates.len().min(cap)];
-    let paths = content.paths.iter().collect::<Vec<_>>();
-    let mut best: Option<(String, usize, String)> = None;
-    let mut examined = 0;
-    let mut batch_limit = CANDIDATE_BATCH;
-    let batch_max = candidate_batch_max(content.paths.keys());
-
-    // Charge only candidates actually read, including the base above. Reserving
-    // the entire possible window rejects early matches merely because unrelated
-    // history followed them. Shrink the final batch to the remaining budget;
-    // exhaustion is unavailable, never evidence that the work did not land.
-    while examined < window.len() {
-        let spent = landing_query_count(examined, paths.len())
-            .ok_or_else(|| unavailable("landing candidate/path query count overflowed".into()))?;
-        let batch_len = ((query_budget - spent) / paths.len())
-            .min(crate::git::MAX_GIT_BATCH_QUERY_COUNT / paths.len())
-            .min(batch_limit)
-            .min(window.len() - examined);
-        if batch_len == 0 {
-            let needed = spent.checked_add(paths.len()).ok_or_else(|| {
-                unavailable("landing candidate/path query count overflowed".into())
-            })?;
-            return Err(query_limit_error(needed));
-        }
-        let batch = &window[examined..examined + batch_len];
-        if Instant::now() >= deadline {
-            return Err(landing_search_budget_expired(format!(
-                "after {} of {} candidate commits",
-                examined,
-                window.len()
-            )));
-        }
-        crate::phase_telemetry::add("landing_search_candidate_batch", Duration::ZERO);
-        let matches = matching_path_prefixes(repo, batch, &paths)
-            .map_err(|source| unavailable(format!("cannot read candidate content: {source}")))?;
-        for (offset, (candidate, matched)) in batch.iter().zip(matches).enumerate() {
-            let position = examined + offset;
-            if matched == paths.len() && tree_entries_equal(repo, content, candidate)? {
-                return Ok(LandingSearch {
-                    outcome: LandingOutcome::Landed(Landing {
-                        commit: candidate.clone(),
-                        subject: subject(repo, candidate),
-                        position,
-                        paths: paths.len(),
-                        evidence: LandingEvidence::Content,
-                    }),
-                    examined: position + 1,
-                    truncated: false,
-                });
-            }
-            if matched == paths.len() {
-                // Blob equality alone does not establish any complete entry match.
-                continue;
-            }
-            if best.as_ref().is_none_or(|(_, prev, _)| matched > *prev) {
-                best = Some((candidate.clone(), matched, paths[matched].0.clone()));
-            }
-        }
-        examined += batch.len();
-        batch_limit = batch_limit
-            .saturating_mul(CANDIDATE_BATCH_GROWTH)
-            .min(batch_max);
-    }
-
-    // A truncated window says nothing about the history beyond it, and the
-    // patch comparison would have to read all of that history.
-    if !truncated
-        && let Some((commit, position)) =
-            patch_landing_cached(repo, content, branch_tip, window, patch_cache)?
-    {
-        // Patch IDs nominate a candidate; only exact entries on every changed
-        // path can establish that the fixed commit carries this session's work.
-        if tree_entries_equal(repo, content, &commit)? {
-            return Ok(LandingSearch {
-                outcome: LandingOutcome::Landed(Landing {
-                    subject: subject(repo, &commit),
-                    commit,
-                    position,
-                    paths: paths.len(),
-                    evidence: LandingEvidence::PatchEquivalent,
-                }),
-                examined: window.len(),
-                truncated: false,
-            });
-        }
-    }
-
-    Ok(LandingSearch {
-        outcome: LandingOutcome::NotFound {
-            closest: best.filter(|(_, matched, _)| *matched > 0).map(
-                |(commit, matched_paths, missing_path)| Closest {
-                    subject: subject(repo, &commit),
-                    commit,
-                    matched_paths,
-                    missing_path,
-                },
-            ),
-        },
-        examined: window.len(),
-        truncated,
-    })
-}
-
-/// For each candidate, how many of `paths` match in order before the first
-/// mismatch: the longest matching prefix, which is all the search compares.
-///
-/// Only the first path is read for every candidate. The remaining paths are
-/// read just for the candidates that matched it, because a mismatch on the
-/// first path already fixes the answer at zero. A session's own content on a
-/// path it changed is rare on the branch, so this turns a read of every path
-/// at every candidate into about one read per candidate. Measured on
-/// 2026-11-11, reading every path took 5 to 12 s of a `finish` in a
-/// repository with a long default-branch history.
-fn matching_path_prefixes(
-    repo: &GitRepo,
-    candidates: &[String],
-    paths: &[(&String, &Option<String>)],
-) -> Result<Vec<usize>, crate::GitError> {
-    let Some(((first_path, first_wanted), rest)) = paths.split_first() else {
-        return Ok(vec![0; candidates.len()]);
-    };
-    #[cfg(test)]
-    TEST_LANDING_PATH_READS.with(|reads| reads.set(reads.get() + candidates.len()));
-    let first = repo.objects_at_many(
-        &candidates
-            .iter()
-            .map(|candidate| (candidate.as_str(), first_path.as_str()))
-            .collect::<Vec<_>>(),
-    )?;
-    let mut matched = first
-        .iter()
-        .map(|found| usize::from(found == *first_wanted))
-        .collect::<Vec<_>>();
-    let survivors = (0..candidates.len())
-        .filter(|&index| matched[index] == 1)
-        .collect::<Vec<_>>();
-    if rest.is_empty() || survivors.is_empty() {
-        return Ok(matched);
-    }
-    #[cfg(test)]
-    TEST_LANDING_PATH_READS.with(|reads| reads.set(reads.get() + survivors.len() * rest.len()));
-    let found = repo.objects_at_many(
-        &survivors
-            .iter()
-            .flat_map(|&index| {
-                rest.iter()
-                    .map(move |(path, _)| (candidates[index].as_str(), path.as_str()))
-            })
-            .collect::<Vec<_>>(),
-    )?;
-    for (&index, found) in survivors.iter().zip(found.chunks(rest.len())) {
-        matched[index] += rest
-            .iter()
-            .zip(found)
-            .take_while(|((_, wanted), found)| *wanted == *found)
-            .count();
-    }
-    Ok(matched)
-}
-
-/// The earliest candidate whose history holds a patch-identical copy of every
-/// session commit, if there is one. The caller still verifies exact changed-
-/// path tree entries before treating the candidate as landed.
-///
-/// This is the rebase-then-merge case (#408): the same patches applied to a
-/// newer base can produce different blobs, so no commit holds the session's
-/// exact content, yet `git patch-id --verbatim` agrees for every commit. These
-/// conditions make the patch result a complete candidate rather than a likely
-/// match; the caller's exact tree-entry check remains required:
-///
-/// - **every** session commit after the base must be accounted for, either by
-///   an equivalent on the branch or by being on the branch itself -- one
-///   landed commit out of two is not "landed";
-/// - a merge commit in the session has no patch id, and can carry a conflict
-///   resolution no patch describes, so it counts only if that merge itself is
-///   on the branch;
-/// - a single branch commit must have all of them in its history, so the
-///   candidate names one fixed commit that could have carried the work.
-///
-/// [`GitRepo::cherry_marked`] compares the session side against the branch
-/// commits since the two diverged, including those reached through a merge's
-/// second parent.
-#[cfg(test)]
-fn patch_landing(
-    repo: &GitRepo,
-    content: &SessionContent,
-    branch_tip: &str,
-    candidates: &[String],
-) -> Result<Option<(String, usize)>, BrokerOpError> {
-    patch_landing_cached(
-        repo,
-        content,
-        branch_tip,
-        candidates,
-        &mut Default::default(),
-    )
-}
-
-fn patch_landing_cached(
-    repo: &GitRepo,
-    content: &SessionContent,
-    branch_tip: &str,
-    candidates: &[String],
-    patch_cache: &mut crate::git::PatchIdCache,
-) -> Result<Option<(String, usize)>, BrokerOpError> {
-    let unavailable = |source: crate::GitError| BrokerOpError::RepresentationUnavailable {
-        reason: format!(
-            "cannot compare patches with {}: {source}",
-            short(branch_tip)
-        ),
-    };
-    let session_commits = repo
-        .commits_between_oldest(&content.base, &content.head)
-        .map_err(unavailable)?;
-    if session_commits.is_empty() {
-        return Ok(None);
-    }
-    // Non-merge session commits not on the branch, and whether each has an
-    // equivalent there. A session commit missing from this list is a merge,
-    // or is on the branch already.
-    let paired_marks = repo
-        .cherry_marked_both_cached(branch_tip, &content.head, patch_cache)
-        .map_err(unavailable)?;
-    let unmerged = paired_marks
-        .right_only
-        .into_iter()
-        .collect::<BTreeMap<_, _>>();
-    if session_commits
-        .iter()
-        .any(|commit| unmerged.get(commit) == Some(&false))
-    {
-        return Ok(None);
-    }
-    // The branch commits carrying the equivalents, plus every session commit
-    // that has none -- which the covering search below then requires to be
-    // on the branch itself.
-    let mut carriers = paired_marks
-        .left_only
-        .into_iter()
-        .filter_map(|(commit, equivalent)| equivalent.then_some(commit))
-        .collect::<Vec<_>>();
-    carriers.extend(
-        session_commits
-            .iter()
-            .filter(|commit| !unmerged.contains_key(*commit))
-            .cloned(),
-    );
-    // The earliest candidate descending from (or equal to) every carrier.
-    let mut covering: Option<std::collections::BTreeSet<String>> = None;
-    for carrier in &carriers {
-        let mut reach = repo
-            .descendants_towards(carrier, branch_tip)
-            .map_err(unavailable)?
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>();
-        reach.insert(carrier.clone());
-        covering = Some(match covering {
-            None => reach,
-            Some(previous) => previous.intersection(&reach).cloned().collect(),
-        });
-    }
-    let Some(covering) = covering else {
-        return Ok(None);
-    };
-    Ok(candidates
-        .iter()
-        .position(|candidate| covering.contains(candidate))
-        .map(|position| (candidates[position].clone(), position)))
 }
 
 /// The answer to "did this head's work land on `target`".
@@ -828,15 +278,6 @@ pub enum LandingVerdict {
 pub(crate) struct LandingSearchProfile {
     candidate_cap: usize,
     algorithm_version: u8,
-}
-
-impl Default for LandingSearchProfile {
-    fn default() -> Self {
-        Self {
-            candidate_cap: DEFAULT_SEARCH_CAP,
-            algorithm_version: LANDING_SEARCH_ALGORITHM_VERSION,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -868,265 +309,6 @@ pub(crate) struct LandingVerdictCache {
 
 /// Most verdicts one cache keeps before it is cleared.
 const LANDING_VERDICT_CACHE_CAP: usize = 4096;
-
-impl LandingVerdictCache {
-    fn get(&mut self, key: &LandingCacheKey) -> Option<LandingVerdict> {
-        let verdict = self.verdicts.get(key).cloned();
-        #[cfg(test)]
-        if verdict.is_some() {
-            self.hits += 1;
-        }
-        verdict
-    }
-
-    fn insert_complete(&mut self, key: LandingCacheKey, verdict: &LandingVerdict) {
-        if matches!(
-            verdict,
-            LandingVerdict::Landed { .. }
-                | LandingVerdict::NotLanded {
-                    truncated: false,
-                    ..
-                }
-        ) {
-            self.insert_capped(key, verdict.clone(), LANDING_VERDICT_CACHE_CAP);
-        }
-    }
-
-    /// Insert, clearing the map first when a new key would exceed `cap`.
-    fn insert_capped(&mut self, key: LandingCacheKey, verdict: LandingVerdict, cap: usize) {
-        if self.verdicts.len() >= cap && !self.verdicts.contains_key(&key) {
-            self.verdicts.clear();
-            crate::phase_telemetry::add(
-                "landing_search_verdict_cache_evicted",
-                std::time::Duration::ZERO,
-            );
-        }
-        self.verdicts.insert(key, verdict);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn hits(&self) -> usize {
-        self.hits
-    }
-}
-
-impl LandingVerdict {
-    pub fn is_landed(&self) -> bool {
-        matches!(self, LandingVerdict::Landed { .. })
-    }
-}
-
-/// Where a head's work is measured from: where it diverged from `target`.
-///
-/// Deliberately not the session's recorded start. A worktree can be adopted
-/// by a second session while holding the first one's unlanded commits; the
-/// second session then changed nothing *itself*, and measuring from its start
-/// would call a checkout holding lost-if-removed work "no net change". The
-/// divergence point counts every commit the head holds that `target` lacks,
-/// which is the question both a recording and a removal have to answer.
-pub fn landing_base(repo: &GitRepo, head: &str, target: &str) -> Result<String, BrokerOpError> {
-    Ok(repo.merge_base(head, target)?)
-}
-
-/// Whether `head`'s work landed on `target`: the one predicate behind the
-/// representation scan, the cleanup audit and the cleanup plan (#408).
-///
-/// Tried in order of cost: ancestry, then the content and patch-equivalence
-/// search of [`find_landing`] over at most [`DEFAULT_SEARCH_CAP`] commits the
-/// target gained since the two diverged (see [`landing_base`]). Every positive names
-/// fixed commits, so it stays true as the target advances; a negative only
-/// means nothing proved it.
-pub fn work_landed(
-    repo: &GitRepo,
-    head: &str,
-    target: &str,
-) -> Result<LandingVerdict, BrokerOpError> {
-    work_landed_within(repo, head, target, None)
-}
-
-/// [`work_landed`], failing with [`BrokerOpError::RepresentationUnavailable`]
-/// once `deadline` passes during the content search. A search the deadline
-/// stopped proved nothing, so it can never read as landed.
-pub fn work_landed_within(
-    repo: &GitRepo,
-    head: &str,
-    target: &str,
-    deadline: Option<std::time::Instant>,
-) -> Result<LandingVerdict, BrokerOpError> {
-    work_landed_with_profile(
-        repo,
-        head,
-        target,
-        LandingSearchProfile::default(),
-        deadline,
-    )
-}
-
-/// Reuse a complete verdict for an exact immutable commit pair and search
-/// profile. Non-OID inputs use the ordinary path without caching; cleanup
-/// callers pass full commit OIDs captured from their target snapshots.
-pub(crate) fn work_landed_with_cache(
-    repo: &GitRepo,
-    head: &str,
-    target: &str,
-    deadline: Option<std::time::Instant>,
-    profile: LandingSearchProfile,
-    cache: &mut LandingVerdictCache,
-) -> Result<LandingVerdict, BrokerOpError> {
-    let _span = crate::phase_telemetry::span("landing_search");
-    let (Some(head_oid), Some(target_oid)) = (full_commit_oid(head), full_commit_oid(target))
-    else {
-        return work_landed_with_profile(repo, head, target, profile, deadline);
-    };
-    let repository_root = repo.root().to_path_buf();
-    let reused = |hit: bool| {
-        crate::phase_telemetry::add(
-            if hit {
-                "landing_search_verdict_cache_hit"
-            } else {
-                "landing_search_verdict_cache_miss"
-            },
-            std::time::Duration::ZERO,
-        );
-    };
-
-    if repo.is_ancestor(&head_oid, &target_oid) {
-        let key = LandingCacheKey {
-            repository_root,
-            head: head_oid,
-            source_base: None,
-            target: target_oid,
-            profile,
-        };
-        if let Some(verdict) = cache.get(&key) {
-            return Ok(verdict);
-        }
-        let verdict = LandingVerdict::Landed {
-            evidence: LandingEvidence::Ancestry,
-            landed_by: None,
-        };
-        cache.insert_complete(key, &verdict);
-        return Ok(verdict);
-    }
-
-    let base = landing_base(repo, &head_oid, &target_oid)?;
-    let key = LandingCacheKey {
-        repository_root,
-        head: head_oid.clone(),
-        source_base: Some(base.clone()),
-        target: target_oid.clone(),
-        profile,
-    };
-    if let Some(verdict) = cache.get(&key) {
-        reused(true);
-        return Ok(verdict);
-    }
-    reused(false);
-
-    let verdict = work_landed_from_base(
-        repo,
-        &head_oid,
-        &target_oid,
-        &base,
-        profile,
-        deadline,
-        &mut cache.patch_ids,
-    )?;
-    cache.insert_complete(key, &verdict);
-    Ok(verdict)
-}
-
-fn full_commit_oid(value: &str) -> Option<String> {
-    matches!(value.len(), 40 | 64)
-        .then_some(value)
-        .filter(|value| value.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .map(str::to_ascii_lowercase)
-}
-
-fn work_landed_with_profile(
-    repo: &GitRepo,
-    head: &str,
-    target: &str,
-    profile: LandingSearchProfile,
-    deadline: Option<std::time::Instant>,
-) -> Result<LandingVerdict, BrokerOpError> {
-    if repo.is_ancestor(head, target) {
-        return Ok(LandingVerdict::Landed {
-            evidence: LandingEvidence::Ancestry,
-            landed_by: None,
-        });
-    }
-    let base = landing_base(repo, head, target)?;
-    work_landed_from_base(
-        repo,
-        head,
-        target,
-        &base,
-        profile,
-        deadline,
-        &mut Default::default(),
-    )
-}
-
-fn work_landed_from_base(
-    repo: &GitRepo,
-    head: &str,
-    target: &str,
-    base: &str,
-    profile: LandingSearchProfile,
-    deadline: Option<std::time::Instant>,
-    patch_cache: &mut crate::git::PatchIdCache,
-) -> Result<LandingVerdict, BrokerOpError> {
-    let content = session_content(repo, base, head)?;
-    let search = find_landing_within_cached(
-        repo,
-        &content,
-        target,
-        profile.candidate_cap,
-        deadline,
-        patch_cache,
-    )?;
-    Ok(match search.outcome {
-        LandingOutcome::NothingToRepresent => LandingVerdict::Landed {
-            evidence: LandingEvidence::NoNetChange,
-            landed_by: None,
-        },
-        LandingOutcome::Landed(landing) => LandingVerdict::Landed {
-            evidence: landing.evidence,
-            landed_by: Some(landing.commit),
-        },
-        LandingOutcome::NotFound { .. } => LandingVerdict::NotLanded {
-            examined: search.examined,
-            truncated: search.truncated,
-        },
-    })
-}
-
-fn subject(repo: &GitRepo, commit: &str) -> String {
-    repo.commit_message(commit)
-        .map(|message| message.lines().next().unwrap_or_default().to_string())
-        .unwrap_or_default()
-}
-
-fn short(sha: &str) -> &str {
-    &sha[..12.min(sha.len())]
-}
-
-/// Digest over what a recording would assert, so the apply step is bound to the
-/// plan that was reviewed. Covers the session identity, the exact head being
-/// represented, and the representing commit — changing any of them invalidates
-/// the confirmation.
-pub fn plan_digest(session_id: i64, head: &str, representing: Option<&str>) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"representation-v1\n");
-    hasher.update(session_id.to_string().as_bytes());
-    hasher.update(b"\n");
-    hasher.update(head.as_bytes());
-    hasher.update(b"\n");
-    hasher.update(representing.unwrap_or("none").as_bytes());
-    hasher.update(b"\n");
-    format!("{:x}", hasher.finalize())
-}
 
 #[cfg(test)]
 mod tests {

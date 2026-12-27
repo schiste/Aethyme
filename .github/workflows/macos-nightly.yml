@@ -21,6 +21,9 @@ permissions:
   contents: read
 
 jobs:
+  # The one place the suite runs on Apple Silicon: macos-tests.yml uses Intel
+  # Macs because these are scarce. A night without a machine loses that day's
+  # arm64 run and nothing else; no release waits for it.
   rust-tests-macos-full:
     name: Rust workspace tests (macOS)
     runs-on: macos-15
@@ -70,10 +73,10 @@ jobs:
   # and on request only, so nothing ever saved it: v0.8.189 found "No cache
   # found" and compiled 327 crates in 1035 s. Same runner, toolchain, cache
   # block, env and archive command as its macos-tests-build job; keep them
-  # equal. Independent of the jobs above and below, so a red one blocks nothing.
+  # equal (the cache key names the runner's architecture). Independent of the jobs above and below, so a red one blocks nothing.
   macos-release-test-cache:
     name: Warm the macOS release test cache
-    runs-on: macos-15
+    runs-on: macos-26-intel
     defaults:
       run:
         working-directory: packages/aethyme/rust

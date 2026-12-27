@@ -3,7 +3,7 @@
 The [M0 coverage registry](knowledge-coverage.md) defines the optional local
 `knowledge_coverage` v1 field for command metrics and Explore observability.
 
-Last Updated: 2026-12-21
+Last Updated: 2026-12-24
 
 When code outside the `packages/aethyme/` Rust source tree invokes an
 Aethyme command, it crosses a process boundary. Static
@@ -34,6 +34,66 @@ metrics](knowledge-coverage.md#knowledge-requests). The monitor adds
 `knowledge_requests` to the bounded telemetry view. Process CPU fields
 support either the legacy scalar or four validated process and child
 counters. Service coverage and command coverage have separate boundaries.
+
+`scripts/knowledge-bundles.sh` retires old trial bundles. It reads selector
+symlinks and runs `ps`, `du` and `git hash-object`; it calls no `aethyme`
+command and deletes only through its `remove` mode.
+
+## `[knowledge]` repository setting
+
+`[knowledge] enabled` in `.aethyme/config.toml` turns knowledge reading on for
+`aethyme knowledge`, `explore`, `broker start`, `broker declare`, `leases claim`,
+refusals and the SessionStart, UserPromptSubmit and PreToolUse hooks ([what it covers](../guides/knowledge-operations.md#turn-reading-on-for-a-repository)).
+PostToolUse never reads it. UserPromptSubmit and PreToolUse read it only when
+this agent was shown a record or a record governs the edited path. It is read once per process and main
+checkout, only where `AETHYME_KNOWLEDGE_K4`, `K6` or `K6_AUTO` is unset. The
+span `knowledge_switch` covers that read, which is in-process Git unless
+`[git] in_process` is off. The counter `knowledge_switch_invalid` records a
+value that is not a boolean.
+
+## Knowledge coverage and publication
+
+Contract decision: introduce
+
+`aethyme knowledge coverage --json` prints `schema_version` 1, `ok`, `status`
+and `result`: `reading_enabled`, `catalogue` (`records`,
+`records_with_paths`), `documents` (`used`: the
+documents `selection.json` lists, or the catalogue records without it;
+`allowed`: what one publish takes), `source_files`, `covered_files`, `percent`,
+`source_lines`, `covered_lines`, `percent_lines`, `directories`, `left_out`
+(`tests`, `fixtures`, `generated`, `vendored`, `not_code`), `history`
+(`available`, `unit` `merges` or `commits`, `limit`, `examined`,
+`touching_source`, `touching_covered`, `percent`), `uncovered_areas` (at most
+15 of `path`, `files`, `lines`, `changes`), `areas_total` and `next_step`. Without
+`--json` the command prints text for people, which is not a contract.
+
+`aethyme knowledge publish --allow-write [--confirm <digest>] --json` prints
+the curation reply with `result.commit` and `result.digest` in place of
+`candidate_revision`; `revision` is the manifest revision of the checkout after
+the command. `result.moved` lists `id`, `path`, `was`, `now`;
+`result.needs_decision` lists `id`, `path`, `lines`, `why`, `old`, `new`; a
+confirmation adds `result.unreferenced_shards`. A preview with nothing to
+publish but records to decide has status `unchanged` and no digest. A refusal adds `detail` to the usual `status` and `remediation`.
+The pending preview is `<git dir>/aethyme/knowledge-publish/<digest>.json` of
+the checkout, private to this command, mode 0600, removed on confirmation or
+after 24 hours. The clone is a randomly named 0700 directory in the session
+scratch directory, or the system temporary directory without a session.
+
+Spans: `knowledge_coverage`, `knowledge_coverage_files`,
+`knowledge_coverage_history`, `knowledge_publish`, `knowledge_publish_scratch`,
+`knowledge_publish_clone`, `knowledge_publish_copy`,
+`knowledge_publish_drift`, `knowledge_publish_sweep` and the existing
+`knowledge_curate`. Command rows are `knowledge.coverage` and
+`knowledge.publish`.
+
+`knowledge_publish_load` covers reading the committed catalogue in the clone
+and the one in the checkout. `knowledge_source_read` is one tracked file read
+at the commit (two Git processes); its count is the number of distinct files a
+publish quotes, not the number of records (2026-12-25).
+
+An `invalid` reply of any knowledge command or request may add `detail`, a
+sentence naming the size limit that was hit, the number found and what to do.
+Branch on `status`, never on the text of `detail`.
 
 ## K5 scope advice
 
@@ -220,6 +280,45 @@ completed, columns and results. Each result includes incomplete,
 timed_out and spans ordered as path, start_line, end_line, title and
 status. Null ranges or timings indicate unavailable information.
 The default response and public reader are unchanged.
+
+## Automatic knowledge delivery counts
+
+Command rows carry `knowledge_delivery` when `AETHYME_KNOWLEDGE_M0=1` and
+output measurement is on. Besides the fields in
+[the service contract](knowledge-service.md#automatic-task-context-2486), it
+records `moment` (`start`, `touch`, `refusal` or `recheck`), `delivered_chars`
+(characters added, 0 when nothing was), `dropped_weak` (records rejected by the
+match gate) and `dropped_sent` (selected records already sent to this agent).
+Broker commands add `written`, true once their output succeeded. No field
+holds text, paths or IDs. The match gate runs inside `knowledge_task_context`.
+
+These need no variable:
+
+| Name | Kind | Meaning |
+| --- | --- | --- |
+| `knowledge_start`, `knowledge_touch`, `knowledge_refusal` | span | One moment, with everything it reads |
+| `knowledge_recheck` | span | A prompt checking what the agent was shown |
+| `knowledge_catalogue` | span | Reading the catalogue and selecting records, inside a moment |
+| `knowledge_paths_index` | span | Reading or rebuilding the governed-path index |
+| `knowledge_marker`, `knowledge_marker_write`, `knowledge_parse_verified` | span | Looking up and writing the marker of a checked revision, and parsing the records it covers (`knowledge_parse` is absent then) |
+| `knowledge_state`, `knowledge_branch` | span | Opening what the agent was shown, and checking the session's branch |
+| `knowledge_manifest`, `knowledge_shard_read`, `knowledge_digest`, `knowledge_parse`, `knowledge_validate` | span | Parts of one catalogue read. Each is a total: parse sums every record |
+| `knowledge_snapshot`, `knowledge_rules`, `knowledge_visibility`, `knowledge_match`, `knowledge_rank`, `knowledge_source_check` | span | Catalogue read, delivery rules, public projection, match gate, ranking and freshness inside `knowledge_catalogue` |
+| `knowledge_start_delivered`, `knowledge_touch_delivered`, `knowledge_refusal_delivered`, `knowledge_recheck_delivered` | counter | Text was added at that moment |
+| `knowledge_touch_ungoverned` | counter | An edit or claim that no record governs |
+| `knowledge_paths_rebuilt` | counter | The index was rebuilt |
+| `knowledge_paths_invalid` | counter | `delivery.json` was refused |
+
+`<host cache>/knowledge-verified/` holds one marker file per build and
+catalogue revision whose records were found canonical. Hooks, `brief` and other
+reads then skip that one check. Shard digests, structure, visibility,
+`people_only` and source freshness are still checked on every read. Writes,
+`verify` and publish ignore the markers. Deleting the directory is always safe,
+and it is emptied once it holds 64 files. Older binaries ignore it.
+
+`leases claim --json` adds `knowledge_context` (`untrusted`, `text`) when a
+record governs the claimed path. In `broker start --json` that field now has
+the same two members.
 
 ## Code-shape diagnostics
 
@@ -552,8 +651,9 @@ map, not the symbol graph.
 - **Lane.** One lane per repository (`build.lock`, a second returns
   `busy`). It takes one unit of the `aethyme-host-build` pool (memory
   pressure aware, limit 6), waits at most 5 s and otherwise skips,
-  leaving the request for the next tick. It runs at background priority
-  (`gc/background_priority.rs`), re-plans under its lock, and serves the last
+  leaving the request for the next tick. It runs at reduced CPU priority
+  (`gc/background_priority.rs`; ordinary disk priority on macOS, where the
+  background band starves it on a busy disk, and idle on Linux), re-plans under its lock, and serves the last
   good build when it fails (`state.json` `failures`, `last_error`,
   `next_attempt_ms`; backoff 60 s doubling to 1 h). An incremental build
   re-reads only blobs whose object id changed and re-resolves every stored
@@ -1465,7 +1565,7 @@ The abandonment window (`session_abandoned_after_hours`, for example `1`) may
 now close an idle session before the window of its work class (`[cleanup]
 stale_*_close_after_hours`), but only when nothing on the session can be lost.
 The rule is evaluated afresh on every look, and again under both claims right
-before the close transaction. It runs cheapest first (`abandonment_safety.rs`)
+before the close transaction. It runs cheapest first (`abandonment_safety/safety_verdict.rs`)
 and requires all of these:
 
 - no merge, rebase, cherry-pick, revert or bisect in progress;
@@ -1756,6 +1856,29 @@ the timer lane.
   `worker_admission_due_checks` span now appears only when the checks run.
   `gc.artifact_sweep.*.coalesced_requests` now counts every open that found
   the worker running, not only those that had found work due first.
+
+## Ordinary commands leave the worker's due checks to a check process
+
+A writable open no longer runs worker admission. It reads the broker meta stamp
+`gc.worker_due_check.next_ms`. Before the stamp, it records the zero-duration
+counter `worker_admission_not_due` and does nothing else. After it, one open
+moves the stamp 30 seconds on by compare-and-set, records
+`worker_admission_check_claimed` and starts the private command
+`gc __check-due <root>` (span `worker_admission_check_spawn`). Closing a session
+or trashing a checkout sets the stamp to zero.
+
+- **Where the admission spans are now.** The command row of `gc.__check-due`
+  carries `worker_admission_cleanup_outbox`,
+  `worker_admission_compact_backfill`, `worker_admission_live_worker_probe`,
+  `worker_admission_due_checks`, `worker_admission_pacing` and
+  `worker_admission_launch`, and the counters named above. An ordinary command
+  keeps `open_gc_worker_admission`, which now measures the stamp read, the
+  claim and the spawn.
+- **Fallback.** A process that cannot start the check (no installed
+  router/engine pair, a test or build environment) runs admission itself, still
+  at most once per 30 seconds, and its row carries the spans as before.
+- `gc.artifact_sweep.*.coalesced_requests` counts checks that found the worker
+  running, no longer every open that did.
 
 ## Unattended worker passes are paced when nothing is new (2026-11-30)
 
@@ -2282,7 +2405,7 @@ directory, and the sweep cursor once per pass.
 ## Coordinated fetches never write-block (2026-11-12)
 
 A coordinated fetch of exactly one branch into its own remote-tracking ref
-(`fetch --quiet --no-tags <remote>
+(`fetch --quiet --no-tags --no-write-commit-graph <remote>
 refs/heads/<b>:refs/remotes/<remote>/<b>`, or the strict `--atomic` profile)
 is journaled `failed` when it exits non-zero or times out,
 with `details.failure_class` `repeatable_fetch_failed` or
@@ -2290,8 +2413,47 @@ with `details.failure_class` `repeatable_fetch_failed` or
 mid-fetch is closed as `reconciled_failed` with
 `details.reconciliation.source: repeatable_fetch_auto_resolved` and an
 `operation.fetch_reconciled` event, at broker open or the next overlapping
-write. None of these write-blocks the repository. Every other write, including
-any other fetch spelling, keeps `outcome_unknown` and its barrier.
+write. None of these write-blocks the repository. Every other write keeps
+`outcome_unknown` and its barrier; other fetch spellings that have exited are
+covered by the next section.
+
+## A fetch that exited is failed; fetches write no commit-graph (2026-12-24)
+
+Every fetch the broker builds passes `--no-write-commit-graph`, and a
+coordinated `git fetch` gets it as a default, beside `--quiet` and
+`--no-tags`, unless the caller passed `--write-commit-graph` or
+`--no-write-commit-graph`. With `fetch.writeCommitGraph` set, a leftover
+`commit-graph-chain.lock` otherwise makes a fetch exit 128 after its refs
+moved. `pull` and clone are unchanged.
+
+A coordinated fetch outside the profile above is also journaled `failed`, not
+`outcome_unknown`, when all of these hold:
+
+- the process exited by itself with a non-zero status (not a signal, a timeout,
+  or a broker that died);
+- `fetch` is the first argument, with no global option before it;
+- every option is one the broker knows. `--upload-pack`, `--all`,
+  `--multiple`, submodule recursion, abbreviations and separated option values
+  are not;
+- no operand contains `::`, and the remote it names (or Git's default) has a
+  built-in transport URL and neither `remote.<name>.uploadpack` nor
+  `remote.<name>.vcs`.
+
+`details` carries `failure_class: fetch_exited_with_error`,
+`remote_outcome: not_applicable`, `recovery: fetch_again`, and `message`: local
+refs may already have moved and running the fetch again is safe. The same
+`message` is added to `repeatable_fetch_failed` and printed as a `warning:` on
+stderr. The check is timed by the span `failed_fetch_settle`, and each such
+failure adds `remote_write_failed_exited_fetch` to `phase_counts`. Rows already
+journaled `outcome_unknown` are not rewritten. Push, pull and every other
+command keep their classification.
+
+When the default-branch fetch before `broker start` fails, the error (and
+`start_base.fetch_error` with `--base`) keeps up to three of Git's `fatal:` and
+`error:` lines, at most 300 characters, with secrets and URL credentials
+removed. The metric line gets one fixed counter and none of that text:
+`start_base_fetch_failed_commit_graph_lock`, `..._ref_lock_race`,
+`..._timeout`, `..._network` or `..._other`.
 
 A coordinated `gh` write whose `--body-file`, `--notes-file`, `-F <file>`
 (under `pr`, `issue` and `release`), `--input` (under `api`) or
@@ -3658,6 +3820,27 @@ are running ...", with exit 6 (environment); a refusal waiting cannot resolve
 exits as refused. Renaming the pool, the file or the key breaks hosts that set
 or read them.
 
+Changed 2026-12-24 (short install lane). A second host capacity pool,
+`aethyme-prepare-installs-short` (limit 1, 1 unit, memory-pressure admission),
+takes a preparation whose latest finished run with the same input digest
+succeeded with under 30 seconds of step time, read from the records in
+`.aethyme/run/preparation`. It is tried without waiting; otherwise the request
+queues in `aethyme-prepare-installs` as before. Critical memory pressure closes
+it (counter `install_slot_short_lane_closed_by_memory`). A nested preparation reuses a
+slot of either pool, and a lost lease is replaced in its own pool. Older
+binaries do not know the pool: they never use it, and a nested older binary
+under a short-lane parent takes an ordinary slot. Output contract (additive):
+`install_slot.lane` (`ordinary`/`short`) and the `limit_source` value
+`short_lane`; `other_holders` counts both pools. New counters (zero timing)
+`install_slot_short_lane_admitted` and `install_slot_short_lane_fallback`; new
+span `install_lane_history`. Renaming the pool breaks hosts that read it.
+
+Changed 2026-12-23 (install-slot wait). The slot wait lasts up to the whole
+`--wait`, counted from when the shared cache was granted; it used to get only
+what the cache wait had left. One prepare can therefore wait `--wait` for the
+cache (longer while it follows a working holder) and `--wait` again for a
+slot. `--wait 0s` still never waits. No field or exit code changes.
+
 Changed 2026-12-08 (install-slot lifetime and recovery). The install slot's
 lease lifetime is 300 seconds, not 30: under load the ten-second heartbeat
 slipped past 30 seconds, the lease was quarantined, and every later renewal
@@ -3730,8 +3913,8 @@ it, and a retired store containing it keeps a managed layout.
 Runtime keys: the preparation digest keys each `[[runtimes]]` entry on the
 SHA-256 of its probe's standard output, no longer on the executable's size
 and modification time (a one-time rekey: every checkout is stale once after
-upgrading). `submit prepare` runs each probe on exactly the resolved file (5 s
-limit, own process group, trusted policy, storage not under pressure) and
+upgrading). `submit prepare` runs each probe on exactly the resolved file (30 s
+limit, 5 s before 2026-12-23, own process group, trusted policy, storage not under pressure) and
 caches verified outputs per executable and command in the checkout's Git
 directory (`aethyme-runtime-probes.json`), from which status reads and
 storage sweeps compute the same key without running anything. A failed,
@@ -3755,7 +3938,8 @@ zero), rename it to `packages-retired-*`, and remove
 retired stores without a lease. A preparation refused for storage tries the
 same rotation first. Telemetry phases: `package_store_rotated_pressure`,
 `package_store_rotated_over_cap`, `package_store_rotation_busy`,
-`package_store_retired_removal`, `runtime_probe`, `runtime_probe_unverified`.
+`package_store_retired_removal`, `runtime_probe`, `runtime_probe_unverified`,
+and `runtime_probe_slow` for a probe that succeeded after 5 s or more.
 Since 2026-11-23 a preparation never removes the retired store itself: it
 renames it, persists a storage-recovery request and starts the storage worker,
 whose sweep removes it (span `package_store_retired_handoff`, counters
@@ -4044,7 +4228,7 @@ This setting is a user-facing broker config contract. Changes to its accepted va
 | Source | Deployed to | Invokes | Failure mode if entry point removed |
 |---|---|---|---|
 | `skills/aethyme/SKILL.md` | `.claude/skills/aethyme/SKILL.md`, `.codex/skills/aethyme/SKILL.md` | Short auto-load card. **Since 2026-09-25 (recovery plan P4.5/P4.6)** it leads with the one-call `aethyme explore --request ... --format brief` and states that Explore is a navigation aid whose results must be verified; the full JSON path follows for audit or deeper follow-ups: one bounded native `aethyme explore` call, `aethyme explore-summary --from "$AETHYME_JSON"` for the compact projection (**flipped from a `"$AETHYME_ROOT/.venv/bin/python"` heredoc in the Phase 5.5 projection flip, 2026-08-01**), then `aethyme verify-targets` over the SAME temp file. Links detailed workflows under `references/`, now including `broker.md` and `policy.md`. | Agent reads stale guidance, runs commands that no longer exist, or bulk-loads detailed workflows. Renaming/removing `explore --format brief` or `explore-summary` breaks the Explore step in every enhanced repo (Class-3: silent until an agent runs it). Caught by `verify-playground.sh` greps (`--format brief` and `explore-summary --from` present, no `.venv/bin/python` invocation), `aethyme-cli/tests/skill_templates.rs`, `aethyme-cli/tests/explore_summary_cli.rs`, `aethyme-cli/tests/explore_brief_cli.rs`, and `aethyme broker check-contract` text-consumer validation. |
-| `skills/aethyme/references/*.md` | `.claude/skills/aethyme/references/*.md`, `.codex/skills/aethyme/references/*.md` | Detailed optional workflows: Explore depth/intents/trust (`explore.md`, which since 2026-09-25 opens with the one-call `--format brief` and the verify-before-use rule), graph/task/context commands (`graph-task.md`), dead-code/facts/analyzer commands (`dead-code.md`), and **`policy.md` (introduced 2026-09-25, recovery plan P4.5)**: the full commit-hygiene list, the branch and review practices, generated-file/override upkeep, the removed-Python-CLI notice, and `aethyme deploy verify` — everything the compact root file no longer repeats. `broker.md` is rendered by `agents.rs:render_broker_reference` (not a static template) and now spells commands the #344 way (`broker start --adopt`, `start --reuse`, `advanced leases/exec/git/gh/ship/operations`, `finish cleanup`). All spelled `aethyme ...` since the 2026-07-30 Phase 2 template flip; since the Phase 3 flip (2026-07-29) every referenced `repo` subcommand answers natively (`aethyme_engine::repo_cli` + `aethyme_enhance::repo_cli`), no Python delegation. `references/explore.md` calls `aethyme explore-summary --from` for the compact projection (**flipped from the `"$AETHYME_PY"` heredoc in the Phase 5.5 projection flip, 2026-08-01**). | Enhanced repos receive a short skill with broken reference links or stale detailed commands. Caught by `aethyme deploy verify --generated-only`, `verify-playground.sh` (`explore-summary --from` present, no `.venv/bin/python` invocation in any reference), and reference deployment tests. |
+| `skills/aethyme/references/*.md` | `.claude/skills/aethyme/references/*.md`, `.codex/skills/aethyme/references/*.md` | Detailed optional workflows: Explore depth/intents/trust (`explore.md`, which since 2026-09-25 opens with the one-call `--format brief` and the verify-before-use rule), graph/task/context commands (`graph-task.md`), dead-code/facts/analyzer commands (`dead-code.md`), and **`policy.md` (introduced 2026-09-25, recovery plan P4.5)**: the full commit-hygiene list, the branch and review practices, generated-file/override upkeep, the removed-Python-CLI notice, and `aethyme deploy verify` — everything the compact root file no longer repeats. `broker.md` is rendered by `agents/reference.rs:render_broker_reference` (not a static template) and now spells commands the #344 way (`broker start --adopt`, `start --reuse`, `advanced leases/exec/git/gh/ship/operations`, `finish cleanup`). All spelled `aethyme ...` since the 2026-07-30 Phase 2 template flip; since the Phase 3 flip (2026-07-29) every referenced `repo` subcommand answers natively (`aethyme_engine::repo_cli` + `aethyme_enhance::repo_cli`), no Python delegation. `references/explore.md` calls `aethyme explore-summary --from` for the compact projection (**flipped from the `"$AETHYME_PY"` heredoc in the Phase 5.5 projection flip, 2026-08-01**). | Enhanced repos receive a short skill with broken reference links or stale detailed commands. Caught by `aethyme deploy verify --generated-only`, `verify-playground.sh` (`explore-summary --from` present, no `.venv/bin/python` invocation in any reference), and reference deployment tests. |
 | `skills/aethyme/AGENTS.md` | fully generated `AGENTS.md` and `CLAUDE.md` (deployed at repo root by `aethyme deploy`, aethyme-enhance crate) | **Compact since 2026-09-25 (recovery plan P4.5): about 575 tokens for this repository's generated block, down from about 1,920, held at or under 1,000 by `GENERATED_POLICY_MAX_TOKENS`.** The rendered file is the template header, then a `## This repository` section (name, language, kind, package manager, fast test, app entrypoint, onboarding/act skill and status paths, from generated onboarding), then — broker-configured repos only — `## Broker Coordination: before and after an edit` (`aethyme broker start --task [--short-name]`; `--short-name` is optional and, when omitted, a new session derives its label from the task, work only in the reported worktree, never edit another session's worktree, `broker submit --session <id>`, `broker finish --session <id>`, remote/shared writes through `broker advanced git` / `broker advanced gh`, the action-required file, and a pointer to `references/broker.md`), then the template's `## Finding code` (one line prescribing `aethyme explore --request ... --format brief` as a navigation aid to verify, not a mandatory first step), `## Commits` (compressed typed-commit rule, held to `COMMIT_POLICIES`), and `## Everything else` (pointer to the skill and its references), then override sections. The removed quick start, full commit list, branch/review practices, verification section, Python-CLI notice and broker detail moved to `references/policy.md`, `references/explore.md`, `SKILL.md` and `references/broker.md`. The heading still contains `Broker Coordination`, which `certify`'s agents-protocol check, local-only deploy verification and the upgrade classifier key on. Both the old long form and the new compact form are recognized as generated (`looks_like_generated_agents_document`), so an older file migrates instead of being preserved as hand-written content. Root files are Aethyme-owned generated artifacts; repo-specific human customizations come from `.aethyme/overrides/agents.json`. | Agent reads a stale long form until the repository is redeployed; removing `explore --format brief`, `broker submit`/`finish`, or the `advanced git`/`gh` spellings breaks generated guidance in every enhanced broker repo. Dropping `Broker Coordination` from the heading fails `certify`. Caught by `aethyme broker check-contract` text-consumer validation, `verify-playground.sh` root-guidance greps (`--format brief`, the navigation-aid warning), `aethyme-cli/tests/playground_hygiene.rs`, `aethyme-cli/tests/enhance_cli.rs` (including the token budget), `aethyme_enhance::agents` unit tests, and `aethyme deploy verify --generated-only` canonical-match checks. |
 | `skills/aethyme/aethyme-explore` | `.claude/skills/aethyme/aethyme-explore`, `.codex/skills/aethyme/aethyme-explore` (executable) | Resolves the installed `aethyme` router from PATH, records best-effort invocation telemetry, then executes `aethyme explore "$@"`. If no daemon is running, the router starts the native Rust daemon and retries; no Python runtime is involved. | A missing router on PATH makes the wrapper fail; removing `explore` breaks both skill surfaces. `aethyme-testkit/tests/skill_surface_parity.rs` keeps Claude/Codex trees byte-identical and verifies the wrapper copies against the package template; the `cargo-test` gate includes both skill paths. |
 | `skills/aethyme/aethyme-load-context.sh` | `.claude/hooks/aethyme-load-context.sh` (executable, wired via `.claude/settings.local.json`) | Reads `AGENTS.md` + `CLAUDE.md` from `$CLAUDE_PROJECT_DIR`; resolves the installed `aethyme` from PATH once; records wrapper telemetry best-effort; then invokes `aethyme repo hook-envelope` over stdin to emit SessionStart JSON. It has no source-checkout fallback. | With no router on PATH the hook exits 0 emitting nothing rather than injecting malformed context. Removing `repo hook-envelope` breaks context injection. Hook end-to-end coverage lives in `enhance_cli.rs`, `skill_templates.rs`, and the no-Python product CI lane. Re-run `aethyme deploy` in already-enrolled repositories after upgrading. |
@@ -4055,7 +4239,7 @@ This setting is a user-facing broker config contract. Changes to its accepted va
 |---|---|---|
 | Router `aethyme deploy` / `aethyme deploy verify` | Broker configuration and gates, portable onboarding inputs, generated root policy, agent skills, and hook settings | Canonical mandatory repository enrollment. `deploy` composes scaffold, gate drafting, embedded enhance deployment, verification, and certification; `deploy verify` is read-only and intended for required CI. Both run entirely from the installed binary pair. |
 | Router `aethyme deploy bridge`, `deploy --local-only`, and `deploy verify --local-only` | A committed inert AGENTS/CLAUDE marker check plus clone-ignored full policy, skills, broker configuration, gates, and runtime state | Staged adoption surface. Inactive clones must not probe PATH, invoke hooks, install Aethyme, or warn. Active clones load `.aethyme/local/AGENTS.md` as mandatory through `.aethyme/local/enabled`; tracked-policy collisions are refused and verification is read-only. Covered by `repository_deploy_cli`. |
-| `aethyme-enhance` crate deploy pipeline (`deploy.rs:TARGETS` + `agents.rs` root render; templates embedded at build time — Phase 2 flip, 2026-07-29) | fully generated `AGENTS.md`, `CLAUDE.md`, `.claude/skills/aethyme/SKILL.md`, `.codex/skills/aethyme/SKILL.md`, `.claude/skills/aethyme/references/*.md`, `.codex/skills/aethyme/references/*.md`, `.claude/hooks/aethyme-load-context.sh`, `.claude/settings.local.json` (merge-aware) | Embedded lower-level discoverability pipeline used by `aethyme deploy`; all generated commands resolve `aethyme` from PATH and require no source checkout. Repo-specific customization comes from `.aethyme/overrides/agents.json`; direct edits to `AGENTS.md` / `CLAUDE.md` are unsupported and flagged by `aethyme deploy verify --generated-only`. |
+| `aethyme-enhance` crate deploy pipeline (`deploy.rs:TARGETS` + `agents/document.rs` root render; templates embedded at build time — Phase 2 flip, 2026-07-29) | fully generated `AGENTS.md`, `CLAUDE.md`, `.claude/skills/aethyme/SKILL.md`, `.codex/skills/aethyme/SKILL.md`, `.claude/skills/aethyme/references/*.md`, `.codex/skills/aethyme/references/*.md`, `.claude/hooks/aethyme-load-context.sh`, `.claude/settings.local.json` (merge-aware) | Embedded lower-level discoverability pipeline used by `aethyme deploy`; all generated commands resolve `aethyme` from PATH and require no source checkout. Repo-specific customization comes from `.aethyme/overrides/agents.json`; direct edits to `AGENTS.md` / `CLAUDE.md` are unsupported and flagged by `aethyme deploy verify --generated-only`. |
 | `aethyme-enhance` crate `skills.rs` (`repo deploy-skills`, native since the Phase 3 flip 2026-07-29; the Python `src/indexing/skills.py` is deleted — its former `eval/repos.py` consumer was already removed with the eval stack) | `.codex/skills/<name>/*` for each runtime skill (embedded templates) | Compatibility path for static runtime-skill deployment. It renders the same PATH-resolved installed commands as canonical deployment; `--remove` also sweeps the legacy `eval` skill directory older tooling may have deployed. |
 
 ### Shell scripts in `packages/aethyme/scripts/`
@@ -4097,7 +4281,7 @@ This setting is a user-facing broker config contract. Changes to its accepted va
 | Readers of `aethyme broker gc reap --dry-run --json` (introduced 2026-10-24, #765) | The read-only preview has schema `aethyme.host-resource-reap-preview/v1`, `evaluated_at_ms`, `would_reclaim_capacity_units`, `candidates[]` with lease id, generation, holder PID, capacity units and projected state, and `not_reaped[]` with existing conservative diagnostics. Missing state returns empty without creating the registry; a retained host-resource schema-1 registry is refused without migration. Known managed-storage floors are read in place; schema-3 producer-linked capacity stays fenced. | A preview is observational and never grants removal or signalling authority. Actual reap rechecks live state. Named allocations stay quarantined, supervised holds and unresolved preparation stay fenced, and no process or container is stopped. Existing reap output is unchanged. |
 | Authors of host-resource request JSON and `[[gate.resources]]` tables, waiters on `resources acquire`/`run`, and readers of contention reasons (introduced 2026-11-16) | A `capacity` resource accepts an optional `pressure` field whose only value is `"memory"`. With it, planning reads host memory pressure once per attempt and admits `limit` units at normal, half of `limit` rounded up at warning and 1 unit at critical; a request into a pool with no holder is always admitted. The field is omitted from serialized requests when absent, so digests of existing requests are unchanged; request and report schemas stay version 1 and the store schema is unchanged. A request kept out by pressure is `resource_contention` (waitable) with a reason beginning `host memory pressure is <normal\|warning\|critical>`. | A binary older than the field ignores it and applies the declared limit. A consumer matching contention reasons by exact text sees a new reason for pools that opt in. Holders already running are never affected. |
 | Callers of `packages/aethyme/scripts/test-like-ci.sh` in a linked worktree, and of the new `packages/aethyme/scripts/rust-target-seed.sh restore\|publish` (introduced 2026-11-16) | A local (non-`--full`, non-archive) run with no `rust/target` first clones one from `<worktrees dir>/.rust-target-seed/<key>/target`, where `<key>` is 16 hex digits over `Cargo.lock`, `rustc -Vv` and `uname -sm`; a passing local run publishes that seed when none exists and keeps the two newest. Both steps are best-effort, print one `rust target seed:` line on stderr, never change the exit status, and do nothing in a main checkout. `AETHYME_RUST_TARGET_SEED_DIR` moves the store and `off` disables both. Each worktree still owns its own `target/`. |
-| Windows x64 `aethyme.exe` and `aethyme-engine-cli.exe` release (introduced 2026-10-08, #357 Phase 1) | Native `aethyme.exe explore`, graph navigation over committed `.aethyme/graph` fragments and the local redb store, and `deploy --generated-only`. Broker and broker-backed graph lifecycle commands exit nonzero with an unsupported-platform message. `.github/workflows/windows-release.yml` runs `scripts/windows-release-smoke.ps1` against a temporary repository to verify supported routes and refusal behavior. The release publishes `aethyme-v<version>-x86_64-pc-windows-msvc.zip` with `.sha256`, a `SHA256SUMS` line and `<zip>.sigstore.json`, but **not** in `release-manifest.json`: `supported_platforms` and `artifacts` keep the five tarball targets, because released updaters up to 0.8.24 refuse a manifest entry that is not `aethyme-v<version>-<target>.tar.gz`. | Consumers may rely on this documented Phase 1 surface on Windows x64; commands outside it require WSL2 until a later support phase is approved. The release ZIP contains the paired native binaries. |
+| Windows x64 `aethyme.exe` and `aethyme-engine-cli.exe` release (introduced 2026-10-08, #357 Phase 1) | Native `aethyme.exe explore`, graph navigation over committed `.aethyme/graph` fragments and the local redb store, and `deploy --generated-only`. Broker and broker-backed graph lifecycle commands exit nonzero with an unsupported-platform message. `.github/workflows/windows-release.yml` runs `scripts/windows-release-smoke.ps1` against a temporary repository to verify supported routes and refusal behavior. The release publishes `aethyme-v<version>-x86_64-pc-windows-msvc.zip` with `.sha256`, a `SHA256SUMS` line and `<zip>.sigstore.json`, but **not** in `release-manifest.json`: `supported_platforms` and `artifacts` list tarball targets only (four since 0.8.288, the last release with an `x86_64-apple-darwin` archive; updaters accept whatever targets a manifest names), because released updaters up to 0.8.24 refuse a manifest entry that is not `aethyme-v<version>-<target>.tar.gz`. | Consumers may rely on this documented Phase 1 surface on Windows x64; commands outside it require WSL2 until a later support phase is approved. The release ZIP contains the paired native binaries. |
 | Router reader commands `aethyme explore-summary --from <file>` and `aethyme verify-targets --from <file>` (native router surface; `explore-summary` added in python-retirement Phase 5.5, 2026-08-01, `aethyme_enhance::explore_summary_cli`) | Both read the SAME saved `explore --format answer-json` temp file, so the deployed quick start makes one explore call and feeds two readers. `explore-summary` prints the compact decision surface (`safe_to_use_as_answer`, `trust_policy`, `subsystems`, `top_verification_targets`, `verification_steps`, `observability.readiness`) byte-identically to the retired `.venv/bin/python` heredoc — no `schema_version` key by contract decision. Usage errors exit 2, failures exit 1; `--from -` reads stdin. Consumed by `skills/aethyme/SKILL.md`, `skills/aethyme/AGENTS.md`, and `skills/aethyme/references/explore.md`. No frozen-surface doc covers it: `cli-surface-v1.md` froze the *delegated Click* surface and retired with it in Phase 6, so this row plus the tests below are the whole contract. | Renaming/removing either command silently breaks the deployed quick start in every enhanced repo (Class-3: fails only when an agent runs it). Field/order changes in `explore-summary` break the skill's "inspect only these fields" contract. Covered by `aethyme-cli/tests/explore_summary_cli.rs` (implementation-blind, drives the built binary), `aethyme_enhance::explore_summary_cli` unit tests, and `verify-playground.sh` template greps. |
 | Agents and tools reading `aethyme explore` output from a stale checkout (introduced 2026-10-06, #232) | When the answered checkout's `HEAD` is behind a fresher local ref (`aethyme/integration`, else the fetched `origin/HEAD`, `origin/main` or `origin/master`; no fetch), explore prints one `warning: this checkout is N commit(s) behind <ref>; …` line on stderr, adds an optional top-level `source_staleness` object (`head`, `reference`, `behind`, `linked_worktree`, `suggestion`) to answer-json, sets `safe_to_use_as_answer` and `trust_policy.safe_to_use_as_answer` to `false`, and the brief's second line starts `Stale checkout:`. A current checkout, one with no reference ref, or a non-Git directory gets byte-identical output. | An answer computed from a tree behind integration reports already-fixed code as missing (four wrong findings on 2026-09-17, a false graph alarm on 2026-09-27). Dropping the field or keeping `safe_to_use_as_answer` true lets that answer be acted on; making the key required would break consumers of current-checkout output. |
 | `aethyme explore --format brief` (introduced 2026-09-25, recovery plan P4.6; shared front end `aethyme_engine::explore_cli` + `aethyme_engine::explore_brief`, so the router and `aethyme-engine-cli` print the same text) | One call that folds `explore` + `explore-summary` + `verify-targets`: renders the SAME answer document `--format answer-json` prints as text — a first line that always reads `Explore — a navigation aid, not an answer; verify the spans below before relying on them.` followed by `trust=`, `safe_to_use_as_answer=`, `status=` and `readiness=`; a `Why:` line from `trust_policy.reason`; up to 3 `Subsystems:` lanes; up to 2 `Verify:` steps; then the top 2 verified spans (`── <rank>. <path>:<start>-<end> (<status>; matched: ...)` and numbered source lines), each capped at 80 lines (a per-target budget, where `verify-targets --max-lines` is shared across targets). `--format brief` implies `--show-observability` and, when neither `--depth` nor `--detail` is given, `--depth 0`. `--repo` now defaults to the current directory for every format (additive: it was a required-option usage error). `answer-json` stays the default format and the machine surface; `explore-summary` and `verify-targets` are unchanged. Consumed by the generated root guidance (`skills/aethyme/AGENTS.md`), `skills/aethyme/SKILL.md` and `references/explore.md`. The brief is text for an agent to read, not a parsed contract, and carries no `schema_version`. | Removing `brief` breaks the one Explore line in every enhanced repository's generated guidance (Class-3: fails only when an agent runs it). Weakening the first line's verification warning would let an agent treat navigation hints as answers. Covered by `aethyme_engine::explore_brief` unit tests (warning line, two spans, per-target cap, empty answer), `aethyme-cli/tests/explore_brief_cli.rs` (built router; brief text, default `--repo`, answer-json still the default, unknown format exits 2), and the `explore` help snapshot. |
@@ -4105,7 +4289,7 @@ This setting is a user-facing broker config contract. Changes to its accepted va
 | Graph indexer declaration counters (introduced 2026-12-15, #213) | `IndexRepoObservability` (`aethyme-graph-indexer`) gains `decision_edges`, `deprecation_edges`, `unresolved_decision_targets` and `declaration_diagnostics` (one line per ignored declaration or unresolved target; paths and symbol names only, no task text). They count the `Decides` and `Deprecates` edges produced from `aethyme:` Markdown front matter (format in `graph-schema.md` 4.4). No phase span: the resolve step is an in-memory pass over the already-built fragments and runs inside `source_indexing_elapsed_us`. | Renaming the fields breaks readers of the indexer summary; the diagnostics list is human text, not a parsed contract. Covered by `aethyme-graph-indexer/tests/declared_decisions.rs` and the `Decides`/`Deprecates` witness in `tests/edge_production.rs`. |
 | Graph-free Explore source search (introduced 2026-09-24, recovery plan P3.2/P3.3) | When the optional graph store is missing or unusable, `explore --format answer-json` keeps its `aethyme-explore-v1` shape (`status: degraded`, `degraded_reasons: [graph_store_<status>]`) but fills `navigation_hints` and the `bounded_source_fallback` subsystem's `top_verification_targets` with up to 8 ranked files from a wall-time-bounded (2 s default) full-content search of tracked plus untracked-not-ignored files. Each hint's `evidence` carries `line_refs[]` (`line`, optional `end_line`, `kind` = `definition`/`match`/`definition_line`, optional `symbol`), `matched_terms`, `term_coverage`, `path_role`, `symbol_match`, and `score`. **Output profiles (introduced 2026-09-24):** the default agent call (`--detail compact`, no `--show-observability`) omits every hint `evidence` key except `line_refs` (and `answer_rule` on a promoted hit) and every `observability` key except `readiness`; `--show-observability` or `--detail standard` restore the hint diagnostics, `--show-observability` also restores `source_fallback` and `graph_store`, and `source_fallback.scoring` (the BM25F constants, plus `proximity_weight` and `proximity_window_lines` since 2026-12-15) appears only with `--detail full`. **Proximity (introduced 2026-12-15):** a file's score adds `proximity_weight` times the idf weight of the distinct request terms inside its best `proximity_window_lines`-line window (import lines excluded; times 1.1 when the window starts on a definition line; the window a `match` line ref reports unless a definition passage already covers it), so a file whose terms occur together outranks a large file that mentions each term apart. The `dominant_term_coverage` margin is taken over these proximity-inclusive scores; it was chosen on BM25 scores alone, so it must be re-measured before promotion is re-enabled. **Path roles (2026-12-16):** an extensionless file whose first line is an interpreter line (`#!`) reports `path_role: source` instead of `other`, and a request that mentions config, configuration, configure(d) or setting(s) weighs `config` files like source, as requests about tests or docs already did for those roles. `.astro` components, assembly and shader sources also report `path_role: source`. **Quoted phrases (2026-12-16):** text the request quotes (`'Payment declined'`, `"fr-FR"`; at least 4 characters and more than one word or a punctuated value, at most 4 phrases) is matched whole, case-insensitively, at word boundaries, and scored as one more term at its own rarity; the response shape is unchanged. Ranking, hint order, spans, `subsystems`, `trust_policy` and the top-level keys are the same in every profile, and `output_chars_estimate` is the exact byte length of the printed JSON (`aethyme_engine::explore::project_graph_free_output`). Readers of `observability.source_fallback` (the eval harness `packages/aethyme-eval/heldout/run.py`) must pass `--show-observability`, which they already do. **Answer safety (P3.4):** promotion is currently disabled, so graph-free `safe_to_use_as_answer` is always `false` and `answer[]` stays empty; `observability.source_fallback.answer_safety` still reports the rule verdict for measurement. When enabled, `safe_to_use_as_answer` is `true` only when the search was complete (every listed file read within the budget) and the top hit passes one rule: `exact_symbol_definition` (it defines a symbol whose name the request spelled out, as an identifier or as adjacent words, and no other ranked hit defines the same name) or `dominant_term_coverage` (its `term_coverage` is at least 0.8 and its score is at least 1.5x hit 2's, or it is the only hit). That hit then moves from `navigation_hints` to the single `answer[]` item with `status: content_evidence` and `evidence.answer_rule`; `trust_policy` becomes `answer_candidate` with `evidence_level: source_navigation`, `degraded: true`, and a reason stating it is not caller or impact evidence. Otherwise `answer[]` is empty, `trust_policy` is `verify_before_use`, and its reason names the blocking rule (`search_incomplete`, `no_hits`, `ambiguous_symbol_definition`, `low_term_coverage`, `no_clear_margin`). `observability.source_fallback.answer_safety` is `{safe, rule}`. `observability.readiness` is `{status: ready, reason: source_search_complete}` or `{status: partial, reason: <why>}`; `observability.source_fallback` reports `mode`, `listing` (`git`/`filesystem`), `listed_files`, `scanned_files`, `skipped_files`, `max_bytes_per_file`, `budget_ms`, `elapsed_ms`, `complete`, `reason`, `max_hits`, `terms`, and `symbol_index` (`cached_files`, `cache_hits`, `parsed_files`, `persisted`). The on-demand definitions index is cached under the host cache directory (`$AETHYME_HOST_CACHE_DIR`, `$XDG_CACHE_HOME/aethyme`, or `~/Library/Caches/Aethyme`) at `symbol-index/v2/`, never in the repository. Entries also match the SHA-256 digest of the parsed text. Old indexes age out through the existing sweep. Reads and writes share a 64 MiB limit. The retired keys `source_fallback.tracked_only` and `source_fallback.max_files` are gone. | `verify-targets` anchors on the first `line_refs[].line`, so reordering line refs changes which span agents read first; it now inherits line refs from a hint when the same target first appears as a subsystem target without evidence. `explore-summary` prints `observability.readiness` verbatim, so new status values reach agents unfiltered. Readers that rank `answer[]` before `navigation_hints[]` see the same order as before P3.4; readers that read only `navigation_hints[]` miss the answer-safe top hit, which also stays first in the subsystem's `top_verification_targets`. Covered by `aethyme-engine` source-search unit tests, `aethyme-engine/tests/source_search.rs` (2,000-file budget, cold/warm cache, verify-targets spans), `aethyme-cli/tests/explore_summary_cli.rs::graph_free_explore_output_feeds_both_readers` and `::default_compact_graph_free_explore_still_feeds_both_readers`, and the output profiles by the `source_fallback` unit test `output_profiles_trim_diagnostics_but_never_the_ranking`; the answer-safety rule by the `source_fallback` unit tests on synthetic rankings (strong, ambiguous, weak, incomplete). |
 | Graph materialization cache JSON and host artifact (introduced 2026-09-04) | `aethyme graph materialize --json` and refresh execute reports expose `cache.status`, `key_sha256`, and `artifact_bytes`. The host entry is keyed by source tree, fragment-manifest digest, engine/protocol version, and storage schema; its redb and metadata are immutable inputs copied into worktree-private staging before validation and rebinding. | Consumers may distinguish `not_needed`, `unavailable`, `hit`, `miss_stored`, and `miss_unstored`; cache paths are deliberately absent. Do not open a cached redb writable or hard-link it into a worktree. Corruption is a miss, committed fragments stay authoritative, and runtime cache status remains outside the reviewed refresh-plan digest. Covered by graph-storage cache tests and the cross-clone materialization integration test. |
-| Generated broker protocol (`aethyme-enhance` crate `agents.rs:render_broker_protocol`, deployed into repo-root `AGENTS.md`/`CLAUDE.md` of broker-configured repos; same convention hand-condensed in this repo's root `CLAUDE.md`/`AGENTS.md`) | **Since 2026-09-25 (recovery plan P4.5) the root file carries only the four-command loop (`broker start --task`, then `broker submit --session <id>` and `broker finish --session <id>`, with remote writes through `broker advanced git`/`gh`); the full protocol is `references/broker.md`, spelled the #344 way.** Bare `aethyme` from PATH (`broker status`, `start` / `start --adopt` / `start --reuse`, `advanced leases claim|release`, `advanced exec`, `submit`, `finish` / `finish cleanup`, `advanced git`, `advanced gh`, `advanced ship`, `advanced operations reconcile`) plus gate-runner worker vars (`AETHYME_GATE_WORKER_ID`, `AETHYME_TEST_DB_SUFFIX`). Since 2026-07-17 the repo-local `rust/target/release/aethyme` fallback path is no longer rendered. v0.2.0 publishes the router and `aethyme-engine-cli` sibling in one archive and installs both through the stable-channel `install.sh`; source builds still require both Cargo packages. Promotion-overlap advisories are delivered through post-commit, common broker commands, and the pre-expensive-gate boundary; `broker status --json` is the inspection surface and the gitignored `.aethyme/broker-advisory.md` is persistence only. Acknowledgment, session close, and rebase do not resolve queue-entry exposure; only verified publication containment or confirmed external reconciliation does. | Agents in enhanced repos run broker commands that fail with "command not found" if the router binary is renamed or the paired-install story breaks. Agents and gate configs can also fall back to shared files/databases if the lease, guarded-exec, worker-suffix, or advisory-delivery guidance drifts. Advisories must remain non-blocking and must never expand selected gates. Re-run `aethyme deploy --generated-only --repo . --force` after protocol wording changes; parity assertions live in `aethyme-enhance`, lifecycle coverage lives in broker merge/ship tests, and implementation-blind text assertions live in `aethyme-cli/tests/enhance_cli.rs`. |
+| Generated broker protocol (`aethyme-enhance` crate `agents/document.rs:render_broker_protocol_compact`, deployed into repo-root `AGENTS.md`/`CLAUDE.md` of broker-configured repos; same convention hand-condensed in this repo's root `CLAUDE.md`/`AGENTS.md`) | **Since 2026-09-25 (recovery plan P4.5) the root file carries only the four-command loop (`broker start --task`, then `broker submit --session <id>` and `broker finish --session <id>`, with remote writes through `broker advanced git`/`gh`); the full protocol is `references/broker.md`, spelled the #344 way.** Bare `aethyme` from PATH (`broker status`, `start` / `start --adopt` / `start --reuse`, `advanced leases claim|release`, `advanced exec`, `submit`, `finish` / `finish cleanup`, `advanced git`, `advanced gh`, `advanced ship`, `advanced operations reconcile`) plus gate-runner worker vars (`AETHYME_GATE_WORKER_ID`, `AETHYME_TEST_DB_SUFFIX`). Since 2026-07-17 the repo-local `rust/target/release/aethyme` fallback path is no longer rendered. v0.2.0 publishes the router and `aethyme-engine-cli` sibling in one archive and installs both through the stable-channel `install.sh`; source builds still require both Cargo packages. Promotion-overlap advisories are delivered through post-commit, common broker commands, and the pre-expensive-gate boundary; `broker status --json` is the inspection surface and the gitignored `.aethyme/broker-advisory.md` is persistence only. Acknowledgment, session close, and rebase do not resolve queue-entry exposure; only verified publication containment or confirmed external reconciliation does. | Agents in enhanced repos run broker commands that fail with "command not found" if the router binary is renamed or the paired-install story breaks. Agents and gate configs can also fall back to shared files/databases if the lease, guarded-exec, worker-suffix, or advisory-delivery guidance drifts. Advisories must remain non-blocking and must never expand selected gates. Re-run `aethyme deploy --generated-only --repo . --force` after protocol wording changes; parity assertions live in `aethyme-enhance`, lifecycle coverage lives in broker merge/ship tests, and implementation-blind text assertions live in `aethyme-cli/tests/enhance_cli.rs`. |
 | ~~`aethyme broker advanced ship plan/execute`~~ (REMOVED 2026-11-12; introduced 2026-10-07, #369) | Hard-deleted with its `--only`, `--delivery`, `--plan`, `--sync-main` and `--break-glass` flags, the pull-request and local-main delivery routes, and the plan digest. The owner decided on 2026-11-11 that pull requests are the only landing path, and the command had zero invocations in seven days on the busiest repository. The `[delivery] default` key is still parsed and ignored, so existing configurations keep loading. The in-process `Broker::ship_plan` / `Broker::ship_execute_with_sync` API and its `ShipPlan`, `ShipExecutionReport` and related types were deleted with the promote engine (see "Local promotion removed" below); `aethyme deploy` publishes a first enrollment without promotion. | `aethyme broker advanced ship ...` now fails as an unknown command. Out-of-repo scripts that called it must land through `aethyme broker push --session <id> --pr`. |
 | Broker wait and finish diagnostics (introduced 2026-10-08, #494) | `broker status` reports pending lease-release requests and unresolved coordinated operations; `broker leases wait <path> --session <id> [--timeout <seconds>]` emits periodic stderr progress naming the lease holder and elapsed time; `broker finish --session <id> [--timeout <1..86400 seconds>]` applies one deadline (default 60 seconds; 10 seconds until 2026-11-11) to the Git checks that decide whether to close, and reports the timed-out check with safe status and handoff guidance. Opening the broker (including its host-wide autonomous sweep) runs before the deadline starts, and worktree removal after the session closes runs without it, so a large worktree is never killed halfway through deletion. Lock-wait progress is best-effort: a failed holder lookup prints `holder unavailable` and the wait continues. `status --json` exposes the corresponding `lease_release_requests` and `coordinated_operations` records. | Removing these surfaces hides lease and write-lock contention or makes a slow finish look stalled; timeout preserves the session for explicit recovery. Coverage: `status_operations_cli.rs`, `lease_requests_cli.rs`, `finish_cli.rs` (including `finish_timeout_does_not_kill_worktree_removal_after_the_session_closes`), `repository_lock_reports_progress_while_waiting`, and `a_failing_holder_lookup_does_not_abort_a_progress_reporting_wait`.
 | README quickstart and repository deployment guide | Presents the operator flow as: install the binary pair once -> review `aethyme deploy plan --diff` against the exact remote default -> authorize `deploy execute` by digest -> retain `aethyme deploy verify` in CI -> run `aethyme broker quick-test` -> start and submit broker sessions. The offline/manual `deploy` path remains explicit and does not publish. | Renaming/removing `deploy plan`, `deploy execute`, `deploy verify`, `broker quick-test`, `broker start`, or `broker submit` breaks first-run enrollment. Omitting committed policy leaves agents without mandatory broker instructions even when the executable is installed. |
@@ -4166,7 +4350,7 @@ This setting is a user-facing broker config contract. Changes to its accepted va
 
 | Operators and automation expiring recovery archives (introduced 2026-09-30; bounded manual planning) | `aethyme broker gc plan --json` adds `recovery_archives[]` (`path`, `session_id`, `head`, `created_at_ms`, `landed`, `estimated_bytes`, `reason`) to the digest-bound candidates and a reporting-only `recovery_archive_inventory` (`root`, `count`, `estimated_bytes`, `oldest_created_at_ms`, `unowned[]`); both are omitted when empty. `gc apply --json` reports `recovery_archives_removed[]` and emits `broker.gc.recovery-archive-removed` per archive. `gc storage plan --json` adds a reporting-only `recovery_archives[]` (`path`, `archive_count`, `broker_archive_count`, `estimated_bytes`, `oldest_created_at_ms`). Retention key `recovery_archive_days` (default 30, `0` keeps all). Default `gc plan` and fresh `gc apply` planning use one shared cooperative 10-second budget; a deferred inventory produces no apply digest. Any nonempty recovery-archive directory is deferred by default because verification may hash a bundle up to 1 GiB. `gc plan --full-scan` opts into the existing verification path without the default time and artifact-discovery entry budgets; artifact discovery still stops at six directory levels. The emitted `gc apply` command repeats that option. Apply with an existing journal resumes that authorized journal without re-planning. | Proposing an archive the broker cannot vouch for, or one holding uncommitted changes before its retention period, deletes work that exists nowhere else. Treating a partial/default-deferred inventory as complete could omit archive candidates from a review; adding candidates to the digest when there are none would invalidate every reviewed plan. |
 | `.github/workflows/release.yml` (tag `v*` push), `.github/workflows/homebrew-tap.yml` and `scripts/publish-homebrew-tap.sh` | The release job builds both binaries, signs the release manifest with the tag workflow identity, and attaches the manifest, formula, checksums, installer and archives. For stable tags it calls `homebrew-tap.yml` (also `workflow_dispatch` with input `tag`, the retry path), which verifies that signature, regenerates `aethyme.rb` with `--tag` and `--source-sha` bound to the tag's commit, byte-compares it to the release asset, and runs the publisher. The publisher validates the release URLs and digests (a `version` line is optional), then makes one Contents API `PUT` carrying the formula's current blob SHA and reads the formula back byte-for-byte; an identical formula is a no-op, and writes are refused outside GitHub Actions. Pull requests touching these files rehearse against the latest stable release and the live tap with `--dry-run` and the read-only job token. | Dropping the blob-SHA precondition lets a stale run overwrite a newer formula; dropping the read-back reports success for bytes nobody checked. Renaming the workflow, its `tag` input or the script breaks the documented retry. Routing the write through a broker session on the runner adds nothing (its database is empty) and fails on the session's repository check. |
-| Root `install.sh`, published as a versioned and `releases/latest` asset | Discovers stable v0.2+ releases through `release-manifest.json`; maps macOS/Linux host architecture to a supported target; downloads the exact versioned paired archive and checksum; validates checksum, archive members, and both binary versions; stages both executables under `~/.local/bin` by default. `--verify-signature` additionally verifies the Sigstore bundle and binds the reviewed installer file to its signed digest. | Renaming manifest fields/assets, either archive member, the GitHub workflow identity, or the stable channel breaks installation. The offline `release_installer` fixture covers successful update, bad archive checksum, matching signed installer, and tampered installer refusal. |
+| Root `install.sh`, published as a versioned and `releases/latest` asset | Discovers stable v0.2+ releases through `release-manifest.json`; maps macOS/Linux host architecture to a supported target (an Intel Mac, for a release with no archive for it, exits nonzero naming 0.8.288 and the source build; `self-update` and the Homebrew formula refuse the same way, and the update notice says it once per machine); downloads the exact versioned paired archive and checksum; validates checksum, archive members, and both binary versions; stages both executables under `~/.local/bin` by default. `--verify-signature` additionally verifies the Sigstore bundle and binds the reviewed installer file to its signed digest. | Renaming manifest fields/assets, either archive member, the GitHub workflow identity, or the stable channel breaks installation. The offline `release_installer` fixture covers successful update, bad archive checksum, matching signed installer, and tampered installer refusal. |
 | `aethyme update` / `aethyme self-update`, and readers of `broker status --json` (introduced 2026-10-06, #293/#251; extended 2026-10-18, #846) | `aethyme self-update [--version X.Y.Z]` is `aethyme update apply`: it plans and executes in one step. `update plan` and `apply` accept `--version X.Y.Z` (that release's own manifest; a mismatch is refused). `update execute` and `apply` verify the release manifest's Sigstore bundle (`release-manifest.sigstore.json` beside the manifest, identity `release.yml@refs/tags/vX.Y.Z`) whenever `cosign` is on PATH; `--require-signature`/`--verify-signature` fail without it and `--no-verify-signature` skips it, as in `install.sh`. The execution report adds `signature_verification` (`verified`, `skipped_cosign_missing`, `disabled`, or `installer` for `update bootstrap`). `start`/`start --adopt` record a `session.install_recorded` event; `status --json` adds an `install.replaced` advice row (severity `warning`) for each live session whose recorded build differs from the build running `status` (by version and exact full revision, including tracked dirty state, when both builds use the new format; by commit when either side has legacy describe metadata and both commits are known; otherwise by package version and legacy `describe` only), with the old and new build in `evidence`. The new `revision` field and CLI `build_revision` expose the full HEAD OID with optional `-dirty`; `describe` remains as a compatibility alias. | A wrapper parsing the update report must tolerate the new field. A signature failure exits non-zero before the archive is downloaded and leaves the active pair untouched; a pair whose binaries disagree is refused while staging, before anything is switched. `install.replaced` is advice only: nothing is locked or refused when the pair changes. Renaming the event kind or advice id breaks status readers. |
 | Agents and wrappers reading a submission's verdict: `broker submit` exit codes and `--json` `gate_verification.status`, `broker status --json` advice ids, and `broker finish` warnings (introduced 2026-10-01) | A submission is **deferred**, not rejected, when every gate that did not pass was stopped by a host fault the broker observed itself (`gate_outcomes[].host_fault: true`): `gate_verification.status` is `deferred`, the queue entry stays `submitted` with `"deferred": true` in `details_json`, nothing is promoted, the command exits 6, `broker status` raises `session.latest-submit-deferred` (reason `submit_deferred`, severity `blocked`), and `finish` says to free the resource and resubmit rather than to wait. A genuine failure anywhere is still a rejection, text in a gate's own log never defers, and a second broker timeout on the same tree is a verdict. | A wrapper that treated a non-`failed` verification as success, or a `submitted` entry as in flight, must now check `deferred`. Deferring on log text again would let a change whose test prints "timed out" be deferred forever; the merge, gates and status tests pin each rule. |
 | Agents and wrappers reading `aethyme collab <command> [--json]` (introduced 2026-10-10, #680, experimental) | A new top-level command group: `status`, `enroll [--write]`, `capture recover\|abort\|receipt`, `gc plan\|apply --confirm <digest>\|resume`, `context --path ...`, `brief attach`. Each `--json` output is one object with a versioned `schema` (`aethyme.collab-<command>/experimental-v0`); refusals and failures are `aethyme.collab-error/experimental-v0` with `code` and `next_action` on stdout; see `docs/json-contracts.md`. Disabled unless `[collaboration] capture` is `advisory` or `required` with a valid `project`: then `status` reports `enabled: false` and every subcommand but `status` and `enroll` exits 3 with `collaboration_disabled`. Under `capture = "required"`, any `[collaboration]` key other than `capture` and `project` is refused as `unknown_setting`, for `submit` as well; under `advisory` it is ignored and reported as `ignored_settings` (in `submit --json`'s `collaboration_capture` and in `collab status`), so it never stops an advisory submit; without capture it changes nothing. `status` writes nothing; only `broker submit` creates state, and other subcommands refuse with `not_initialized` until it exists. `enroll --write` edits only the current worktree's config. Integrity failures exit 1. On Windows `collab --json` prints the error object with `unsupported_platform`, exit 3. No subcommand runs in the background or contacts a service. Windows reports the broker as unavailable. | Experimental: the field sets may change while the schemas say `experimental-v0`; check `schema` first. A wrapper must treat exit 3 as "refused, read `code` and `next_action`", not as failure to retry. Covered by `aethyme-cli/tests/collab_cli.rs`. |
@@ -4182,7 +4366,7 @@ This setting is a user-facing broker config contract. Changes to its accepted va
 | Review ledger `detail` readers: `aethyme broker advanced review ledger`, the pull-request comment the projection renders, and any wrapper reading the `detail` column of a review row (introduced 2026-09-13, #173) | A review a provider refused now carries `<classification>: <the provider's own words>`, where the classification is one of `quota_exhausted`, `rate_limited`, `provider_error` or `unknown`. The same refusals surface as `review_refusals[]` and a `review.provider-refusals` advisory in `aethyme broker status --json`. Every other writer of `detail` -- a rule name, a debounce window -- is unchanged and deliberately does not parse as a refusal. | A reader that treats the whole `detail` as prose loses the classification; one that treats every `detail` as a refusal invents causes for rows no provider ever saw. Changing or dropping the `<class>: ` prefix breaks that partition and returns a refused review to being indistinguishable from one nobody was ever asked for, which is the deadlock in #173. |
 | `[review.routing]` policy writers: `.aethyme/config.toml` in every repository that enables review routing, plus any generator that emits one (introduced 2026-09-13, #175) | A route may declare `[review.routing.route.<type>.on_refusal.<class>]`, a one-hop escape taken when the *previous* attempt at that dimension refused with that `RefusalClass`. Absent means today's behaviour exactly: no refusal reroutes anything. A fallback table accepts `backend`, `mention`, `instructions`, `max_concurrent` and `stale_after_minutes` -- not a nested `on_refusal`, which is a parse error rather than an ignored key. | A generator that emits an `on_refusal` whose backend equals the route it escapes is refused at load with `FallbackIsNoOp`, not silently accepted, because a no-op escape reads as a configured recovery and behaves as a second refusal. A reader that assumes `ReviewRoute` is a flat table breaks on the nested key; a writer that nests a chain gets a parse error by construction. |
 | `[review.classification]` and `[review] pr_size` policy writers, readers of `aethyme broker advanced review plan --json` (`change`) and `aethyme broker push --pr --json` (`pr_size`), and anything that reads Aethyme's PR labels (introduced 2026-10-07, #584, #239) | `review plan` adds a `change` object: `size` (`files_changed`, `lines_added`, `lines_deleted`, `churn`, optional `excluded[]` with `path`/`why`, optional `binary[]`), `signals` (`sensitive_paths`, `contract_surface` tagged `state` = `clear`/`touched`(+`symbols`)/`unknown`, `gate_policy`, `workflows`, `migrations`, `dependency_manifest`, `from_fork`, `first_time_contributor`, `authored_by_model`, and an optional `unknown[]` naming inputs that could not be determined: `contract_surface`, `generated_attributes`), `tier` (`trivial`/`normal`/`large`), `computed_risk`, `risk`, `risky`, `reasons[]`, `thresholds` (`trivial`, `pr_size`). With `[review.projection] enabled = true` the projection adds `aethyme/size:<tier>` (`label_size`, default true), the risk label shows the measured risk raised by any `Risk:` declaration, and the owned comment gains one size/risk line. `broker push --pr --json` adds an optional `pr_size` (`max_files`, `max_changed_lines`, `files`, `changed_lines`, `over_threshold`, `configured`, `level`). The default is `warning` at 14 files and 999 changed lines; `error` refuses before branch publication when the size exceeds the limit or cannot be measured, and `off` suppresses the finding while retaining the `large` classification. Generated agent guidance states `pr_size` only when configured. | Renaming a signal, a tier or a JSON field silently breaks rules and dashboards keyed on them. Generated-file exclusion reads the BASE commit's `.gitattributes`, so a change cannot mark its own files generated. Treating an `unknown` contract scan as clear would let anything that relaxes review act on a scan that never ran. The default must remain warning; error mode must fail closed before publishing when size cannot be measured, and off must suppress only the finding, not the large classification used by review rules. |
-| `[review.file_rules]` policy writers, readers of `broker push --json` and `broker submit --json` (`file_rules`), and every repository using the broker, since it is on by default (introduced 2026-12-14) | `[review.file_rules]` keys `max_functions` (default 4), `functions_level` (`error` default, `warning`, `off`), `max_lines` (default 400 code lines), `lines_level` (`warning` default, `error`, `off`) and `exclude_paths`; unknown keys, other levels and zero limits are a loud warning in `notices` (each unreadable key falls back to its default), never a refusal; only a measured violation refuses. `broker push --json` gains an optional `file_rules` object: `max_functions`, `functions_level`, `max_lines`, `lines_level`, `configured`, `base` (merge-base SHA; empty when unmeasured), `head`, `files_checked`, `files_skipped` (unsupported, excluded or over 1 MiB), `files_partial`, `blocked`, `measured` (false when the change could not be measured: not enforced), optional `notices[]` (invalid-table warning, unmeasured reason, files over 1 MiB) and `findings[]` (`path`, optional `old_path`, `rule` `functions`/`lines`, `severity` `error`/`warning`, `base` count or `null` for a new file, `head`, `limit`, `partial`). A blocking finding refuses every `broker push` before anything is pushed (error text lists each file as `path: new file, N functions (limit L)` or `path: B -> H functions (limit L)`) and refuses `broker submit` before any gate, which prints `{"submitted": false, "file_rules": {...}}` with `--json`; a successful `broker submit --json` carries `file_rules` when measured. Omitted when both rules are off. | The default must stay on and the ratchet must stay a ratchet: blocking grandfathered files would refuse every push touching legacy code. A partial (unparsable) measurement must warn, never block and never read as clean. The policy must come from the default branch, or a change could loosen its own limit. Renaming a field breaks wrappers keyed on it. |
+| `[review.file_rules]` policy writers, readers of `broker push --json` and `broker submit --json` (`file_rules`), and every repository using the broker, since it is on by default (introduced 2026-12-14) | `[review.file_rules]` keys `max_functions` (default 4), `functions_level` (`error` default, `warning`, `off`), `max_lines` (default 400 code lines), `lines_level` (`warning` default, `error`, `off`), `rust` (boolean, default `false`; also measure `.rs` files, added after 0.8.287; an older broker warns that the key is unknown, keeps the other keys and leaves Rust unmeasured) and `exclude_paths`; unknown keys, other levels, non-boolean `rust` and zero limits are a loud warning in `notices` (each unreadable key falls back to its default), never a refusal; only a measured violation refuses. `broker push --json` gains an optional `file_rules` object: `max_functions`, `functions_level`, `max_lines`, `lines_level`, `configured`, `base` (merge-base SHA; empty when unmeasured), `head`, `files_checked`, `files_skipped` (unsupported, excluded or over 1 MiB), `files_partial`, `blocked`, `measured` (false when the change could not be measured: not enforced), optional `notices[]` (invalid-table warning, unmeasured reason, files over 1 MiB) and `findings[]` (`path`, optional `old_path`, `rule` `functions`/`lines`, `severity` `error`/`warning`, `base` count or `null` for a new file, `head`, `limit`, `partial`). A blocking finding refuses every `broker push` before anything is pushed (error text lists each file as `path: new file, N functions (limit L)` or `path: B -> H functions (limit L)`) and refuses `broker submit` before any gate, which prints `{"submitted": false, "file_rules": {...}}` with `--json`; a successful `broker submit --json` carries `file_rules` when measured. Omitted when both rules are off. | The default must stay on and the ratchet must stay a ratchet: blocking grandfathered files would refuse every push touching legacy code. A partial (unparsable) measurement must warn, never block and never read as clean. The policy must come from the default branch, or a change could loosen its own limit. Renaming a field breaks wrappers keyed on it. |
 | `[review.boundaries]` policy writers, readers of `review plan --json` (`change.boundary`), `broker push --pr --json` (`boundary`), `review boundary-check --json`, the `aethyme/boundary:crossed` label, and CI jobs that require `review boundary-check` (introduced 2026-12-11) | `[review.boundaries]` keys `level` (`warning` default, `error`, `off`), `groups` (name to globs; `**`, whole-segment `*` and literals only), `shared`, `allow` (sets of groups allowed together; default one group per pull request) and `exempt_labels`; unknown keys and unmatchable globs fail at load. `change.boundary` and the push `boundary` object carry `status` (`allowed`/`crossed`/`unknown`), `level`, `groups_touched`, `examples` (group to at most three paths), `neutral_paths`, optional `allowed_by`, optional `exemptions[]` (`source` `label`/`trailer`, `detail`) and `reason`. A path counts toward every group that matches it and toward none when it matches `shared`; a rename counts source and destination; lockfiles, generated files and `exclude_paths` are left out. `error` refuses `broker push --pr` before publishing a crossing, or a change it cannot measure, unless a `Boundary-Exempt: <reason>` trailer or an `exempt_labels` label is present; the exemption is recorded, never silent. `review boundary-check --base <ref> [--pr n --repo o/r] [--label l] [--worktree-policy] [--json]` exits non-zero in error mode on the same condition and reads the policy from `<ref>`, never from the change. `[[review.trigger.rule]]` gains `groups_any` and `groups_all`; neither matches an unmeasured or `unknown` change, and a crossed or `unknown` boundary refuses every automatic waiver. With projection on, a crossed change gets `aethyme/boundary:crossed` and one owned-comment line; exempt labels under `label_prefix` are reserved automatically. Spans `review_boundary_classify`, `review_boundary_enforce`, `review_boundary_check`, `review_boundary_diff`, `review_boundary_evidence_log`, `review_boundary_attrs`, `review_boundary_warning_measure`. A stacked session is measured against its parent branch, not the default branch; `Boundary-Exempt:` counts only in a commit's trailer block; a `[[review.trigger.rule]]` label equal to an `exempt_labels` entry fails at load. | Renaming a status or field breaks CI jobs and dashboards keyed on them. The policy must come from the base commit (`boundary-check`) or the trusted base text (`push`), or a change could loosen its own boundary. Error mode must fail closed when the change cannot be measured, as `pr_size` does. A crossing must never enable an automatic waiver. Text taken from the change (paths, trailer reasons) must stay inert in the owned comment. An exempt label under the projection prefix must stay reserved or reconciliation erases the exemption. |
 | `[[review.trigger.rule]]` writers using the #584 conditions and actions, readers of `review plan --json` (`rule_actions`), and readers of waived ledger rows (introduced 2026-10-07, #584) | Rules accept `min_tier`/`max_tier`, `min_files`/`max_files`, `min_churn`/`max_churn`, `signals`, `none_of_signals`, `waive = [...]` and `labels = [...]`; `require` now defaults to empty and a rule must carry at least one of `require`, `waive`, `labels`. `review plan --json` adds `rule_actions` (`waivers[]` with `review_type`/`rule`/`reason`, `refused_waivers[]` with `review_type`/`rule`/`why`, `labels[]` with `label`/`rule`). `review run` writes each planned waiver through the `review waive` ledger record at the current head, attributed to `aethyme review rule `<name>``, and projects it as the `waived` state and the `aethyme/review:waived` label. The broker refuses automatic waivers for `from_fork`, `first_time_contributor`, `contract_surface`, `gate_policy`, `workflows` and `sensitive_paths`, and whenever `change.signals.unknown` is non-empty (now also naming `from_fork`/`first_time_contributor` when the provider did not answer, and the path signals when its file list is truncated); re-reads the head before writing and writes nothing if it moved; revalidates rule terms at planning time; rejects wildcard dimensions and waive rules requiring a guarded signal at load; and lets `require` beat `waive`. | Relaxing a guardrail through configuration, or treating an unknown contract scan as clear, would let a rule excuse review on exactly the changes that most need it. A waiver not bound to the head would survive a push that changed the code. |
 | `[review] run_on_push` writers and readers of `broker push --json` (introduced 2026-10-07) | `[review]` accepts `run_on_push` (bool, default false) and `run_on_push_budget_secs` (1..=600, default 60); any other unknown scalar key is still rejected. With `run_on_push`, `broker push` (with or without `--pr`) looks up the branch's open pull request (`gh pr list` now also reads `isDraft`; `pr.draft` appears in the JSON when true) and, for a non-draft one, runs `broker advanced review run --session <id> --repo <owner/name> --pr <n> --from-provider --json` as a child process. `push --json` gains `review_run`: `{performed: true, pull_request, actions, rule_comments, decisions}`, or `{performed: false, skipped}` for a draft or missing pull request, or `{performed: false, pull_request, error, rerun}` on failure or when the budget ran out (the run then continues in the background, logging to `.aethyme/logs/review-on-push-pr<n>.log`); failures also print a `warning:` line on stderr. The push itself never fails because of it. | Running the review on push is what lets a repository classify and comment without a scheduler; renaming the keys silently stops it. Killing a run at the budget instead of detaching it would leave a coordinated write with an unknown outcome and write-block the repository. |
@@ -4271,11 +4455,12 @@ running hooks.
 
 | Source | Invokes | Failure mode |
 |---|---|---|
-| `<git-common-dir>/hooks/pre-commit` and `post-commit` marker blocks (`# >>> aethyme hooks >>>`), written by `aethyme broker advanced hooks install` into **every repo where an operator opted in** — canonical template: `rust/crates/aethyme-broker/src/hooks.rs:hook_block` | `"<abs-path-to-aethyme-captured-at-install>" broker hooks pre-commit` (blocking, `\|\| exit $?`) and `... broker hooks post-commit` (`\|\| true`) | **Renaming/removing the `broker hooks pre-commit` subcommand blocks ALL commits** in every repo with hooks installed: the shim treats any non-zero exit — including "unknown subcommand" — as a failed gate. `post-commit` degrades silently. A moved/deleted *binary* is handled gracefully by the shims (warn-and-pass / silent skip). Escape hatches: `git commit --no-verify`, `aethyme broker advanced hooks uninstall`, or deleting the marker block by hand. |
+| `<git-common-dir>/hooks/pre-commit` and `post-commit` marker blocks (`# >>> aethyme hooks >>>`), written by `aethyme broker advanced hooks install` into **every repo where an operator opted in** — canonical template: `rust/crates/aethyme-broker/src/hooks/shim.rs:hook_block` | `"<abs-path-to-aethyme-captured-at-install>" broker hooks pre-commit` (blocking, `\|\| exit $?`) and `... broker hooks post-commit` (`\|\| true`) | **Renaming/removing the `broker hooks pre-commit` subcommand blocks ALL commits** in every repo with hooks installed: the shim treats any non-zero exit — including "unknown subcommand" — as a failed gate. `post-commit` degrades silently. A moved/deleted *binary* is handled gracefully by the shims (warn-and-pass / silent skip). Escape hatches: `git commit --no-verify`, `aethyme broker advanced hooks uninstall`, or deleting the marker block by hand. |
 | Operators and wrappers approving repository-defined commands (introduced 2026-09-23) | `aethyme broker advanced trust [--repo <path>] [--json]` records SHA-256 digests of the checkout's and integration tip's gate/prepare policy in `<host-state>/gate-trust/<repository-key>.json` after an interactive confirmation; `aethyme broker advanced trust status [--repo <path>] [--json]` is its read-only view. `submit`, `gates run`, `gates pre-push`, `gates doctor --probe`, `prepare` and the installed `broker hooks pre-commit` refuse an untrusted policy with exit 3 and a message naming `aethyme broker advanced trust --repo <path>`. `AETHYME_TRUST_NONINTERACTIVE_FOR_TESTS=1` is a test-only escape, set for `cargo test` by the repository's `.cargo/config.toml`. | `trust` refuses without a TTY on stdin by design, so automation cannot approve a policy; a wrapper that pipes `y` into it gets exit 3. Renaming `broker advanced trust`, the refusal text, or the exit code strands every new clone and every landed gates change behind a refusal nobody can clear. Repositories that already had gate history are grandfathered with their current policy; a clone without history needs `trust` once before its first gated submit, commit through the hook, or prepare. |
+| Operators and wrappers requiring approval for environment commands (introduced 2026-12-24) | `.aethyme/config.{toml,yaml,yml,json}` accepts `[environments] require_approval` (boolean, default false; no other key under `[environments]`). When true on the default branch, in the checkout or in the main checkout, starting commands of `.aethyme/environments.toml` needs a per-component approval recorded by `broker advanced trust` in the gate trust record's additive `environment_commands` field (component name and SHA-256 per field). Refusals exit 3 with `error.code` `environment_commands_not_approved` or `environment_approval_policy_unreadable`; `env prebuild --run` reports result `not_approved` and exits 3; the supervisor prints a refused redeploy once and notes `redeploy not approved` on the environment. `trust status --json` gains sources `environments:checkout`, `environments:default_branch`, `environments:ref` and `environments:recorded` (same shape, `commands[].source` `environment.<field>`) only when approval is required. Spans `env_approval.policy` and `env_approval.record`. | Off by default: no trust lookup, output or digest change, and gate and prepare approvals are unchanged. A default branch pointer that names nothing is read as not set on the default branch; the checkout's and main checkout's files still count. An older binary ignores the setting and drops `environment_commands` when it rewrites the record, so approvals must then be repeated. Renaming the key silently turns approval off for repositories that set it; renaming a code breaks wrappers that branch on it. |
 | Repository-owned Git hooks run by a brokered `git push` (`aethyme broker advanced git … -- push …`) (introduced 2026-10-06, #264) | The broker sets two environment variables on every brokered `git push`, for the dry run and for the push itself, overriding any caller value: `AETHYME_PUSH_KIND` is `delete-only` (every refspec deletes: `--delete`/`-d` with plain ref names, or `:<dst>` refspecs), `update` (every refspec sends content), or `mixed` (both, or a shape the broker cannot classify with certainty: no refspec, `--all`, `--mirror`, `--tags`, `--prune`, `--follow-tags`, an unknown option, or `:` alone); `AETHYME_PUSH_REFS` is the refspecs exactly as given, newline-separated. For a `delete-only` push the broker runs no dry run of its own even when `[coordination] hooks_outside_lock = true`; the repository's `pre-push` hook still runs once inside the push. The broker never passes `--no-verify` for it. | A hook may short-circuit on `delete-only`, since a deletion sends no content. It must treat `mixed` and an unset variable (a push not made through the broker) like `update` and verify as before. Renaming either variable or a kind string, or classifying an uncertain shape as anything but `mixed`, makes hooks skip verification of content they were never shown. Covered by the `push_kind_*` unit tests in `aethyme-broker/src/operations.rs` and the `a_delete_only_push_…`, `an_update_push_…` and `a_mixed_push_…` cases in `aethyme-broker/tests/operations_e2e.rs`. |
 | Repository-owned pre-push hooks following `docs/guides/host-resource-coordination.md` | `aethyme broker advanced gates pre-push "$@"` with Git's ref-update protocol preserved on stdin. Aethyme deliberately does not install this hook. | Renaming/removing `broker advanced gates pre-push`, consuming stdin before delegation, or changing its clean-current-HEAD proof can either block opted-in pushes or validate a tree other than the outgoing tip. Repositories may provide an explicit isolated fallback when the binary is absent; they must not retry after Aethyme starts and partially executes. |
-| Agent-surface plugin hooks: `plugins/aethyme/hooks/aethyme-hook.sh`, installed globally by the Claude Code / Codex plugin and wired for `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse` and `Stop` (updated 2026-09-25, recovery plan P4.7; coordination notes 2026-10-01) | `aethyme hook <event> --repo <git-toplevel>` with the event JSON on stdin; stdout is exactly one `hookSpecificOutput` envelope line or nothing, and the exit code is always 0. `SessionStart` now carries **state plus one next command** instead of policy prose: an unregistered checkout gets `Aethyme: this checkout (<path>) is not a broker session; <n> live sessions (...)` then `Next: aethyme broker start --task "<task>" --short-name "<short name>" ...` (or `Next: cd '<worktree>'` when a live session is registered for the host tab named by `AETHYME_SESSION_TAB_NAME`/`AETHYME_CHAU7_TAB_NAME`); a finished session gets `Next: aethyme broker start --reuse --task ... --short-name ...`; an open session gets `Aethyme: session <id>: <task>`, `Worktree: <path>`, `State: <peers>; <blockers>; <advisories>; <commits to integrate>.` and `Next:` — the first own or repository-wide blocker's `clear` command, else `aethyme broker submit --session <id>` when the worktree holds commits the integration branch does not, else `aethyme broker status --json` when advisories are outstanding. At most five lines in the normal case; the installation notice (split router/engine, a running process build differing from the PATH-selected router, a newer release, or — for Claude Code only — a missing or mismatched cached `hooks/hooks.json` / `hooks/aethyme-hook.sh`) is appended after a blank line. The stale-plugin notice names `claude plugin marketplace update aethyme && claude plugin update aethyme@aethyme`, with `claude plugin uninstall aethyme@aethyme && claude plugin install aethyme@aethyme` when Claude says it is already current. It reads the installed hook files against the copies embedded in the CLI; it performs no writes or network calls. Local reads only (broker DB, blocker registry, two `git rev-list`-class reads, plugin files, and direct metadata checks in at most five fixed install roots), no network. On a process/PATH mismatch the notice reports this hook's build and executable path, the PATH-selected router build and path, and the known roots with direct router/engine entries; it does not walk install directories or execute binaries from other roots. Since 2026-10-01 (coordination): `SessionStart` may add one `Overlap: Session(s) <id> (<short name>) … changing <n> files you lease: … You'll get details when you edit them.` line; `PreToolUse` on Claude Code `Edit`/`Write`/`MultiEdit`/`NotebookEdit` or Codex `apply_patch` emits `additionalContext` (never `permissionDecision: deny` any more) of the form `Aethyme: session <id> (<short name>) working on "<task>" is also changing `<path>` (lines <spans> in `<symbol>`). <verdict>` plus a `coordinate: aethyme broker advanced note send --session <me> --to-session <id> --message "…"` line, once per (path, other session, its change), deduplicated in `<git-dir>/aethyme/hook-seen-<session>.json`; `UserPromptSubmit` and `PostToolUse` deliver unread notes as `Note from session <id>: <text>` plus a `reply:` command, acknowledging them on delivery. | The `Next:` line is read by agents and possibly by wrappers that extract it; changing its prefix or the command spellings it names is a text-contract change. Printing anything but one envelope line corrupts the agent session. Covered by `aethyme_broker::agent_hook` unit tests (rendering and next-action precedence), `aethyme-cli/tests/session_start_brief_cli.rs` (built router against a real broker fixture), and `aethyme-cli/tests/hook_install_health_cli.rs` (envelope shape, installation notice, no network). |
+| Agent-surface plugin hooks: `plugins/aethyme/hooks/aethyme-hook.sh`, installed globally by the Claude Code / Codex plugin and wired for `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse` and `Stop` (updated 2026-09-25, recovery plan P4.7; coordination notes 2026-10-01) | `aethyme hook <event> --repo <git-toplevel>` with the event JSON on stdin; stdout is exactly one `hookSpecificOutput` envelope line or nothing, and the exit code is always 0. `SessionStart` now carries **state plus one next command** instead of policy prose: an unregistered checkout gets `Aethyme: this checkout (<path>) is not a broker session; <n> live sessions (...)` then `Next: aethyme broker start --task "<task>" --short-name "<short name>" ...` (or `Next: cd '<worktree>'` when a live session is registered for the host tab named by `AETHYME_SESSION_TAB_NAME`/`AETHYME_CHAU7_TAB_NAME`); a finished session gets `Next: aethyme broker start --reuse --task ... --short-name ...`; an open session gets `Aethyme: session <id>: <task>`, `Worktree: <path>`, `State: <peers>; <blockers>; <advisories>; <commits to integrate>.` and `Next:` — the first own or repository-wide blocker's `clear` command, else `aethyme broker submit --session <id>` when the worktree holds commits the integration branch does not, else `aethyme broker status --json` when advisories are outstanding. At most five lines in the normal case; the installation notice (split router/engine, a running process build differing from the PATH-selected router, a newer release, or — for Claude Code only — a missing or mismatched cached `hooks/hooks.json` / `hooks/aethyme-hook.sh`) is appended after a blank line. The stale-plugin notice names `claude plugin marketplace update aethyme && claude plugin update aethyme@aethyme`, with `claude plugin uninstall aethyme@aethyme && claude plugin install aethyme@aethyme` when Claude says it is already current. It reads the installed hook files against the copies embedded in the CLI; it performs no writes or network calls. Local reads only (broker DB, blocker registry, two `git rev-list`-class reads, plugin files, and direct metadata checks in at most five fixed install roots), no network. On a process/PATH mismatch the notice reports this hook's build and executable path, the PATH-selected router build and path, and the known roots with direct router/engine entries; it does not walk install directories or execute binaries from other roots. Since 2026-10-01 (coordination): `SessionStart` may add one `Overlap: Session(s) <id> (<short name>) … changing <n> files you lease: … You'll get details when you edit them.` line; `PreToolUse` on Claude Code `Edit`/`Write`/`MultiEdit`/`NotebookEdit` or Codex `apply_patch` emits `additionalContext` (never `permissionDecision: deny` for coordination) of the form `Aethyme: session <id> (<short name>) working on "<task>" is also changing `<path>` (lines <spans> in `<symbol>`). <verdict>` plus a `coordinate: aethyme broker advanced note send --session <me> --to-session <id> --message "…"` line, once per (path, other session, its change), deduplicated in `<git-dir>/aethyme/hook-seen-<session>.json`; `PreToolUse` does deny a `Bash`, `PowerShell` or `Monitor` command that would run `aethyme knowledge approve` or `reject` (only the owner may answer), and `SessionStart` and `UserPromptSubmit` deny when the session was closed before the turn; `UserPromptSubmit` and `PostToolUse` deliver unread notes as `Note from session <id>: <text>` plus a `reply:` command, acknowledging them on delivery. | The `Next:` line is read by agents and possibly by wrappers that extract it; changing its prefix or the command spellings it names is a text-contract change. Printing anything but one envelope line corrupts the agent session. Covered by `aethyme_broker::agent_hook` unit tests (rendering and next-action precedence), `aethyme-cli/tests/session_start_brief_cli.rs` (built router against a real broker fixture), and `aethyme-cli/tests/hook_install_health_cli.rs` (envelope shape, installation notice, no network). |
 
 ### Rust `aethyme` router ↔ Python daemon (REMOVED 2026-07-13, issue #29)
 
@@ -4323,7 +4508,7 @@ is only a derived local query artifact written by
 
 | Entry point | Source | Wire shape that becomes a contract |
 |---|---|---|
-| `aethyme-graph-index` binary | `crates/aethyme-graph-indexer/src/bin/aethyme-graph-index.rs` | `--repo-root`, `--repo-name`, `--engine-version`, `--skip-bootstrap`, `--max-file-size`, `--extra-ignore`, `--json` argv surface; text/JSON summary stdout; nonzero exit on failure. Eval harnesses, CI gates, and downstream scripts depend on this shape. |
+| `aethyme-graph-index` binary | `crates/aethyme-graph-indexer/src/bin/aethyme-graph-index/main.rs` | `--repo-root`, `--repo-name`, `--engine-version`, `--skip-bootstrap`, `--max-file-size`, `--extra-ignore`, `--json` argv surface; text/JSON summary stdout; nonzero exit on failure. Eval harnesses, CI gates, and downstream scripts depend on this shape. |
 | Per-file binary fragments at `<repo>/.aethyme/graph/<source>.bin` | Produced by `aethyme-graph-storage::write_fragment` | Bincode 1 of `Fragment { file_path, schema_version=1, nodes, edges }`. Tagged-enum `EdgeAttributes` uses serde's *externally tagged* form (Phase 2.1 decision); changing it is a forever-format break. |
 | Per-module NDJSON shards at `<repo>/.aethyme/graph/_index/<module>.ndjson` | Produced by `aethyme-graph-storage::write_index_shard` | One `SymbolRecord` per line: `{module, symbol, kind, node_id, file}`. Sorted canonically. `merge=union` git attribute relies on the line-based form. |
 | `<repo>/.aethyme/engine-version` | Produced by `aethyme-graph-storage::bootstrap_repo` | Plain text, single line, no padding. CI's parser-version-drift check reads this; downgrading or empty-on-trim is an error. |
@@ -5451,7 +5636,7 @@ Introduced 2026-11-13. Device numbers are assigned at mount time, and macOS give
   - On macOS a device number and filesystem ID name a disk slot and filesystem type, not a mount epoch, so rule (b) only shows the marker and the row were written while the drive had the same slot; it fails closed when the drive had another slot between creating the cache root and writing the row. Known limit: rule (b) cannot tell apart a different volume carrying a byte copy of the marker (same nonce and inode numbers); only reproducible cache contents are at stake.
   - Otherwise recovery stops with the stop reason `preparation cache root identity differs from its durable journal (root_volume_reproof_refused: <condition>)`; no command edits this journal. The stop reason ends with a `next:` hint (shown by `submit prepare` and in `preparation_rotation_recovery` of `broker advanced resources pressure --json`): mount the original volume at the same path and rerun `submit prepare`; if the refusal persists, the last resort is to remove that preparation cache root, which holds only reproducible package caches and which the next `prepare` recreates; never edit the host journal by hand. The same hint accompanies a `debt_volume_reproof_refused` stop that begins with the same `preparation cache root identity differs from its durable journal` text. Phase telemetry adds the counters `preparation_rotation_root_reproved` and `preparation_rotation_root_reproof_refused`.
 
-Consumers must tolerate the new table, rule values, deferred-reason kind and refusal text. Migrated by later sections: rotation debt payloads and in-cache witnesses, fetch journals and the job service context (the next two sections), and schema-2 spawn witnesses and finish-cleanup recovery proofs in every deletion lane ("One ownership re-proof for automatic removal, GC and finish"). Archive-cleanup intents need no change: no production code writes one and the only reader refuses cleanup whenever one exists without comparing its devices. Still comparing device numbers exactly (not migrated): the candidates of the GC plan's environment-cache lane (`cache_root_device` and `entry_device` in `retention.rs` and `environments/cache.rs`), the git maintenance plan binding (`git_maintenance_lock.rs`: repository directory and objects directory identity), the coordination lock and intent keys `git-common:<device>:<inode>` that name the per-repository operation locks (`operations/git_scopes.rs`, `common_lock_key`), and the job repository key, which hashes device numbers. Live artifact-use marker producers also keep the exact device comparison by design. Other in-operation identity checks that compare a device and inode within one command (for example the GC state directory and the repository UUID marker directory) were not part of any inventory and are unchanged. Covered by `volume_identity.rs` tests; `artifact_use.rs` `inventory_lists_a_renumbered_legacy_marker_as_an_unresolved_blocker`, `inventory_counts_only_markers_whose_devices_actually_differ`, `inventory_rule_still_requires_paths_inodes_key_and_nonce`, `producers_still_compare_legacy_devices_exactly` and `inventory_refuses_a_marker_from_a_different_volume_with_equal_inodes`; `broker/leases.rs` `a_renumbered_legacy_artifact_marker_defers_close_distinctly`; `preparation_rotation_journal.rs` `root_volume_tests`; and `preparation_rotation_debt.rs` `root_volume_reproof_tests`.
+Consumers must tolerate the new table, rule values, deferred-reason kind and refusal text. Migrated by later sections: rotation debt payloads and in-cache witnesses, fetch journals and the job service context (the next two sections), and schema-2 spawn witnesses and finish-cleanup recovery proofs in every deletion lane ("One ownership re-proof for automatic removal, GC and finish"). Archive-cleanup intents need no change: no production code writes one and the only reader refuses cleanup whenever one exists without comparing its devices. Still comparing device numbers exactly (not migrated): the candidates of the GC plan's environment-cache lane (`cache_root_device` and `entry_device` in `retention.rs` and `environments/cache/`), the git maintenance plan binding (`git_maintenance_lock.rs`: repository directory and objects directory identity), the coordination lock and intent keys `git-common:<device>:<inode>` that name the per-repository operation locks (`operations/git_scopes.rs`, `common_lock_key`), and the job repository key, which hashes device numbers. Live artifact-use marker producers also keep the exact device comparison by design. Other in-operation identity checks that compare a device and inode within one command (for example the GC state directory and the repository UUID marker directory) were not part of any inventory and are unchanged. Covered by `volume_identity.rs` tests; `artifact_use.rs` `inventory_lists_a_renumbered_legacy_marker_as_an_unresolved_blocker`, `inventory_counts_only_markers_whose_devices_actually_differ`, `inventory_rule_still_requires_paths_inodes_key_and_nonce`, `producers_still_compare_legacy_devices_exactly` and `inventory_refuses_a_marker_from_a_different_volume_with_equal_inodes`; `broker/leases.rs` `a_renumbered_legacy_artifact_marker_defers_close_distinctly`; `preparation_rotation_journal.rs` `root_volume_tests`; and `preparation_rotation_debt.rs` `root_volume_reproof_tests`.
 
 ### Volume identity for preparation rotation debt payloads and sidecars
 
@@ -5685,6 +5870,7 @@ Introduced 2026-11-17. Changes consumers may see:
 - New worker lane `checkout_retirement` (meta keys `checkout_retirement.due_at_ms`, `.cursor`, `.progress`, `.archive_too_large`; absent due key means due). It walks closed spawned sessions that still have a checkout by session id, resolving the open sessions' paths once per run. Each checkout is checked against hard preconditions only: broker-owned, no open session using it, no lease, no gate or operation, no process. A checkout with everything in Git is trashed without an archive. Otherwise the verified schema-6 recovery archive is written first; content over 512 MiB keeps the checkout. No grace period applies to the directory. An automatic close requests a run. The lane waits out the worker's post-boot hold like the other heavy lanes.
 - New status advice `cleanup.retire-archive-too-large` (session ids only) and `cleanup.retirement-stalled` (trash or kept checkouts not shrinking for 3 runs).
 - New phase spans `checkout_trash_move`, `checkout_trash_drain`, `checkout_retirement_run`, `checkout_retirement_judge`, `checkout_retirement_open_paths`. New counters `checkout_trashed`, `checkout_trash_registration_left`, `checkout_trash_declined_unclean`, `checkout_trash_outside_pool`, `checkout_trash_fell_back_to_git`, `checkout_trash_entries_removed`, `checkout_trash_entry_failed`, `checkout_trash_unrecognized`, `checkout_trash_invalid_dir`, `checkout_trash_deleter_busy`, `checkout_trash_unpaced_runs`, `checkout_trash_floor_runs`, `checkout_trash_drain_time`, `checkout_retirement_retired_clean`, `checkout_retirement_kept_<precondition>`, `checkout_retirement_open_paths_unresolved`.
+- `finish cleanup resolve` moves an adopted checkout inside the broker's pool into the trash as well, once its archive is verified and while the folder and its registration are the ones the plan was made again for. `checkout_trash_outside_pool` therefore no longer counts those.
 
 - Before any checkout is moved into the trash, checked under the caller's claims:
   - a merge, rebase, cherry-pick, revert or bisect in progress, or unmerged index entries, keep it (`checkout_retirement_kept_operation_in_progress`, advice `cleanup.retire-operation-in-progress` by session id);
@@ -6237,7 +6423,9 @@ rows count most of these waits, above all `checkout_trash_catchup_lane_wait`,
 as `broker_and_unattributed_ms`. The residual includes uninstrumented work. `retries` counts observed remote-tip
 redecisions. `output_bytes` counts broker-rendered stdout, excluding forwarded
 command output and stderr. Read-only metrics remain opt-in with
-`AETHYME_MEASURE_OUTPUT` to preserve the default read-only contract.
+`AETHYME_MEASURE_OUTPUT` to preserve the default read-only contract, with one
+exception since 2026-12-23: an `operations list`, `show` or `stats` call that
+takes a second or more appends its row, unless `--read-only-snapshot` is given.
 
 `aethyme broker advanced insights --json` adds `task_attribution` with totals
 for observed closed or landed tasks and a bounded newest-first breakdown.
@@ -6692,6 +6880,15 @@ while the session's own view is still fresh and no notes await delivery. Peer
 lease and scope changes remain visible at these boundaries. An ambiguous
 registration, due own-view check or unread note takes the full hook route.
 
+A writable open splits `broker_open_database` further. `store_header_probe` is
+the read-only look at the schema version and repository binding (it runs twice,
+before and under `store_bootstrap_lock`), `store_identity_base` the repository
+identity it is compared with, `store_verify_database` the read-only proof of
+the file, `store_connect` the writable connection and its pragmas, and
+`store_schema_check` the version check, migrations and missing-object repair.
+`broker_open_snapshot` times a read-only open, and `hook_broker_close` the end
+of a hook's writable connection, where SQLite may checkpoint the WAL.
+
 `hook_task_context` measures deciding whether to repeat the session's task;
 `hook_held_sessions` measures finding the sessions the calling agent process
 holds, which runs only at session start and prompts outside a session worktree.
@@ -6846,6 +7043,22 @@ For host resource acquisition with a positive wait budget, the
 writer and the connection is outside a transaction. Retries reuse the same
 request and waiter ticket within the original deadline. Each pause counts
 as one poll tick. A zero-wait acquisition still returns the database error.
+
+Opening the host resource database takes its write lock only when the schema
+text this binary knows is not the one recorded in `PRAGMA user_version` (span
+`host_resource_schema_apply`). Older binaries ignore that value and still
+apply their schema on every open. `submit prepare --wait` also covers the
+opens themselves: while the database is locked it tries again until the wait
+ends (span `host_resource_open_retry`, one per pause), renewing the shared
+cache lease it holds before each further try. Counter
+`resource_lease_renewal_busy`: a cache lease renewal lost to a locked database
+while the lease was still valid, in the wait, a measurement or a running step;
+the preparation goes on and the next renewal catches up.
+Releasing the cache lease waits out a lock the same way for up to 30 s (span
+`host_resource_release_retry`, one per pause). If the lock outlasts that after
+the last step, the finished preparation is still recorded (counter
+`prepare_finished_lease_left`) and the lease is reclaimed once its holder has
+exited.
 
 `preparation_judged_interrupted` is counted by two paths: the full status and
 this check. While a preparation is still `in_progress`, the status
@@ -7532,7 +7745,8 @@ broker faults turned the slowdown into repeated work:
   audit's paths are printed as a warning.
   - Counter `prepare_step_ownership_audit_ignored`: a succeeding step whose
     audit found tracked paths changed outside its leases.
-- **The cache lease is renewed from its own thread.** The 30 s
+- **The cache lease is renewed from its own thread.** The 120 s (30 s
+  before 2026-12-24)
   shared-cache lease was renewed only by the step heartbeat (while a command
   ran) and the output-sharing pass. The census before and after each step
   (up to 205 s and 84 s that day), storage checks and record writes run on
@@ -7618,6 +7832,25 @@ across a child process, a sleep or a network call.
 - Attachment `broker_db_busy_wait_by_holder`: `{<holder command>: {count,
   total_ms, max_ms}}` of time waited, keyed by the recorded holder's command
   surface read when the wait began (`unrecorded` when there was none).
+- **Priority under the lock** (2026-12-23). A process at the lowest disk
+  priority (the detached cleanup workers: macOS `IOPOL_THROTTLE` and the
+  background band, Linux idle class) is raised to an ordinary one just before
+  a statement that may take the write lock, and lowered again once the lock is
+  released. Reads and all other work of the worker stay throttled. Before, one
+  throttled `gc.__continue-artifacts` held the lock for more than 63 s of
+  starved page reads while a push ran out of its 30 s wait twice.
+- The holder record is removed after the commit has finished, not before it
+  starts writing, so a wait behind a slow commit names its holder (39.7 of
+  43.6 s of one push's wait were `unrecorded`). A record the next writer has
+  already replaced is left alone, and the once-a-minute sweep of leftover
+  temporary records no longer runs under the lock.
+- Attachment `broker_db_write_hold`: `{"background"|"ordinary": {count,
+  total_ms, max_ms}}`, how long this command held the write lock, from the
+  statement that took it to the end of the commit or rollback. `background`
+  means the process was throttled and was raised for the hold. A connection
+  closed inside a transaction is not counted.
+- Counter `broker_db_lock_io_raised`: raises made (none when the platform
+  refused, then the hold is counted as `ordinary`).
 
 Gate admission phase telemetry records `gate_load_admission`, `gate_owner_lock_wait`,
 and `gate_resource_admission` separately on the admission loop. An immediate
@@ -7868,24 +8101,54 @@ rebase counter only when the Git-visible head changes through a rebase.
 
 The `jj_init_lock_wait` and `jj_workspace_lock_wait` command phases measure
 time acquiring the two colocation locks. The colocation status probe reads the
-repository layout without snapshotting the canonical checkout. The
-`jj_workspace_register` phase measures adding the workspace without its files,
-under the workspace lock; `jj_workspace_materialize` measures writing the
-files, after that lock is released (until 2026-12-23 it covered both, under
-the lock). A sparse canonical checkout still registers and writes in one
-command, all of it in `jj_workspace_register`. On colocated
-starts, `jj_workspace_branch_setup` measures subsequent branch creation
+repository layout without snapshotting the canonical checkout. A start
+adds its JJ workspace in steps (since 2026-12-23), of which only the first
+holds the workspace lock:
+
+| Phase | Work |
+| --- | --- |
+| `jj_workspace_register` | Under the lock: add a workspace without files, apart from Git, from the registrar workspace. `jj_registrar_create` inside it is the first use in a repository. |
+| `jj_workspace_git_link` | Add the Git worktree at the base and point it at the workspace. |
+| `jj_workspace_materialize` | `jj sparse reset`: import that worktree's HEAD and write the files. |
+
+The registrar is a JJ workspace named `aethyme.registrar` in
+`.aethyme/run/jj-registrar`, without files and without `.git`. In a workspace
+that has a `.git`, every JJ command that snapshots or records an operation
+exports refs, and JJ 0.47 then opens every linked worktree of the repository
+under its own `.jj/repo/git_import_export.lock`. Commands run from the
+registrar do neither. `jj workspace list` shows it; it holds no work.
+Forgetting a workspace also runs there once it exists. A registration that
+fails that way counts `jj_workspace_register_fallback`, drops the registrar
+and uses `jj workspace add --colocate`, which is also how a sparse canonical
+checkout registers and writes in one command. A start that fails after
+registering removes its own worktree and workspace unless a file changed.
+
+`jj_registered_worktrees` (attached) is the number of linked worktrees when
+the start began: the length of each such scan. Two phases read JJ's own lock
+trace (`JJ_LOG=jj_local_util::lock=info`, not set when the caller has its own
+`JJ_LOG`): `jj_git_lock_wait` is the wait for that JJ lock, and `jj_git_sync`
+the snapshot, import and export after it. The rest of `jj_command` is the
+command's own work. A JJ that words its trace differently records neither.
+
+The holder of the workspace lock writes
+`.aethyme/run/jj-workspace.lock.holder` (`{"pid", "purpose", "since_ms"}`) and
+removes it when it releases. It is information for waiters, never evidence
+that the lock is held; older versions write none. A waiter prints the holder
+every 30 s. A workspace add gives up after 11 minutes behind one holder, or an
+hour in all, so a queue that moves is not a failure;
+`jj_workspace_lock_holder_changed` counts the changes it saw.
+
+On colocated starts, `jj_workspace_branch_setup` measures subsequent branch creation
 and attachment, including failed attempts. Its Git child also appears under
 `git_child_by_subcommand.switch`. Count that time only once. These phases
 are nested within the existing start and train timings. `broker push --train`
 is an alias for the explicit `broker train` command.
 
-The retirement lane tries the JJ workspace lock once before moving a
-registered checkout to trash and holds it through `jj workspace forget`.
+The retirement lane waits up to 3 s for the JJ workspace lock (once per
+process, then not at all) before moving a registered checkout to trash and holds it through `jj workspace forget`.
 `checkout_retirement_jj_deferred` counts admission failures, including a busy
 lock, that leave the checkout in place for another pass. The
-`jj_workspace_lock_bounded_wait` span includes these immediate attempts and
-the bounded wait of other forget callers. `jj_workspace_lock_busy_gave_up`
+`jj_workspace_lock_bounded_wait` span covers every wait for that lock. `jj_workspace_lock_busy_gave_up`
 counts attempts that exhausted their wait while the lock was held.
 
 **Forgetting JJ workspaces whose checkout is gone** (added 2026-12-13).
@@ -8577,6 +8840,15 @@ left to Git). Span `jj_workspace_read_ahead`, inside
 Skipping the index refresh instead only moved 15 to 19 s to the first
 `git status`.
 
+Since 2026-12-23 this is only the fallback. `start` first fills the index's
+file metadata itself (span `jj_workspace_index_fill`), for each file whose
+kind, executable bit and size match its committed object, so `git switch -c`
+finds the records true and reads nothing. The field
+`jj_workspace_index_left_to_git` on the `start` row counts the entries Git
+still had to read; `jj_workspace_index_fill_failed` counts a start that used
+the read-ahead instead. On a busy external volume the branch step had grown to
+a median of 288 s of a 549 s start (19,107 files, 16 starts).
+
 ## Critical-path latency attribution (Knowledge M0.2, #2460)
 
 Set `AETHYME_KNOWLEDGE_M0=1` when launching Aethyme to record opt-in interval
@@ -8710,6 +8982,21 @@ than the CLI. Deleting the file only repeats the probe. The shim exports
 own clock, which `duration_ms` leaves out. It is absent when the named
 process is not the CLI's parent, on other platforms and with older plugins.
 
+### Hooks ask once which checkout they are in (2026-12-24)
+
+The `SessionStart`, `PreToolUse`, `PostToolUse` and `Stop` hooks now remember
+the answers of `rev-parse --show-toplevel` and `--git-common-dir` for their own
+lifetime, as broker commands do. Each use checks the checkout's `.git` entry
+again. No field is new. Expected effect: `rev_parse` in
+`git_child_by_subcommand` of `hook.SessionStart` falls from over 30.
+
+Later the same day, `SessionStart` began reading the identity of its own and
+the main checkout from their files before the broker opens, so those two count
+under `git_checkout_identity`. The knowledge branch check reads `HEAD` in
+process: it moves from a `rev_parse` child to the `symbolic_ref` and
+`head_commit` keys of `git_read`. The span `knowledge_branch_identity` and the
+variable `AETHYME_KNOWLEDGE_WARM_SCOPE`, which tried that, are gone.
+
 ### The trash deleter no longer finds itself using an entry (2026-12-22)
 
 A single-threaded trash drain opened an entry and then listed the host's open
@@ -8725,3 +9012,134 @@ with `threads` 1 as one too high.
 New `checkout_trash_drain` attachment field `passed_over.in_use_by_deleter`:
 the entries of `in_use` that the deleter's own process had open. Anything but
 zero is a defect of the deleter.
+
+### Checkouts retired per day include the lane process (2026-12-23)
+
+`aethyme storage status` read "0 retired" on a day the retirement lane process
+(`gc.__retire-lane`) had retired 120 checkouts: the daily counters
+(`strip.days` of `checkout_retirement.progress`) are written only by the
+worker's own run. The lane now keeps its counts per UTC day in broker meta
+`checkout_retirement.lane_days` (`{<day number>: {retired, leftovers}}`, 14
+days, written after each slice under the lane lock). Readers add the two and
+never store the sum: `checkouts_retired_today` in the storage ledger, and
+`checkouts_retired` in `broker status`. The ledger's per-repository record
+gains `today`, the UTC day number its daily counts belong to; a record of an
+earlier day adds 0 to today's totals.
+
+### Old broker records expire without a reviewed plan (2026-12-23)
+
+The detached worker runs `Broker::run_record_retention_lane` after the gate row
+lane: hourly once a pass has looked at everything, at every run while a backlog
+remains. Event age limits used to apply only through a confirmed
+`gc apply`, and finished operations, guarded execution receipts and per-session
+caches had none. Measured on Mockup on 2026-12-23: 2.9 GB after 120 days, with
+4.6 million events (1,295 MB plus 430 MB of indexes) and 311,572 coordinated
+operations (695 MB).
+
+| Rule | Removed | After | Kept whatever the age |
+|---|---|---|---|
+| `observation_events` | `lease.released`, `lease.overlap`, `operation.prepared`, `operation.running`, `operation.succeeded`, `operation.failed`, `broker.command.succeeded`, `broker.gc.artifacts-swept`, `pr_watch.polled`, `session.holder_bound`, `graph.integrity_checked` | 14 days | the newest `session.holder_bound` and `graph.integrity_checked` of each session, the newest sweep, operation events of a session with an unresolved operation |
+| `failed_command_events` | `broker.command.failed` | 30 days | |
+| `read_operations` | finished `coordinated_operations` with effect `read` | 14 days | unresolved ones, the newest of each repository, `report:` scopes, published trains, rows a review lifecycle names |
+| `write_operations` | the same with any other effect | 30 days | the same |
+| `guarded_executions` | `completed` and `not_started` receipts and their helper observations | 14 days | outcome `unknown`, every other phase |
+| `session_caches` | meta `pr_overlap.checked.<id>` and `main_drift.<id>` | session not open | |
+
+No rule touches a row of an open session, and every other event kind keeps
+`terminal_events_days`. A shorter `terminal_events_days` shortens every rule.
+A consumer that counts these kinds over all time (`broker insights`) sees at
+most the periods above for sessions that are no longer open.
+
+Rows are looked for outside a write transaction and deleted in batches of at
+most 500. A batch that held the write lock for more than 250 ms halves the next
+one, and the lane pauses after each batch for as long as it held the lock.
+Broker meta `record_retention.state` holds each rule's position. A finished
+rule starts over after 7 days (caches: 1 day), for rows that were kept because
+their session was open.
+
+Deleted pages are reused. A database created from this version on has
+`auto_vacuum = INCREMENTAL`, and the lane returns its free pages 256 at a time,
+leaving 2,048. An older file keeps its size.
+
+Spans `record_retention`, `record_retention_select`, `record_retention_delete`
+(one per transaction), `record_retention_pause` and
+`record_retention_return_pages`. Counters `record_retention_skipped_not_due`,
+`record_retention_policy_unreadable` and `record_retention_failed`. Attachment
+`record_retention`: `rules.<rule>` (`deleted`, `batches`, `max_hold_ms`,
+`finished`, `failed`), `space` (`incremental`, `page_bytes`, `pages`,
+`free_pages`, `returned_pages`) and `capped`.
+
+### Lock files of cleaned sessions and old review logs are removed (2026-12-23)
+
+Every session leaves up to four lock files in `.aethyme/run`
+(`session-operation-<id>.lock`, `session-commit-<id>.lock`,
+`session-freshen-<id>.lock`, `checkout-retirement-<id>.lock`), and every
+background review leaves `.aethyme/logs/review-on-push-pr<number>.log`. Nothing
+removed them: Mockup held 34,700 and 3,400 on 2026-12-23. The detached worker
+now runs `Broker::run_session_run_files_lane`, hourly once done, at every run
+while files remain. It removes at most 2,000 files of each kind per pass, for
+at most 20 s, through the unattended deletion pacer.
+
+- A lock file goes when its session is cleaned and was closed for 24 h, the
+  file is 24 h old, and nobody holds it. It is unlinked under its own lock. A
+  file whose id has no session row stays.
+- A review log goes 7 days after its last write.
+
+Spans `session_run_files`, `session_run_files_locks` and
+`session_run_files_review_logs`; counter `session_run_files_skipped_not_due`;
+attachment `session_run_files` with `locks` and `review_logs`, each `removed`,
+`kept` (not due), `in_use`, `failed` and `stopped` (more is left).
+
+### Closed adopted checkouts and dead worktree registrations (2026-12-23)
+
+Two `[cleanup]` settings, both a whole number with an off switch (`true` or
+absent is the default, `false` and `0` are off, an unreadable configuration
+is off): `retire_adopted_checkouts_after_days` (default 3) and
+`prune_dead_worktree_registrations` (the cap per pass, default 200). A binary
+older than this refuses a `[cleanup]` table that names either key, and its
+automatic removal then stays off: upgrade every binary before setting them.
+
+The `checkout_retirement` attachment and `checkout_retirement_lane` have a new
+object `adopted`: `examined`, `waiting` (closed for less than the configured
+days), `remembered` (an earlier keep still holds), `retired`, and
+`kept_by_reason`. These checkouts are also in the fields that count every
+checkout. New keep codes: `adopted_recent`, `adopted_foreign_tool`,
+`adopted_outside_pool`, `adopted_unregistered`, `adopted_nested_worktree` and
+`adopted_pinned`, each with a counter `checkout_retirement_kept_<code>`. New
+span `checkout_retirement_adopted_proof`; new counters
+`checkout_retirement_adopted_retired` and
+`checkout_retirement_adopted_identity_changed` (the folder or its registration
+was replaced between the judgement and the move, so it was not moved).
+
+`trash_refused` no longer includes a checkout refused only because another
+process held the JJ workspace lock: that is `workspace_lock_busy`, asked again
+after 5 minutes instead of 1, 6 and 24 hours. A process that waited for the
+lock in vain waits again after a minute; before, it never waited again. Expect
+`trash_refused` to fall and `workspace_lock_busy` to stay near zero.
+
+New attachment `dead_worktree_registrations`, present only when the lane ran:
+`examined`, `removed`, `kept_by_reason` and `skipped` (why the pass decided
+nothing, e.g. `lifecycle_busy`). The keep reasons are listed in
+[worktree cleanup](../guides/worktree-cleanup.md#removing-git-registrations-whose-folder-is-gone);
+the pass adds `pass_cap`, `deadline`, `changed_since_judged`,
+`registration_not_found`, `remove_failed` and the reasons for evidence it
+could not read. Spans: `dead_worktree_registrations_pass`, `_read`, `_judge`,
+`_containment` and `_remove`; counter `dead_worktree_registration_removed`.
+Broker meta keys: `dead_worktree_registrations.next_due_ms` and
+`dead_worktree_registrations.summary`.
+
+## Linker: imports resolve by path, and `source_model_ms` (introduced 2026-12-24)
+
+`aethyme-graph-link` JSON output and the `link` object of
+`aethyme-graph-index` JSON output add `source_model_ms`: the milliseconds the
+linker spent reading sources and manifests to build the path models it
+resolves imports with (mostly parsing the Rust files for their module tree).
+It is part of the link time, holds no paths or names, and is additive: readers
+of the other fields are unaffected.
+
+The same change alters what stored fragments contain. An `Imports` or `Calls`
+edge is no longer bound by a repository-wide name match, nor to a file of
+another language that shares a module name, so some edges that pointed at a
+node now point at an `UnresolvedSymbol`. Fragments linked by an earlier
+version keep their old edges until the graph is rebuilt; the engine-version
+pin already makes `graph refresh` rebuild after an upgrade.
