@@ -95,7 +95,7 @@ impl ScorecardEngine {
     }
 
     /// Port of `_count_files`: every file under the repo whose Python
-    /// `suffix` is in the counted set and whose path shares no
+    /// `suffix` is in the counted set and whose repo-relative path shares no
     /// component with the skip-dir list (note: NO hidden-component
     /// rule here — the engine's check differed from the detectors').
     fn count_files(&self) -> i64 {
@@ -108,10 +108,13 @@ impl ScorecardEngine {
             if !COUNT_EXTENSIONS.contains(&suffix.as_str()) {
                 continue;
             }
-            if count_files_skip(&entry.path) {
-                continue;
+            if entry
+                .path
+                .strip_prefix(&self.repo_path)
+                .is_ok_and(|relative| !count_files_skip(relative))
+            {
+                count += 1;
             }
-            count += 1;
         }
         count
     }
@@ -143,6 +146,41 @@ mod tests {
         let engine = ScorecardEngine::new(&tmp, None, None).unwrap();
         assert_eq!(engine.count_files(), 3);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn checkout_ancestors_do_not_hide_routes_schemas_or_file_counts() {
+        use crate::testsupport::{build_problematic_scorecard_repo, tmpdir};
+
+        let parent = tmpdir("api-ancestors");
+        let root = build_problematic_scorecard_repo(&parent.join("build/.cache"));
+        build_problematic_scorecard_repo(&root.join("build"));
+        fs::write(
+            root.join("src/api/schema.py"),
+            include_str!("../tests/fixtures/quality_surface/src/api/schema.py"),
+        )
+        .unwrap();
+
+        let report = ScorecardEngine::new(&root, None, None).unwrap().scan(None);
+        let findings: Vec<_> = report
+            .detector_results
+            .iter()
+            .flat_map(|result| &result.findings)
+            .map(|finding| (finding.detector.as_str(), Path::new(&finding.file_path)))
+            .collect();
+        for (detector, file) in [
+            ("route-coverage", "src/api/routes.py"),
+            ("ability-coverage", "src/api/routes.py"),
+            ("schema-drift", "src/api/schema.ts"),
+            ("schema-drift", "src/api/schema.py"),
+        ] {
+            assert!(
+                findings.contains(&(detector, Path::new(file))),
+                "{detector} skipped {file}"
+            );
+        }
+        assert_eq!(report.files_scanned, 6);
+        let _ = fs::remove_dir_all(parent);
     }
 
     #[test]

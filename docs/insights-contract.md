@@ -107,12 +107,24 @@ sessions a human had to step in for.
 
 | Outcome | Meaning |
 |---|---|
-| `landed` | reached `landed` or beyond — **wins over every stopping event** |
+| `landed` | recorded a landing or PR merge, which takes precedence over stopping events |
 | `rejected` | `merge.rejected`, and nothing later landed |
 | `superseded` | `merge.superseded`, and nothing later landed |
 | `conflicted` | `merge.conflict`, and nothing later landed |
-| `in_flight` | live, with queue work that has not landed |
+| `in_flight` | live, with queue work or a recorded PR opening and no terminal evidence |
 | `unsubmitted` | never submitted |
+
+The stage order describes progress. Opening a PR by itself leaves a live
+session in flight and preserves any recorded rejection. A later landing or
+merge counts as delivery in both reporting modes. Recomputing historical
+reports can therefore reduce the default mode's landed outcome count.
+The funnel continues to count PR openings, merges and landing events separately.
+
+A session with a submission or PR opening can close without a recorded outcome.
+Its outcome is unknown. It contributes to coverage and every observed funnel
+stage. Version 1 has no unknown outcome, so only classified sessions contribute
+to the outcome counts, the session list and its total. The difference between
+`coverage.sessions` and `sessions_total` counts these unclassified sessions.
 
 Two decisions here are worth stating because they cut against a naive reading:
 

@@ -7,6 +7,22 @@ impl Broker {
     /// CURRENT integration head. Rebinds the entry's base if the branch
     /// moved since submission.
     pub fn simulate_and_gate(&mut self, entry_id: i64) -> Result<SubmitOutcome, BrokerOpError> {
+        let session_id = self.store().merge_queue_entry(entry_id)?.session_id;
+        let _submission = self.submission_guard(session_id)?;
+        // Re-read under the guard. A newer head may have superseded the
+        // requested entry between the first read and acquisition.
+        let entry = self.store().merge_queue_entry(entry_id)?;
+        if entry.session_id != session_id
+            || matches!(
+                entry.status,
+                MergeStatus::Superseded | MergeStatus::Promoted | MergeStatus::ExternallyLanded
+            )
+        {
+            return Err(BrokerOpError::UnsafeSubmissionPlan {
+                session_id,
+                reason: format!("queue entry {entry_id} is no longer available for simulation"),
+            });
+        }
         let pre_refresh = self.integration_tip();
         self.simulate_and_gate_with_policy(
             entry_id,

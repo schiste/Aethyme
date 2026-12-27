@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use crate::model::{Finding, Severity};
-use crate::walk::{rglob_all, should_skip_file};
+use crate::walk::detector_entries;
 
 pub struct FolderDocsDetector;
 
@@ -42,11 +42,8 @@ impl super::Detector for FolderDocsDetector {
     fn detect(&self, repo_path: &Path) -> Vec<Finding> {
         let mut findings = Vec::new();
 
-        for entry in rglob_all(repo_path) {
+        for entry in detector_entries(repo_path) {
             if !entry.is_dir {
-                continue;
-            }
-            if should_skip_file(&entry.path) {
                 continue;
             }
 

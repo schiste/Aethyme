@@ -8,10 +8,9 @@ from pathlib import Path
 
 from . import services
 from .collect import collect
-from .model import ABORTING, OUTCOMES, RETRYABLE
+from .model import ABORTING, RETRYABLE, TRUST_HALT
 from .scoring import score_plan
-
-PRIORITY = tuple(reversed([o for o in OUTCOMES if o not in ("completed", "failed_task")]))
+from .transitions import transition
 
 
 def abort_siblings(attempt: dict) -> None:
@@ -25,6 +24,7 @@ def abort_siblings(attempt: dict) -> None:
 
 
 def worst(attempt: dict) -> str:
+    """Pick the failure that governs retry, preserving the attempt outcome otherwise."""
     found = {agent["outcome"] for agent in attempt["agents"]}
     for outcome in (
         "infrastructure_error",
@@ -46,6 +46,7 @@ def hook_ran(attempt: dict) -> bool:
 
 
 def finish(run, trial: dict) -> None:
+    targets = transition(trial, "finish")
     attempt = trial["attempts"][-1]
     directory = Path(attempt["directory"])
     for agent in attempt["agents"]:
@@ -56,16 +57,16 @@ def finish(run, trial: dict) -> None:
     task = run.suite.tasks[trial["task"]]
     if task.plan and attempt["agents"]:
         score_plan(run, trial, attempt)
+        if attempt["outcome"] == "done" and "score_error" in attempt:
+            attempt.update(outcome="infrastructure_error", detail=attempt["score_error"])
     elif attempt["agents"] and Path(attempt["agents"][0]["repo"]).is_dir():
         shutil.copytree(
             attempt["agents"][0]["repo"], directory / "result", symlinks=True, dirs_exist_ok=True
         )
     retry = attempt["outcome"] in RETRYABLE and len(trial["attempts"]) < 2
     trial.update(
-        status="pending" if retry else "done", outcome=None if retry else attempt["outcome"]
+        status=targets["retry" if retry else "final"],
+        outcome=None if retry else attempt["outcome"],
     )
     if attempt["outcome"] == "blocked_trust":
-        run.state["halted"] = (
-            f"blocked_trust in {attempt['slot']}: open the CLI there once and "
-            "answer its trust question yourself, then run the same command again"
-        )
+        run.state["halted"] = TRUST_HALT.format(slot=attempt["slot"])

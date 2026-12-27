@@ -6,19 +6,16 @@ use super::{
 };
 use crate::model::{Finding, Severity};
 use crate::util::{py_slice, py_strip};
-use crate::walk::{py_suffix, read_file_safe, rglob_all, should_skip_file};
+use crate::walk::{detector_entries, py_suffix, read_file_safe};
 use std::path::Path;
 
 impl RelativeLinksDetector {
     pub(super) fn detect_with_mode(&self, repo_path: &Path, mode: DetectionMode) -> Vec<Finding> {
         let mut findings = Vec::new();
 
-        for entry in rglob_all(repo_path) {
+        for entry in detector_entries(repo_path) {
             let suffix = py_suffix(&entry.path);
             if !entry.is_file || !EXTENSIONS.contains(&suffix.as_str()) {
-                continue;
-            }
-            if should_skip_file(&entry.path) {
                 continue;
             }
             let Some(content) = read_file_safe(&entry.path) else {

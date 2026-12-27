@@ -5,6 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
+TRUST_HALT = (
+    "blocked_trust in {slot}: answer the CLI trust question there yourself, "
+    "then use run-clean on the blocked run and start with a new --run-dir"
+)
+
 OUTCOMES = (
     "completed",
     "failed_task",
@@ -17,7 +22,9 @@ OUTCOMES = (
 )
 RETRYABLE = ("launch_failed", "infrastructure_error")
 # A trial with one of these says nothing about the arm, so its sibling agents are stopped.
-ABORTING = ("launch_failed", "infrastructure_error", "blocked_trust")
+ABORTING = (*RETRYABLE, "blocked_trust")
+# An agent may finish before its task is scored. Its usage still counts.
+SPENT_WITHOUT_EVIDENCE = ("done", *(name for name in OUTCOMES if name not in ABORTING))
 
 
 class SuiteError(ValueError):

@@ -1,7 +1,7 @@
 //! Shared applicability probes.
 
 use super::DetectorApplicability;
-use crate::walk::{py_suffix, read_file_safe, rglob_all, should_skip_file};
+use crate::walk::{detector_entries, py_suffix, read_file_safe};
 use std::path::Path;
 
 pub(crate) fn applies_to_extensions(
@@ -9,11 +9,8 @@ pub(crate) fn applies_to_extensions(
     extensions: &[&str],
     description: &str,
 ) -> DetectorApplicability {
-    let found = rglob_all(repo_path).into_iter().any(|entry| {
-        entry.is_file
-            && !should_skip_file(&entry.path)
-            && extensions.contains(&py_suffix(&entry.path).as_str())
-    });
+    let found = detector_entries(repo_path)
+        .any(|entry| entry.is_file && extensions.contains(&py_suffix(&entry.path).as_str()));
     if found {
         DetectorApplicability::Applicable {
             evidence: format!("tracked snapshot contains {description}"),
@@ -31,11 +28,8 @@ pub(crate) fn applies_to_content(
     markers: &[&str],
     description: &str,
 ) -> DetectorApplicability {
-    let found = rglob_all(repo_path).into_iter().any(|entry| {
-        if !entry.is_file
-            || should_skip_file(&entry.path)
-            || !extensions.contains(&py_suffix(&entry.path).as_str())
-        {
+    let found = detector_entries(repo_path).any(|entry| {
+        if !entry.is_file || !extensions.contains(&py_suffix(&entry.path).as_str()) {
             return false;
         }
         read_file_safe(&entry.path)
@@ -58,11 +52,8 @@ pub(crate) fn applies_to_named_file(
     file_name: &str,
     description: &str,
 ) -> DetectorApplicability {
-    let found = rglob_all(repo_path).into_iter().any(|entry| {
-        entry.is_file
-            && !should_skip_file(&entry.path)
-            && entry.path.file_name().is_some_and(|name| name == file_name)
-    });
+    let found = detector_entries(repo_path)
+        .any(|entry| entry.is_file && entry.path.file_name().is_some_and(|name| name == file_name));
     if found {
         DetectorApplicability::Applicable {
             evidence: format!("tracked snapshot contains {description}"),

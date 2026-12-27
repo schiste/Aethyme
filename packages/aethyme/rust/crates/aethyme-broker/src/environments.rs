@@ -156,3 +156,40 @@ pub struct Loaded<T> {
     pub digest: String,
     pub value: Result<T, Box<Diagnostic>>,
 }
+
+/// Every generic environment probe uses the same Git binary and failure
+/// diagnostics. Keep stdout intact for NUL-delimited path records.
+fn git_output(dir: &std::path::Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let output = crate::git::git_command()
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .map_err(|error| format!("git {}: {error}", args.join(" ")))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(output.stdout)
+}
+
+fn git_trimmed(dir: &std::path::Path, args: &[&str]) -> Result<String, String> {
+    let stdout = git_output(dir, args)?;
+    Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+}
+
+#[test]
+fn git_output_keeps_whitespace_and_nul_record_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let setting = "aethyme.example=  spaced name  ";
+    let key = "aethyme.example";
+    let paths = ["-c", setting, "config", "--null", "--get", key];
+    let text = ["-c", setting, "config", "--get", key];
+    assert_eq!(
+        git_output(dir.path(), &paths).unwrap(),
+        b"  spaced name  \0"
+    );
+    assert_eq!(git_trimmed(dir.path(), &text).unwrap(), "spaced name");
+}

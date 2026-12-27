@@ -13,6 +13,7 @@ mod landing_checks;
 mod lease_holder;
 mod ownership_paths;
 mod pool_ownership;
+mod queue_blockers;
 mod report_facts;
 mod report_records;
 

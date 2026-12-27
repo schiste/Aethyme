@@ -797,6 +797,7 @@ jobs:
             *-*) release_channel=preview ;;
             *) release_channel=stable ;;
           esac
+          bash .github/scripts/check-release-size.sh "dist/aethyme-${REF_NAME}-x86_64-pc-windows-msvc.zip"
           cp install.sh dist/install.sh
           "$AETHYME_RELEASE_HELPER_DIR/release_manifest" \
             --dist "$GITHUB_WORKSPACE/dist" \

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+import uuid
 from pathlib import Path
 
 from . import services, slots, state
@@ -12,17 +13,22 @@ from .finish import abort_siblings
 from .fixture import fill, values_for
 from .model import SuiteError
 from .spec import agent_record, seats
+from .transitions import transition
 
 
 def prepare(run, trial: dict, slot: Path) -> dict:
     """Reset the slot and build the attempt record. Nothing is launched."""
+    target = transition(trial, "prepare")["success"]
     suite, number = run.suite, len(trial["attempts"]) + 1
-    slot = slots.claim(slot, run.state)
-    state.save(run.directory, run.state)
-    slots.reset(slot)
+    claim_id = uuid.uuid4().hex
+    slot = slots.claim(
+        slot, run.state, claim_id, checkpoint=lambda: state.save(run.directory, run.state)
+    )
+    slots.reset(slot, run_id=run.state["run_id"], claim_id=claim_id)
     directory = run.attempt_dir(trial, number)
     attempt = {
         "number": number,
+        "claim_id": claim_id,
         "slot": str(slot),
         "directory": str(directory),
         "agents": [],
@@ -51,16 +57,17 @@ def prepare(run, trial: dict, slot: Path) -> dict:
     except (RuntimeError, OSError) as error:
         attempt.update(outcome="infrastructure_error", detail=str(error)[:300], agents=[])
     trial["attempts"].append(attempt)  # only now: a half-prepared attempt is redone
-    trial["status"] = "prepared"
+    trial["status"] = target
     return attempt
 
 
 def launch(run, trial: dict, attempt: dict) -> None:
     """Every agent's handle is saved before its command runs, so none is orphaned."""
+    target = transition(trial, "launch", attempt)["success"]
     suite = run.suite
     arm, directory = suite.arms[trial["arm"]], Path(attempt["directory"])
     attempt.update(launched=True, started=time.time())
-    trial["status"] = "running"
+    trial["status"] = target
     services.start(
         run.services,
         trial["id"],

@@ -3,6 +3,8 @@ use super::*;
 mod checkpoints;
 mod gate_cache;
 mod gate_history;
+mod insight_events;
+mod insight_snapshot;
 mod insights;
 mod measurement;
 mod merge_promotion;
@@ -18,6 +20,26 @@ mod session_activity;
 mod session_history;
 mod session_queue_entries;
 mod verified_merges;
+
+impl BrokerStore {
+    /// A queue entry is reused for every simulation of the same session head.
+    /// Rebind it to the base actually replayed, even when the result is a
+    /// conflict or content-empty and no verification candidate will follow.
+    pub(crate) fn begin_merge_simulation(
+        &mut self,
+        entry_id: i64,
+        base: &str,
+    ) -> Result<(), BrokerError> {
+        self.set_merge_status_inner(
+            entry_id,
+            MergeStatus::Simulating,
+            None,
+            None,
+            None,
+            Some(base),
+        )
+    }
+}
 
 #[cfg(test)]
 mod finish_history_query_tests {

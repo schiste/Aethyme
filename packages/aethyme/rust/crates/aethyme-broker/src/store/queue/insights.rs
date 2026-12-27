@@ -17,7 +17,8 @@ impl BrokerStore {
     pub fn insight_session_rows(&self) -> Result<Vec<crate::InsightSessionRow>, BrokerError> {
         let mut stmt = self.conn.prepare(
             "SELECT s.id, s.origin, s.created_at, s.closed_at,
-                    EXISTS(SELECT 1 FROM merge_queue q
+                    s.cleanup_state = 'open' AND s.closed_at IS NULL
+                    AND EXISTS(SELECT 1 FROM merge_queue q
                            WHERE q.session_id = s.id
                              AND q.status IN ('submitted','simulating','verified')) AS in_flight
              FROM sessions s
