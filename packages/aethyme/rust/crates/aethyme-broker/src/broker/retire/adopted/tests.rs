@@ -314,6 +314,62 @@ fn a_worktree_inside_it_or_a_pin_keeps_it() {
     pinned.assert_kept(&session, "adopted_pinned");
 }
 
+/// Git never mentions a clone in an ignored folder and the snapshot does not
+/// save it, so its unpushed commit would go with the checkout.
+#[test]
+fn a_repository_in_an_ignored_folder_keeps_it() {
+    for bare in [false, true] {
+        let mut fixture = fixture("");
+        let path = fixture.pool.join("holds-a-clone");
+        let session = fixture.adopted(&path, |worktree| {
+            let clone = worktree.join("ignored/deep/tool");
+            std::fs::create_dir_all(&clone).unwrap();
+            if bare {
+                git(&clone, &["init", "-q", "--bare"]);
+            } else {
+                git(&clone, &["init", "-q"]);
+            }
+        });
+        fixture.age(&session, 90);
+        fixture.assert_kept(&session, "adopted_nested_repository");
+        assert!(path.join("ignored/deep/tool").is_dir());
+    }
+}
+
+/// Ordinary ignored content, and a repository inside a folder a package
+/// manager rebuilds, do not keep a checkout.
+#[test]
+fn regenerable_ignored_folders_do_not_keep_it() {
+    let mut fixture = fixture("");
+    let path = fixture.pool.join("holds-caches");
+    let session = fixture.adopted(&path, |worktree| {
+        let modules = worktree.join("ignored/node_modules");
+        std::fs::create_dir_all(modules.join("dependency/.git")).unwrap();
+        std::fs::write(modules.join(".package-lock.json"), "{}").unwrap();
+        std::fs::write(worktree.join("ignored/build.log"), "log\n").unwrap();
+    });
+    fixture.age(&session, 90);
+    let report = fixture.run();
+    assert_eq!(report.adopted.retired, 1, "{report:#?}");
+    assert!(!path.exists());
+}
+
+#[test]
+fn a_scan_that_cannot_finish_never_rules_a_repository_out() {
+    let folder = tempfile::tempdir().unwrap();
+    git(folder.path(), &["init", "-q"]);
+    let now = Instant::now();
+    assert!(super::super::adopted_nested::may_hold_repository(
+        folder.path(),
+        now
+    ));
+    let later = now + Duration::from_secs(60);
+    assert!(!super::super::adopted_nested::may_hold_repository(
+        folder.path(),
+        later
+    ));
+}
+
 /// A newer session at the path owns the folder, open or closed.
 #[test]
 fn a_newer_session_at_the_path_keeps_it() {

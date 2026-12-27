@@ -4,6 +4,12 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [Unreleased]
+
+### Fixed
+
+- **Automatic cleanup keeps an adopted checkout that holds another Git repository in an ignored folder.** The recovery snapshot does not save ignored files, so a clone there, with its unpushed commits, was deleted with the checkout. Such a checkout is now kept as `adopted_nested_repository`. Folders a package manager or Cargo can rebuild are not searched.
+
 ## [0.8.292] - 2026-12-27
 
 Agents start fewer Git processes and can now share a maintenance schedule across repositories on the same host.

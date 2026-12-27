@@ -9147,6 +9147,10 @@ span `checkout_retirement_adopted_proof`; new counters
 `checkout_retirement_adopted_identity_changed` (the folder or its registration
 was replaced between the judgement and the move, so it was not moved).
 
+Since 2026-12-27 a further keep code, `adopted_nested_repository` (an ignored
+folder holds a separate Git repository, or the scan could not finish), with its
+counter, and a new span `checkout_retirement_nested_scan`.
+
 `trash_refused` no longer includes a checkout refused only because another
 process held the JJ workspace lock: that is `workspace_lock_busy`, asked again
 after 5 minutes instead of 1, 6 and 24 hours. A process that waited for the
