@@ -441,6 +441,8 @@ pub const AUTOMATION_SENDER_PREFIX: &str = "automation:";
 
 #[cfg(all(test, unix))]
 mod fresh_root_recovery_inventory_tests {
+    mod apply_refusal_tests;
+
     use super::*;
     use crate::store::repository_binding::{
         FreshRepositoryRootReservation, RepositoryRootIdentity, RepositoryWorktreeBindingState,
