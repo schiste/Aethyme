@@ -115,7 +115,9 @@ pub fn detect(repo: &Path) -> Option<Staleness> {
             continue;
         }
         counted.push(commit);
-        let range = format!("{head}..{reference}");
+        // Use the same snapshot for deduplication and counting. A fetch
+        // may move the ref between for-each-ref and rev-list.
+        let range = format!("{head}..{commit}");
         let Some(count) = git(repo, &["rev-list", "--count", &range])
             .and_then(|text| text.trim().parse::<u64>().ok())
         else {

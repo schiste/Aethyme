@@ -31,11 +31,11 @@ impl Probe {
         &self.repo
     }
 
-    /// Wait for the verdict. Without a thread the check runs here, so a host
-    /// at its thread limit still gets the warning.
+    /// Wait for the verdict. If the worker could not start or panicked,
+    /// run the check here so the answer still gets its warning.
     pub fn finish(self) -> (PathBuf, Option<Staleness>) {
         let staleness = match self.running {
-            Some(running) => running.join().unwrap_or_default(),
+            Some(running) => running.join().unwrap_or_else(|_| detect(&self.repo)),
             None => detect(&self.repo),
         };
         (self.repo, staleness)
