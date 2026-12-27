@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 mod accumulate;
 mod attribution;
+mod breakdown;
 mod clock;
 mod current;
 mod fields;
@@ -29,6 +30,7 @@ mod recorder;
 mod spans;
 mod totals;
 
+pub(crate) use breakdown::add_breakdown;
 use clock::duration_nanos;
 use clock::monotonic_offset_ns;
 pub(crate) use current::active;
@@ -37,7 +39,6 @@ pub(crate) use fields::add_distinct;
 pub(crate) use fields::attach;
 pub(crate) use fields::attach_bounded_sample;
 pub(crate) use measurements::add;
-pub(crate) use measurements::add_breakdown;
 pub(crate) use measurements::add_keyed;
 use measurements::record;
 pub(crate) use measurements::value;
