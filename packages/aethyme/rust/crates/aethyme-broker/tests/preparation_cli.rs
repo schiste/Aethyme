@@ -2310,7 +2310,7 @@ fn a_run_that_cannot_record_its_steps_is_not_ready_and_installs_again() {
 
 #[test]
 fn a_step_log_that_cannot_be_written_does_not_fail_the_preparation() {
-    let counted = Counted::new("mkdir -p node_modules && echo installed");
+    let counted = Counted::new("mkdir -p node_modules && echo installed >&2");
     success_json(counted.prepare());
     let mut logs = Vec::new();
     find_step_logs(counted.temp.path(), &mut logs);
