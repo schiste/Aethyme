@@ -40,7 +40,7 @@ for f in .github/scripts/*.sh packages/aethyme/scripts/*.sh; do
 done
 
 if command -v actionlint >/dev/null; then
-  actionlint -shellcheck= .github/workflows/release.yml .github/workflows/release-cache-warm.yml || fail "actionlint"
+  actionlint -shellcheck= .github/workflows/release.yml .github/workflows/release-macos-build.yml .github/workflows/release-cache-warm.yml || fail "actionlint"
 fi
 
 # Whitespace errors in the release branch's own changes (the old local gate's
