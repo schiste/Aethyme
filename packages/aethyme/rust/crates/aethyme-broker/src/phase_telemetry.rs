@@ -37,6 +37,7 @@ pub(crate) use fields::add_distinct;
 pub(crate) use fields::attach;
 pub(crate) use fields::attach_bounded_sample;
 pub(crate) use measurements::add;
+pub(crate) use measurements::add_breakdown;
 pub(crate) use measurements::add_keyed;
 use measurements::record;
 pub(crate) use measurements::value;
@@ -175,6 +176,20 @@ impl Drop for Span {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn materialization_breakdown_does_not_replay_a_lock_wait() {
+        let recorder = Recorder::with_latency_attribution(true);
+        let _installed = install(recorder.clone());
+        let elapsed = Duration::from_millis(5);
+        add("jj_git_lock_wait", elapsed);
+        add_breakdown("jj_materialize_git_lock_wait", 5000);
+        let totals = recorder.totals_micros();
+        assert_eq!(totals["jj_materialize_git_lock_wait"], 5000);
+        let data = recorder.0.lock().unwrap();
+        assert_eq!(data.intervals.len(), 1);
+        assert_eq!(data.latency_intervals.len(), 1);
+    }
 
     #[test]
     fn latency_attribution_is_opt_in_and_counts_censored_spans() {

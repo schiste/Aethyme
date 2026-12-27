@@ -1,7 +1,6 @@
 //! Step 3 of a workspace add, with a span for each part of it.
 
 use std::path::Path;
-use std::time::Duration;
 
 use crate::vcs::run_jj;
 
@@ -24,7 +23,7 @@ pub(super) fn write_files(workspace: &Path, revision: &str) -> Result<(), String
     }
     for ((_, name), (before, after)) in TRACED.iter().zip(before.into_iter().zip(traced_micros())) {
         if after > before {
-            crate::phase_telemetry::add(*name, Duration::from_micros(after - before));
+            crate::phase_telemetry::add_breakdown(name, after - before);
         }
     }
     let parent = {
