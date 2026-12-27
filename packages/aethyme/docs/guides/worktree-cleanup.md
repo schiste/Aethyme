@@ -27,8 +27,13 @@ session without a live agent (`session_abandoned_after_hours`, 24 hours). See
 closes and then, for a broker-spawned worktree whose cleanup
 is already proven safe, removes the checkout and its local session branch in the
 same step, unless `--keep-worktree` is given or the repository's retention policy
-sets `auto_cleanup_worktrees_on_finish = false`; an adopted worktree is always
-retained. Delivery changes the target refs, while cleanup
+sets `auto_cleanup_worktrees_on_finish = false`. Repeating `finish` on a closed
+session honors the same retention setting. An unreadable policy also keeps the
+checkout. Explicit `finish cleanup <session>` still checks eligibility.
+An adopted worktree is retained by `finish` and retired by the background lane once it has been
+closed and unused for three days (see
+[closed adopted checkouts](automatic-checkout-maintenance.md#closed-adopted-checkouts)).
+Delivery changes the target refs, while cleanup
 proves the session's tracked content against the fetched delivery targets. The
 proof accepts ancestry for merge and fast-forward delivery and content or patch
 identity for squash and rebase delivery. If it cannot decide, it retains the
@@ -112,9 +117,9 @@ delivery never pays a candidate walk. Only squash and rebase deliveries, which
 ancestry cannot see, reach that search, and its patch comparison is verbatim
 (#586). Measured on a branch merged by a merge commit, with a diverged target
 of 2,000 commits listed first: 381 ms before, 10 ms after.
-Registrations whose directory is gone are administrative metadata: `git
-worktree prune --dry-run --verbose` handles them, separately from removing a
-checkout or a branch.
+Registrations whose directory is gone are administrative metadata, removed in
+the background, separately from removing a checkout or a branch: see
+[removing Git registrations whose folder is gone](#removing-git-registrations-whose-folder-is-gone).
 
 ## Automatic removal (#588)
 
@@ -517,7 +522,8 @@ A `finish cleanup resolve` plan refuses a checkout holding an ignored
 directory nothing catalogues as regenerable. Pass
 `--archive-ignored-directories` to the plan and to its `--confirm` to archive
 every file under such a directory instead (links as links, at most 20,000
-files and 512 MiB); the retirement lane always does.
+files and 512 MiB). The retirement lane does not refuse for them and keeps no
+copy: its snapshot leaves ignored files out.
 
 Two phase counters show the file rule at work in `aethyme broker advanced
 metrics`: `cleanup_checkout_released_by_file_pattern` counts ignored-content
@@ -696,7 +702,7 @@ witness:
 |---|---|---|
 | `node_modules` | `.modules.yaml`, `.package-lock.json` or `.yarn-integrity`, or a `.pnpm` directory, at its top | `witness_missing` |
 | `.pnpm-store` | a `v<digit>...` directory (the store layout) | `witness_missing` |
-| `.venv` | `pyvenv.cfg`, and nothing at its top except `bin`, `lib`, `lib64`, `include`, `share`, `etc`, `pyvenv.cfg`, `.gitignore`, `Scripts`, `man` | `witness_missing`, `unexpected_content` |
+| `.venv` | `pyvenv.cfg`, and nothing at its top except `bin`, `lib`, `lib64`, `include`, `share`, `etc`, `pyvenv.cfg`, `.gitignore`, `Scripts`, `man`, `CACHEDIR.TAG`, `.lock` and `[cleanup] venv_markers` names | `witness_missing`, `unexpected_content` |
 | `target` | `CACHEDIR.TAG` beginning with the standard signature | `witness_missing` |
 
 Any of them holding a `.git` entry at its top (a nested repository or a
@@ -716,33 +722,33 @@ there, no newer session recorded there, the folder not created after the
 session closed, and no `broker start` holding the folder's reservation
 (`.aethyme/run/start-reservations/<folder>.lock`).
 
-Finding and proving a directory never walks it. The directories come from
-Git's collapsed ignored-directory listing (`git ls-files --others --ignored
---exclude-standard --directory`), which prints an ignored directory once and
-does not read below it, so a nested `packages/app/node_modules` is found but
-none of its files are read. Each one must then pass these checks, and if any
-fails or cannot finish, the directory stays where it is:
+Finding and proving a directory never walks it, and asks Git for no ignored
+listing. Discovery lists the checkout's top level, its sub-directories and
+theirs, by directory listing and `lstat`. In the third level down it only
+looks for `node_modules`, in at most 32 directories. It never enters a
+catalogued directory, `.git` or `.aethyme`, follows no symlink, and is bounded
+in directories, entries and candidates, so a directory nested deeper is not
+found. Each candidate must then pass these checks, and if any fails or cannot
+finish, the directory stays where it is:
 
-- `git check-ignore -q -- <dir>` reports the directory itself ignored;
-- `git ls-files -z -- <dir>` prints nothing (no tracked file under it; this
-  reads the index only);
 - every component of the path is a real directory on the checkout's device
-  (no symlink, no mount point), and the trash is on that device too, so the
-  move is a rename and never a copy;
-- the session is closed or cleaned, no open session uses the folder, its
-  recorded holder is gone or was never bound, it holds no lease, runs no
-  gate or operation, and no process has its working directory or an open
-  file in it.
+  (no symlink, no mount point), the witness is present and no `.git` entry is
+  at its top;
+- `git check-ignore` reports the directory itself ignored, and
+  `git ls-files -z` names no tracked file under it (one call each for all of
+  a checkout's candidates);
+- the session is closed or cleaned and was spawned by the broker, no open
+  session uses the folder, its recorded holder is gone, was never bound, has
+  moved on to a newer session or is the finishing caller, it holds no lease,
+  runs no gate or operation, and no process has its working directory or an
+  open file in it.
 
-Anything outside the catalogue is left for the retirement lane's careful
-path, which then inspects a much smaller tree. After the closed sessions,
-the lane also walks folders left behind by sessions already recorded as
-cleaned, oldest first: each is judged, archived when needed and trashed by
-the same rules, through the newest session recorded for its path and only
-once that session's holder is gone. A retirement inspection that
-fails or times out is retried on the next run rather than remembered as a
-refusal; the last such failure, with the Git step that failed, is shown in
-`storage.closed-checkouts-backlog`.
+Anything outside the catalogue is left for the retirement lane, which then
+inspects a much smaller tree. The lane also judges folders left behind by
+sessions already recorded as cleaned, through the newest session recorded for
+the path. A retirement inspection that fails or times out is retried on a
+later run rather than remembered as a refusal; the last such failure, with
+the Git step that failed, is shown in `storage.closed-checkouts-backlog`.
 
 `aethyme storage status` shows a `checkouts` class with counts only: checkout
 folders, how many belong to closed sessions, how many of those still hold a
@@ -803,8 +809,9 @@ default branch, so start a new session instead.
 
 In a colocated JJ repository, every spawned session checkout is also a JJ
 workspace. When the broker removes or retires the checkout, it runs
-`jj workspace forget` from the primary checkout. It takes the JJ workspace
-lock first, and the command has a time limit. A forget that fails is
+`jj workspace forget` from the broker's own JJ workspace
+(`.aethyme/run/jj-registrar`; the primary checkout until the first start has
+made it). It takes the JJ workspace lock first, and the command has a time limit. A forget that fails is
 recorded (`jj_workspace_forget_failed` and a warning) and never keeps the
 checkout. It also makes the background pass below run on the next worker
 run. The forget runs with `--ignore-working-copy`, so it never snapshots the
@@ -858,6 +865,37 @@ JJ 0.47 also keeps an index of workspace paths
 No JJ command removes an entry whose directory is gone, so these entries
 stay. JJ reads them only to resolve a named workspace's root.
 
+## Removing Git registrations whose folder is gone
+
+A script that deletes its temporary worktree folder without `git worktree
+remove` leaves `.git/worktrees/<name>` behind. The background worker removes
+such a registration when Git calls it prunable and all of these hold. Each
+other case is kept and counted under the reason in brackets:
+
+- it is not locked (`locked`);
+- nothing is at the path (`folder_present`), and the volume that would hold it
+  is mounted (`volume_unmounted`): an ejected drive never reads as "gone";
+- no open session records the path (`open_session`) and no start reserved it
+  (`start_reserved`);
+- nothing in the registration changed for 6 hours (`young`);
+- no merge, rebase, cherry-pick, revert or bisect is unfinished in it
+  (`operation_in_progress`) and nothing is staged in it (`staged_changes`);
+- every commit named by its `HEAD`, `ORIG_HEAD`, reflog and per-worktree refs
+  is on a ref of the repository (`commits_on_no_ref`). Put a branch or tag on
+  the commit, and the next pass removes the registration.
+
+The broker removes the one registration directory it proved, and never runs a
+blanket `git worktree prune`. Git's own `git gc` still prunes registrations
+after `gc.worktreePruneExpire` (3 months by default), so a kept registration,
+and the commits only it holds, are not kept for ever. A pass takes at most 60
+seconds, and the lane runs every hour while it removes something and every 6
+hours otherwise.
+
+```toml
+[cleanup]
+prune_dead_worktree_registrations = false   # or 0; a whole number sets the cap per pass (default 200)
+```
+
 ## Which copy of `[cleanup]` the background worker reads
 
 The detached background worker resolves once per run where every
@@ -898,6 +936,36 @@ either the reason the working copy was kept, or that background cleanup
 follows the default branch while foreground commands and previews (cleanup
 plans, `finish`, `status`) still show the primary checkout's older settings
 until it is brought up to date.
+
+## Old records in the broker database
+
+The background worker keeps the broker database bounded without a plan to
+review. For sessions that are no longer open it removes lease, command,
+operation and polling events and finished read operations after 14 days, and
+failed-command events and finished write operations after 30 days. It never
+removes unresolved operations, the record that work landed or a session was
+finished, or anything of an open session. The exact list is in
+[`cross-process-consumers.md`](../architecture/cross-process-consumers.md)
+("Old broker records expire without a reviewed plan").
+
+There is no switch for it. A `[retention] terminal_events_days` below these
+periods shortens them; a higher value applies to the other events only, which
+still need `gc plan` and `gc apply`.
+
+The database file of an existing repository does not get smaller by itself:
+SQLite reuses the freed pages. Aethyme never runs a full `VACUUM` for you,
+because it locks out every broker command while it rewrites the file and needs
+about as much free disk space as the remaining data. To shrink the file once,
+wait until the worker has caught up (`record_retention` with `capped: false` in
+`.aethyme/logs/command-metrics.jsonl`), stop all agents of the repository and
+run:
+
+```bash
+sqlite3 .aethyme/broker.db "PRAGMA auto_vacuum = INCREMENTAL; VACUUM;"
+```
+
+From then on the worker returns free pages in small steps, as it does for
+databases created by a current version.
 
 ## Maintenance during broker open
 
@@ -941,7 +1009,10 @@ representation proof. The work may have landed under a different SHA, or a
 bounded history inspection may have been unavailable. This is not evidence that
 the work was lost or that deletion is safe.
 
-Adopted worktrees are never in the bulk sweep. Neither are live sessions.
+Adopted worktrees are never in this bulk sweep; the background lane retires
+those in the broker's own pool (see
+[closed adopted checkouts](automatic-checkout-maintenance.md#closed-adopted-checkouts)).
+Live sessions are never in it either.
 
 For large inventories, select a bounded batch using a fixed UTC cutoff in
 milliseconds and a session cursor:

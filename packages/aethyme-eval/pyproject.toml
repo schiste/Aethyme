@@ -12,7 +12,8 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=7.4.0",
+    # Exact: regenerate requirements-dev.txt after changing it (see README).
+    "pytest==9.1.1",
 ]
 
 [project.scripts]

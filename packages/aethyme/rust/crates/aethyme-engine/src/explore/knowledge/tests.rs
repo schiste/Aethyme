@@ -1,4 +1,6 @@
 use super::*;
+mod pipeline;
+mod units;
 use aethyme_graph_schema::knowledge::{
     Kind, Layer, Node, Visibility,
     domains::{Domain, Policy},

@@ -26,11 +26,14 @@ pub(super) fn head(root: &Path) -> Outcome<String> {
     Ok(hash.trim().to_owned())
 }
 
+/// The tracked files already read at the one commit a command works on.
+pub(in crate::knowledge_service) type Sources = BTreeMap<String, Vec<u8>>;
+
 pub(super) fn excerpt(
     root: &Path,
     revision: &str,
     d: &Document,
-    cache: &mut BTreeMap<String, Vec<u8>>,
+    cache: &mut Sources,
 ) -> Outcome<String> {
     range(root, revision, &d.path, d.first, d.last, cache)
 }
@@ -43,17 +46,20 @@ pub(super) fn range(
     last: u32,
     cache: &mut BTreeMap<String, Vec<u8>>,
 ) -> Outcome<String> {
-    if path.len() > 400
-        || !path.ends_with(".md")
+    let what = format!("bytes in the source path `{path}`");
+    limits::check(what, path.len(), limits::PATH_BYTES, "Move the file.")?;
+    if !path.ends_with(".md")
         || path.contains(['\\', ':'])
         || path.chars().any(char::is_control)
         || path.split('/').any(|p| p.is_empty() || p.starts_with('.'))
         || first == 0
         || last < first
-        || last - first >= 80
     {
         return Err("invalid");
     }
+    let span = (last - first) as usize + 1;
+    let what = format!("lines in the passage {path}:{first}-{last}");
+    limits::check(what, span, limits::PASSAGE_LINES, "Split the passage.")?;
     if !cache.contains_key(path) {
         cache.insert(path.to_string(), super::blob::load(root, revision, path)?);
     }
@@ -65,8 +71,14 @@ pub(super) fn range(
         .take((last - first + 1) as usize)
         .collect::<Vec<_>>();
     let body = lines.join("\n");
+    let what = format!("bytes in the passage {path}:{first}-{last}");
+    limits::check(
+        what,
+        body.len(),
+        limits::PASSAGE_BYTES,
+        "Split the passage.",
+    )?;
     if lines.len() != (last - first + 1) as usize
-        || body.len() > 4096
         || body.trim().is_empty()
         || body
             .chars()

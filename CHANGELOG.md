@@ -4,6 +4,202 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.291] - 2026-12-25
+
+Commands start faster, knowledge publishes in a fraction of the time, and the macOS tests run on machines that are available.
+
+### Changed
+
+- **Ordinary commands no longer pay for the background cleanup checks.** (#2686) A command used to work out, as it started, whether cleanup was due; in a repository with a long session history that was about a second each time. It now reads one timestamp. At most every 30 seconds one command starts a small background process that makes those checks and starts the cleanup worker as before. Closing a session makes the next command start a check at once. Deletion rules and `gc` commands are unchanged.
+- **Knowledge costs less time when it is published and at session start.** (#2693) `knowledge publish` reads each quoted file once instead of once per record: a preview of 512 records from one file went from 1.7 s to 0.14 s in a Linux benchmark. A session start and a prompt also start fewer Git processes. Which records are shown has not changed.
+- **Checks for overlapping work reuse answers about idle checkouts for longer** (#2685): an unchanged checkout's answer is kept for one hour instead of ten minutes. A checkout that changed is still read again.
+
+### Fixed
+
+- **A secret passed to `gh secret set` with `-b` is no longer written to the broker's local operation journal** (#2692). Only `--body` was hidden before. For `gh secret set` and `gh variable set`, the journal now keeps the name, the target and the flag names only.
+- **The guards on the default branch and on other live sessions' branches also recognise `heads/<branch>`** (#2692). A push or deletion written that way was not seen as touching the branch.
+
+### Documentation
+
+- 14 outdated statements in the guides and knowledge notes were corrected, and the guide to setting up knowledge in a repository now asks for an independent check that tries to disprove each note (#2683).
+
+### Internal
+
+- Large broker files were split into smaller modules without a change in behaviour (#2672, #2676, #2678, #2687, #2689, #2690, #2691, #2695, #2698), with review and guidance rules following them (#2682, #2694).
+
+### Release process
+
+- The macOS tests of a release run on Intel Macs, which GitHub has available, in four parts instead of two (#2681). They cover macOS behaviour on x86_64; the suite runs on Apple Silicon in the nightly, and the released archive is still run on a real Apple Silicon Mac before it is published.
+- The CI test parts were rebalanced: the slowest took 231 s in the first run, against 237 to 314 s in four earlier ones (#2684).
+
+### Upgrade notes
+
+- If you ever ran `aethyme broker advanced gh -- secret set` with the value after `-b`, replace that secret: entries already in the local journal are not rewritten.
+- The trial variable `AETHYME_KNOWLEDGE_WARM_SCOPE` no longer has an effect.
+
+## [0.8.290] - 2026-12-24
+
+A repository can require approval for its environment commands. Without that setting, nothing changes.
+
+### Added
+
+- **A repository can require your approval before its environment commands run.** (#2668) Set `[environments] require_approval = true` in `.aethyme/config.toml`, then approve them with `aethyme broker advanced trust`. It is off by default, and nothing changes without it. Approval covers the command text, not the scripts it calls.
+
+### Documentation
+
+- **36 more draft knowledge records for this repository** (#2640), each tied to the code it describes. They cover 44.1% of its code lines, up from 34.7%. No record was approved by this change, and knowledge stays off by default in other repositories.
+
+### Internal
+
+- Large broker files were split into smaller modules without a change in behaviour (#2669, #2670, #2671, #2673, #2675, #2679, #2680).
+
+### Upgrade notes
+
+- No action is needed. An older binary ignores `require_approval` and runs environment commands without asking, so update every binary before you rely on the setting.
+
+## [0.8.289] - 2026-12-24
+
+The code graph no longer invents links, a repository can hold up to 512 knowledge records, and Intel Macs no longer get a release build.
+
+### Removed
+
+- **No more release build for Intel Macs** (`x86_64-apple-darwin`) (#2654). 0.8.288 is the last version with one. An installed copy keeps working; to run a newer version, build from source with `cargo install --locked` for `aethyme-cli` and `aethyme-engine`. `install.sh`, `self-update` and the Homebrew formula say so instead of failing on a missing download. Apple Silicon, Linux and Windows are unchanged.
+
+### Fixed
+
+- **The code graph resolves an import by its path, never by its name alone** (#2649). `from requests import get` could link to an unrelated local `get`, and `util.py` and `util.ts` side by side could be mixed up. On this repository, 414 false import links are gone and 2,198 correct ones are new. Linking takes about 2.4 s there instead of 1.1 s.
+- **A Git failure no longer destroys shared environments** (#2666). When Git could not read the environments file on the default branch, the supervisor took it for a removed declaration.
+- **PHP code inside `namespace X { ... }` is in the graph** (#2662), and `return helper();` counts as a call of `helper` (#2661). Usage analysis could report such a function as unused.
+- **An engine daemon whose pidfile cannot be written is stopped** (#2663) instead of running on with no way to stop it.
+- **`verify-targets` refuses links that lead into `.aethyme` or `.chau7`** (#2664).
+- **`install.sh` under Rosetta 2 installs the Apple Silicon build** instead of the Intel one (#2654).
+
+### Performance
+
+- **Agent hooks cost less** (#2665). In a repository with 20,000 sessions, the Stop hook takes 13 ms instead of 33, the pre-tool hook 10 instead of 17 and an unchanged prompt 13 instead of 16 (release build, Linux CI medians, 40 runs each). Real use on a loaded machine has not been measured yet. The Stop hook no longer starts the artifact sweep; session starts and other broker commands still do.
+- **Knowledge reads grow much less with the number of records** (#2653). Loading 512 records takes 4.6 ms instead of 15.7 ms (release build, Linux CI). Records are checked for canonical form once per version of the catalogue; the checks that detect altered data still run on every read.
+
+### Added
+
+- **`aethyme knowledge publish` accepts up to 512 records** instead of 64 (#2647), and its refusals name the limit that was reached. `aethyme knowledge coverage` reports how many are used. Requests over the service or MCP keep their limit of 64.
+
+### Upgrade notes
+
+- Run `aethyme graph refresh` in repositories that use the graph: stored graphs keep the false links until they are rebuilt.
+- On an Intel Mac, stay on 0.8.288 or build from source. Homebrew users can run `brew pin aethyme`.
+- An older binary refuses to publish a catalogue of more than 64 records: update every binary before publishing one.
+
+### Release process
+
+- **The Apple Silicon build runs on GitHub's free Intel Macs** (#2667), which start within minutes; 28% of the Apple Silicon jobs since 2026-12-12 were cancelled without a machine. The release stays a draft until that exact archive has passed its test on an Apple Silicon Mac. The build itself takes longer: 31 and 55 minutes in two uncached runs.
+- **The release provenance check no longer depends on timing** (#2646). It could refuse an allowed file, or skip the dependency check.
+- **Every Mac cache job that never got a machine is rerun** (#2643), not only the first, and the rerun now also starts after a release (#2657).
+
+## [0.8.288] - 2026-12-24
+
+A locked host database no longer fails a waiting `prepare`, a failed `git fetch` no longer blocks a repository, and agents get commands to set up repository knowledge. Effects on real use have not been measured yet unless a number is given.
+
+### Fixed
+
+- **`submit prepare --wait` keeps waiting while the host resource database is locked** (#2630). It could fail after minutes with "database is locked", or have its cache lease refused as quarantined. Opening the database and renewing or releasing the cache lease now retry, and a finished install is recorded even if the lock lasts. One cause of long locks is gone: a request made while a protected build ran summed the build pool's whole history (median 620 ms in 7 runs on one busy Mac, now 0 ms).
+- **A failed `git fetch` no longer blocks every write to a repository** (#2635). Fetches the broker runs do not write Git's commit-graph cache unless asked, so a leftover `commit-graph-chain.lock` cannot fail them. An ordinary fetch that exits with an error is recorded as `failed`, with a note that running it again is safe. Interrupted fetches and unusual options are still recorded as unknown.
+- **A `broker start` that cannot fetch its base says why** (#2635). It keeps up to three lines of Git's error, without credentials.
+- **`aethyme knowledge brief "<task>"` lists the best match first** (#2613). Approved records came first even when they had little to do with the task.
+- **Autofix cannot write outside the repository through a symbolic link** (#2631), and default `scorecard-report` files that are links are refused (#2632). A path given with `--output` is still followed.
+
+### Performance
+
+- **A session start hook asks Git once which checkout it is in** (#2614). In this repository, 30 of its 37 Git processes repeated the same two questions.
+- **Installs known to be short can pass a full install queue** (#2616). One extra slot takes a preparation whose last run with the same inputs needed under 30 s.
+
+### Added
+
+- **`aethyme knowledge coverage`** shows which source files have a knowledge record (#2621).
+- **`aethyme knowledge publish`** previews and publishes draft records from committed Markdown (#2621). It never approves a record, and it refuses to reword an approved one. The Aethyme skill has a new setup guide, `references/knowledge.md`. Knowledge stays off by default.
+- **`[review.file_rules] rust`** applies the file size and function limits to Rust (#2622). It is off by default.
+
+### Upgrade notes
+
+- No configuration change is needed. Fetches already recorded as `outcome_unknown` stay that way; settle them with `aethyme broker advanced operations reconcile`.
+- Update every Aethyme binary before setting `[review.file_rules] rust`: an older binary warns about the unknown key and does not check Rust files.
+
+### Release process
+
+- **Fewer rebuilds and fresher test caches in CI** (#2626): a new commit no longer invalidates the engine and broker libraries. No speedup has been measured yet.
+- **Mac cache jobs that never got a machine are rerun automatically** (#2637).
+
+## [0.8.287] - 2026-12-24
+
+Session starts, preparations and cleanup wait less on busy Macs and large repositories. The effects on real use will be read from telemetry after this release.
+
+### Fixed
+
+- **`broker start` no longer reads every file back on JJ repositories** (#2608). JJ leaves the checkout's Git index without file metadata, so attaching the session branch hashed the whole checkout: a median of 288 s in a repository with 19,107 files on a busy disk. The broker now fills in the metadata first. On a 3,000-file prototype the step went from 1.05 s to 0.06 s.
+- **A slow version check no longer forces a full install** (#2607). `submit prepare` gave tools such as `pnpm --version` 5 s to answer; on a busy Mac that skipped the shared snapshot in 44 of 362 installs. The limit is now 30 s.
+- **`broker finish cleanup resolve --allow-adopted` no longer deletes the checkout while holding the repository lock** (#2612). It moves a checkout in the broker's pool to the trash, and the background deleter removes it. The old behavior held the lock for up to 614 s and made other sessions' starts and submits time out.
+- **`operations list` with both `--session` and `--provider` uses one index** (#2606). It could read about 1 GB and take 8 to 15 s.
+
+### Added
+
+- **Telemetry** for these paths: `jj_workspace_index_fill`, `jj_workspace_index_left_to_git`, `jj_workspace_index_fill_failed`, `runtime_probe_slow`, and a metrics row for an `operations` read of 1 s or more.
+
+### Upgrade notes
+
+- No configuration change is needed. macOS may ask again whether `aethyme` can access files on a removable volume; scheduled cleanup of worktrees on such a volume waits for the answer.
+
+## [0.8.286] - 2026-12-23
+
+Aethyme now cleans up after itself: old adopted checkouts, dead Git worktree registrations, old database records and leftover small files go without a reviewed plan.
+
+### Added
+
+- **Closed adopted checkouts are retired after 3 days** (#2599). A snapshot of commits, staged and unstaged changes and untracked files is taken first and kept 30 days; `aethyme broker start --adopt <path>` restores it. **Files Git ignores, such as a local `.env`, are not saved.** Only checkouts in a worktree pool the broker owns are touched; pinned ones, those under `.codex` or `.claude`, and those with recent file changes stay. `[cleanup] retire_adopted_checkouts_after_days` sets the days; `0` turns it off.
+- **Git worktree registrations whose folder is gone are removed** (#2599), one by one, never while their volume is unmounted, an operation is unfinished, content is staged, or a commit would be on no ref. `[cleanup] prune_dead_worktree_registrations` caps a pass (default 200); `0` turns it off.
+- **Old broker records expire** (#2600). For sessions that are not open: routine events, finished read operations and guarded-execution receipts after 14 days; failed-command events and finished write operations after 30 days; caches of closed sessions. Unresolved operations stay. A shorter `terminal_events_days` shortens these periods. `broker insights` covers correspondingly less history for closed sessions.
+- **Lock files of cleaned sessions go after 24 hours, background review logs after 7 days** (#2600).
+
+### Fixed
+
+- **Background cleanup no longer holds the broker database lock at the lowest disk priority** (#2598), a cause of "database is locked" on a busy disk: one sampled process held the lock for minutes while macOS starved it of disk reads. The process holding the lock is now named until its commit is done. The effect on real waits has not yet been measured.
+- **`storage status` and `broker status` count the checkouts the background process retires** (#2598). They could say "0 retired" on a day with 120.
+- **A checkout refused only because another process held the JJ workspace lock is tried again after 5 minutes** (#2599), not after 1 to 24 hours.
+
+### Upgrade notes
+
+- Update every Aethyme binary before adding either new `[cleanup]` key: an older binary refuses a `[cleanup]` table that names a key it does not know, and its automatic cleanup then stays off. The defaults need no configuration.
+- An existing broker database reuses the freed space but does not shrink. `docs/guides/worktree-cleanup.md` gives the manual `VACUUM`, which blocks every broker command while it runs. New databases shrink by themselves.
+
+### Release process
+
+- **A release run ends at once when GitHub had no Mac machine for a build** (#2603), so the build can be rerun immediately. On v0.8.285 the macOS tests kept the run open and delayed the first rerun by 66 minutes.
+
+## [0.8.285] - 2026-12-23
+
+Session starts in repositories with many worktrees no longer block each other, and repository knowledge arrives when it is useful instead of on every prompt.
+
+### Performance
+
+- **A JJ session start no longer opens every registered worktree while it holds the repository lock** (#2587). New workspaces are registered from an internal workspace without a Git folder. In a prototype on a test repository with 400 worktrees, the lock was held 1.3 s instead of 32 s (median of 3) and one start took 23 s instead of 35 s. With 0 to 100 worktrees the prototype was slower: 4.3 s instead of 3.5 s, and 12 s instead of 8 s. Gains in real repositories have not yet been measured.
+
+### Added
+
+- **Knowledge arrives at a session's start, when an agent first touches a governed file, and with a gate refusal** (#2586, #2588, #2589). It also reaches subagents. The optional `.aethyme/knowledge/delivery.json` says which files a record governs and which records are for people only.
+- **`[knowledge] enabled` in `.aethyme/config.toml` switches automatic knowledge on for a repository** (#2580). It is off by default.
+
+### Changed
+
+- **`knowledge_context` in `broker start --json` has a new layout** (#2588): an object with `untrusted` and `text`, instead of the full view object. It still appears only when knowledge is on.
+
+### Fixed
+
+- **One slow start of a shared MCP server blocks it for 30 seconds instead of 10 minutes** (#2592). Other failures keep the 10-minute pause.
+- **`main-graph build` no longer stalls on a busy macOS disk** (#2591). It ran at background disk priority and could wait for as long as the disk stayed busy, while holding shared build capacity.
+- **Automatic knowledge sends only records that match, once per session, as short text** (#2581).
+
+### Release process
+
+- **The release script looks for a passed full suite on identical files before starting one.** It matched only the exact commit before, so a merge commit ran the same suite again. This release did not benefit: GitHub's list of passed runs was out of date and the suite ran again (702 s). The lookup no longer uses that list.
+
 ## [0.8.284] - 2026-12-23
 
 Many agents can start and prepare at the same time in one repository, and shared MCP servers stay up.

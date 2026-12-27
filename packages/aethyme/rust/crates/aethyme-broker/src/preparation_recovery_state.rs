@@ -14,22 +14,46 @@
 //! record reads as "no recovery recorded".
 #![cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+#[path = "preparation_recovery_state/names.rs"]
+mod names;
+#[path = "preparation_recovery_state/recorder.rs"]
+mod recorder;
+#[path = "preparation_recovery_state/recorder_persist.rs"]
+mod recorder_persist;
+#[path = "preparation_recovery_state/recorder_progress.rs"]
+mod recorder_progress;
+#[path = "preparation_recovery_state/records.rs"]
+mod records;
+
+use names::record_name;
+use names::state_directory;
+pub(crate) use recorder::RecoveryRecorder;
+pub(crate) use records::describe;
+use records::read_record;
+pub(crate) use records::read_records;
+use records::write_record;
 
 /// Directory, beside the host resource database, holding the records.
 pub(crate) const DIRECTORY: &str = "preparation-rotation-recovery";
+
 const SCHEMA: &str = "aethyme.preparation-rotation-recovery/v1";
+
 const MAX_RECORD_BYTES: u64 = 16 * 1024;
+
 /// Directory entries a reader considers, and records it parses.
 const MAX_SCANNED_ENTRIES: usize = 512;
+
 const MAX_RECORDS: usize = 64;
+
 /// An in-progress record not updated for this long belongs to an attempt
 /// that is no longer running. Slices update it at least every few seconds.
 pub(crate) const IN_PROGRESS_STALE_AFTER_MS: i64 = 120_000;
+
 /// Completed recoveries stay visible for a day, then readers omit them.
 const COMPLETE_VISIBLE_FOR_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -73,289 +97,6 @@ pub struct RotationRecoveryRecord {
     pub updated_at_ms: i64,
     /// Why the last incomplete attempt stopped.
     pub last_stop_reason: Option<String>,
-}
-
-fn record_name(cache_root: &Path, repository: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(cache_root.as_os_str().as_encoded_bytes());
-    hasher.update([0]);
-    hasher.update(repository.as_bytes());
-    let digest = hasher.finalize();
-    let hex: String = digest[..16]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    format!("{hex}.json")
-}
-
-fn state_directory(resource_db_path: &Path) -> Option<PathBuf> {
-    resource_db_path
-        .parent()
-        .map(|parent| parent.join(DIRECTORY))
-}
-
-/// Writer side, owned by one recovery call while it holds the repository's
-/// preparation-cache lease.
-pub(crate) struct RecoveryRecorder {
-    path: Option<PathBuf>,
-    record: RotationRecoveryRecord,
-    /// A record for this cache root and repository existed before this
-    /// attempt, so completion must be written even with nothing unlinked.
-    had_record: bool,
-}
-
-impl RecoveryRecorder {
-    pub(crate) fn begin(
-        resource_db_path: &Path,
-        cache_root: &Path,
-        repository: &str,
-        retired_generation: Option<String>,
-        now_ms: i64,
-    ) -> Self {
-        let path = state_directory(resource_db_path)
-            .map(|directory| directory.join(record_name(cache_root, repository)));
-        let previous = path.as_deref().and_then(|path| read_record(path).ok());
-        let had_record = previous.is_some();
-        let continued = previous.filter(|previous| {
-            previous.state != RotationRecoveryState::Complete
-                && previous.cache_root == cache_root
-                && previous.repository == repository
-                && (retired_generation.is_none()
-                    || previous.retired_generation == retired_generation)
-        });
-        let record = match continued {
-            Some(mut previous) => {
-                previous.attempts = previous.attempts.saturating_add(1);
-                if previous.retired_generation.is_none() {
-                    previous.retired_generation = retired_generation;
-                }
-                previous.updated_at_ms = now_ms;
-                previous
-            }
-            None => RotationRecoveryRecord {
-                schema: SCHEMA.into(),
-                cache_root: cache_root.to_path_buf(),
-                repository: repository.into(),
-                retired_generation,
-                state: RotationRecoveryState::InProgress,
-                entries_unlinked_total: 0,
-                attempts: 1,
-                remaining_entries: None,
-                remaining_entries_is_lower_bound: false,
-                last_progress_at_ms: None,
-                updated_at_ms: now_ms,
-                last_stop_reason: None,
-            },
-        };
-        Self {
-            path,
-            record,
-            had_record,
-        }
-    }
-
-    fn worth_recording(&self) -> bool {
-        self.had_record
-            || self.record.retired_generation.is_some()
-            || self.record.entries_unlinked_total > 0
-    }
-
-    /// Record one finished slice that will be followed by another.
-    pub(crate) fn slice(&mut self, entries_unlinked: usize, now_ms: i64) {
-        self.add(entries_unlinked, now_ms);
-        self.record.state = RotationRecoveryState::InProgress;
-        self.persist();
-    }
-
-    pub(crate) fn complete(&mut self, entries_unlinked: usize, now_ms: i64) {
-        self.add(entries_unlinked, now_ms);
-        self.record.state = RotationRecoveryState::Complete;
-        self.record.remaining_entries = Some(0);
-        self.record.remaining_entries_is_lower_bound = false;
-        self.record.last_stop_reason = None;
-        self.persist();
-    }
-
-    pub(crate) fn incomplete(
-        &mut self,
-        entries_unlinked: usize,
-        remaining: Option<(u64, bool)>,
-        reason: String,
-        now_ms: i64,
-    ) {
-        self.add(entries_unlinked, now_ms);
-        self.record.state = RotationRecoveryState::Stalled;
-        self.record.remaining_entries = remaining.map(|(entries, _)| entries);
-        self.record.remaining_entries_is_lower_bound =
-            remaining.is_some_and(|(_, lower_bound)| lower_bound);
-        self.record.last_stop_reason = Some(reason);
-        self.persist();
-    }
-
-    fn add(&mut self, entries_unlinked: usize, now_ms: i64) {
-        self.record.entries_unlinked_total = self
-            .record
-            .entries_unlinked_total
-            .saturating_add(entries_unlinked as u64);
-        if entries_unlinked > 0 {
-            self.record.last_progress_at_ms = Some(now_ms);
-        }
-        self.record.updated_at_ms = now_ms;
-    }
-
-    fn persist(&mut self) {
-        if !self.worth_recording() {
-            return;
-        }
-        let Some(path) = self.path.as_deref() else {
-            return;
-        };
-        // Diagnostics must never fail recovery or prepare.
-        crate::warn_unrecorded(
-            "record preparation-cache rotation recovery progress",
-            write_record(path, &self.record),
-        );
-        self.had_record = true;
-    }
-
-    /// What an earlier, unfinished attempt counted as left in the retired
-    /// store, and whether that count is a lower bound.
-    pub(crate) fn remaining_estimate(&self) -> Option<(u64, bool)> {
-        if self.record.state == RotationRecoveryState::Complete {
-            return None;
-        }
-        self.record
-            .remaining_entries
-            .map(|entries| (entries, self.record.remaining_entries_is_lower_bound))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn record(&self) -> &RotationRecoveryRecord {
-        &self.record
-    }
-}
-
-fn write_record(path: &Path, record: &RotationRecoveryRecord) -> std::io::Result<()> {
-    let directory = path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("recovery record has no directory"))?;
-    std::fs::create_dir_all(directory)?;
-    let bytes = serde_json::to_vec_pretty(record).map_err(std::io::Error::other)?;
-    let temporary = directory.join(format!(
-        ".{}.{}.tmp",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("record"),
-        std::process::id()
-    ));
-    let written = (|| {
-        let mut file = std::fs::File::create(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, path)
-    })();
-    if written.is_err() {
-        crate::warn_unrecorded(
-            "remove a partial preparation-cache recovery record",
-            std::fs::remove_file(&temporary),
-        );
-    }
-    written
-}
-
-fn read_record(path: &Path) -> std::io::Result<RotationRecoveryRecord> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.is_file() || metadata.len() > MAX_RECORD_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "recovery record is not a bounded regular file",
-        ));
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(MAX_RECORD_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    let record: RotationRecoveryRecord = serde_json::from_slice(&bytes)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    if record.schema != SCHEMA {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "recovery record has an unknown schema",
-        ));
-    }
-    Ok(record)
-}
-
-/// Read every recorded recovery for this host, read-only and bounded.
-///
-/// Opens only the record directory and its small files: it never creates
-/// state and never walks a cache store. Records that are missing, oversized
-/// or malformed are skipped. An in-progress record that stopped updating is
-/// reported as stalled, and completed recoveries older than a day are
-/// omitted.
-pub(crate) fn read_records(resource_db_path: &Path, now_ms: i64) -> Vec<RotationRecoveryRecord> {
-    let Some(directory) = state_directory(resource_db_path) else {
-        return Vec::new();
-    };
-    let Ok(entries) = std::fs::read_dir(&directory) else {
-        return Vec::new();
-    };
-    let mut names: Vec<_> = entries
-        .take(MAX_SCANNED_ENTRIES)
-        .filter_map(Result::ok)
-        .map(|entry| entry.file_name())
-        .filter(|name| {
-            name.to_str()
-                .is_some_and(|name| !name.starts_with('.') && name.ends_with(".json"))
-        })
-        .collect();
-    names.sort();
-    let mut records: Vec<_> = names
-        .into_iter()
-        .take(MAX_RECORDS)
-        .filter_map(|name| read_record(&directory.join(name)).ok())
-        .filter_map(|mut record| {
-            let age = now_ms.saturating_sub(record.updated_at_ms);
-            match record.state {
-                RotationRecoveryState::Complete if age > COMPLETE_VISIBLE_FOR_MS => None,
-                RotationRecoveryState::InProgress if age > IN_PROGRESS_STALE_AFTER_MS => {
-                    record.state = RotationRecoveryState::Stalled;
-                    Some(record)
-                }
-                _ => Some(record),
-            }
-        })
-        .collect();
-    records.sort_by(|left, right| {
-        left.cache_root
-            .cmp(&right.cache_root)
-            .then_with(|| left.repository.cmp(&right.repository))
-    });
-    records
-}
-
-/// One human line per record, for `doctor`.
-pub(crate) fn describe(record: &RotationRecoveryRecord) -> String {
-    let state = match record.state {
-        RotationRecoveryState::InProgress => "in progress",
-        RotationRecoveryState::Stalled => "stalled",
-        RotationRecoveryState::Complete => "complete",
-    };
-    let remaining = match (record.state, record.remaining_entries) {
-        (RotationRecoveryState::Complete, _) => String::new(),
-        (_, Some(entries)) if record.remaining_entries_is_lower_bound => {
-            format!(", at least {entries} remaining")
-        }
-        (_, Some(entries)) => format!(", {entries} remaining"),
-        (_, None) => ", remaining not counted".into(),
-    };
-    format!(
-        "{state}: repository {} generation {}: {} entries unlinked over {} attempt(s){remaining}",
-        &record.repository[..record.repository.len().min(12)],
-        record.retired_generation.as_deref().unwrap_or("unknown"),
-        record.entries_unlinked_total,
-        record.attempts,
-    )
 }
 
 #[cfg(test)]

@@ -21,6 +21,8 @@
 mod configs_determinism;
 #[path = "docs_determinism.rs"]
 mod docs_determinism;
+#[path = "errors.rs"]
+mod errors;
 #[path = "harness.rs"]
 mod harness;
 #[path = "packages_determinism.rs"]

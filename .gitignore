@@ -10,6 +10,8 @@ node_modules/
 dist/
 build/
 coverage/
+# A source module named `coverage` is code, not a report.
+!packages/aethyme/rust/crates/*/src/coverage/
 test-results/
 playwright-report/
 .playwright-mcp/

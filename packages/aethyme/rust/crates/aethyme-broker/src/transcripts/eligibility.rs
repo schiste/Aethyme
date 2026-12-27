@@ -16,6 +16,16 @@
 
 use serde::Serialize;
 
+mod age;
+mod judgement;
+
+pub(crate) use age::inactive_long_enough;
+pub(crate) use age::judge_age;
+pub(crate) use judgement::judge;
+pub(crate) use judgement::judge_open;
+pub(crate) use judgement::judge_record;
+pub(crate) use judgement::judge_static;
+
 pub(crate) const DAY_MS: i64 = 86_400_000;
 
 /// Why a transcript was left in place. Every skip is counted by reason.
@@ -147,92 +157,4 @@ pub(crate) struct Facts<'a> {
     pub record_ms: Option<i64>,
     pub inactive_days: u32,
     pub linkage: &'a Linkage,
-}
-
-/// Whether `activity_ms` is more than `inactive_days` before `now_ms`. A
-/// time in the future counts as recent.
-pub(crate) fn inactive_long_enough(now_ms: i64, activity_ms: i64, inactive_days: u32) -> bool {
-    let threshold = i64::from(inactive_days).saturating_mul(DAY_MS);
-    now_ms.saturating_sub(activity_ms) > threshold
-}
-
-/// The modification-time rule alone, used to drop recent files before any
-/// tail read or linkage work: the last activity is never older than the
-/// modification time.
-pub(crate) fn judge_age(
-    now_ms: i64,
-    modified_ms: Option<i64>,
-    inactive_days: u32,
-) -> Result<(), SkipReason> {
-    let Some(modified) = modified_ms else {
-        return Err(SkipReason::MtimeUnreadable);
-    };
-    if !inactive_long_enough(now_ms, modified, inactive_days) {
-        return Err(SkipReason::TooRecent);
-    }
-    Ok(())
-}
-
-/// The last-record rule: a record timestamped within the inactive days
-/// keeps the transcript.
-pub(crate) fn judge_record(
-    now_ms: i64,
-    record_ms: Option<i64>,
-    inactive_days: u32,
-) -> Result<(), SkipReason> {
-    match record_ms {
-        Some(record) if !inactive_long_enough(now_ms, record, inactive_days) => {
-            Err(SkipReason::RecentRecord)
-        }
-        _ => Ok(()),
-    }
-}
-
-/// Every rule except "not open".
-pub(crate) fn judge_static(facts: &Facts<'_>) -> Result<(), SkipReason> {
-    judge_age(facts.now_ms, facts.modified_ms, facts.inactive_days)?;
-    judge_record(facts.now_ms, facts.record_ms, facts.inactive_days)?;
-    match facts.linkage {
-        Linkage::Unlinked => Ok(()),
-        Linkage::Unreadable => Err(SkipReason::LinkageUnreadable),
-        Linkage::Linked(sessions) => {
-            let all_closed = sessions.iter().all(|session| {
-                matches!(session.cleanup_state.as_deref(), Some("closed" | "cleaned"))
-            });
-            if !all_closed {
-                return Err(SkipReason::SessionOpen);
-            }
-            for session in sessions {
-                match session.checkout {
-                    CheckoutState::Absent => {}
-                    CheckoutState::Present => return Err(SkipReason::CheckoutPresent),
-                    CheckoutState::Unknown => return Err(SkipReason::CheckoutUnknown),
-                }
-            }
-            let recent_session = sessions.iter().any(|session| {
-                session.last_activity_ms.is_some_and(|activity| {
-                    !inactive_long_enough(facts.now_ms, activity, facts.inactive_days)
-                })
-            });
-            if recent_session {
-                return Err(SkipReason::RecentSessionActivity);
-            }
-            Ok(())
-        }
-    }
-}
-
-/// The "not open" rule.
-pub(crate) fn judge_open(open: OpenState) -> Result<(), SkipReason> {
-    match open {
-        OpenState::Closed => Ok(()),
-        OpenState::Open => Err(SkipReason::OpenByProcess),
-        OpenState::Unknown => Err(SkipReason::OpenCheckUnavailable),
-    }
-}
-
-/// The whole decision.
-pub(crate) fn judge(facts: &Facts<'_>, open: OpenState) -> Result<(), SkipReason> {
-    judge_static(facts)?;
-    judge_open(open)
 }

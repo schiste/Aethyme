@@ -13,9 +13,15 @@ pub(crate) fn run(root: &Path, ask: Ask<'_>, held: &[String]) -> Result<Value, S
     }
     let snapshot = {
         let _span = span("knowledge_snapshot");
-        store::load(root).map_err(|_| "invalid snapshot, verify or rebuild".to_string())?
+        drop(store::take_timings());
+        let loaded = store::load_served(root);
+        crate::phase_spans::stored::catalogue();
+        loaded.map_err(|_| "invalid snapshot, verify or rebuild".to_string())?
     };
-    let rules = rules::load(&rules::file(root))?;
+    let rules = {
+        let _span = span("knowledge_rules");
+        rules::load(&rules::file(root))?
+    };
     Ok(select(root, &snapshot, &rules, ask, held))
 }
 
@@ -57,7 +63,10 @@ fn select(
 
 /// The best qualified records, and how many matched too weakly.
 fn matching(mut catalog: Catalog, request: &str) -> (Value, usize) {
-    let (ids, weak) = qualified(&catalog, request);
+    let (ids, weak) = {
+        let _span = span("knowledge_match");
+        qualified(&catalog, request)
+    };
     catalog.facts.retain(|f| ids.contains(&f.item.id));
     // Relevance decides here. Approval only breaks a tie, through the final
     // index order, because the shared ranking puts approval before any score.

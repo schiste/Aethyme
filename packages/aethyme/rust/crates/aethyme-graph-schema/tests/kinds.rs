@@ -337,8 +337,8 @@ fn variants_are_alphabetical_within_each_category() {
 #[test]
 fn categories_appear_contiguously_in_all_node_kinds() {
     // Each category should appear as a single contiguous block.
-    // Interleaving would break the "append to tail of group" rule
-    // by removing the notion of "tail of group" entirely.
+    // New variants go at the very end of the enum (bincode stores them by
+    // position), so this holds only while they belong to the last category.
     let mut seen_categories = Vec::new();
     let mut current_category: Option<NodeKindCategory> = None;
     for &kind in ALL_NODE_KINDS {

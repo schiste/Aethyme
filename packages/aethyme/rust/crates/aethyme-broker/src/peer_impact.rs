@@ -12,9 +12,6 @@
 //! what partial coverage loses is relationships, not the truth of one it read,
 //! and every real repository's graph is partial. It says so, as low confidence.
 
-use std::path::Path;
-use std::time::Instant;
-
 use crate::git::GitRepo;
 use crate::graph_impact::{
     GRAPH_IMPACT_DEFAULT_BUDGET, GraphImpactContractStatus, GraphImpactMode,
@@ -22,11 +19,24 @@ use crate::graph_impact::{
 };
 use crate::overlap_diff::{self, HolderRequest, OverlapChanges};
 use crate::types::Session;
+use std::path::Path;
+use std::time::Instant;
+
+mod find;
+mod graph;
+
+pub(crate) use find::enabled;
+pub(crate) use find::find;
+use graph::direct_dependency;
+use graph::graph_revision;
+use graph::unchanged_since;
 
 /// Other sessions considered per file, and findings reported per tool call.
 const MAX_SESSIONS: usize = 8;
+
 /// A session's changed files read per note; each costs a graph query.
 const MAX_FILES_PER_SESSION: usize = 12;
+
 const MAX_FINDINGS: usize = 2;
 
 /// One session whose changes the graph relates to `path`.
@@ -49,143 +59,6 @@ pub(crate) struct Peer {
     pub base: Option<String>,
     /// The files it changed.
     pub changed: Vec<String>,
-}
-
-impl Peer {
-    pub(crate) fn new(session: &Session, changed: Vec<String>) -> Self {
-        Self {
-            id: session.id,
-            base: session
-                .diff_base
-                .clone()
-                .or_else(|| session.adoption_base.clone()),
-            changed,
-        }
-    }
-}
-
-/// `[leases] overlap_impact`: off unless a repository turns it on. On Aethyme's
-/// own history (2026-11-05, 170 pairs of nearby changes) it fired on 5% of pairs,
-/// and 6 of its 15 findings named no symbol the other change had touched. A
-/// graph query also took about 1.1 s on that 539 MB store, on a host at load 30.
-pub(crate) fn enabled(main_root: &Path) -> bool {
-    crate::merge::repository_config_text(main_root)
-        .and_then(|text| text.parse::<toml::Value>().ok())
-        .and_then(|value| {
-            value
-                .get("leases")?
-                .get("overlap_impact")
-                .and_then(toml::Value::as_bool)
-        })
-        .unwrap_or(false)
-}
-
-/// The revision the repository's graph is bound to, when it has a usable one.
-fn graph_revision(main_root: &Path) -> Option<String> {
-    if !main_root.join(".aethyme/graph_store.redb").is_file() {
-        return None;
-    }
-    let coverage = aethyme_graph_storage::read_coverage(main_root).ok()?;
-    coverage
-        .available
-        .then_some(coverage.indexed_revision)
-        .flatten()
-}
-
-/// Whether `files` read the same at `revision` and `base`, so what the graph
-/// says about them at one holds at the other.
-fn unchanged_since(main: &GitRepo, revision: &str, base: &str, files: &[String]) -> bool {
-    revision == base
-        || main
-            .changed_between_paths(revision, base, files)
-            .is_ok_and(|changed| changed.is_empty())
-}
-
-/// Findings for `path`.
-pub(crate) fn find(
-    main_root: &Path,
-    path: &str,
-    my_base: Option<&str>,
-    peers: &[Peer],
-    deadline: Instant,
-) -> Vec<Finding> {
-    let Some(revision) = graph_revision(main_root) else {
-        return Vec::new();
-    };
-    let main = GitRepo::at_known_root(main_root);
-    let mut findings = Vec::new();
-    for peer in peers.iter().take(MAX_SESSIONS) {
-        if findings.len() >= MAX_FINDINGS || Instant::now() >= deadline {
-            break;
-        }
-        // A file the session itself changes is a same-file overlap.
-        if peer.changed.is_empty() || peer.changed.iter().any(|file| file == path) {
-            continue;
-        }
-        let Some(base) = peer.base.as_deref() else {
-            continue;
-        };
-        let mut files = peer.changed.clone();
-        files.push(path.to_string());
-        if !unchanged_since(&main, &revision, base, &files)
-            || my_base.is_some_and(|mine| !unchanged_since(&main, &revision, mine, &files))
-        {
-            continue;
-        }
-        if let Some(found) =
-            direct_dependency(main_root, &revision, path, peer.id, &peer.changed, deadline)
-        {
-            findings.push(found);
-        }
-    }
-    findings
-}
-
-fn direct_dependency(
-    main_root: &Path,
-    revision: &str,
-    path: &str,
-    session_id: i64,
-    changed: &[String],
-    deadline: Instant,
-) -> Option<Finding> {
-    for (mode, relationship) in [
-        (GraphImpactMode::Calls, "calls"),
-        (GraphImpactMode::Imports, "imports"),
-    ] {
-        for file in changed.iter().take(MAX_FILES_PER_SESSION) {
-            if Instant::now() >= deadline {
-                return None;
-            }
-            let report = revision_bound_impact_report(
-                main_root,
-                revision,
-                revision,
-                std::slice::from_ref(file),
-                mode,
-                GRAPH_IMPACT_DEFAULT_BUDGET,
-                &GraphStoreImpactProvider,
-            )
-            .ok()?;
-            if !matches!(
-                report.status,
-                GraphImpactContractStatus::Complete | GraphImpactContractStatus::Partial
-            ) {
-                return None;
-            }
-            if report.impact.direct.iter().any(|direct| direct == path) {
-                return Some(Finding {
-                    session_id,
-                    changed_file: file.clone(),
-                    path: path.to_string(),
-                    relationship,
-                    graph_revision: revision.to_string(),
-                    confidence: report.confidence.as_str(),
-                });
-            }
-        }
-    }
-    None
 }
 
 /// The hunk the note shows: the other session's change to the file depended on.

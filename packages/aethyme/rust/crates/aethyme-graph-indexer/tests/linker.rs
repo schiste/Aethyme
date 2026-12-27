@@ -928,7 +928,7 @@ fn rust_ambiguous_call_fails_closed_rather_than_guessing() {
     write(
         tmp.path(),
         "src/api.rs",
-        b"use crate::one::helper;\n\npub fn caller() -> u32 {\n    helper()\n}\n",
+        b"pub fn caller() -> u32 {\n    helper()\n}\n",
     );
     index_repo_to_disk(&ctx(tmp.path()), &WalkOptions::default()).unwrap();
     link_repo(&ctx(tmp.path())).unwrap();

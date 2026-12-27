@@ -79,12 +79,18 @@ mod doctor_debris;
 mod e1_browser;
 #[path = "e1_composition.rs"]
 mod e1_composition;
+#[path = "env_trust_cli.rs"]
+mod env_trust_cli;
 #[path = "exec_guard_cli.rs"]
 mod exec_guard_cli;
 #[path = "external_events.rs"]
 mod external_events;
 #[path = "external_events_cli.rs"]
 mod external_events_cli;
+#[path = "failed_fetch_broker.rs"]
+mod failed_fetch_broker;
+#[path = "failed_fetch_start.rs"]
+mod failed_fetch_start;
 #[path = "finish_cli.rs"]
 mod finish_cli;
 #[path = "fx08_context.rs"]

@@ -1,29 +1,27 @@
 //! Native Rust orchestration for `aethyme explore`.
 //!
-//! V2 data-source contract:
+//! Data sources:
 //!
-//! - `task_localization_query`: graph/navigation reads come from the
-//!   read-only redb store; text and filename evidence are source-text /
-//!   filesystem helpers.
-//! - `behavior_localization_query`: same redb reads with wider explore
-//!   policy defaults for change-oriented requests.
+//! - `task_localization_query` and `behavior_localization_query` rank source
+//!   text by default (`source_fallback`, BM25F over file, directory and
+//!   definition names, code and comment lines) and do not read the graph.
+//!   `--use-graph` selects the experimental graph path, which reads the
+//!   read-only redb store and falls back to the source search when the graph
+//!   is unavailable.
 //! - `usage_boundary_query`: dispatched in `explore/usage_boundary.rs`;
 //!   redb supplies seed discovery while source text supplies evidence.
-//! - Source text and filename passes are intentionally not graph-backed.
 //!
 //! The production explore path must not construct `RepositoryMap` or depend
 //! on the engine daemon for non-usage-boundary graph/navigation reads.
-//! Observability reports both redb freshness and bounded Surface/Flow coverage:
-//! a fresh store can still be `partial` when source paths suggest an ingress,
-//! proxy, middleware, credential, or live-test surface that committed graph
-//! fragments/index shards do not expose.
+//! On the graph path, observability reports redb freshness and bounded
+//! Surface/Flow coverage: a fresh store can still be `partial` when source
+//! paths suggest an ingress, proxy, middleware, credential, or live-test
+//! surface that committed graph fragments/index shards do not expose.
 //!
 //! Wire shape
 //! ----------
-//! Output JSON matches `aethyme-explore-v1` schema produced by the Python
-//! `_explore_task_localization_query` at compact detail. A consumer that
-//! reads `answer[]` + `safe_to_use_as_answer` + `trust_policy` works
-//! identically against either implementation.
+//! Output JSON follows the `aethyme-explore-v1` schema: consumers read
+//! `answer[]`, `safe_to_use_as_answer` and `trust_policy`.
 //!
 //! Module map
 //! ----------
@@ -39,6 +37,8 @@
 //! - `observability` + `surface_coverage`: freshness, Surface/Flow coverage,
 //!   ranking explainability and readiness.
 //! - `usage_boundary`: the `usage_boundary_query` intent.
+//! - `knowledge`: the bounded read-only projection the knowledge commands use.
+//! - `quoted_phrase`: verbatim quoted text in a request, matched whole.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};

@@ -46,6 +46,14 @@ pub const TARGETS: &[(&str, &str)] = &[
         templates::REF_DEAD_CODE_MD,
     ),
     (
+        ".claude/skills/aethyme/references/knowledge.md",
+        templates::REF_KNOWLEDGE_MD,
+    ),
+    (
+        ".codex/skills/aethyme/references/knowledge.md",
+        templates::REF_KNOWLEDGE_MD,
+    ),
+    (
         ".claude/skills/aethyme/references/policy.md",
         templates::REF_POLICY_MD,
     ),

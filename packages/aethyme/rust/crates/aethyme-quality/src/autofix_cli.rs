@@ -13,13 +13,15 @@
 //!   is outside the Python try block, so its exception escaped the
 //!   command).
 
-use std::io::{BufRead, Write};
+use crate::fix::FixSelection;
+use crate::fix::patch::PatchGenerator;
+use crate::fix::safety::SafetyEngine;
 use std::path::PathBuf;
 
-use crate::fix::FixSelection;
-use crate::fix::github::{AutofixPrOutcome, GitHubIntegration};
-use crate::fix::patch::{ApplyOutcome, PatchGenerator};
-use crate::fix::safety::SafetyEngine;
+mod confirm;
+mod modes;
+use confirm::{Confirmation, confirm};
+use modes::{run_apply, run_pr};
 
 const HELP: &str = "Usage: aethyme autofix [OPTIONS] REPO_PATH
 
@@ -169,131 +171,6 @@ pub fn run(args: &[String]) -> u8 {
     }
 
     run_pr(&repository_path, &patch_gen)
-}
-
-fn run_apply(
-    patch_gen: &PatchGenerator,
-    summary: &crate::fix::patch::GeneratorSummary,
-    skip_approval: bool,
-) -> u8 {
-    if summary.requires_approval > 0 && !skip_approval {
-        println!();
-        println!(
-            "Warning: {} files require approval",
-            summary.requires_approval
-        );
-        match confirm("Continue anyway?") {
-            Confirmation::Yes => {}
-            Confirmation::No => return 0,
-            // Click 8.4's Abort handler prints only "Aborted!" to
-            // stderr (no leading blank line) and exits 1.
-            Confirmation::Aborted => {
-                eprintln!("Aborted!");
-                return 1;
-            }
-        }
-    }
-
-    println!();
-    println!("Applying fixes...");
-    match patch_gen.apply(skip_approval) {
-        ApplyOutcome::RequiresApproval { patches, .. } => {
-            println!();
-            println!("Some fixes require approval:");
-            for patch in &patches {
-                println!("  {} ({})", patch.file, patch.risk_level.as_str());
-            }
-            println!();
-            println!("Use --skip-approval to apply anyway (not recommended)");
-            0
-        }
-        ApplyOutcome::Executed {
-            applied, failed, ..
-        } => {
-            println!();
-            println!("Applied {} files", applied.len());
-            if !failed.is_empty() {
-                println!("Failed {} files:", failed.len());
-                for file in &failed {
-                    println!("  {file}");
-                }
-            }
-            0
-        }
-    }
-}
-
-fn run_pr(repository_path: &std::path::Path, patch_gen: &PatchGenerator) -> u8 {
-    println!();
-    println!("Creating pull request...");
-
-    let integration = GitHubIntegration::new(repository_path);
-    if !integration.is_clean_working_tree() {
-        println!("Error: Working tree has uncommitted changes");
-        println!("Please commit or stash changes before creating PR");
-        return 0;
-    }
-
-    match integration.create_autofix_pr(patch_gen, "main", None) {
-        AutofixPrOutcome::Created {
-            pull_request,
-            branch,
-            commit,
-        } => {
-            println!();
-            println!("Pull request created: {}", pull_request.url);
-            println!("Branch: {branch}");
-            // Python `commit[:8]` — a plain slice, short SHAs included.
-            println!("Commit: {}", commit.chars().take(8).collect::<String>());
-            0
-        }
-        AutofixPrOutcome::RequiresApproval { .. } => {
-            println!();
-            println!("Some fixes require approval before creating PR");
-            println!("Use the web UI to approve, or use --apply --skip-approval");
-            0
-        }
-        AutofixPrOutcome::Failed => {
-            println!();
-            println!("Failed to create pull request");
-            0
-        }
-        // See the module docs: the Python raises out of the command
-        // here, dying with a traceback and exit 1.
-        AutofixPrOutcome::BranchCreationFailed => {
-            eprintln!("Error: failed to create the autofix branch");
-            1
-        }
-    }
-}
-
-enum Confirmation {
-    Yes,
-    No,
-    Aborted,
-}
-
-/// `click.confirm(text)` with `default=False`: prompt on stdout without
-/// a newline, accept y/yes/n/no case-insensitively, treat empty input
-/// as the default, re-prompt on anything else, and abort on EOF.
-fn confirm(text: &str) -> Confirmation {
-    let stdin = std::io::stdin();
-    let mut handle = stdin.lock();
-    loop {
-        print!("{text} [y/N]: ");
-        let _ = std::io::stdout().flush();
-        let mut line = String::new();
-        match handle.read_line(&mut line) {
-            Ok(0) | Err(_) => return Confirmation::Aborted,
-            Ok(_) => {}
-        }
-        match line.trim_end_matches(['\n', '\r']).to_lowercase().trim() {
-            "y" | "yes" => return Confirmation::Yes,
-            "n" | "no" => return Confirmation::No,
-            "" => return Confirmation::No, // default=False
-            _ => println!("Error: invalid input"),
-        }
-    }
 }
 
 fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
@@ -448,5 +325,292 @@ mod tests {
     #[test]
     fn nonexistent_repo_path_exits_two() {
         assert_eq!(run(&["/nonexistent-path-xyz".to_string()]), 2);
+    }
+
+    use crate::testsupport::{in_child, printed, tmpdir};
+    use std::path::Path;
+    use std::process::Command;
+
+    fn git(root: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// A committed repository with one low-risk link fix and, when asked,
+    /// a missing folder document, which is a medium-risk new file.
+    fn fixable(tag: &str, needs_approval: bool) -> PathBuf {
+        let root = tmpdir(tag).join("repo");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/api.md"), "api\n").unwrap();
+        std::fs::write(root.join("docs/FOLDER.md"), "docs\n").unwrap();
+        std::fs::write(root.join("docs/guide.md"), "See [the API](/docs/api.md).\n").unwrap();
+        if needs_approval {
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(root.join("src/a.py"), "def a():\n    return 1\n").unwrap();
+        }
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.name", "Test"]);
+        git(&root, &["config", "user.email", "test@example.invalid"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        git(&root, &["config", "core.hooksPath", "/dev/null"]);
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-q", "-m", "initial"]);
+        root
+    }
+
+    fn autofix(root: &Path, flags: &[&str]) -> u8 {
+        let mut args: Vec<String> = flags.iter().map(|s| s.to_string()).collect();
+        args.push(root.display().to_string());
+        run(&args)
+    }
+
+    #[test]
+    fn dry_run_shows_the_diff_and_apply_writes_it() {
+        let parent = concat!(
+            module_path!(),
+            "::dry_run_shows_the_diff_and_apply_writes_it"
+        );
+        let child = in_child(
+            parent,
+            |_| {},
+            "",
+            || {
+                let root = fixable("autofix-apply", false);
+                assert_eq!(autofix(&root, &["--dry-run", "--fix-type=links"]), 0);
+                assert_eq!(autofix(&root, &["--apply", "--fix-type=links"]), 0);
+                let guide = std::fs::read_to_string(root.join("docs/guide.md")).unwrap();
+                assert_eq!(guide, "See [the API](api.md).\n");
+                assert_eq!(autofix(&root, &["--fix-type=links"]), 0);
+                assert_eq!(run(&["--help".to_string()]), 0);
+                assert_eq!(run(&["--bogus".to_string()]), 2);
+            },
+        );
+        if let Some(output) = child {
+            let (out, err) = printed(&output);
+            assert!(out.contains("Mode: DRY RUN"), "{out}");
+            assert!(out.contains("+See [the API](api.md)."), "{out}");
+            assert!(
+                out.contains("Run with --pr to create a pull request"),
+                "{out}"
+            );
+            assert!(out.contains("Applied 1 files"), "{out}");
+            assert!(out.contains("No fixes needed!"), "{out}");
+            assert!(out.contains("Usage: aethyme autofix"), "{out}");
+            assert!(err.contains("Error: No such option '--bogus'."), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_written_is_listed_as_failed() {
+        let parent = concat!(
+            module_path!(),
+            "::a_file_that_cannot_be_written_is_listed_as_failed"
+        );
+        let child = in_child(
+            parent,
+            |_| {},
+            "",
+            || {
+                use std::os::unix::fs::PermissionsExt;
+                let root = fixable("autofix-readonly", false);
+                let guide = root.join("docs/guide.md");
+                std::fs::set_permissions(&guide, std::fs::Permissions::from_mode(0o444)).unwrap();
+                assert_eq!(autofix(&root, &["--apply", "--fix-type=links"]), 0);
+            },
+        );
+        if let Some(output) = child {
+            let (out, _) = printed(&output);
+            assert!(out.contains("Applied 0 files"), "{out}");
+            assert!(out.contains("Failed 1 files:"), "{out}");
+        }
+    }
+
+    fn approval_answer(test: &str, tag: &str, stdin: &str, code: u8) -> Option<(String, String)> {
+        let child = in_child(
+            test,
+            |_| {},
+            stdin,
+            || {
+                let root = fixable(tag, true);
+                assert_eq!(autofix(&root, &["--apply"]), code);
+                assert!(
+                    !root.join("src/FOLDER.md").exists(),
+                    "nothing needing approval is written"
+                );
+            },
+        );
+        child.map(|output| printed(&output))
+    }
+
+    #[test]
+    fn saying_yes_without_skip_approval_still_writes_nothing() {
+        let test = concat!(
+            module_path!(),
+            "::saying_yes_without_skip_approval_still_writes_nothing"
+        );
+        if let Some((out, _)) = approval_answer(test, "autofix-yes", "maybe\ny\n", 0) {
+            assert!(out.contains("Continue anyway? [y/N]: "), "{out}");
+            assert!(out.contains("Error: invalid input"), "{out}");
+            assert!(out.contains("Some fixes require approval:"), "{out}");
+            assert!(out.contains("(medium)"), "{out}");
+        }
+    }
+
+    #[test]
+    fn declining_approval_exits_cleanly() {
+        let test = concat!(module_path!(), "::declining_approval_exits_cleanly");
+        if let Some((out, _)) = approval_answer(
+            test,
+            "autofix-no",
+            "n
+",
+            0,
+        ) {
+            assert!(!out.contains("Applying fixes..."), "{out}");
+        }
+    }
+
+    #[test]
+    fn an_empty_answer_is_no() {
+        let test = concat!(module_path!(), "::an_empty_answer_is_no");
+        if let Some((out, _)) = approval_answer(test, "autofix-default", "\n", 0) {
+            assert!(!out.contains("Applying fixes..."), "{out}");
+        }
+    }
+
+    #[test]
+    fn closing_stdin_aborts() {
+        let test = concat!(module_path!(), "::closing_stdin_aborts");
+        if let Some((_, err)) = approval_answer(test, "autofix-eof", "", 1) {
+            assert!(err.contains("Aborted!"), "{err}");
+        }
+    }
+
+    /// Runs `--pr` against a local bare `origin`, with `gh` replaced by a
+    /// script that exits with `gh_status`. No network is touched.
+    #[cfg(unix)]
+    fn pull_request(
+        test: &str,
+        tag: &str,
+        gh_status: u8,
+        needs_approval: bool,
+        arrange: fn(&Path),
+        code: u8,
+    ) -> Option<String> {
+        use std::os::unix::fs::PermissionsExt;
+        let tools = tmpdir(&format!("{tag}-tools"));
+        let gh = tools.join("gh");
+        std::fs::write(
+            &gh,
+            format!("#!/bin/sh\necho https://example.invalid/pull/7\nexit {gh_status}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", tools.display(), std::env::var("PATH").unwrap());
+        let child = in_child(
+            test,
+            |command| {
+                command
+                    .env("PATH", path)
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1");
+            },
+            "",
+            || {
+                let root = fixable(tag, needs_approval);
+                let remote = root.with_file_name("origin.git");
+                git(
+                    &root,
+                    &["init", "-q", "--bare", &remote.display().to_string()],
+                );
+                git(
+                    &root,
+                    &["remote", "add", "origin", &remote.display().to_string()],
+                );
+                arrange(&root);
+                let fix_type: &[&str] = if needs_approval {
+                    &["--pr"]
+                } else {
+                    &["--pr", "--fix-type=links"]
+                };
+                assert_eq!(autofix(&root, fix_type), code);
+            },
+        );
+        child.map(|output| {
+            let (out, err) = printed(&output);
+            out + &err
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pr_mode_reports_the_created_pull_request() {
+        let test = concat!(module_path!(), "::pr_mode_reports_the_created_pull_request");
+        if let Some(out) = pull_request(test, "autofix-pr", 0, false, |_| {}, 0) {
+            assert!(
+                out.contains("Pull request created: https://example.invalid/pull/7"),
+                "{out}"
+            );
+            assert!(out.contains("Branch: autofix/"), "{out}");
+            assert!(out.contains("Commit: "), "{out}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pr_mode_reports_a_failed_pull_request() {
+        let test = concat!(module_path!(), "::pr_mode_reports_a_failed_pull_request");
+        if let Some(out) = pull_request(test, "autofix-pr-fail", 1, false, |_| {}, 0) {
+            assert!(out.contains("Failed to create pull request"), "{out}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pr_mode_stops_at_the_approval_gate() {
+        let test = concat!(module_path!(), "::pr_mode_stops_at_the_approval_gate");
+        if let Some(out) = pull_request(test, "autofix-pr-gate", 0, true, |_| {}, 0) {
+            assert!(
+                out.contains("Some fixes require approval before creating PR"),
+                "{out}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pr_mode_refuses_a_dirty_tree() {
+        let test = concat!(module_path!(), "::pr_mode_refuses_a_dirty_tree");
+        let dirty = |root: &Path| std::fs::write(root.join("new.txt"), "x").unwrap();
+        if let Some(out) = pull_request(test, "autofix-pr-dirty", 0, false, dirty, 0) {
+            assert!(
+                out.contains("Error: Working tree has uncommitted changes"),
+                "{out}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pr_mode_fails_when_the_branch_cannot_be_created() {
+        let test = concat!(
+            module_path!(),
+            "::pr_mode_fails_when_the_branch_cannot_be_created"
+        );
+        // A branch named `autofix` leaves no room for `autofix/<time>`.
+        let occupy = |root: &Path| git(root, &["branch", "autofix"]);
+        if let Some(out) = pull_request(test, "autofix-pr-branch", 0, false, occupy, 1) {
+            assert!(
+                out.contains("Error: failed to create the autofix branch"),
+                "{out}"
+            );
+        }
     }
 }

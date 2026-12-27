@@ -76,12 +76,12 @@ AETHYME_JSON="$(mktemp -t aethyme-explore.XXXXXX.json)"
 ## Load References Only When Needed
 
 - `references/explore.md`: depth, intent, trust/observability, retry rules.
-- `references/graph-task.md`, `references/dead-code.md`: the experimental
-  symbol graph (views, task packs) and its dead-code analyzers.
+- `references/graph-task.md`, `references/dead-code.md`: experimental graph.
 - `references/broker.md`: sessions, leases, gates, Git/GitHub coordination,
   publication, advisories, recovery.
 - `references/policy.md`: commit format, branch and review practice, generated
   files, reporting knowledge changes and trial telemetry, verifying a deploy.
+- `references/knowledge.md`: set up and keep product knowledge.
 
 ## When Not To Use Aethyme
 

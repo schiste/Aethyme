@@ -1642,7 +1642,12 @@ fn an_abandon_that_could_not_be_recorded_is_due_again_soon() {
 /// running after it would refuse.
 fn disturbing_process_check() -> Result<bool, String> {
     let root = ORDER_ROOT.with(|root| root.borrow().clone()).unwrap();
-    let held = crate::vcs::jj_workspace_lock_within(&root, Duration::ZERO).is_err();
+    let held = crate::jj_workspace_lock::acquire(
+        &root,
+        "a test",
+        crate::jj_workspace_lock::Patience::Total(Duration::ZERO),
+    )
+    .is_err();
     LOCK_HELD_AT_PS.with(|seen| *seen.borrow_mut() = Some(held));
     let repo = root.join(".jj/repo");
     let late = id("c8");
@@ -1676,8 +1681,14 @@ fn the_process_check_is_last_and_every_check_runs_under_the_broker_lock() {
         },
         &mut held,
         || {
-            lock_held_at_run =
-                Some(crate::vcs::jj_workspace_lock_within(&fixture.main, Duration::ZERO).is_err());
+            lock_held_at_run = Some(
+                crate::jj_workspace_lock::acquire(
+                    &fixture.main,
+                    "a test",
+                    crate::jj_workspace_lock::Patience::Total(Duration::ZERO),
+                )
+                .is_err(),
+            );
             Ok(())
         },
     );
@@ -1687,7 +1698,14 @@ fn the_process_check_is_last_and_every_check_runs_under_the_broker_lock() {
     assert_eq!(LOCK_HELD_AT_PS.with(|seen| *seen.borrow()), Some(true));
     assert_eq!(lock_held_at_run, Some(true));
     // Released afterwards.
-    assert!(crate::vcs::jj_workspace_lock_within(&fixture.main, Duration::ZERO).is_ok());
+    assert!(
+        crate::jj_workspace_lock::acquire(
+            &fixture.main,
+            "a test",
+            crate::jj_workspace_lock::Patience::Total(Duration::ZERO)
+        )
+        .is_ok()
+    );
 }
 
 /// A file JJ rewrites under the same name between the identity check and
@@ -1957,8 +1975,8 @@ fn age_store(repo: &Path) {
 }
 
 /// A real colocated repository with a second workspace: the trim abandons,
-/// remaps both workspaces, prunes once the abandon is old enough, and JJ
-/// still works in both afterwards.
+/// remaps every workspace, the broker's registrar included, prunes once the
+/// abandon is old enough, and JJ still works in all of them afterwards.
 #[cfg(unix)]
 #[test]
 fn a_real_jj_repository_and_its_second_workspace_survive_a_trim() {
@@ -1990,6 +2008,12 @@ fn a_real_jj_repository_and_its_second_workspace_survive_a_trim() {
     // The second workspace records a recent operation.
     std::fs::write(second.join("file.txt"), "second\n").unwrap();
     jj(&second, &config, &["st"]);
+    std::fs::write(main.join(".gitignore"), "/.aethyme/\n").unwrap();
+    // Under the workspace lock, as a start makes it.
+    let wait = crate::jj_workspace_lock::Patience::Total(Duration::from_secs(10));
+    let lock = crate::jj_workspace_lock::acquire(&main, "a test", wait).unwrap();
+    let registrar = crate::jj_registrar::ensure(&main).unwrap();
+    drop(lock);
     jj(&main, &config, &["new", "-m", "last"]);
     let repo = main.join(".jj/repo");
     age_store(&repo);
@@ -2009,7 +2033,7 @@ fn a_real_jj_repository_and_its_second_workspace_survive_a_trim() {
             first.workspaces_remapped,
             first.workspaces_unmapped
         ),
-        (2, 2, 0),
+        (3, 3, 0),
         "{first:?}"
     );
     assert_eq!(first.rule.removed, 0, "the abandoning pass deletes nothing");
@@ -2046,6 +2070,28 @@ fn a_real_jj_repository_and_its_second_workspace_survive_a_trim() {
     let remaining = count_operation_files(&repo).unwrap();
     assert!(listed.lines().count() as u64 >= remaining, "{listed}");
     assert!(Protected::from_heads(&repo).is_ok());
+
+    // The trimmed registrar still registers and forgets workspaces: it is
+    // the same one, not a replacement made after JJ refused it.
+    let checkout = registrar.join(".jj/working_copy/checkout");
+    let made = std::fs::metadata(registrar.join(".jj/repo")).unwrap();
+    assert!(checkout.is_file());
+    let head = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&main)
+        .output()
+        .unwrap();
+    let head = String::from_utf8(head.stdout).unwrap();
+    let later = base.join("later");
+    let backend = crate::vcs::VcsBackend::JjColocated;
+    backend
+        .add_workspace(&main, "later", &later, head.trim())
+        .unwrap();
+    assert!(later.join(".git").exists());
+    backend.forget_workspace(&main, "later").unwrap();
+    let kept = std::fs::metadata(registrar.join(".jj/repo")).unwrap();
+    assert_eq!(kept.modified().unwrap(), made.modified().unwrap());
+    jj(&second, &config, &["st"]);
 }
 
 /// Measurement only: a dry run against an existing repository, changing

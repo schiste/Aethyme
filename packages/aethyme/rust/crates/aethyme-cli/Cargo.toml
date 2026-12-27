@@ -12,7 +12,7 @@ name = "aethyme"
 path = "src/main.rs"
 
 [dependencies]
-aethyme-engine = { path = "../aethyme-engine" }
+aethyme-engine = { package = "aethyme-engine-core", path = "../aethyme-engine/src" }
 aethyme-enhance = { path = "../aethyme-enhance" }
 aethyme-graph-indexer = { path = "../aethyme-graph-indexer" }
 aethyme-graph-storage = { path = "../aethyme-graph-storage" }

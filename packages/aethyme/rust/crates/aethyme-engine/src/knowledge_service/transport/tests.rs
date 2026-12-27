@@ -1,4 +1,5 @@
 use super::*;
+mod stdin;
 
 #[test]
 fn pinned_frames_keep_wire_validation_and_revision_checks() {

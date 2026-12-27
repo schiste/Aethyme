@@ -11,8 +11,12 @@ run against `aethyme 0.8.3`. The canonical product overview is the
 ## 1. Install
 
 Releases ship the `aethyme` router and its required `aethyme-engine-cli`
-sibling as one unit, for Apple Silicon macOS, Intel macOS, x86-64 and arm64
+sibling as one unit, for Apple Silicon macOS, x86-64 and arm64
 Linux (glibc), and x86-64 Linux (musl, static, for Alpine).
+
+Intel Macs have had no release build since 0.8.288: that version still installs
+with `install.sh --version 0.8.288` from its own release, and newer versions
+build from source with `cargo install --locked` (see the README).
 
 ```bash
 brew install schiste/tap/aethyme

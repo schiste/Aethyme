@@ -117,13 +117,6 @@ assert_preflight product-path-no-python
 assert_before 'product preflight' "$product" 'name: Check formatting before Rust work' 'name: Cache Rust build'
 assert_before 'product preflight' "$product" 'name: Check formatting before Rust work' 'name: Install the router and its sibling binaries'
 
-warm=$(job_section warm-rust-cache)
-assert_contains 'warm cache job' "$warm" "if: github.event_name == 'push'"
-assert_preflight warm-rust-cache
-assert_before 'warm cache preflight' "$warm" 'name: Check formatting before Rust work' 'name: Cache Rust build'
-assert_before 'warm cache preflight' "$warm" 'name: Check formatting before Rust work' 'name: Install cargo-nextest'
-assert_before 'warm cache preflight' "$warm" 'name: Check formatting before Rust work' 'name: Compile the workspace tests'
-
 lint=$(job_section lint)
 assert_contains 'lint job' "$lint" 'name: Rust lint (fmt, clippy)'
 assert_contains 'lint job' "$lint" 'needs: classify_changes'

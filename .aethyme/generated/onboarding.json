@@ -30,6 +30,7 @@
       "packages/aethyme/rust/crates/aethyme-contract-check/Cargo.toml",
       "packages/aethyme/rust/crates/aethyme-contracts/Cargo.toml",
       "packages/aethyme/rust/crates/aethyme-engine/Cargo.toml",
+      "packages/aethyme/rust/crates/aethyme-engine/src/Cargo.toml",
       "packages/aethyme/rust/crates/aethyme-enhance/Cargo.toml",
       "packages/aethyme/rust/crates/aethyme-graph-indexer/Cargo.toml",
       "packages/aethyme/rust/crates/aethyme-graph-schema/Cargo.toml",
@@ -58,6 +59,7 @@
         "packages/aethyme/rust/crates/aethyme-contract-check",
         "packages/aethyme/rust/crates/aethyme-contracts",
         "packages/aethyme/rust/crates/aethyme-engine",
+        "packages/aethyme/rust/crates/aethyme-engine/src",
         "packages/aethyme/rust/crates/aethyme-enhance",
         "packages/aethyme/rust/crates/aethyme-graph-indexer",
         "packages/aethyme/rust/crates/aethyme-graph-schema",
@@ -91,12 +93,12 @@
         },
         {
           "kind": "workspace_members",
-          "detail": "13 tracked member roots",
+          "detail": "14 tracked member roots",
           "confidence": "high"
         },
         {
           "kind": "ci_usage",
-          "detail": "workspace root mentioned 98 time(s) in CI",
+          "detail": "workspace root mentioned 90 time(s) in CI",
           "confidence": "medium"
         }
       ],
@@ -105,10 +107,10 @@
       "ranking": {
         "root_manifest": false,
         "declares_workspace": true,
-        "member_count": 13,
-        "ci_mentions": 98,
-        "executable_entrypoints": 3,
-        "source_files": 1589
+        "member_count": 14,
+        "ci_mentions": 90,
+        "executable_entrypoints": 4,
+        "source_files": 6038
       }
     },
     {
@@ -157,7 +159,7 @@
         "member_count": 0,
         "ci_mentions": 13,
         "executable_entrypoints": 2,
-        "source_files": 256
+        "source_files": 316
       }
     },
     {
@@ -493,6 +495,7 @@
       "packages/aethyme/rust/crates/aethyme-contract-check",
       "packages/aethyme/rust/crates/aethyme-contracts",
       "packages/aethyme/rust/crates/aethyme-engine",
+      "packages/aethyme/rust/crates/aethyme-engine/src",
       "packages/aethyme/rust/crates/aethyme-enhance",
       "packages/aethyme/rust/crates/aethyme-graph-indexer",
       "packages/aethyme/rust/crates/aethyme-graph-schema",
@@ -526,12 +529,12 @@
       },
       {
         "kind": "workspace_members",
-        "detail": "13 tracked member roots",
+        "detail": "14 tracked member roots",
         "confidence": "high"
       },
       {
         "kind": "ci_usage",
-        "detail": "workspace root mentioned 98 time(s) in CI",
+        "detail": "workspace root mentioned 90 time(s) in CI",
         "confidence": "medium"
       }
     ],
@@ -540,10 +543,10 @@
     "ranking": {
       "root_manifest": false,
       "declares_workspace": true,
-      "member_count": 13,
-      "ci_mentions": 98,
-      "executable_entrypoints": 3,
-      "source_files": 1589
+      "member_count": 14,
+      "ci_mentions": 90,
+      "executable_entrypoints": 4,
+      "source_files": 6038
     }
   },
   "commands": [
@@ -663,17 +666,6 @@
       "relevance": "product"
     },
     {
-      "path": "packages/aethyme/rust/crates/aethyme-graph-indexer/src/bin/aethyme-graph-index.rs",
-      "kind": "file",
-      "role": "cli",
-      "reason": "tracked Rust binary entrypoint in `packages/aethyme/rust`",
-      "confidence": "high",
-      "workspace_root": "packages/aethyme/rust",
-      "provenance": "derived from tracked workspace source",
-      "executable_name": "aethyme-graph-index",
-      "relevance": "product"
-    },
-    {
       "path": "packages/aethyme/rust/crates/aethyme-graph-indexer/src/bin/aethyme-graph-link.rs",
       "kind": "file",
       "role": "cli",
@@ -715,6 +707,17 @@
       "provenance": "derived from tracked workspace source",
       "executable_name": "broker-cli-shim",
       "relevance": "supporting"
+    },
+    {
+      "path": "packages/aethyme/rust/crates/aethyme-broker/src/bin/broker-stress-worker.rs",
+      "kind": "file",
+      "role": "cli",
+      "reason": "tracked Rust binary entrypoint in `packages/aethyme/rust`",
+      "confidence": "high",
+      "workspace_root": "packages/aethyme/rust",
+      "provenance": "derived from tracked workspace source",
+      "executable_name": "broker-stress-worker",
+      "relevance": "supporting"
     }
   ],
   "primary_entrypoints": {
@@ -748,6 +751,16 @@
       "provenance": "tracked path classification"
     },
     {
+      "path": "packages/aethyme/rust/crates/aethyme-graph-indexer/src/coverage",
+      "reason": "tracked generated or vendored surface; verify ownership before editing",
+      "provenance": "tracked path classification"
+    },
+    {
+      "path": "packages/aethyme/rust/crates/aethyme-graph-storage/src/coverage",
+      "reason": "tracked generated or vendored surface; verify ownership before editing",
+      "provenance": "tracked path classification"
+    },
+    {
       "path": "packages/aethyme/rust/crates/aethyme-quality/tests/fixtures/quality_surface/src/generated",
       "reason": "tracked generated or vendored surface; verify ownership before editing",
       "provenance": "tracked path classification"
@@ -772,6 +785,11 @@
     {
       "path": ".github/workflows",
       "reason": "repository automation; changes can affect publication or shared CI",
+      "provenance": "tracked path classification"
+    },
+    {
+      "path": "packages/aethyme/rust/crates/aethyme-enhance/src/deploy",
+      "reason": "deployment, infrastructure, or migration surface; review repository policy before editing",
       "provenance": "tracked path classification"
     }
   ],
@@ -807,9 +825,9 @@
     ]
   },
   "freshness": {
-    "source_digest": "3fe05a9f803beaa7ecaf7f737fe3f13796be4848ba978be42818b3ea3fc98aa6",
+    "source_digest": "e0859380001dba7a3278278d055b9ad09762edecb8e8bd82888061ac01a8ba1f",
     "source_commit": null,
-    "source_file_count": 4782,
+    "source_file_count": 9366,
     "generator": "deterministic"
   },
   "notes": [
@@ -843,8 +861,8 @@
       "areas": 5,
       "entrypoints": 8,
       "caution_zones": 1,
-      "generated_paths": 5,
-      "dangerous_paths": 2,
+      "generated_paths": 7,
+      "dangerous_paths": 3,
       "navigation_recipes": 3,
       "notes": 8
     },

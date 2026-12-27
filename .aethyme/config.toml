@@ -22,6 +22,11 @@
 mode = "verify-only"
 # branch = "aethyme/integration"   # the default; local-only, never pushed
 
+[knowledge]
+# Built-in product knowledge is off in releases. The owner turned it on for
+# this repository only (decided 2026-12-23), where its records are reviewed.
+enabled = true
+
 # [leases]
 # Extra ignore rules beyond the built-ins (lockfiles, node_modules/, ...).
 # Entries ending in "/" are directory prefixes. Gitignored paths never
@@ -48,6 +53,14 @@ mode = "verify-only"
 # property worth keeping, and the reason editing this file is a separate
 # submission from the work it will end up reviewing.
 # ---------------------------------------------------------------------------
+
+[review.file_rules]
+# At most 4 functions per code file and a warning over 400 code lines are on by
+# default, but skip Rust. This repository applies them to Rust too: a new file,
+# or one that grows, over the limit is refused; an existing one only needs to
+# not grow. A broker without this key warns about it and keeps the defaults, so
+# Rust is enforced only once a binary that knows it is installed.
+rust = true
 
 [review.trigger]
 # Which reviews a change needs. Two passes: rules decide eligibility from the
@@ -103,19 +116,24 @@ paths = [
 #   what must go through the coordinated lane. A command misclassified as
 #   `read` runs uncoordinated against shared state and reports success.
     "packages/aethyme/rust/crates/aethyme-broker/src/operations.rs",
+    "packages/aethyme/rust/crates/aethyme-broker/src/operations/**",
 #   The publication lane: full-SHA confirmation and operator authorization.
 #   Everything this repository refuses to do by accident, it refuses here.
     "packages/aethyme/rust/crates/aethyme-broker/src/ship.rs",
+    "packages/aethyme/rust/crates/aethyme-broker/src/ship/**",
 #   The verification authority, including the tree-hash result cache. Every
 #   other control is downstream of it, and a wrong cache key turns each gate
 #   into a silent no-op that still prints `pass`.
     "packages/aethyme/rust/crates/aethyme-broker/src/gates.rs",
+    "packages/aethyme/rust/crates/aethyme-broker/src/gates/**",
 #   The per-user crash barrier for remote mutations -- what stops a second
 #   clone from retrying an ambiguous remote outcome.
     "packages/aethyme/rust/crates/aethyme-broker/src/host_operations.rs",
+    "packages/aethyme/rust/crates/aethyme-broker/src/host_operations/**",
 #   Self-update swaps the installed binary pair. A provenance bug here
 #   installs unverified code on every machine that updates.
     "packages/aethyme/rust/crates/aethyme-broker/src/update.rs",
+    "packages/aethyme/rust/crates/aethyme-broker/src/update/**",
 #   Every safety predicate in the broker is a parse of this module's output,
 #   so it decides what the controls above are even shown. Added 2026-09-12
 #   after #176: `is_dirty` compared raw command output instead of using the
@@ -123,6 +141,7 @@ paths = [
 #   bytes from a PATH wrapper made every worktree on the machine read dirty
 #   and permanently ineligible for cleanup -- with nothing failing anywhere.
     "packages/aethyme/rust/crates/aethyme-broker/src/git.rs",
+    "packages/aethyme/rust/crates/aethyme-broker/src/git/**",
 ]
 
 # Note that `git.rs` widens the list past "files that authorize something" to
@@ -136,6 +155,9 @@ paths = [
 # only), and `leases.rs` / `exposures.rs` (coordination and reporting, not
 # authorization). None of them can silently grant something, and none of
 # them is an input to something that can.
+#
+# A file here that is split keeps its folder listed too: moving code into a
+# child module must not take it off the list.
 # ---------------------------------------------------------------------------
 
 # How often a dimension may be spent. Predicates decide what a change

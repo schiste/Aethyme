@@ -3,6 +3,10 @@ use aethyme_engine::store::redb::graph_store::{
     GraphRelation, GraphStore, ReadOnlyGraphStore, StoredNode,
 };
 
+mod source_anchors;
+
+use source_anchors::source_anchor;
+
 /// What a session recorded about its own scope, and why more was not derived.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ScopeCaptureReport {
@@ -55,6 +59,7 @@ pub struct TaskGateBaseline {
 
 impl TaskContext {
     const MAX_PATHS: usize = 8;
+
     pub(super) fn bound_for_output(&mut self) {
         self.symbols.truncate(8);
     }
@@ -114,32 +119,6 @@ pub(super) fn derive_task_context(
         });
     }
     Err("no readable graph store matches the session's recorded checkout commit; declare scopes explicitly to compare intent across sessions".into())
-}
-
-fn source_location(store: &ReadOnlyGraphStore, id: &str) -> Option<TaskSourceLocation> {
-    let (symbol, path, line) = match store.get_node(id).ok().flatten()? {
-        StoredNode::Function(node) => (node.qualified_name, node.file_path, node.line),
-        StoredNode::Class(node) => (node.qualified_name, node.file_path, node.line),
-        _ => return None,
-    };
-    Some(TaskSourceLocation {
-        symbol: symbol.to_string(),
-        path: path.to_string(),
-        line,
-    })
-}
-
-fn source_anchor(store: &ReadOnlyGraphStore, id: &str) -> Option<TaskSourceAnchor> {
-    let source = source_location(store, id)?;
-    let callers = store
-        .relation_view(id, GraphRelation::Callers)
-        .ok()
-        .into_iter()
-        .flat_map(|view| view.items)
-        .filter_map(|caller| source_location(store, &caller.node.id))
-        .take(2)
-        .collect();
-    Some(TaskSourceAnchor { source, callers })
 }
 
 fn gate_hints(

@@ -76,82 +76,148 @@
 //! cache root is named by a digest, its identity by a digest of the
 //! volume-aware directory identity.
 
-use std::path::Path;
-use std::time::{Duration, Instant};
-
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-
 use super::{
     PreparationError, SHARED_CACHE_BUDGET_CHECK_INTERVAL_MS, SharedCacheInventory,
     SharedCacheInventoryInconclusive, now_ms, rotation_debt,
 };
 use crate::gc::unattended_pacing;
 use crate::{Broker, BrokerOpError};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+#[path = "preparation_cache_measurement/budget_check.rs"]
+mod budget_check;
+#[path = "preparation_cache_measurement/deadline_wait.rs"]
+mod deadline_wait;
+#[path = "preparation_cache_measurement/deadline_wait_store.rs"]
+mod deadline_wait_store;
+#[path = "preparation_cache_measurement/freshness.rs"]
+mod freshness;
+#[path = "preparation_cache_measurement/host_slot.rs"]
+mod host_slot;
+#[path = "preparation_cache_measurement/interruption_reason.rs"]
+mod interruption_reason;
+#[path = "preparation_cache_measurement/lane.rs"]
+mod lane;
+#[path = "preparation_cache_measurement/lane_pass.rs"]
+mod lane_pass;
+#[path = "preparation_cache_measurement/queries.rs"]
+mod queries;
+#[path = "preparation_cache_measurement/queue.rs"]
+mod queue;
+#[path = "preparation_cache_measurement/records.rs"]
+mod records;
+#[path = "preparation_cache_measurement/request_state.rs"]
+mod request_state;
+#[path = "preparation_cache_measurement/status.rs"]
+mod status;
+#[path = "preparation_cache_measurement/store_identity.rs"]
+mod store_identity;
+#[path = "preparation_cache_measurement/trust.rs"]
+mod trust;
+#[path = "preparation_cache_measurement/walk.rs"]
+mod walk;
+
+use deadline_wait::deadline_wait_key;
+use deadline_wait::deadline_wait_ms;
+use host_slot::acquire_host_measurement_slot;
+use host_slot::prepare_holds_cache;
+pub(crate) use host_slot::retry_delay_ms;
+use request_state::still_waiting;
+pub(crate) use store_identity::cache_root_key;
+pub(crate) use store_identity::identity_digest;
+pub(super) use store_identity::inventory_for_current_store;
+use store_identity::parse;
+pub(crate) use trust::over_budget_threshold;
+use trust::trust_for;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use walk::measure_store;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use walk::thread_cpu_time;
 
 /// Broker metadata key of the pending measurement request (JSON, or `null`).
 pub(crate) const REQUEST_KEY: &str = "preparation.shared_cache_measurement.request";
+
 /// Broker metadata key of the last completed measurement (JSON, or `null`).
 pub(crate) const RESULT_KEY: &str = "preparation.shared_cache_measurement.result";
+
 /// Broker metadata key prefix of the wait after a deadline (JSON, or `null`),
 /// suffixed with the cache root's key like the budget-check stamp: a
 /// repository can have a store under more than one root.
 const DEADLINE_WAIT_KEY_PREFIX: &str = "preparation.shared_cache_measurement.deadline_wait.";
+
 pub(crate) const REQUEST_SCHEMA: &str = "aethyme.preparation-cache-measurement-request/v1";
+
 pub(crate) const RESULT_SCHEMA: &str = "aethyme.preparation-cache-measurement/v1";
+
 /// Shortest and longest trust a result gets. The shortest is the
 /// budget-check interval, the trust a foreground measurement gets.
 pub(crate) const MIN_TRUST_MS: i64 = SHARED_CACHE_BUDGET_CHECK_INTERVAL_MS;
+
 pub(crate) const MAX_TRUST_MS: i64 = 24 * 60 * 60 * 1000;
+
 /// Trust by share of the budget when no growth rate is known yet.
 const TRUST_AT_HALF_MS: i64 = MAX_TRUST_MS;
+
 const TRUST_AT_80_PERCENT_MS: i64 = 6 * 60 * 60 * 1000;
+
 /// Background over budget means over the budget plus this many percent. A
 /// lease-free walk can count bytes a running step is unpacking or renaming;
 /// "within budget" still means at or under the budget itself, and a result
 /// between the two decides nothing.
 pub(crate) const BACKGROUND_MARGIN_PERCENT: u64 = 5;
+
 /// Consecutive over-budget walks of one store needed before a rotation.
 pub(crate) const OVER_BUDGET_CONFIRMATIONS: u32 = 2;
+
 /// Delay before the confirming walk: long enough for a running step's
 /// download or unpack to finish, short enough to rotate the same hour.
 pub(crate) const CONFIRMATION_DELAY_MS: i64 = 2 * 60_000;
+
 /// Back-off after an interrupted walk before a worker restarts it; repeated
 /// refused walks of one store double it up to a day.
 pub(crate) const RETRY_AFTER_INTERRUPTION_MS: i64 = 10 * 60_000;
+
 pub(crate) const MAX_RETRY_AFTER_MS: i64 = 24 * 60 * 60 * 1000;
+
 /// How far the clock may step back before a fresh longest wait reads as one
 /// written under a clock far ahead.
 const CLOCK_STEP_SLACK_MS: i64 = 10 * 60 * 1000;
+
 /// Wait after the first walk of a store that reached its deadline; after each
 /// further one without an answer in between it is [`MAX_RETRY_AFTER_MS`].
 pub(crate) const RETRY_AFTER_DEADLINE_MS: i64 = 6 * 60 * 60 * 1000;
+
 /// Back-off when another repository's measurement holds the host slot.
 pub(crate) const RETRY_AFTER_HOST_BUSY_MS: i64 = 60_000;
+
 /// Wall-clock backstop for one walk. At the scan rate limit it covers
 /// 18 million entries; a store that takes longer is reported, not guessed.
 pub(crate) const MAX_WALK_DURATION: Duration = Duration::from_secs(30 * 60);
+
 /// A running marker older than the deadline plus this slack is stale.
 pub(crate) const RUNNING_STALE_SLACK_MS: i64 = 10 * 60_000;
+
 /// Scan rate limit for the walk, in entries a second. Ten times the
 /// unattended unlink default (1,000/s): a metadata read writes nothing, wakes
 /// no file-event or indexing daemon and dirties no memory, but each entry
 /// still pulls a vnode and inode into the kernel caches, which this bounds.
 /// A 5-million-entry store takes about 8.5 minutes, inside the deadline.
 pub(crate) const SCAN_ENTRIES_PER_SECOND: u32 = 10_000;
+
 /// Entries between two pacer checks (rate, memory, load).
 pub(crate) const PACING_BATCH_ENTRIES: u64 = 4096;
+
 /// Host-wide advisory lock: one measurement per machine at a time.
 pub(crate) const HOST_LOCK_FILE: &str = "preparation-cache-measurement.lock";
-const ROTATION_PROBE_MAX_ENTRIES: usize = 4096;
-const ROTATION_PROBE_BUDGET: Duration = Duration::from_secs(2);
-const CAS_ATTEMPTS: usize = 8;
 
-/// The early-stop and rotation threshold of a background decision.
-pub(crate) fn over_budget_threshold(budget: u64) -> u64 {
-    let margin = u128::from(budget) * u128::from(BACKGROUND_MARGIN_PERCENT) / 100;
-    u64::try_from(u128::from(budget) + margin).unwrap_or(u64::MAX)
-}
+const ROTATION_PROBE_MAX_ENTRIES: usize = 4096;
+
+const ROTATION_PROBE_BUDGET: Duration = Duration::from_secs(2);
+
+const CAS_ATTEMPTS: usize = 8;
 
 /// Why a background measurement stopped without an answer.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -169,42 +235,6 @@ pub enum MeasurementInterruptionReason {
     RootUnavailable,
     /// The walk refused the tree (special file, filesystem crossing, I/O).
     ScanRefused,
-}
-
-impl MeasurementInterruptionReason {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::MemoryPressure => "memory_pressure",
-            Self::Deadline => "deadline",
-            Self::RootChanged => "root_changed",
-            Self::RotationPending => "rotation_pending",
-            Self::RootUnavailable => "root_unavailable",
-            Self::ScanRefused => "scan_refused",
-        }
-    }
-
-    fn counter(self) -> &'static str {
-        match self {
-            Self::MemoryPressure => "preparation_cache_measurement_interrupted_memory_pressure",
-            Self::Deadline => "preparation_cache_measurement_interrupted_deadline",
-            Self::RootChanged => "preparation_cache_measurement_interrupted_root_changed",
-            Self::RotationPending => "preparation_cache_measurement_interrupted_rotation_pending",
-            Self::RootUnavailable => "preparation_cache_measurement_interrupted_root_unavailable",
-            Self::ScanRefused => "preparation_cache_measurement_interrupted_scan_refused",
-        }
-    }
-
-    /// A changed root makes the request obsolete: the store it named is
-    /// gone, and the next inconclusive check queues the current one.
-    fn drops_request(self) -> bool {
-        matches!(self, Self::RootChanged)
-    }
-
-    /// Failures that repeat for the same store until it changes: back off
-    /// exponentially instead of re-walking it every ten minutes.
-    fn backs_off(self) -> bool {
-        matches!(self, Self::Deadline | Self::ScanRefused)
-    }
 }
 
 /// What an interrupted walk had seen when it stopped.
@@ -272,47 +302,9 @@ fn is_zero(count: &u32) -> bool {
 
 /// A request older than this is not expected to answer a budget check.
 pub(crate) const PENDING_TRUST_MAX_AGE_MS: i64 = 3 * 60 * 60 * 1000;
+
 /// A back-off ending later than this is not expected to answer one either.
 pub(crate) const PENDING_TRUST_MAX_RETRY_MS: i64 = 15 * 60_000;
-
-impl SharedCacheMeasurementRequest {
-    /// Whether this request is likely to produce a result soon: no failed
-    /// walks, no long back-off, and not waiting for hours.
-    fn expected_soon(&self, now: i64) -> bool {
-        self.consecutive_failures == 0
-            && self.unanswered_deadlines == 0
-            && self
-                .retry_after_ms
-                .is_none_or(|retry| retry <= now.saturating_add(PENDING_TRUST_MAX_RETRY_MS))
-            && now.saturating_sub(self.queued_at_ms) <= PENDING_TRUST_MAX_AGE_MS
-    }
-
-    /// Whether a live worker is walking for it now.
-    fn running(&self, now: i64) -> bool {
-        let Some(since) = self.running_since_ms else {
-            return false;
-        };
-        let deadline_ms = i64::try_from(MAX_WALK_DURATION.as_millis()).unwrap_or(i64::MAX);
-        let fresh = now.saturating_sub(since) < deadline_ms.saturating_add(RUNNING_STALE_SLACK_MS);
-        fresh
-            && self
-                .running_pid
-                .is_none_or(|pid| crate::blockers::process_alive(i64::from(pid)))
-    }
-
-    fn due(&self, now: i64) -> bool {
-        !self.running(now)
-            && self
-                .retry_after_ms
-                .is_none_or(|after| !still_waiting(after, now))
-    }
-}
-
-/// Whether a wait until `until` is still on. One that would last longer than
-/// the longest there is was written under a clock far ahead: it is over.
-fn still_waiting(until: i64, now: i64) -> bool {
-    until > now && until <= now.saturating_add(MAX_RETRY_AFTER_MS + CLOCK_STEP_SLACK_MS)
-}
 
 /// The wait after walks of one store reached their deadline. Kept apart from
 /// the request, which a rotation recovery, a changed root or another root's
@@ -329,50 +321,6 @@ struct DeadlineWait {
     until_ms: i64,
 }
 
-impl DeadlineWait {
-    fn is_for(&self, repository: &str, cache_root_key: &str, store_identity: &str) -> bool {
-        self.repository == repository
-            && self.cache_root_key == cache_root_key
-            && self.store_identity == store_identity
-    }
-
-    /// Until when the store waits, if it still does.
-    fn until(&self, now: i64) -> Option<i64> {
-        still_waiting(self.until_ms, now).then_some(self.until_ms)
-    }
-}
-
-fn deadline_wait_key(cache_root_key: &str) -> String {
-    format!("{DEADLINE_WAIT_KEY_PREFIX}{cache_root_key}")
-}
-
-/// The wait after the `consecutive`-th deadline of one store.
-fn deadline_wait_ms(consecutive: u32) -> i64 {
-    if consecutive <= 1 {
-        RETRY_AFTER_DEADLINE_MS
-    } else {
-        MAX_RETRY_AFTER_MS
-    }
-}
-
-/// CPU time of the calling thread, so a walk's metric tells waiting (the
-/// disk, the scheduler) from work.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn thread_cpu_time() -> Option<Duration> {
-    let mut now = std::mem::MaybeUninit::<libc::timespec>::uninit();
-    // SAFETY: now is writable storage for a timespec, initialized on success.
-    let now = unsafe {
-        if libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, now.as_mut_ptr()) != 0 {
-            return None;
-        }
-        now.assume_init()
-    };
-    Some(Duration::new(
-        u64::try_from(now.tv_sec).ok()?,
-        u32::try_from(now.tv_nsec).ok()?,
-    ))
-}
-
 /// The answer a completed measurement gives.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -383,16 +331,6 @@ pub enum MeasurementOutcome {
     OverBudget,
     /// Over the budget but within the margin: decides nothing.
     WithinMargin,
-}
-
-impl MeasurementOutcome {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::WithinBudget => "within_budget",
-            Self::OverBudget => "over_budget",
-            Self::WithinMargin => "within_margin",
-        }
-    }
 }
 
 fn default_trusted_for_ms() -> i64 {
@@ -455,74 +393,6 @@ pub struct SharedCacheMeasurement {
     pub times_used: u64,
 }
 
-impl SharedCacheMeasurement {
-    fn age_ms(&self, now: i64) -> i64 {
-        now.saturating_sub(self.completed_at_ms)
-    }
-
-    fn fresh(&self, now: i64) -> bool {
-        (0..self.trusted_for_ms.max(MIN_TRUST_MS)).contains(&self.age_ms(now))
-    }
-
-    /// Whether this record answers the budget question for `budget`: complete
-    /// and at or under it, or confirmed over it plus the margin.
-    fn decides(&self, budget: u64) -> bool {
-        match self.outcome {
-            MeasurementOutcome::WithinBudget => self.complete && self.bytes <= budget,
-            MeasurementOutcome::OverBudget => {
-                self.over_budget_confirmed && self.bytes > over_budget_threshold(budget)
-            }
-            MeasurementOutcome::WithinMargin => false,
-        }
-    }
-
-    fn same_store(&self, other: &Self) -> bool {
-        self.repository == other.repository
-            && self.cache_root_key == other.cache_root_key
-            && self.root_identity == other.root_identity
-            && self.store_identity == other.store_identity
-    }
-}
-
-/// How long a within-budget result is trusted, and why.
-fn trust_for(
-    previous: Option<&SharedCacheMeasurement>,
-    current: &SharedCacheMeasurement,
-) -> (i64, &'static str) {
-    if current.outcome != MeasurementOutcome::WithinBudget {
-        return (MIN_TRUST_MS, "not_within_budget");
-    }
-    let budget = current.budget_bytes;
-    let headroom = budget.saturating_sub(current.bytes);
-    if let Some(previous) = previous.filter(|previous| {
-        previous.same_store(current)
-            && previous.outcome == MeasurementOutcome::WithinBudget
-            && previous.complete
-            && previous.completed_at_ms < current.completed_at_ms
-    }) {
-        let elapsed = current.completed_at_ms - previous.completed_at_ms;
-        let growth = current.bytes.saturating_sub(previous.bytes);
-        if growth == 0 {
-            return (MAX_TRUST_MS, "not_growing");
-        }
-        let until_budget =
-            u128::from(headroom) * elapsed.unsigned_abs() as u128 / u128::from(growth);
-        let until_budget = i64::try_from(until_budget).unwrap_or(i64::MAX);
-        return (
-            until_budget.clamp(MIN_TRUST_MS, MAX_TRUST_MS),
-            "growth_rate",
-        );
-    }
-    let used = u128::from(current.bytes) * 100;
-    if used <= u128::from(budget) * 50 {
-        (TRUST_AT_HALF_MS, "at_most_half_of_budget")
-    } else if used <= u128::from(budget) * 80 {
-        (TRUST_AT_80_PERCENT_MS, "at_most_80_percent_of_budget")
-    } else {
-        (MIN_TRUST_MS, "above_80_percent_of_budget")
-    }
-}
-
 /// `submit prepare status --json`: the repository's background measurement.
 #[derive(Debug, Clone, Serialize)]
 pub struct SharedCacheMeasurementStatus {
@@ -573,982 +443,6 @@ pub(crate) enum MeasurementLaneOutcome {
     Interrupted(SharedCacheMeasurementInterruption),
 }
 
-/// The digest naming a cache root, shared with the budget-check stamp key.
-pub(crate) fn cache_root_key(cache_root: &Path) -> String {
-    let digest = super::hash_text(&cache_root.to_string_lossy());
-    digest[..12].to_string()
-}
-
-/// Digest of a directory's volume-aware identity (device, inode and
-/// filesystem identifier); `None` when it is absent or cannot be identified.
-pub(crate) fn identity_digest(path: &Path) -> Option<String> {
-    let encoded = rotation_debt::DirectoryIdentity::capture(path)
-        .and_then(|identity| identity.encode())
-        .ok()?;
-    let digest = format!("{:x}", Sha256::digest(&encoded));
-    Some(digest[..32].to_string())
-}
-
-fn parse<T: serde::de::DeserializeOwned>(raw: Option<&str>) -> Option<T> {
-    raw.and_then(|value| serde_json::from_str::<Option<T>>(value).ok().flatten())
-}
-
-/// The inventory a foreground budget check uses in place of its own, when
-/// `measurement` still describes the store at `store`. Called with the lease
-/// held, after rotation recovery, so a store rotated since the walk has a
-/// different identity and the measurement is ignored.
-pub(super) fn inventory_for_current_store(
-    measurement: &SharedCacheMeasurement,
-    store: &Path,
-    budget: u64,
-) -> Option<SharedCacheInventory> {
-    if identity_digest(store) != measurement.store_identity {
-        crate::phase_telemetry::add(
-            "preparation_cache_measurement_ignored_store_changed",
-            Duration::ZERO,
-        );
-        return None;
-    }
-    if !measurement.decides(budget) {
-        return None;
-    }
-    Some(
-        match (measurement.store_identity.is_some(), measurement.complete) {
-            (false, _) => SharedCacheInventory::Absent,
-            (true, true) => SharedCacheInventory::Complete {
-                bytes: measurement.bytes,
-            },
-            (true, false) => SharedCacheInventory::OverBudget {
-                observed_bytes_lower_bound: measurement.bytes,
-            },
-        },
-    )
-}
-
-impl Broker {
-    fn read_measurement_request(&self) -> (Option<String>, Option<SharedCacheMeasurementRequest>) {
-        let raw = self.store_ref().meta_get(REQUEST_KEY).ok().flatten();
-        let request = parse(raw.as_deref());
-        (raw, request)
-    }
-
-    fn read_measurement_result(&self) -> (Option<String>, Option<SharedCacheMeasurement>) {
-        let raw = self.store_ref().meta_get(RESULT_KEY).ok().flatten();
-        let result = parse(raw.as_deref());
-        (raw, result)
-    }
-
-    fn read_deadline_wait(&self, cache_root_key: &str) -> Option<DeadlineWait> {
-        parse(
-            self.store_ref()
-                .meta_get(&deadline_wait_key(cache_root_key))
-                .ok()
-                .flatten()
-                .as_deref(),
-        )
-    }
-
-    fn write_deadline_wait(&mut self, cache_root_key: &str, wait: Option<&DeadlineWait>) {
-        let written = serde_json::to_string(&wait)
-            .map_err(|error| error.to_string())
-            .and_then(|value| {
-                self.store()
-                    .meta_set(&deadline_wait_key(cache_root_key), &value)
-                    .map_err(|error| error.to_string())
-            });
-        crate::warn_unrecorded("record the measurement's wait after a deadline", written);
-    }
-
-    /// The deadline record of the live store at `cache_root`/`repository`,
-    /// whether or not its wait is over.
-    fn deadline_wait_of_store(&self, repository: &str, cache_root: &Path) -> Option<DeadlineWait> {
-        let key = cache_root_key(cache_root);
-        let wait = self.read_deadline_wait(&key)?;
-        let store_identity = identity_digest(&cache_root.join(repository))?;
-        wait.is_for(repository, &key, &store_identity)
-            .then_some(wait)
-    }
-
-    /// Whether `request` waits after a deadline of a store that another one
-    /// has replaced since. An absent or unreadable store is not another one.
-    fn deadline_wait_is_obsolete(
-        &self,
-        request: &SharedCacheMeasurementRequest,
-        cache_root: &Path,
-    ) -> bool {
-        self.read_deadline_wait(&request.cache_root_key)
-            .is_some_and(|wait| {
-                request.retry_after_ms == Some(wait.until_ms)
-                    && wait.repository == request.repository
-                    && wait.cache_root_key == request.cache_root_key
-                    && identity_digest(&cache_root.join(&request.repository))
-                        .is_some_and(|live| live != wait.store_identity)
-            })
-    }
-
-    /// A walk of `store_identity` reached its deadline at `now`: record and
-    /// return how long the store waits.
-    fn begin_deadline_wait(
-        &mut self,
-        request: &SharedCacheMeasurementRequest,
-        store_identity: &str,
-        now: i64,
-    ) -> i64 {
-        let consecutive = self
-            .read_deadline_wait(&request.cache_root_key)
-            .filter(|wait| {
-                wait.is_for(&request.repository, &request.cache_root_key, store_identity)
-            })
-            .map_or(1, |wait| wait.consecutive.saturating_add(1));
-        let delay = deadline_wait_ms(consecutive);
-        let wait = DeadlineWait {
-            repository: request.repository.clone(),
-            cache_root_key: request.cache_root_key.clone(),
-            store_identity: store_identity.to_string(),
-            consecutive,
-            until_ms: now.saturating_add(delay),
-        };
-        self.write_deadline_wait(&request.cache_root_key, Some(&wait));
-        crate::phase_telemetry::add(
-            "preparation_cache_measurement_deadline_wait_set",
-            Duration::ZERO,
-        );
-        delay
-    }
-
-    /// The store `store_identity` under the cache root was rotated away or
-    /// measured: its wait is over and its next deadline a first one. A wait
-    /// of another repository, root or store stays.
-    pub(super) fn end_deadline_wait(
-        &mut self,
-        repository: &str,
-        cache_root_key: &str,
-        store_identity: Option<&str>,
-    ) {
-        let ended = store_identity.is_some_and(|identity| {
-            self.read_deadline_wait(cache_root_key)
-                .is_some_and(|wait| wait.is_for(repository, cache_root_key, identity))
-        });
-        if ended {
-            self.write_deadline_wait(cache_root_key, None);
-        }
-    }
-
-    /// The pending background measurement request, if any.
-    pub(crate) fn shared_cache_measurement_request(&self) -> Option<SharedCacheMeasurementRequest> {
-        self.read_measurement_request().1
-    }
-
-    /// The last completed background measurement, if any.
-    pub(crate) fn shared_cache_measurement_result(&self) -> Option<SharedCacheMeasurement> {
-        self.read_measurement_result().1
-    }
-
-    /// Whether a request is waiting, not running and not backing off. One
-    /// metadata read, cheap enough for worker admission on every broker open.
-    pub(crate) fn shared_cache_measurement_due(&self, now: i64) -> bool {
-        self.shared_cache_measurement_request()
-            .is_some_and(|request| request.due(now))
-    }
-
-    /// Whether a measurement of `repository`'s store under `cache_root` is
-    /// queued or running and can be expected to answer soon: a due
-    /// foreground budget check then leaves the answer to it instead of
-    /// taking the cache alone. A request whose walks keep failing, that
-    /// backs off for long, or that has waited for hours is not counted on.
-    pub(crate) fn shared_cache_measurement_pending(
-        &self,
-        repository: &str,
-        cache_root: &Path,
-        now: i64,
-    ) -> bool {
-        self.shared_cache_measurement_request()
-            .is_some_and(|request| {
-                request.repository == repository
-                    && request.cache_root_key == cache_root_key(cache_root)
-                    && request.expected_soon(now)
-            })
-    }
-
-    /// The status view, or `None` when nothing was ever queued or measured.
-    pub(crate) fn shared_cache_measurement_status(&self) -> Option<SharedCacheMeasurementStatus> {
-        let request = self.shared_cache_measurement_request();
-        let result = self.shared_cache_measurement_result();
-        if request.is_none() && result.is_none() {
-            return None;
-        }
-        let now = now_ms();
-        Some(SharedCacheMeasurementStatus {
-            result_fresh: result.as_ref().is_some_and(|result| result.fresh(now)),
-            running: request.as_ref().is_some_and(|request| request.running(now)),
-            request,
-            result,
-        })
-    }
-
-    /// Drop the request and the result: the store they describe was, or may
-    /// have been, rotated away. A deadline wait stays, bound to its store's
-    /// identity; see [`Self::end_deadline_wait`].
-    pub(crate) fn forget_shared_cache_measurement(&mut self) {
-        for key in [REQUEST_KEY, RESULT_KEY] {
-            let written = self
-                .store()
-                .meta_set(key, "null")
-                .map_err(|error| error.to_string());
-            crate::warn_unrecorded("forget the shared-cache background measurement", written);
-        }
-    }
-
-    /// A measurement of `repository`'s store under `cache_root` that is within
-    /// its trust, bound to the root's current identity, and decides `budget`.
-    /// The store's identity is checked later, under the lease.
-    pub(crate) fn fresh_shared_cache_measurement(
-        &self,
-        repository: &str,
-        cache_root: &Path,
-        budget: u64,
-        now: i64,
-    ) -> Option<SharedCacheMeasurement> {
-        let result = self.shared_cache_measurement_result()?;
-        if result.repository != repository || result.cache_root_key != cache_root_key(cache_root) {
-            return None;
-        }
-        if !result.fresh(now) || !result.decides(budget) {
-            return None;
-        }
-        let root_identity = identity_digest(cache_root);
-        if root_identity.is_none() || result.root_identity != root_identity {
-            crate::phase_telemetry::add(
-                "preparation_cache_measurement_ignored_root_changed",
-                Duration::ZERO,
-            );
-            return None;
-        }
-        Some(result)
-    }
-
-    /// Queue (or coalesce into the pending) measurement of `repository`'s
-    /// store under `cache_root`. Returns whether the request is durable. A
-    /// coalesce keeps a running walk's marker and attempt, so the walk still
-    /// clears or updates the request it started. A deadline's wait holds for a
-    /// new and a coalesced request alike, until the store's identity changes.
-    pub(crate) fn queue_shared_cache_measurement(
-        &mut self,
-        repository: &str,
-        cache_root: &Path,
-        budget_bytes: u64,
-        reason: &str,
-    ) -> bool {
-        let key = cache_root_key(cache_root);
-        let root_identity = identity_digest(cache_root);
-        for _ in 0..CAS_ATTEMPTS {
-            let (raw, existing) = self.read_measurement_request();
-            let now = now_ms();
-            let (request, counter) = match existing {
-                Some(mut pending)
-                    if pending.repository == repository
-                        && pending.cache_root_key == key
-                        && !self.deadline_wait_is_obsolete(&pending, cache_root) =>
-                {
-                    pending.times_queued = pending.times_queued.saturating_add(1);
-                    pending.budget_bytes = budget_bytes;
-                    pending.root_identity = root_identity.clone();
-                    // A confirming walk keeps its purpose.
-                    if pending.reason != "confirm_over_budget" {
-                        pending.reason = reason.to_string();
-                    }
-                    (pending, "preparation_cache_measurement_coalesced")
-                }
-                _ => {
-                    // `unanswered_deadlines` keeps a budget check from
-                    // counting on a walk that has not been able to answer.
-                    let wait = self.deadline_wait_of_store(repository, cache_root);
-                    (
-                        SharedCacheMeasurementRequest {
-                            schema: REQUEST_SCHEMA.into(),
-                            repository: repository.to_string(),
-                            cache_root_key: key.clone(),
-                            root_identity: root_identity.clone(),
-                            budget_bytes,
-                            reason: reason.to_string(),
-                            queued_at_ms: now,
-                            times_queued: 1,
-                            attempts: 0,
-                            retry_after_ms: wait.as_ref().and_then(|wait| wait.until(now)),
-                            last_interruption: None,
-                            running_since_ms: None,
-                            running_pid: None,
-                            consecutive_failures: 0,
-                            failure_store_identity: None,
-                            unanswered_deadlines: wait.map_or(0, |wait| wait.consecutive),
-                        },
-                        "preparation_cache_measurement_queued",
-                    )
-                }
-            };
-            match self.replace_measurement_request(raw.as_deref(), Some(&request)) {
-                Ok(true) => {
-                    crate::phase_telemetry::add(counter, Duration::ZERO);
-                    return true;
-                }
-                Ok(false) => continue,
-                Err(error) => {
-                    crate::warn_unrecorded(
-                        "queue the shared-cache background measurement",
-                        Err::<(), _>(error),
-                    );
-                    return false;
-                }
-            }
-        }
-        false
-    }
-
-    /// Compare-and-set the request; `None` writes `null` (no request).
-    fn replace_measurement_request(
-        &mut self,
-        expected: Option<&str>,
-        request: Option<&SharedCacheMeasurementRequest>,
-    ) -> Result<bool, String> {
-        let value = serde_json::to_string(&request).map_err(|error| error.to_string())?;
-        self.store()
-            .meta_compare_and_set(REQUEST_KEY, expected, &value)
-            .map_err(|error| error.to_string())
-    }
-
-    /// The walker's final write: applied only while the request is still the
-    /// one this walk marked running (same attempt and start), whatever a
-    /// prepare coalesced into it meanwhile. Returns whether it was applied.
-    fn finish_measurement_request(
-        &mut self,
-        attempt: u64,
-        running_since_ms: i64,
-        update: impl Fn(SharedCacheMeasurementRequest) -> Option<SharedCacheMeasurementRequest>,
-    ) -> bool {
-        for _ in 0..CAS_ATTEMPTS {
-            let (raw, current) = self.read_measurement_request();
-            let Some(current) = current.filter(|current| {
-                current.attempts == attempt && current.running_since_ms == Some(running_since_ms)
-            }) else {
-                // Dropped by a rotation, or taken over as stale.
-                return false;
-            };
-            let next = update(current).map(|mut next| {
-                next.running_since_ms = None;
-                next.running_pid = None;
-                next
-            });
-            match self.replace_measurement_request(raw.as_deref(), next.as_ref()) {
-                Ok(true) => return true,
-                Ok(false) => continue,
-                Err(error) => {
-                    crate::warn_unrecorded(
-                        "finish the shared-cache background measurement request",
-                        Err::<(), _>(error),
-                    );
-                    return false;
-                }
-            }
-        }
-        false
-    }
-
-    /// After a foreground budget check: note a decision taken from a
-    /// background measurement and queue what the outcome calls for.
-    pub(crate) fn follow_up_shared_cache_budget_check(
-        &mut self,
-        outcome: Option<&str>,
-        repository: &str,
-        cache_root: &Path,
-        budget_bytes: u64,
-        used: Option<&SharedCacheMeasurement>,
-    ) -> Option<SharedCacheBackgroundMeasurementReport> {
-        let outcome = outcome?;
-        let now = now_ms();
-        if let Some(measurement) = used.filter(|_| outcome.ends_with("_background")) {
-            self.note_shared_cache_measurement_used(now);
-            let age_ms = measurement.age_ms(now);
-            let decided_by = SharedCacheMeasurementUse {
-                outcome: measurement.outcome,
-                bytes: measurement.bytes,
-                entries: measurement.entries,
-                complete: measurement.complete,
-                completed_at_ms: measurement.completed_at_ms,
-                age_ms,
-            };
-            // A rotated store needs no refresh. A kept one is still too large
-            // to measure in the foreground: refresh it in the last quarter of
-            // its trust, so the next checks find a fresh result without a
-            // full walk every hour.
-            let refresh_due =
-                age_ms.saturating_mul(4) >= measurement.trusted_for_ms.saturating_mul(3);
-            let queued = (outcome == "within_budget_background"
-                && refresh_due
-                && self.queue_shared_cache_measurement(
-                    repository,
-                    cache_root,
-                    budget_bytes,
-                    "refresh",
-                ))
-            .then(|| "refresh".to_string());
-            return Some(SharedCacheBackgroundMeasurementReport {
-                decided_by: Some(decided_by),
-                queued,
-            });
-        }
-        if outcome.starts_with("inconclusive") {
-            let queued = self
-                .queue_shared_cache_measurement(repository, cache_root, budget_bytes, outcome)
-                .then(|| outcome.to_string());
-            return queued.map(|queued| SharedCacheBackgroundMeasurementReport {
-                decided_by: None,
-                queued: Some(queued),
-            });
-        }
-        None
-    }
-
-    fn note_shared_cache_measurement_used(&mut self, now: i64) {
-        let (Some(raw), Some(mut result)) = self.read_measurement_result() else {
-            return;
-        };
-        result.used_at_ms = Some(now);
-        result.times_used = result.times_used.saturating_add(1);
-        let written = serde_json::to_string(&result)
-            .map_err(|error| error.to_string())
-            .and_then(|value| {
-                self.store()
-                    .meta_compare_and_set(RESULT_KEY, Some(&raw), &value)
-                    .map(|_| ())
-                    .map_err(|error| error.to_string())
-            });
-        crate::warn_unrecorded("record the shared-cache measurement use", written);
-    }
-
-    /// An interrupted walk breaks a run of over-budget walks: the next one
-    /// must be confirmed again.
-    fn reset_over_budget_confirmation(&mut self) {
-        let (Some(raw), Some(mut result)) = self.read_measurement_result() else {
-            return;
-        };
-        if result.outcome != MeasurementOutcome::OverBudget || result.over_budget_walks == 0 {
-            return;
-        }
-        result.over_budget_walks = 0;
-        result.over_budget_confirmed = false;
-        let written = serde_json::to_string(&result)
-            .map_err(|error| error.to_string())
-            .and_then(|value| {
-                self.store()
-                    .meta_compare_and_set(RESULT_KEY, Some(&raw), &value)
-                    .map(|_| ())
-                    .map_err(|error| error.to_string())
-            });
-        crate::warn_unrecorded("reset the over-budget confirmation", written);
-    }
-
-    /// Update the repeated-inconclusive record after a background walk: a
-    /// result that decides resets it (the status notice clears), anything
-    /// else is noted in it so the notice says why it is still unmeasured.
-    fn note_background_measurement_on_inconclusive_record(
-        &mut self,
-        settled: Option<&SharedCacheMeasurement>,
-        note: String,
-    ) {
-        let Some(mut record) = self
-            .store_ref()
-            .meta_get(super::SHARED_CACHE_INVENTORY_INCONCLUSIVE_KEY)
-            .ok()
-            .flatten()
-            .and_then(|value| {
-                serde_json::from_str::<SharedCacheInventoryInconclusive>(&value).ok()
-            })
-        else {
-            return;
-        };
-        if record.consecutive == 0 {
-            return;
-        }
-        if let Some(settled) = settled {
-            record.consecutive = 0;
-            record.last_at_ms = settled.completed_at_ms;
-            record.outcome = format!("{}_background", settled.outcome.as_str());
-            record.entries_seen = settled.entries;
-            record.bytes_seen = settled.bytes;
-            record.elapsed_ms = settled.duration_ms;
-        }
-        record.background_measurement = Some(note);
-        let written = serde_json::to_string(&record)
-            .map_err(|error| error.to_string())
-            .and_then(|value| {
-                self.store()
-                    .meta_set(super::SHARED_CACHE_INVENTORY_INCONCLUSIVE_KEY, &value)
-                    .map_err(|error| error.to_string())
-            });
-        crate::warn_unrecorded("record the background measurement on the notice", written);
-    }
-
-    /// The measurement lane of the detached `gc` artifact worker. Runs at most
-    /// one walk, never holds the cache lease, and leaves the request durable
-    /// whenever it cannot finish.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn run_preparation_cache_measurement_lane(
-        &mut self,
-        host_lock_directory: Option<&Path>,
-    ) -> Result<MeasurementLaneOutcome, BrokerOpError> {
-        if !self.shared_cache_measurement_due(now_ms()) {
-            return Ok(MeasurementLaneOutcome::NotDue);
-        }
-        // A root that can no longer be resolved is reported as changed.
-        let bindings = self
-            .preparation_cache_root_bindings_for_maintenance()
-            .unwrap_or_default();
-        let resource_db_path = self.storage_context().host_resource_db_path.clone();
-        self.run_preparation_cache_measurement_lane_with(
-            host_lock_directory,
-            &bindings,
-            resource_db_path.as_deref(),
-        )
-    }
-
-    /// [`Self::run_preparation_cache_measurement_lane`] against explicit
-    /// cache-root bindings and host resource database.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn run_preparation_cache_measurement_lane_with(
-        &mut self,
-        host_lock_directory: Option<&Path>,
-        bindings: &[crate::broker::PreparationCacheRootBinding],
-        resource_db_path: Option<&Path>,
-    ) -> Result<MeasurementLaneOutcome, BrokerOpError> {
-        self.run_preparation_cache_measurement_lane_hooked(
-            host_lock_directory,
-            bindings,
-            resource_db_path,
-            MAX_WALK_DURATION,
-            &mut |_| {},
-        )
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn run_preparation_cache_measurement_lane_hooked(
-        &mut self,
-        host_lock_directory: Option<&Path>,
-        bindings: &[crate::broker::PreparationCacheRootBinding],
-        resource_db_path: Option<&Path>,
-        max_elapsed: Duration,
-        before_open: &mut dyn FnMut(super::SharedCacheScanOpenTarget),
-    ) -> Result<MeasurementLaneOutcome, BrokerOpError> {
-        let now = now_ms();
-        let (raw, Some(mut request)) = self.read_measurement_request() else {
-            return Ok(MeasurementLaneOutcome::NotDue);
-        };
-        if request.running(now) {
-            // Another worker walks for it: never write over its request.
-            crate::phase_telemetry::add(
-                "preparation_cache_measurement_already_running",
-                Duration::ZERO,
-            );
-            return Ok(MeasurementLaneOutcome::AlreadyRunning);
-        }
-        if request
-            .retry_after_ms
-            .is_some_and(|after| still_waiting(after, now))
-        {
-            return Ok(MeasurementLaneOutcome::NotDue);
-        }
-        let binding = bindings
-            .iter()
-            .find(|binding| cache_root_key(&binding.path) == request.cache_root_key);
-        if let Some((wait, until)) = binding
-            .and_then(|binding| self.deadline_wait_of_store(&request.repository, &binding.path))
-            .and_then(|wait| wait.until(now).map(|until| (wait, until)))
-        {
-            // The request lost its wait (written over by an older broker or a
-            // walk that took it over): restore it instead of walking.
-            crate::phase_telemetry::add(
-                "preparation_cache_measurement_deadline_wait_restored",
-                Duration::ZERO,
-            );
-            request.retry_after_ms = Some(until);
-            request.unanswered_deadlines = wait.consecutive;
-            request.running_since_ms = None;
-            request.running_pid = None;
-            let written = self.replace_measurement_request(raw.as_deref(), Some(&request));
-            crate::warn_unrecorded(
-                "restore the measurement's wait after a deadline",
-                written.map(|_| ()),
-            );
-            return Ok(MeasurementLaneOutcome::NotDue);
-        }
-        let took_over = request.running_since_ms.is_some();
-        let _lane = crate::phase_telemetry::span("preparation_cache_measurement_lane");
-        let _host_slot = match acquire_host_measurement_slot(host_lock_directory) {
-            HostMeasurementSlot::Held(lock) => lock,
-            busy_or_unavailable => {
-                let (counter, retry, outcome) = match busy_or_unavailable {
-                    HostMeasurementSlot::Busy => (
-                        "preparation_cache_measurement_host_busy",
-                        RETRY_AFTER_HOST_BUSY_MS,
-                        MeasurementLaneOutcome::HostBusy,
-                    ),
-                    _ => (
-                        "preparation_cache_measurement_host_lock_unavailable",
-                        RETRY_AFTER_INTERRUPTION_MS,
-                        MeasurementLaneOutcome::HostLockUnavailable,
-                    ),
-                };
-                crate::phase_telemetry::add(counter, Duration::ZERO);
-                request.retry_after_ms = Some(now.saturating_add(retry));
-                let written = self.replace_measurement_request(raw.as_deref(), Some(&request));
-                crate::warn_unrecorded(
-                    "defer the shared-cache background measurement",
-                    written.map(|_| ()),
-                );
-                return Ok(outcome);
-            }
-        };
-        let running_since_ms = now_ms();
-        request.attempts = request.attempts.saturating_add(1);
-        request.retry_after_ms = None;
-        request.running_since_ms = Some(running_since_ms);
-        request.running_pid = Some(std::process::id());
-        let attempt = request.attempts;
-        if !self
-            .replace_measurement_request(raw.as_deref(), Some(&request))
-            .unwrap_or(false)
-        {
-            // Another worker or a prepare changed it meanwhile: next pass.
-            return Ok(MeasurementLaneOutcome::NotDue);
-        }
-        if took_over {
-            crate::phase_telemetry::add(
-                "preparation_cache_measurement_took_over_stale",
-                Duration::ZERO,
-            );
-        }
-        crate::phase_telemetry::add(
-            if attempt > 1 {
-                "preparation_cache_measurement_restarted"
-            } else {
-                "preparation_cache_measurement_started"
-            },
-            Duration::ZERO,
-        );
-        let cpu_before = thread_cpu_time();
-        let pacing_before = unattended_pacing::current_summary(now_ms());
-        let started = Instant::now();
-        let run = match binding {
-            None => Err(Interrupted::new(
-                MeasurementInterruptionReason::RootChanged,
-                Some("the cache root is no longer bound to this repository".into()),
-            )),
-            Some(binding) => match binding.validate() {
-                Err(_) => Err(Interrupted::new(
-                    MeasurementInterruptionReason::RootUnavailable,
-                    Some("the captured cache root changed".into()),
-                )),
-                Ok(()) => measure_store(MeasureRequest {
-                    cache_root: &binding.path,
-                    binding_identity: binding.identity.as_deref(),
-                    expected_root_identity: request.root_identity.as_deref(),
-                    repository: &request.repository,
-                    budget: request.budget_bytes,
-                    resource_db_path,
-                    max_elapsed,
-                    before_open,
-                }),
-            },
-        };
-        let duration = started.elapsed();
-        let duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
-        let pacing_after = unattended_pacing::current_summary(now_ms());
-        let pause = |pick: fn(&unattended_pacing::UnattendedPacingSummary) -> u64| {
-            pacing_after
-                .as_ref()
-                .map_or(0, pick)
-                .saturating_sub(pacing_before.as_ref().map_or(0, pick))
-        };
-        let memory_pause_ms = pause(|summary| summary.memory_pause_ms);
-        let load_pause_ms = pause(|summary| summary.load_pause_ms);
-        let scan_sleep_ms = pause(|summary| summary.scan_limiter_sleep_ms);
-        crate::phase_telemetry::add("preparation_cache_measurement_walk", duration);
-        if let Some(cpu) = thread_cpu_time()
-            .zip(cpu_before)
-            .and_then(|(after, before)| after.checked_sub(before))
-        {
-            crate::phase_telemetry::add("preparation_cache_measurement_walk_cpu", cpu);
-        }
-        let (walked_entries, walked_bytes) = match &run {
-            Ok(measured) => (measured.entries, measured.bytes),
-            Err(interrupted) => (interrupted.entries, interrupted.bytes),
-        };
-        crate::phase_telemetry::attach(
-            "preparation_cache_measurement_progress",
-            serde_json::json!({ "entries": walked_entries, "bytes": walked_bytes }),
-        );
-        crate::phase_telemetry::add(
-            "preparation_cache_measurement_pacer_memory_pause",
-            Duration::from_millis(memory_pause_ms),
-        );
-        crate::phase_telemetry::add(
-            "preparation_cache_measurement_pacer_load_wait",
-            Duration::from_millis(load_pause_ms),
-        );
-        crate::phase_telemetry::add(
-            "preparation_cache_measurement_scan_limiter_sleep",
-            Duration::from_millis(scan_sleep_ms),
-        );
-        let completed_at_ms = now_ms();
-        match run {
-            Ok(measured) => {
-                let per_second = |count: u64| {
-                    count
-                        .saturating_mul(1_000)
-                        .checked_div(duration_ms.max(1))
-                        .unwrap_or(0)
-                };
-                let previous = self.shared_cache_measurement_result();
-                let mut result = SharedCacheMeasurement {
-                    schema: RESULT_SCHEMA.into(),
-                    repository: request.repository.clone(),
-                    cache_root_key: request.cache_root_key.clone(),
-                    root_identity: measured.root_identity,
-                    store_identity: measured.store_identity,
-                    budget_bytes: request.budget_bytes,
-                    outcome: measured.outcome,
-                    complete: measured.complete,
-                    bytes: measured.bytes,
-                    entries: measured.entries,
-                    skipped_entries: measured.skipped,
-                    concurrent_activity: measured.concurrent_activity,
-                    over_budget_walks: 0,
-                    over_budget_confirmed: false,
-                    started_at_ms: running_since_ms,
-                    completed_at_ms,
-                    duration_ms,
-                    entries_per_second: per_second(measured.entries),
-                    bytes_per_second: per_second(measured.bytes),
-                    pacer_memory_pause_ms: memory_pause_ms,
-                    pacer_load_pause_ms: load_pause_ms,
-                    pacer_scan_limiter_sleep_ms: scan_sleep_ms,
-                    attempt,
-                    trusted_for_ms: MIN_TRUST_MS,
-                    trust_reason: String::new(),
-                    used_at_ms: None,
-                    times_used: 0,
-                };
-                if result.outcome == MeasurementOutcome::OverBudget {
-                    let earlier = previous
-                        .as_ref()
-                        .filter(|previous| {
-                            previous.outcome == MeasurementOutcome::OverBudget
-                                && previous.same_store(&result)
-                        })
-                        .map_or(0, |previous| previous.over_budget_walks);
-                    result.over_budget_walks = earlier.saturating_add(1);
-                    result.over_budget_confirmed =
-                        result.over_budget_walks >= OVER_BUDGET_CONFIRMATIONS;
-                }
-                let (trusted_for_ms, trust_reason) = trust_for(previous.as_ref(), &result);
-                result.trusted_for_ms = trusted_for_ms;
-                result.trust_reason = trust_reason.to_string();
-                let value = serde_json::to_string(&result)?;
-                self.store().meta_set(RESULT_KEY, &value)?;
-                // Any completed walk of the waiting store ends its wait, an
-                // unconfirmed over budget included; an absent store does not.
-                self.end_deadline_wait(
-                    &result.repository,
-                    &result.cache_root_key,
-                    result.store_identity.as_deref(),
-                );
-                let awaiting_confirmation = result.outcome == MeasurementOutcome::OverBudget
-                    && !result.over_budget_confirmed;
-                // Clear the request (a coalesce during the walk is answered
-                // by it), or turn it into the confirming walk.
-                self.finish_measurement_request(attempt, running_since_ms, |current| {
-                    awaiting_confirmation.then(|| SharedCacheMeasurementRequest {
-                        reason: "confirm_over_budget".into(),
-                        queued_at_ms: completed_at_ms,
-                        times_queued: 1,
-                        attempts: 0,
-                        retry_after_ms: Some(completed_at_ms.saturating_add(CONFIRMATION_DELAY_MS)),
-                        last_interruption: None,
-                        consecutive_failures: 0,
-                        failure_store_identity: None,
-                        unanswered_deadlines: 0,
-                        ..current
-                    })
-                });
-                crate::phase_telemetry::add(
-                    match (result.outcome, result.over_budget_confirmed) {
-                        (MeasurementOutcome::WithinBudget, _) => {
-                            "preparation_cache_measurement_completed_within_budget"
-                        }
-                        (MeasurementOutcome::OverBudget, true) => {
-                            "preparation_cache_measurement_completed_over_budget"
-                        }
-                        (MeasurementOutcome::OverBudget, false) => {
-                            "preparation_cache_measurement_completed_over_budget_unconfirmed"
-                        }
-                        (MeasurementOutcome::WithinMargin, _) => {
-                            "preparation_cache_measurement_completed_within_margin"
-                        }
-                    },
-                    Duration::ZERO,
-                );
-                if result.concurrent_activity {
-                    crate::phase_telemetry::add(
-                        "preparation_cache_measurement_concurrent_activity",
-                        Duration::ZERO,
-                    );
-                }
-                let summary = format!(
-                    "{} ({} bytes, {} entries{}{})",
-                    result.outcome.as_str(),
-                    result.bytes,
-                    result.entries,
-                    if result.complete {
-                        ""
-                    } else {
-                        ", stopped once over the margin"
-                    },
-                    if result.concurrent_activity {
-                        ", concurrent activity"
-                    } else {
-                        ""
-                    }
-                );
-                let settles = result.outcome == MeasurementOutcome::WithinBudget
-                    || result.over_budget_confirmed;
-                if result.over_budget_confirmed
-                    && let Some(binding) = binding
-                {
-                    self.make_shared_cache_budget_check_due(&binding.path, completed_at_ms);
-                }
-                self.note_background_measurement_on_inconclusive_record(
-                    settles.then_some(&result),
-                    if settles {
-                        format!("settled by a background measurement: {summary}")
-                    } else if awaiting_confirmation {
-                        format!(
-                            "a background measurement found {summary}; a confirming walk is queued before any rotation"
-                        )
-                    } else {
-                        format!(
-                            "a background measurement found {summary}: over the budget but within the {BACKGROUND_MARGIN_PERCENT}% margin, so the store is kept"
-                        )
-                    },
-                );
-                Ok(MeasurementLaneOutcome::Completed(result))
-            }
-            Err(interrupted) => {
-                crate::phase_telemetry::add(interrupted.reason.counter(), Duration::ZERO);
-                let interruption = SharedCacheMeasurementInterruption {
-                    reason: interrupted.reason,
-                    detail: interrupted.detail.clone(),
-                    at_ms: completed_at_ms,
-                    attempt,
-                    entries: interrupted.entries,
-                    bytes: interrupted.bytes,
-                    duration_ms,
-                    pacer_memory_pause_ms: memory_pause_ms,
-                    pacer_load_pause_ms: load_pause_ms,
-                };
-                self.reset_over_budget_confirmation();
-                let reason = interrupted.reason;
-                let store_identity = interrupted.store_identity.clone();
-                let deadline_delay = store_identity
-                    .as_deref()
-                    .filter(|_| reason == MeasurementInterruptionReason::Deadline)
-                    .map(|identity| self.begin_deadline_wait(&request, identity, completed_at_ms));
-                let mut retry_after_ms = None;
-                self.finish_measurement_request(attempt, running_since_ms, |mut current| {
-                    if reason.drops_request() {
-                        return None;
-                    }
-                    let mut delay = RETRY_AFTER_INTERRUPTION_MS;
-                    if reason.backs_off() {
-                        // Reset when the store changed since the last failure.
-                        current.consecutive_failures =
-                            if current.failure_store_identity == store_identity {
-                                current.consecutive_failures.saturating_add(1)
-                            } else {
-                                1
-                            };
-                        current.failure_store_identity = store_identity.clone();
-                        delay = deadline_delay
-                            .unwrap_or_else(|| retry_delay_ms(current.consecutive_failures));
-                    }
-                    current.retry_after_ms = Some(completed_at_ms.saturating_add(delay));
-                    current.last_interruption = Some(interruption.clone());
-                    Some(current)
-                });
-                if !reason.drops_request() {
-                    retry_after_ms = self
-                        .shared_cache_measurement_request()
-                        .and_then(|request| request.retry_after_ms);
-                }
-                self.note_background_measurement_on_inconclusive_record(
-                    None,
-                    format!(
-                        "background measurement attempt {attempt} interrupted ({}) after {} entries and {} bytes{}",
-                        interruption.reason.as_str(),
-                        interruption.entries,
-                        interruption.bytes,
-                        match retry_after_ms {
-                            _ if reason.drops_request() => {
-                                "; the next inconclusive check queues the current root".to_string()
-                            }
-                            Some(after) => format!("; it restarts after {after} (ms since epoch)"),
-                            None => String::new(),
-                        }
-                    ),
-                );
-                Ok(MeasurementLaneOutcome::Interrupted(interruption))
-            }
-        }
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    pub(crate) fn run_preparation_cache_measurement_lane(
-        &mut self,
-        _host_lock_directory: Option<&Path>,
-    ) -> Result<MeasurementLaneOutcome, BrokerOpError> {
-        Ok(MeasurementLaneOutcome::NotDue)
-    }
-
-    /// Make the next budget check due (not overdue) so an over-budget store
-    /// rotates at the next prepare that finds the cache free.
-    fn make_shared_cache_budget_check_due(&mut self, cache_root: &Path, now: i64) {
-        let key = super::shared_cache_budget_checked_key(cache_root);
-        let due_at = now.saturating_sub(SHARED_CACHE_BUDGET_CHECK_INTERVAL_MS);
-        let current = self
-            .store_ref()
-            .meta_get(&key)
-            .ok()
-            .flatten()
-            .and_then(|value| value.parse::<i64>().ok());
-        if current.is_some_and(|checked| checked <= due_at) {
-            return;
-        }
-        let written = self
-            .store()
-            .meta_set(&key, &due_at.to_string())
-            .map_err(|error| error.to_string());
-        crate::warn_unrecorded("make the shared-cache budget check due", written);
-    }
-}
-
-/// Back-off after the `failures`-th consecutive failed walk of one store, when
-/// it was refused: 10 minutes, doubling, at most a day. A deadline has its own
-/// wait ([`deadline_wait_ms`]).
-pub(crate) fn retry_delay_ms(failures: u32) -> i64 {
-    let doublings = failures.saturating_sub(1).min(16);
-    RETRY_AFTER_INTERRUPTION_MS
-        .saturating_mul(1_i64 << doublings)
-        .min(MAX_RETRY_AFTER_MS)
-}
-
 enum HostMeasurementSlot {
     Held(crate::file_lock::ExclusiveFileLock),
     /// No host state directory could hold the lock. The repository worker
@@ -1556,22 +450,6 @@ enum HostMeasurementSlot {
     /// serialise it: the lane skips the measurement instead.
     Unavailable,
     Busy,
-}
-
-fn acquire_host_measurement_slot(directory: Option<&Path>) -> HostMeasurementSlot {
-    let Some(directory) = directory else {
-        return HostMeasurementSlot::Unavailable;
-    };
-    if std::fs::create_dir_all(directory).is_err() {
-        return HostMeasurementSlot::Unavailable;
-    }
-    match crate::file_lock::open_lock_file(&directory.join(HOST_LOCK_FILE))
-        .and_then(crate::file_lock::ExclusiveFileLock::try_acquire)
-    {
-        Ok(Some(lock)) => HostMeasurementSlot::Held(lock),
-        Ok(None) => HostMeasurementSlot::Busy,
-        Err(_) => HostMeasurementSlot::Unavailable,
-    }
 }
 
 #[derive(Debug)]
@@ -1582,18 +460,6 @@ struct Interrupted {
     bytes: u64,
     /// The store's identity when the walk began, for the failure back-off.
     store_identity: Option<String>,
-}
-
-impl Interrupted {
-    fn new(reason: MeasurementInterruptionReason, detail: Option<String>) -> Self {
-        Self {
-            reason,
-            detail,
-            entries: 0,
-            bytes: 0,
-            store_identity: None,
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -1619,182 +485,6 @@ struct MeasureRequest<'a> {
     /// Called before each directory open; tests use it to change the tree.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     before_open: &'a mut dyn FnMut(super::SharedCacheScanOpenTarget),
-}
-
-/// Whether a `prepare` of `repository` reports holding the shared cache now:
-/// one small directory read beside the host resource database.
-fn prepare_holds_cache(resource_db_path: Option<&Path>, repository: &str) -> bool {
-    resource_db_path.is_some_and(|path| {
-        super::cache_activity::read_current(path, Some(repository), None, now_ms())
-            .iter()
-            .any(|record| record.operation.holds_cache())
-    })
-}
-
-/// Walk one repository's store without a lease. See the module comment for
-/// why the result is consistent enough to decide whether a rotation is due.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn measure_store(request: MeasureRequest<'_>) -> Result<Measured, Interrupted> {
-    use std::cell::Cell;
-
-    use super::{
-        SHARED_CACHE_SCAN_MAX_DEPTH, SharedCacheInventoryLimit, SharedCacheScanConcurrency,
-        SharedCacheScanLimits, directory_inventory_fd_relative_walk,
-    };
-
-    let MeasureRequest {
-        cache_root,
-        binding_identity,
-        expected_root_identity,
-        repository,
-        budget,
-        resource_db_path,
-        max_elapsed,
-        before_open,
-    } = request;
-    let Some(root_before) = identity_digest(cache_root) else {
-        return Err(Interrupted::new(
-            MeasurementInterruptionReason::RootUnavailable,
-            Some("the cache root could not be identified".into()),
-        ));
-    };
-    if expected_root_identity.is_some_and(|expected| expected != root_before) {
-        return Err(Interrupted::new(
-            MeasurementInterruptionReason::RootChanged,
-            Some("the cache root's identity changed since the request was queued".into()),
-        ));
-    }
-    if let Some(resource_db_path) = resource_db_path
-        && super::probe_rotation_recovery(
-            cache_root,
-            binding_identity,
-            resource_db_path,
-            ROTATION_PROBE_MAX_ENTRIES,
-            Instant::now() + ROTATION_PROBE_BUDGET,
-        ) != rotation_debt::DebtProbe::NoDebt
-    {
-        return Err(Interrupted::new(
-            MeasurementInterruptionReason::RotationPending,
-            None,
-        ));
-    }
-    let store = cache_root.join(repository);
-    let store_before = identity_digest(&store);
-    let held_at_start = prepare_holds_cache(resource_db_path, repository);
-    let threshold = over_budget_threshold(budget);
-    let deadline = Instant::now() + max_elapsed;
-    let seen = Cell::new((0_u64, 0_u64));
-    let memory_stop = Cell::new(false);
-    let mut on_entry = |entries: u64, bytes: u64| -> Result<(), PreparationError> {
-        seen.set((entries, bytes));
-        // At the first entry and then once per batch.
-        if (entries.saturating_sub(1)).is_multiple_of(PACING_BATCH_ENTRIES)
-            && unattended_pacing::before_unattended_scan_batch(
-                Some(deadline),
-                if entries <= 1 {
-                    0
-                } else {
-                    PACING_BATCH_ENTRIES
-                },
-                SCAN_ENTRIES_PER_SECOND,
-            ) == unattended_pacing::PressureVerdict::MemoryBackoff
-        {
-            memory_stop.set(true);
-            return Err(PreparationError::LivenessIncomplete {
-                reason: "memory pressure".into(),
-            });
-        }
-        Ok(())
-    };
-    let walked = directory_inventory_fd_relative_walk(
-        &store,
-        SharedCacheScanLimits {
-            max_entries: usize::MAX,
-            max_depth: SHARED_CACHE_SCAN_MAX_DEPTH,
-            max_elapsed,
-        },
-        Some(threshold),
-        SharedCacheScanConcurrency::Concurrent,
-        before_open,
-        &mut |_| Ok(()),
-        &mut on_entry,
-    );
-    let (entries_seen, bytes_seen) = seen.get();
-    let interrupted = |reason, detail| Interrupted {
-        reason,
-        detail,
-        entries: entries_seen,
-        bytes: bytes_seen,
-        store_identity: store_before.clone(),
-    };
-    let (inventory, counts) = match walked {
-        Ok(walked) => walked,
-        Err(_) if memory_stop.get() => {
-            return Err(interrupted(
-                MeasurementInterruptionReason::MemoryPressure,
-                None,
-            ));
-        }
-        Err(error) => {
-            let detail = match error {
-                PreparationError::StorageUnavailable { reason, .. } => reason,
-                _ => "the walk could not read the store".into(),
-            };
-            return Err(interrupted(
-                MeasurementInterruptionReason::ScanRefused,
-                Some(detail),
-            ));
-        }
-    };
-    // A rotation, remount or replacement while the walk ran means it may
-    // have counted a tree that is no longer the store: discard it.
-    if identity_digest(cache_root).as_deref() != Some(root_before.as_str())
-        || identity_digest(&store) != store_before
-    {
-        return Err(interrupted(
-            MeasurementInterruptionReason::RootChanged,
-            Some("the cache root or the store changed while it was measured".into()),
-        ));
-    }
-    let concurrent_activity =
-        counts.skipped > 0 || held_at_start || prepare_holds_cache(resource_db_path, repository);
-    let measured = |outcome, complete, bytes| Measured {
-        root_identity: Some(root_before.clone()),
-        store_identity: store_before.clone(),
-        outcome,
-        complete,
-        bytes,
-        entries: counts.entries,
-        skipped: counts.skipped,
-        concurrent_activity,
-    };
-    match inventory {
-        SharedCacheInventory::Absent => Ok(measured(MeasurementOutcome::WithinBudget, true, 0)),
-        SharedCacheInventory::Complete { bytes } if bytes <= budget => {
-            Ok(measured(MeasurementOutcome::WithinBudget, true, bytes))
-        }
-        SharedCacheInventory::Complete { bytes } if bytes <= threshold => {
-            Ok(measured(MeasurementOutcome::WithinMargin, true, bytes))
-        }
-        SharedCacheInventory::Complete { bytes } => {
-            Ok(measured(MeasurementOutcome::OverBudget, true, bytes))
-        }
-        SharedCacheInventory::OverBudget {
-            observed_bytes_lower_bound,
-        } => Ok(measured(
-            MeasurementOutcome::OverBudget,
-            false,
-            observed_bytes_lower_bound,
-        )),
-        SharedCacheInventory::BoundedIncomplete {
-            limit: SharedCacheInventoryLimit::Time,
-            ..
-        } => Err(interrupted(MeasurementInterruptionReason::Deadline, None)),
-        SharedCacheInventory::BoundedIncomplete { .. } => Err(interrupted(
-            MeasurementInterruptionReason::ScanRefused,
-            Some("the walk stopped at an entry limit".into()),
-        )),
-    }
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

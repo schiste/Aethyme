@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use crate::model::{Finding, Severity};
-use crate::walk::{rglob_all, should_skip_file};
+use crate::walk::detector_entries;
 
 pub struct FolderDocsDetector;
 
@@ -42,11 +42,8 @@ impl super::Detector for FolderDocsDetector {
     fn detect(&self, repo_path: &Path) -> Vec<Finding> {
         let mut findings = Vec::new();
 
-        for entry in rglob_all(repo_path) {
+        for entry in detector_entries(repo_path) {
             if !entry.is_dir {
-                continue;
-            }
-            if should_skip_file(&entry.path) {
                 continue;
             }
 
@@ -162,5 +159,30 @@ mod tests {
         let findings = FolderDocsDetector.detect(&repo);
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].file_path, "misc");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unlistable_directory_is_judged_by_its_name_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = tmpdir("folderdocs-denied");
+        let locked = repo.join("lib");
+        let plain = repo.join("misc");
+        for dir in [&locked, &plain] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let findings = FolderDocsDetector.detect(&repo);
+        for dir in [&locked, &plain] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(
+            findings.iter().all(|f| !f.file_path.contains("misc")),
+            "{findings:?}"
+        );
+        assert!(
+            findings.iter().any(|f| f.file_path.contains("lib")),
+            "{findings:?}"
+        );
     }
 }

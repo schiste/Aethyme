@@ -137,9 +137,10 @@ name = "web"
 runtime = "process"
 listen = true
 route = true
-start = "exec python3 -m http.server --bind 127.0.0.1 $AETHYME_ENV_PORT_WEB"
+start = '{server} $AETHYME_ENV_PORT_WEB'
 health = {{ http = "/", timeout_seconds = 20, interval_ms = 100 }}
 "#,
+        server = test_http_server!(),
         end = port_start + 49
     )
 }
@@ -530,9 +531,10 @@ name = "api"
 runtime = "process"
 listen = true
 route = true
-start = "exec python3 -m http.server --bind 127.0.0.1 $AETHYME_ENV_PORT_API"
+start = '{server} $AETHYME_ENV_PORT_API'
 health = {{ http = "/", timeout_seconds = 20, interval_ms = 100 }}
-"#
+"#,
+        server = test_http_server!()
     );
     let (mut lifecycle, id) = up(&host, &text, worktree.path());
     let namespace = lifecycle

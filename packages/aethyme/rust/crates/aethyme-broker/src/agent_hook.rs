@@ -167,6 +167,9 @@ fn run_with_optional_build_banner(args: &[String], running_build_banner: Option<
     let event_json: serde_json::Value =
         serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null);
 
+    if event == HookEvent::SessionStart {
+        identity::remember(repo.as_deref());
+    }
     let mut resolved = None;
     let outcome = {
         let _span = crate::phase_telemetry::span("hook_dispatch");
@@ -299,12 +302,13 @@ fn decide(
     }
 
     // PreToolUse is the highest-frequency event that reaches the broker,
-    // and it only reads. A snapshot keeps it off the write lock.
+    // and it only reads. A snapshot keeps it off the write lock. A prompt and
+    // a stop are waited for by the agent, so they leave the artifact sweep and
+    // its worker to SessionStart and regular broker commands.
     let broker = match event {
         HookEvent::PreToolUse => Broker::open_snapshot(&cwd).ok(),
-        HookEvent::UserPromptSubmit => {
+        HookEvent::UserPromptSubmit | HookEvent::Stop => {
             // Keep normal writable recovery, coordination and confirmed GC journals.
-            // SessionStart and regular broker commands still schedule autonomous GC.
             let _span = crate::phase_telemetry::span("broker_open");
             Broker::open_for_cleanup_resolve(&cwd).ok()
         }
@@ -415,6 +419,9 @@ fn decide(
         }
         HookEvent::PostToolUse => HookOutcome::Silent,
     };
+    // Closing the last connection to a database checkpoints its WAL.
+    let _close = crate::phase_telemetry::span("hook_broker_close");
+    drop(broker);
     Some(outcome)
 }
 
@@ -2771,4 +2778,5 @@ mod tests {
         assert!(reloaded.first_time("a.rs|209|40–90"));
     }
 }
+mod identity;
 pub(crate) mod knowledge;

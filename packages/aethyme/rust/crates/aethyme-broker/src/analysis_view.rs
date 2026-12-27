@@ -39,13 +39,7 @@
 //!   removes retired and superseded generations and stale build directories,
 //!   never `CURRENT`, a pinned generation or a held view.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs::File;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
-
+use crate::collaboration_state::CollaborationStore;
 use aethyme_contracts::experimental_v0::analysis::ANALYSIS_PROFILE_SCHEMA;
 use aethyme_contracts::experimental_v0::analysis::{
     AnalysisEnvelope, Coverage, Freshness, Limits, Operation, Outcome, ProfileRef, Subject,
@@ -60,8 +54,84 @@ use aethyme_graph_schema::{EdgeKind, NodeId, NodeKind};
 use aethyme_graph_storage::FragmentStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
-use crate::collaboration_state::CollaborationStore;
+macro_rules! fault {
+    ($options:expr, $at:ident) => {
+        #[cfg(test)]
+        $options.check(Fault::$at)?;
+    };
+}
+
+mod answers;
+mod errors;
+mod facts;
+mod files;
+mod generate;
+mod generations;
+mod hold_files;
+mod hold_names;
+mod holds;
+mod impact;
+mod locks;
+mod names;
+mod opening;
+mod overlay;
+mod profile;
+mod references;
+mod release;
+mod retire;
+mod retirement;
+mod values;
+
+use errors::io;
+use files::files_under;
+use files::sync_dir;
+use files::write_synced;
+pub use generate::build_view;
+#[cfg(test)]
+use generate::build_view_with_limits;
+pub(crate) use generations::current_generation;
+use generations::generations;
+use generations::read_manifest;
+use generations::try_exclusive;
+#[cfg(test)]
+use hold_files::create_hold_temporary;
+use hold_files::ensure_holds_dir;
+use hold_files::write_hold_atomic;
+use hold_names::hold_filename;
+use hold_names::holds_dir;
+use hold_names::is_hold_temporary;
+use holds::ensure_existing_hold_belongs_to;
+pub use holds::hold_view;
+#[cfg(test)]
+use locks::lifecycle_lock_path;
+use locks::lock_lifecycle;
+use locks::lock_lifecycle_shared;
+use locks::open_lock;
+use names::hex;
+pub use names::view_name;
+pub(crate) use names::views_root;
+pub use opening::open_view;
+pub use opening::open_view_for;
+pub use overlay::build_overlay;
+pub use overlay::view_for_snapshot;
+pub(crate) use release::live_holds;
+pub use release::release_view_hold;
+#[cfg(test)]
+use retire::now_ms;
+pub use retire::retire;
+use retirement::archive_use;
+use retirement::is_retired;
+use retirement::publish_current;
+use values::int;
+use values::object;
+use values::text;
 
 #[cfg(test)]
 #[derive(Debug)]
@@ -88,10 +158,14 @@ fn send_lifecycle_lock_event(event: LifecycleLockEvent) {
 
 /// The manifest schema of a view generation.
 pub const VIEW_SCHEMA: &str = "aethyme.analysis-view/experimental-v0";
+
 const PRODUCER: &str = "aethyme-structural-indexer";
+
 const VIEWS_DIR: &str = "views";
+
 /// Languages whose parser is part of the profile.
 const PROFILE_LANGUAGES: &[&str] = &["javascript", "php", "python", "rust", "typescript"];
+
 /// Edge kinds the queries traverse.
 const QUERY_EDGES: &[EdgeKind] = &[EdgeKind::Calls, EdgeKind::Imports, EdgeKind::References];
 
@@ -104,54 +178,6 @@ pub struct ViewProfile {
     pub repo_name: String,
     /// Language → parser, as the indexer registry reports it.
     pub parsers: BTreeMap<String, String>,
-}
-
-impl ViewProfile {
-    /// This binary's structural indexer for `repo_name`.
-    pub fn current(repo_name: &str) -> Self {
-        Self::with_version(repo_name, env!("CARGO_PKG_VERSION"))
-    }
-
-    /// The same profile under another producer version (an upgrade, T90).
-    pub fn with_version(repo_name: &str, producer_version: &str) -> Self {
-        let registry = default_registry();
-        Self {
-            producer: PRODUCER.into(),
-            producer_version: producer_version.into(),
-            repo_name: repo_name.into(),
-            parsers: PROFILE_LANGUAGES
-                .iter()
-                .filter_map(|language| {
-                    registry
-                        .parser_for(language)
-                        .map(|parser| ((*language).to_string(), parser.to_string()))
-                })
-                .collect(),
-        }
-    }
-
-    pub fn digest(&self) -> String {
-        hex(&Sha256::digest(
-            serde_json::to_vec(self).expect("a profile serializes"),
-        ))
-    }
-
-    /// The pinned AQ0 profile record for this profile.
-    pub fn reference(&self) -> ProfileRef {
-        let body = serde_json::json!({
-            "schema": ANALYSIS_PROFILE_SCHEMA.name,
-            "producer": self.producer,
-            "producer_version": self.producer_version,
-            "schema_version": VIEW_SCHEMA,
-            "languages": self.parsers.keys().collect::<Vec<_>>(),
-            "edge_kinds": QUERY_EDGES.iter().map(|kind| kind.name()).collect::<Vec<_>>(),
-            "configuration_digest": self.digest(),
-        });
-        let bytes = serde_json::to_vec(&body).expect("a profile record serializes");
-        let record = Record::decode(&bytes, &[&ANALYSIS_PROFILE_SCHEMA])
-            .expect("the profile record is valid by construction");
-        ProfileRef::Pinned(profile_id(&record).expect("an analysis profile record"))
-    }
 }
 
 /// A view's published state (§6.16). Building and failed generations are
@@ -237,37 +263,6 @@ pub enum ViewError {
     Injected(Fault),
 }
 
-impl ViewError {
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::NotFound { .. } => "not_found",
-            Self::Retired { .. } => "retired",
-            Self::OverlaysUnsupported => "overlays_unsupported",
-            Self::IncompatibleProfile { .. } => "incompatible_analysis_profile",
-            Self::Held { .. } => "held",
-            Self::Pinned { .. } => "pinned",
-            Self::InvalidHolder => "invalid_holder",
-            Self::Source { .. } => "source_unavailable",
-            Self::Sensitive(crate::collaboration_sensitive::SensitiveError::Quarantined) => {
-                "quarantined"
-            }
-            Self::Sensitive(_) => "sensitive_response",
-            Self::Index(_) => "index_failed",
-            Self::Corrupt { .. } => "corrupt_view",
-            Self::Io { .. } => "io",
-            #[cfg(test)]
-            Self::Injected(_) => "injected",
-        }
-    }
-}
-
-fn io(path: &Path) -> impl FnOnce(std::io::Error) -> ViewError + '_ {
-    move |source| ViewError::Io {
-        path: path.to_path_buf(),
-        source,
-    }
-}
-
 /// Points at which a test can stop a build, as a crash would.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,242 +281,9 @@ pub struct ViewOptions {
     pub fault: Option<Fault>,
 }
 
-impl ViewOptions {
-    pub fn new(profile: ViewProfile) -> Self {
-        Self {
-            profile,
-            #[cfg(test)]
-            fault: None,
-        }
-    }
-
-    #[cfg(test)]
-    fn check(&self, at: Fault) -> Result<(), ViewError> {
-        if self.fault == Some(at) {
-            return Err(ViewError::Injected(at));
-        }
-        Ok(())
-    }
-}
-
-macro_rules! fault {
-    ($options:expr, $at:ident) => {
-        #[cfg(test)]
-        $options.check(Fault::$at)?;
-    };
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn short(id: &SourceSnapshotId) -> &str {
-    let digest = id.as_str().trim_start_matches("sha256:");
-    &digest[..16]
-}
-
-pub(crate) fn views_root(store: &CollaborationStore) -> PathBuf {
-    store.project_dir().join(VIEWS_DIR)
-}
-
-/// The name of `snapshot`'s view under `profile`.
-pub fn view_name(snapshot: &SourceSnapshotId, profile: &ViewProfile) -> String {
-    format!("view-{}-{}", short(snapshot), &profile.digest()[..16])
-}
-
 // ----------------------------------------------------------------- locks
 
-fn open_lock(path: &Path) -> Result<File, ViewError> {
-    std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-        .map_err(io(path))
-}
-
-fn lifecycle_lock_path(view_dir: &Path) -> PathBuf {
-    view_dir.join(".lifecycle.lock")
-}
-
-fn lock_lifecycle(view_dir: &Path) -> Result<File, ViewError> {
-    let path = lifecycle_lock_path(view_dir);
-    let file = open_lock(&path)?;
-    #[cfg(test)]
-    let lock_result = match file.try_lock() {
-        Ok(()) => Ok(()),
-        Err(std::fs::TryLockError::WouldBlock) => {
-            send_lifecycle_lock_event(LifecycleLockEvent::Blocked(path.clone()));
-            file.lock()
-        }
-        Err(std::fs::TryLockError::Error(source)) => Err(source),
-    };
-    #[cfg(not(test))]
-    let lock_result = file.lock();
-    lock_result.map_err(io(&path))?;
-    Ok(file)
-}
-
-fn lock_lifecycle_shared(view_dir: &Path) -> Result<File, ViewError> {
-    let path = lifecycle_lock_path(view_dir);
-    let file = open_lock(&path)?;
-    #[cfg(test)]
-    let lock_result = match file.try_lock_shared() {
-        Ok(()) => Ok(()),
-        Err(std::fs::TryLockError::WouldBlock) => {
-            send_lifecycle_lock_event(LifecycleLockEvent::Blocked(path.clone()));
-            file.lock_shared()
-        }
-        Err(std::fs::TryLockError::Error(source)) => Err(source),
-    };
-    #[cfg(not(test))]
-    let lock_result = file.lock_shared();
-    lock_result.map_err(io(&path))?;
-    Ok(file)
-}
-
-fn archive_use(
-    store: &CollaborationStore,
-) -> Result<crate::collaboration_gc::ArchiveUse, ViewError> {
-    crate::collaboration_gc::archive_use(store).map_err(|source| ViewError::Io {
-        path: crate::collaboration_gc::lock_path(store),
-        source,
-    })
-}
-
-fn is_retired(view_dir: &Path) -> Result<bool, ViewError> {
-    let path = view_dir.join("RETIRED");
-    match std::fs::symlink_metadata(&path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(ViewError::Io { path, source }),
-    }
-}
-
-fn remove_retired(view_dir: &Path) -> Result<(), ViewError> {
-    let path = view_dir.join("RETIRED");
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(ViewError::Io { path, source }),
-    }
-}
-
-fn publish_current(
-    store: &CollaborationStore,
-    view_dir: &Path,
-    generation: u64,
-) -> Result<(), ViewError> {
-    let _archive = archive_use(store)?;
-    let _lifecycle = lock_lifecycle(view_dir)?;
-    let pointer = view_dir.join("CURRENT.tmp");
-    write_synced(&pointer, format!("gen-{generation}\n").as_bytes())?;
-    std::fs::rename(&pointer, view_dir.join("CURRENT")).map_err(io(&pointer))?;
-    sync_dir(view_dir)?;
-    // Revive only after a successful new generation is current. If anything
-    // before this point fails, a retired view remains retired.
-    remove_retired(view_dir)?;
-    sync_dir(view_dir)
-}
-
-/// Try to hold `path` exclusively; `None` while anyone holds it.
-fn try_exclusive(path: &Path) -> Result<Option<File>, ViewError> {
-    let file = open_lock(path)?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(std::fs::TryLockError::Error(source)) => Err(ViewError::Io {
-            path: path.to_path_buf(),
-            source,
-        }),
-    }
-}
-
 // ------------------------------------------------------------ generations
-
-fn generations(view_dir: &Path) -> Result<Vec<u64>, ViewError> {
-    let mut found = Vec::new();
-    let entries = match std::fs::read_dir(view_dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(found),
-        Err(source) => {
-            return Err(ViewError::Io {
-                path: view_dir.to_path_buf(),
-                source,
-            });
-        }
-    };
-    for entry in entries {
-        let entry = entry.map_err(io(view_dir))?;
-        if let Some(n) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.strip_prefix("gen-"))
-            .and_then(|n| n.parse().ok())
-        {
-            found.push(n);
-        }
-    }
-    found.sort_unstable();
-    Ok(found)
-}
-
-pub(crate) fn current_generation(view_dir: &Path) -> Result<Option<u64>, ViewError> {
-    let path = view_dir.join("CURRENT");
-    match std::fs::read_to_string(&path) {
-        Ok(text) => text
-            .trim()
-            .strip_prefix("gen-")
-            .and_then(|n| n.parse().ok())
-            .map(Some)
-            .ok_or_else(|| ViewError::Corrupt {
-                view: view_dir.display().to_string(),
-                detail: format!("CURRENT holds {text:?}"),
-            }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(ViewError::Io { path, source }),
-    }
-}
-
-fn read_manifest(dir: &Path) -> Result<ViewManifest, ViewError> {
-    let path = dir.join("manifest.json");
-    let bytes = std::fs::read(&path).map_err(io(&path))?;
-    serde_json::from_slice(&bytes).map_err(|error| ViewError::Corrupt {
-        view: dir.display().to_string(),
-        detail: error.to_string(),
-    })
-}
-
-fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), ViewError> {
-    let mut file = File::create(path).map_err(io(path))?;
-    file.write_all(bytes).map_err(io(path))?;
-    file.sync_all().map_err(io(path))
-}
-
-/// Every file under `root`, with its bytes, in path order.
-fn files_under(root: &Path) -> Result<Vec<(PathBuf, u64)>, ViewError> {
-    let mut out = Vec::new();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(source) => return Err(ViewError::Io { path: dir, source }),
-        };
-        for entry in entries {
-            let entry = entry.map_err(io(&dir))?;
-            let kind = entry.file_type().map_err(io(&dir))?;
-            if kind.is_dir() {
-                pending.push(entry.path());
-            } else if kind.is_file() {
-                let len = entry.metadata().map_err(io(&dir))?.len();
-                out.push((entry.path(), len));
-            }
-        }
-    }
-    out.sort();
-    Ok(out)
-}
 
 // ------------------------------------------------------------------ build
 
@@ -534,242 +296,7 @@ pub struct ViewReader {
     _pin: File,
 }
 
-/// Build and publish a new generation of `snapshot`'s view: an isolated full
-/// analysis of the retained snapshot.
-pub fn build_view(
-    store: &CollaborationStore,
-    snapshot: &SourceSnapshotId,
-    options: &ViewOptions,
-) -> Result<String, ViewError> {
-    build_view_with_limits(
-        store,
-        snapshot,
-        options,
-        crate::execution_snapshot::RECONSTRUCTION_LIMITS,
-    )
-}
-
-fn build_view_with_limits(
-    store: &CollaborationStore,
-    snapshot: &SourceSnapshotId,
-    options: &ViewOptions,
-    limits: crate::collaboration_archive::ReconstructionLimits,
-) -> Result<String, ViewError> {
-    let _archive = archive_use(store)?;
-    let _response = crate::collaboration_sensitive::response_use(store)?;
-    let started = Instant::now();
-    let profile = &options.profile;
-    let name = view_name(snapshot, profile);
-    let view_dir = views_root(store).join(&name);
-    std::fs::create_dir_all(&view_dir).map_err(io(&view_dir))?;
-    let lock_path = view_dir.join(".build.lock");
-    let lock = open_lock(&lock_path)?;
-    lock.lock().map_err(io(&lock_path))?;
-
-    let generation = generations(&view_dir)?.last().copied().unwrap_or(0) + 1;
-    let building = view_dir.join(format!("building-{generation}-{}", std::process::id()));
-    if building.exists() {
-        std::fs::remove_dir_all(&building).map_err(io(&building))?;
-    }
-    std::fs::create_dir_all(&building).map_err(io(&building))?;
-
-    // The retained snapshot, materialised privately. Its own `.aethyme/`
-    // is not source: the walker skips it and the indexer writes there.
-    let source = building.join("source");
-    let (_, source_identity) =
-        crate::collaboration_archive::reconstruct_bounded_with_source_identity(
-            store, snapshot, &source, limits,
-        )
-        .map_err(|source| ViewError::Source {
-            snapshot: snapshot.to_string(),
-            source,
-        })?;
-    let materialize_us = started.elapsed().as_micros();
-    let committed_graph = source.join(".aethyme");
-    if committed_graph.exists() {
-        std::fs::remove_dir_all(&committed_graph).map_err(io(&committed_graph))?;
-    }
-
-    let index_started = Instant::now();
-    // Bind coverage to the exact archived commit and Git tree. The archive
-    // verifies both the retained-snapshot record and every blob before it
-    // provides this identity.
-    let ctx = IndexerContext::new(&profile.repo_name, &source, &profile.producer_version)
-        .and_then(|ctx| ctx.with_source_revision(&source_identity.revision))
-        .and_then(|ctx| ctx.with_source_tree_digest(&source_identity.source_tree_sha256))
-        .map_err(|error| ViewError::Index(error.to_string()))?;
-    let summary = index_repo_to_disk_with(&ctx, &WalkOptions::default(), &default_registry())
-        .map_err(|error| ViewError::Index(error.to_string()))?;
-    let index_us = index_started.elapsed().as_micros();
-    fault!(options, AfterIndex);
-    let link_started = Instant::now();
-    link_repo(&ctx).map_err(|error| ViewError::Index(error.to_string()))?;
-    let link_us = link_started.elapsed().as_micros();
-    fault!(options, AfterLink);
-
-    // Keep the linked facts; drop the materialised source.
-    let facts = building.join("facts");
-    std::fs::create_dir_all(facts.join(".aethyme")).map_err(io(&facts))?;
-    let graph = source.join(".aethyme/graph");
-    std::fs::rename(&graph, facts.join(".aethyme/graph")).map_err(io(&graph))?;
-    std::fs::remove_dir_all(&source).map_err(io(&source))?;
-
-    let mut set = Sha256::new();
-    let mut fact_bytes = 0;
-    let fact_root = facts.join(".aethyme/graph");
-    for (path, len) in files_under(&fact_root)? {
-        let relative = path.strip_prefix(&fact_root).unwrap_or(&path);
-        let bytes = std::fs::read(&path).map_err(io(&path))?;
-        set.update((relative.as_os_str().len() as u64).to_le_bytes());
-        set.update(relative.as_os_str().as_encoded_bytes());
-        set.update((bytes.len() as u64).to_le_bytes());
-        set.update(&bytes);
-        fact_bytes += len;
-    }
-
-    let report = &summary.coverage.report;
-    let manifest = ViewManifest {
-        schema: VIEW_SCHEMA.into(),
-        view: name.clone(),
-        generation,
-        snapshot: snapshot.to_string(),
-        profile: profile.clone(),
-        profile_digest: profile.digest(),
-        state: if report.safe_to_use && report.coverage_mode == "complete" {
-            ViewState::Ready
-        } else {
-            ViewState::Partial
-        },
-        coverage_mode: report.coverage_mode.clone(),
-        safe_to_use: report.safe_to_use,
-        coverage_gaps: report.gaps.clone(),
-        fragment_set_sha256: hex(&set.finalize()),
-        costs: ViewCosts {
-            build_us: started.elapsed().as_micros(),
-            materialize_us,
-            index_us,
-            link_us,
-            fact_bytes,
-        },
-    };
-    write_synced(
-        &building.join("manifest.json"),
-        &serde_json::to_vec_pretty(&manifest).expect("a manifest serializes"),
-    )?;
-    // Readers pin through this file; it exists before the generation does.
-    write_synced(&building.join(".pin"), b"")?;
-    sync_dir(&building)?;
-    fault!(options, BeforePublish);
-
-    // Publish: one rename makes the sealed generation visible as a whole.
-    let published = view_dir.join(format!("gen-{generation}"));
-    std::fs::rename(&building, &published).map_err(io(&published))?;
-    sync_dir(&view_dir)?;
-    fault!(options, BeforeCurrent);
-
-    // Readers, holders, retirement, and publication share this short lock.
-    // The build lock remains held while archive access is reacquired here;
-    // GC probes build locks nonblocking under its archive-exclusive lock.
-    publish_current(store, &view_dir, generation)?;
-    drop(lock);
-    Ok(name)
-}
-
-fn sync_dir(dir: &Path) -> Result<(), ViewError> {
-    File::open(dir)
-        .and_then(|file| file.sync_all())
-        .map_err(io(dir))
-}
-
-/// Incremental overlays were measured and dropped (X2): always refused.
-pub fn build_overlay(
-    _store: &CollaborationStore,
-    _base: &str,
-    _snapshot: &SourceSnapshotId,
-    _options: &ViewOptions,
-) -> Result<String, ViewError> {
-    Err(ViewError::OverlaysUnsupported)
-}
-
-/// The published view of `snapshot` under `options`' profile, building it
-/// first when there is none.
-pub fn view_for_snapshot(
-    store: &CollaborationStore,
-    snapshot: &SourceSnapshotId,
-    options: &ViewOptions,
-) -> Result<ViewReader, ViewError> {
-    let name = view_name(snapshot, &options.profile);
-    match open_view_for(store, &name, &options.profile) {
-        Err(ViewError::NotFound { .. } | ViewError::Retired { .. }) => {
-            build_view(store, snapshot, options)?;
-            open_view_for(store, &name, &options.profile)
-        }
-        other => other,
-    }
-}
-
 // ---------------------------------------------------------------- readers
-
-/// Pin `view`'s published generation for reading.
-pub fn open_view(store: &CollaborationStore, view: &str) -> Result<ViewReader, ViewError> {
-    let view_dir = views_root(store).join(view);
-    // Archive first, then lifecycle, so reclamation and retirement cannot
-    // cross a reader's retired check and generation pin.
-    let _archive = archive_use(store)?;
-    let _response = crate::collaboration_sensitive::response_use(store)?;
-    if is_retired(&view_dir)? {
-        return Err(ViewError::Retired { view: view.into() });
-    }
-    if current_generation(&view_dir)?.is_none() {
-        return Err(ViewError::NotFound { view: view.into() });
-    }
-    let _lifecycle = lock_lifecycle_shared(&view_dir)?;
-    if is_retired(&view_dir)? {
-        return Err(ViewError::Retired { view: view.into() });
-    }
-    // CURRENT may move between reading the pointer and pinning; pin, then
-    // confirm the generation still exists.
-    for _ in 0..3 {
-        let Some(generation) = current_generation(&view_dir)? else {
-            return Err(ViewError::NotFound { view: view.into() });
-        };
-        let dir = view_dir.join(format!("gen-{generation}"));
-        let pin_path = dir.join(".pin");
-        // Opened, never created: a sealed generation is not modified.
-        let Ok(pin) = File::open(&pin_path) else {
-            continue;
-        };
-        pin.lock_shared().map_err(io(&pin_path))?;
-        if !dir.join("manifest.json").is_file() {
-            continue;
-        }
-        let manifest = read_manifest(&dir)?;
-        return Ok(ViewReader {
-            dir,
-            project_dir: store.project_dir().to_path_buf(),
-            manifest,
-            _pin: pin,
-        });
-    }
-    Err(ViewError::NotFound { view: view.into() })
-}
-
-/// [`open_view`], refusing a view built under another profile (T90).
-pub fn open_view_for(
-    store: &CollaborationStore,
-    view: &str,
-    profile: &ViewProfile,
-) -> Result<ViewReader, ViewError> {
-    let reader = open_view(store, view)?;
-    if reader.manifest.profile != *profile {
-        return Err(ViewError::IncompatibleProfile {
-            view: view.into(),
-            expected: profile.digest(),
-            found: reader.manifest.profile_digest.clone(),
-        });
-    }
-    Ok(reader)
-}
 
 /// What a query found, before it is wrapped in the AQ0 envelope.
 struct Answer {
@@ -785,277 +312,6 @@ struct Facts {
     /// target → (source, kind)
     incoming: BTreeMap<NodeId, Vec<(NodeId, EdgeKind)>>,
     by_file: BTreeMap<String, Vec<NodeId>>,
-}
-
-impl ViewReader {
-    pub fn manifest(&self) -> &ViewManifest {
-        &self.manifest
-    }
-
-    fn facts(&self) -> Result<Facts, ViewError> {
-        let corrupt = |detail: String| ViewError::Corrupt {
-            view: self.manifest.view.clone(),
-            detail,
-        };
-        let store = FragmentStore::open(self.dir.join("facts"))
-            .map_err(|error| corrupt(error.to_string()))?;
-        let mut facts = Facts {
-            file_of: BTreeMap::new(),
-            name_of: BTreeMap::new(),
-            incoming: BTreeMap::new(),
-            by_file: BTreeMap::new(),
-        };
-        for path in store
-            .list_indexed_source_paths()
-            .map_err(|error| corrupt(error.to_string()))?
-        {
-            let fragment = store
-                .read_fragment(&path)
-                .map_err(|error| corrupt(error.to_string()))?;
-            for node in fragment.nodes() {
-                facts.file_of.insert(node.id().clone(), path.clone());
-                facts.name_of.insert(
-                    node.id().clone(),
-                    (node.kind(), node.name().map(str::to_string)),
-                );
-                facts
-                    .by_file
-                    .entry(path.clone())
-                    .or_default()
-                    .push(node.id().clone());
-            }
-            for edge in fragment.edges() {
-                if QUERY_EDGES.contains(&edge.kind()) {
-                    facts
-                        .incoming
-                        .entry(edge.dst_id().clone())
-                        .or_default()
-                        .push((edge.src_id().clone(), edge.kind()));
-                }
-            }
-        }
-        for sources in facts.incoming.values_mut() {
-            sources.sort();
-            sources.dedup();
-        }
-        Ok(facts)
-    }
-
-    fn envelope(
-        &self,
-        operation: Operation,
-        subject: Subject,
-        base_subject: Option<Subject>,
-        answer: Answer,
-    ) -> AnalysisEnvelope {
-        let Answer {
-            complete,
-            truncated,
-            gaps,
-            result,
-        } = answer;
-        let provenance = vec![
-            ("view", text(&self.manifest.view)),
-            ("generation", int(self.manifest.generation)),
-            (
-                "fragment_set_sha256",
-                text(&self.manifest.fragment_set_sha256),
-            ),
-            ("mode", text("fresh")),
-        ];
-        AnalysisEnvelope {
-            operation,
-            subject,
-            base_subject,
-            profile: self.manifest.profile.reference(),
-            outcome: Outcome::Available,
-            // Facts were computed from the exact retained bytes.
-            freshness: Freshness::Exact,
-            coverage: if complete {
-                Coverage::CompleteWithinProfile
-            } else {
-                Coverage::Partial
-            },
-            limits: if truncated {
-                Limits::Truncated
-            } else {
-                Limits::WithinLimits
-            },
-            reason: None,
-            gaps,
-            heuristic_confidence: None,
-            provenance: Some(object(provenance)),
-            limit_detail: None,
-            result: Some(result),
-        }
-    }
-
-    fn snapshot(&self) -> Result<SourceSnapshotId, ViewError> {
-        SourceSnapshotId::parse(&self.manifest.snapshot).map_err(|error| ViewError::Corrupt {
-            view: self.manifest.view.clone(),
-            detail: error.to_string(),
-        })
-    }
-
-    fn view_gaps(&self) -> Vec<String> {
-        let mut gaps: Vec<String> = self
-            .manifest
-            .coverage_gaps
-            .iter()
-            .map(|gap| format!("coverage:{gap}"))
-            .collect();
-        if self.manifest.state == ViewState::Partial {
-            gaps.push("view_partial".into());
-        }
-        gaps
-    }
-
-    /// Every resolved reference (call, import, reference) to a symbol named
-    /// `symbol`, at most `budget` of them. References that never resolved to
-    /// a definition are counted as a gap, not dropped.
-    pub fn find_references(
-        &self,
-        symbol: &str,
-        budget: usize,
-    ) -> Result<AnalysisEnvelope, ViewError> {
-        let _response =
-            crate::collaboration_sensitive::response_use_for_project_dir(&self.project_dir)?;
-        let facts = self.facts()?;
-        let named = |id: &NodeId| {
-            facts
-                .name_of
-                .get(id)
-                .is_some_and(|(_, name)| name.as_deref() == Some(symbol))
-        };
-        let mut references = BTreeSet::new();
-        let mut unresolved = 0;
-        for (target, sources) in &facts.incoming {
-            if !named(target) {
-                continue;
-            }
-            let is_placeholder = facts
-                .name_of
-                .get(target)
-                .is_some_and(|(kind, _)| *kind == NodeKind::UnresolvedSymbol);
-            for (source, kind) in sources {
-                if is_placeholder {
-                    unresolved += 1;
-                    continue;
-                }
-                references.insert((
-                    facts.file_of.get(source).cloned().unwrap_or_default(),
-                    kind.name().to_string(),
-                    facts.file_of.get(target).cloned().unwrap_or_default(),
-                ));
-            }
-        }
-        let truncated = references.len() > budget;
-        let mut gaps = self.view_gaps();
-        if unresolved > 0 {
-            gaps.push(format!("unresolved_references:{unresolved}"));
-        }
-        let result = object([(
-            "references",
-            Value::Array(
-                references
-                    .iter()
-                    .take(budget)
-                    .map(|(from, kind, to)| {
-                        object([("from", text(from)), ("kind", text(kind)), ("to", text(to))])
-                    })
-                    .collect(),
-            ),
-        )]);
-        let complete = self.manifest.state == ViewState::Ready && unresolved == 0;
-        Ok(self.envelope(
-            Operation::FindReferences,
-            Subject::Snapshot(self.snapshot()?),
-            None,
-            Answer {
-                complete,
-                truncated,
-                gaps,
-                result,
-            },
-        ))
-    }
-
-    /// Files whose symbols call, import or reference anything in
-    /// `changed_paths`, transitively, visiting at most `budget` symbols.
-    pub fn explain_impact(
-        &self,
-        changed_paths: &[&str],
-        budget: usize,
-    ) -> Result<AnalysisEnvelope, ViewError> {
-        let _response =
-            crate::collaboration_sensitive::response_use_for_project_dir(&self.project_dir)?;
-        let facts = self.facts()?;
-        let mut paths: Vec<&str> = changed_paths.to_vec();
-        paths.sort_unstable();
-        paths.dedup();
-        let mut seen: BTreeSet<NodeId> = BTreeSet::new();
-        let mut queue: VecDeque<NodeId> = VecDeque::new();
-        for path in &paths {
-            for id in facts.by_file.get(*path).into_iter().flatten() {
-                if seen.insert(id.clone()) {
-                    queue.push_back(id.clone());
-                }
-            }
-        }
-        let mut truncated = false;
-        let mut impacted = BTreeSet::new();
-        while let Some(id) = queue.pop_front() {
-            for (source, _) in facts.incoming.get(&id).into_iter().flatten() {
-                if seen.contains(source) {
-                    continue;
-                }
-                if seen.len() >= budget {
-                    truncated = true;
-                    break;
-                }
-                seen.insert(source.clone());
-                if let Some(file) = facts.file_of.get(source)
-                    && !paths.contains(&file.as_str())
-                {
-                    impacted.insert(file.clone());
-                }
-                queue.push_back(source.clone());
-            }
-        }
-        let changed_paths: Vec<String> = paths.iter().map(|path| (*path).to_string()).collect();
-        let changed_paths_digest = crate::graph_impact::diff_digest(&changed_paths);
-        let result = object([(
-            "impacted",
-            Value::Array(impacted.iter().map(|file| text(file)).collect()),
-        )]);
-        Ok(self.envelope(
-            Operation::ExplainImpact,
-            Subject::ChangedPaths(changed_paths_digest),
-            Some(Subject::Snapshot(self.snapshot()?)),
-            Answer {
-                complete: self.manifest.state == ViewState::Ready,
-                truncated,
-                gaps: self.view_gaps(),
-                result,
-            },
-        ))
-    }
-}
-
-fn text(value: &str) -> Value {
-    Value::String(value.to_string())
-}
-
-fn int(value: u64) -> Value {
-    Value::Integer(i64::try_from(value).expect("generation numbers are small"))
-}
-
-fn object(members: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
-    let members = members
-        .into_iter()
-        .map(|(key, value)| (key.to_string(), value))
-        .collect();
-    Value::Object(Object::new(members).expect("distinct keys"))
 }
 
 // -------------------------------------------------------------- lifecycle
@@ -1074,293 +330,7 @@ pub(crate) struct LiveHolds {
 
 static HOLD_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-fn holds_dir(view_dir: &Path) -> PathBuf {
-    view_dir.join("holds")
-}
-
-fn hold_filename(holder: &str) -> String {
-    format!("{}.json", &hex(&Sha256::digest(holder.as_bytes()))[..32])
-}
-
-fn is_hold_temporary(filename: &str) -> bool {
-    let Some(identifier) = filename
-        .strip_prefix(".hold-")
-        .and_then(|name| name.strip_suffix(".tmp"))
-    else {
-        return false;
-    };
-    let Some((pid, sequence)) = identifier.split_once('-') else {
-        return false;
-    };
-    pid.parse::<u32>().is_ok() && sequence.parse::<u64>().is_ok()
-}
-
-fn ensure_holds_dir(view_dir: &Path) -> Result<PathBuf, ViewError> {
-    let dir = holds_dir(view_dir);
-    match std::fs::symlink_metadata(&dir) {
-        Ok(metadata) if metadata.file_type().is_dir() => Ok(dir),
-        Ok(_) => Err(ViewError::Corrupt {
-            view: view_dir.display().to_string(),
-            detail: "holds path is not a real directory".into(),
-        }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir(&dir).map_err(io(&dir))?;
-            Ok(dir)
-        }
-        Err(source) => Err(ViewError::Io { path: dir, source }),
-    }
-}
-
-fn create_hold_temporary(dir: &Path) -> Result<(PathBuf, File), ViewError> {
-    for _ in 0..1024 {
-        let sequence = HOLD_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!(".hold-{}-{sequence}.tmp", std::process::id()));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(file) => return Ok((path, file)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(source) => return Err(ViewError::Io { path, source }),
-        }
-    }
-    Err(ViewError::Io {
-        path: dir.to_path_buf(),
-        source: std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "could not allocate a unique hold temporary file",
-        ),
-    })
-}
-
 struct HoldTemporary(PathBuf);
-
-impl Drop for HoldTemporary {
-    fn drop(&mut self) {
-        match std::fs::remove_file(&self.0) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => crate::warn_unrecorded(
-                &format!("remove temporary view hold {}", self.0.display()),
-                Err::<(), _>(error),
-            ),
-        }
-    }
-}
-
-fn write_hold_atomic(dir: &Path, path: &Path, body: &[u8]) -> Result<(), ViewError> {
-    let (temporary, mut file) = create_hold_temporary(dir)?;
-    let _cleanup = HoldTemporary(temporary.clone());
-    file.write_all(body).map_err(io(&temporary))?;
-    file.sync_all().map_err(io(&temporary))?;
-    drop(file);
-    std::fs::rename(&temporary, path).map_err(io(path))?;
-    sync_dir(dir)
-}
-
-fn ensure_existing_hold_belongs_to(path: &Path, holder: &str) -> Result<(), ViewError> {
-    match std::fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(ViewError::Io {
-            path: path.to_path_buf(),
-            source,
-        }),
-        Ok(metadata) if !metadata.file_type().is_file() => Err(ViewError::Corrupt {
-            view: path.display().to_string(),
-            detail: "hold path is not a regular file".into(),
-        }),
-        Ok(_) => {
-            let bytes = std::fs::read(path).map_err(io(path))?;
-            let existing: ViewHold =
-                serde_json::from_slice(&bytes).map_err(|error| ViewError::Corrupt {
-                    view: path.display().to_string(),
-                    detail: error.to_string(),
-                })?;
-            let expected = hold_filename(&existing.holder);
-            if existing.holder == holder
-                && path.file_name().and_then(|name| name.to_str()) == Some(expected.as_str())
-            {
-                Ok(())
-            } else {
-                Err(ViewError::Corrupt {
-                    view: path.display().to_string(),
-                    detail: "hold identity does not match its path".into(),
-                })
-            }
-        }
-    }
-}
-
-/// Record that `holder` (an X3 report, an L3 context) relies on `view` until
-/// `until_ms`, or until released. A held view is neither retired nor
-/// reclaimed. The lock order is the archive's shared lock, then the view
-/// lifecycle lock, matching readers and retirement.
-pub fn hold_view(
-    store: &CollaborationStore,
-    view: &str,
-    holder: &str,
-    until_ms: Option<i64>,
-) -> Result<(), ViewError> {
-    if holder.is_empty() || holder.len() > 200 {
-        return Err(ViewError::InvalidHolder);
-    }
-    let _archive = archive_use(store)?;
-    let _response = crate::collaboration_sensitive::response_use(store)?;
-    let view_dir = views_root(store).join(view);
-    if current_generation(&view_dir)?.is_none() || is_retired(&view_dir)? {
-        return Err(ViewError::NotFound { view: view.into() });
-    }
-    let _lifecycle = lock_lifecycle(&view_dir)?;
-    if current_generation(&view_dir)?.is_none() || is_retired(&view_dir)? {
-        return Err(ViewError::NotFound { view: view.into() });
-    }
-    let dir = ensure_holds_dir(&view_dir)?;
-    let path = dir.join(hold_filename(holder));
-    ensure_existing_hold_belongs_to(&path, holder)?;
-    let body = serde_json::to_vec(&ViewHold {
-        holder: holder.into(),
-        until_ms,
-    })
-    .expect("a hold serializes");
-    write_hold_atomic(&dir, &path, &body)
-}
-
-/// Release `holder`'s hold on `view`. `false` when there was none.
-pub fn release_view_hold(
-    store: &mut CollaborationStore,
-    view: &str,
-    holder: &str,
-) -> Result<bool, ViewError> {
-    let _archive = archive_use(store)?;
-    let _response = crate::collaboration_sensitive::response_use_for_view_hold_release(store)?;
-    let view_dir = views_root(store).join(view);
-    if std::fs::symlink_metadata(&view_dir)
-        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-    {
-        return Ok(false);
-    }
-    let _lifecycle = lock_lifecycle(&view_dir)?;
-    let dir = holds_dir(&view_dir);
-    match std::fs::symlink_metadata(&dir) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(source) => return Err(ViewError::Io { path: dir, source }),
-        Ok(metadata) if !metadata.file_type().is_dir() => {
-            return Err(ViewError::Corrupt {
-                view: view_dir.display().to_string(),
-                detail: "holds path is not a real directory".into(),
-            });
-        }
-        Ok(_) => {}
-    };
-    let path = dir.join(hold_filename(holder));
-    ensure_existing_hold_belongs_to(&path, holder)?;
-    match std::fs::remove_file(&path) {
-        Ok(()) => {
-            sync_dir(&dir)?;
-            crate::collaboration_sensitive::record_released_view_hold(store, &path)?;
-            Ok(true)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(io(&path)(error)),
-    }
-}
-
-/// The holds on `view_dir` that are still live at `now_ms`. Malformed or
-/// unreadable entries are reported as unknown and count as live.
-pub(crate) fn live_holds(view_dir: &Path, now_ms: i64) -> Result<LiveHolds, ViewError> {
-    let dir = holds_dir(view_dir);
-    match std::fs::symlink_metadata(&dir) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(LiveHolds::default());
-        }
-        Err(source) => return Err(ViewError::Io { path: dir, source }),
-        Ok(metadata) if !metadata.file_type().is_dir() => {
-            return Err(ViewError::Corrupt {
-                view: view_dir.display().to_string(),
-                detail: "holds path is not a real directory".into(),
-            });
-        }
-        Ok(_) => {}
-    }
-    let entries = std::fs::read_dir(&dir).map_err(io(&dir))?;
-    let mut scan = LiveHolds::default();
-    for entry in entries {
-        let entry = entry.map_err(io(&dir))?;
-        let filename = entry.file_name().to_string_lossy().into_owned();
-        if is_hold_temporary(&filename) && entry.file_type().is_ok_and(|kind| kind.is_file()) {
-            continue;
-        }
-        if !filename.ends_with(".json") {
-            scan.count += 1;
-            scan.unknown.push(filename);
-            continue;
-        }
-        let path = entry.path();
-        let parsed = entry
-            .file_type()
-            .ok()
-            .filter(|kind| kind.is_file())
-            .and_then(|_| std::fs::read(&path).ok())
-            .and_then(|bytes| serde_json::from_slice::<ViewHold>(&bytes).ok());
-        match parsed {
-            Some(hold) if filename == hold_filename(&hold.holder) => {
-                if hold.until_ms.is_none_or(|until| until > now_ms) {
-                    scan.count += 1;
-                }
-            }
-            Some(_) | None => {
-                scan.count += 1;
-                scan.unknown.push(filename);
-            }
-        }
-    }
-    Ok(scan)
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-        })
-}
-
-/// Retire `view`: no new reader may open it, and reclamation
-/// (`collaboration_gc`, the `view` class) then removes its generations.
-/// Refused while a consumer holds it or a reader pins it (T86).
-///
-/// A pin can outlive its reader by an instant when another thread of the
-/// reading process forks a child, which shares the lock until it execs; a
-/// `pinned` refusal right after a release is safe to retry.
-pub fn retire(store: &CollaborationStore, view: &str) -> Result<(), ViewError> {
-    let _archive = archive_use(store)?;
-    let _response = crate::collaboration_sensitive::response_use(store)?;
-    let view_dir = views_root(store).join(view);
-    if current_generation(&view_dir)?.is_none() {
-        return Err(ViewError::NotFound { view: view.into() });
-    }
-    let _lifecycle = lock_lifecycle(&view_dir)?;
-    let Some(generation) = current_generation(&view_dir)? else {
-        return Err(ViewError::NotFound { view: view.into() });
-    };
-    let holders = live_holds(&view_dir, now_ms())?;
-    if holders.count > 0 {
-        return Err(ViewError::Held {
-            view: view.into(),
-            holders: holders.count,
-        });
-    }
-    let pin = view_dir.join(format!("gen-{generation}/.pin"));
-    let Some(_held) = try_exclusive(&pin)? else {
-        return Err(ViewError::Pinned {
-            view: view.into(),
-            generation,
-        });
-    };
-    write_synced(&view_dir.join("RETIRED"), b"retired\n")?;
-    sync_dir(&view_dir)
-}
 
 #[cfg(test)]
 mod tests {

@@ -16,45 +16,55 @@ use std::sync::atomic::{AtomicBool, AtomicI64};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod automaton;
+mod drain;
+mod drain_errors;
+mod finish;
+mod flush;
+mod header;
+mod matcher;
+mod open;
+mod write;
+
+#[cfg(test)]
+use automaton::DFA_COLUMNS;
+#[cfg(test)]
+use automaton::MAX_DFA_STATES;
+#[cfg(test)]
+use automaton::MAX_TEST_TIMEOUT_DFA_STATES;
+use automaton::classifier_dfa;
+use automaton::non_cacheable_test_timeout_dfa;
+#[cfg(unix)]
+pub(crate) use drain::drain_pipe;
+#[cfg(not(unix))]
+pub(crate) use drain::drain_pipe;
+#[cfg(unix)]
+pub(crate) use drain::set_nonblocking;
+#[cfg(not(unix))]
+pub(crate) use drain::set_nonblocking;
+use drain_errors::record_drain_error;
+#[cfg(not(unix))]
+use drain_errors::unsupported_pipe_capture;
+pub(crate) use header::bounded_json;
+use matcher::PatternMatcher;
+pub(crate) use open::BoundedGateLog;
+
 pub(crate) const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
+
 pub(crate) const AGENT_LOG_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
 pub(crate) const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(2);
 
-/// Serialize a broker-owned header value without constructing an unbounded
-/// intermediate string. The JSON writer keeps only the bounded prefix; the
-/// normal log header writer will add its truncation marker if needed.
-pub(crate) fn bounded_json<T: serde::Serialize>(value: &T) -> io::Result<(Vec<u8>, bool)> {
-    let mut writer = CappedHeaderBuffer {
-        bytes: Vec::with_capacity(MAX_HEADER_BYTES),
-        truncated: false,
-    };
-    serde_json::to_writer(&mut writer, value).map_err(io::Error::other)?;
-    Ok((writer.bytes, writer.truncated))
-}
-
-struct CappedHeaderBuffer {
-    bytes: Vec<u8>,
-    truncated: bool,
-}
-
-impl Write for CappedHeaderBuffer {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let room = MAX_HEADER_BYTES.saturating_sub(self.bytes.len());
-        let keep = bytes.len().min(room);
-        self.bytes.extend_from_slice(&bytes[..keep]);
-        self.truncated |= keep < bytes.len();
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
 pub(crate) const MAX_HEADER_BYTES: usize = 64 * 1024;
+
 const MAX_NOTE_BYTES: usize = 16 * 1024;
+
 const MAX_TAIL_BYTES: usize = 512 * 1024;
+
 const FOOTER_RESERVE_BYTES: usize = 4 * 1024;
+
 const FINAL_NOTE_RESERVE_BYTES: usize = 2 * 1024;
+
 #[cfg(test)]
 const PREFIX_BUDGET_BYTES: usize = MAX_LOG_BYTES as usize
     - MAX_HEADER_BYTES
@@ -62,14 +72,18 @@ const PREFIX_BUDGET_BYTES: usize = MAX_LOG_BYTES as usize
     - MAX_TAIL_BYTES
     - FOOTER_RESERVE_BYTES
     - FINAL_NOTE_RESERVE_BYTES;
+
 const WRITE_BUFFER_BYTES: usize = 32 * 1024;
+
 #[cfg(unix)]
 const READ_BUFFER_BYTES: usize = 8 * 1024;
+
 #[cfg(unix)]
 const POLL_INTERVAL_MS: i32 = 50;
 
 const NON_CACHEABLE_TEST_TIMEOUT_PATTERNS: &[&str] =
     &["timed out", "timeout exceeded", "command timed out"];
+
 const TEST_TIMEOUT_EVIDENCE_MARKER: &[u8] = b"aethyme: test timeout text observed in complete ";
 
 const CLASSIFIER_PATTERNS: &[&str] = &[
@@ -120,403 +134,6 @@ pub(crate) fn has_test_timeout_text(path: &Path) -> bool {
 pub(crate) struct CaptureSummary {
     pub output_bytes: u64,
     pub incomplete: bool,
-}
-
-/// One shared append-only log sink for the two pipe readers and broker notes.
-pub(crate) struct BoundedGateLog {
-    file: File,
-    file_bytes: usize,
-    max_log_bytes: usize,
-    prefix_budget_bytes: usize,
-    output_kind: &'static str,
-    header_bytes: usize,
-    note_bytes: usize,
-    prefix_buffer: Vec<u8>,
-    output_prefix_bytes: usize,
-    output_bytes: u64,
-    tail: VecDeque<u8>,
-    matcher: PatternMatcher,
-    write_error: Option<String>,
-    finished: bool,
-}
-
-impl BoundedGateLog {
-    pub(crate) fn create(path: &Path) -> io::Result<Self> {
-        Self::create_with_cap(path, MAX_LOG_BYTES, "gate")
-    }
-
-    pub(crate) fn create_with_cap(
-        path: &Path,
-        max_log_bytes: u64,
-        output_kind: &'static str,
-    ) -> io::Result<Self> {
-        Self::from_file(File::create(path)?, max_log_bytes, output_kind)
-    }
-
-    pub(crate) fn from_file(
-        mut file: File,
-        max_log_bytes: u64,
-        output_kind: &'static str,
-    ) -> io::Result<Self> {
-        let max_log_bytes = usize::try_from(max_log_bytes)
-            .map_err(|_| io::Error::other("bounded log cap does not fit this platform"))?;
-        let reserved_bytes = MAX_HEADER_BYTES
-            .saturating_add(MAX_NOTE_BYTES)
-            .saturating_add(MAX_TAIL_BYTES)
-            .saturating_add(FOOTER_RESERVE_BYTES)
-            .saturating_add(FINAL_NOTE_RESERVE_BYTES);
-        if max_log_bytes < reserved_bytes {
-            return Err(io::Error::other(
-                "bounded log cap is smaller than its fixed header, note, tail, and footer reserves",
-            ));
-        }
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.len() != 0 || file.stream_position()? != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "bounded capture requires an empty regular file positioned at its beginning",
-            ));
-        }
-        Ok(Self {
-            file,
-            file_bytes: 0,
-            max_log_bytes,
-            prefix_budget_bytes: max_log_bytes - reserved_bytes,
-            output_kind,
-            header_bytes: 0,
-            note_bytes: 0,
-            prefix_buffer: Vec::with_capacity(WRITE_BUFFER_BYTES),
-            output_prefix_bytes: 0,
-            output_bytes: 0,
-            tail: VecDeque::with_capacity(MAX_TAIL_BYTES),
-            matcher: PatternMatcher::default(),
-            write_error: None,
-            finished: false,
-        })
-    }
-
-    pub(crate) fn header_remaining(&self) -> usize {
-        MAX_HEADER_BYTES.saturating_sub(self.header_bytes)
-    }
-
-    pub(crate) fn write_header(&mut self, bytes: &[u8]) -> io::Result<()> {
-        const TRUNCATED: &[u8] = b"aethyme: gate log header truncated at 64 KiB\n";
-        let remaining = MAX_HEADER_BYTES.saturating_sub(self.header_bytes);
-        let truncated = bytes.len() > remaining;
-        let keep = if truncated {
-            remaining.saturating_sub(TRUNCATED.len()).min(bytes.len())
-        } else {
-            bytes.len()
-        };
-        self.write_file_bytes(&bytes[..keep])?;
-        self.header_bytes += keep;
-        if truncated {
-            let marker_bytes = remaining.saturating_sub(keep).min(TRUNCATED.len());
-            self.write_file_bytes(&TRUNCATED[..marker_bytes])?;
-            self.header_bytes += marker_bytes;
-        }
-        Ok(())
-    }
-
-    /// Append a bounded broker diagnostic while the child may still be alive.
-    pub(crate) fn write_note(&mut self, bytes: &[u8]) {
-        self.flush_prefix_buffer();
-        if self.write_error.is_some() || self.note_bytes >= MAX_NOTE_BYTES {
-            return;
-        }
-        let available = MAX_NOTE_BYTES - self.note_bytes;
-        let keep = bytes.len().min(available);
-        self.try_write_file_bytes(&bytes[..keep]);
-        self.note_bytes += keep;
-    }
-
-    pub(super) fn record_output(&mut self, bytes: &[u8]) {
-        self.output_bytes = self.output_bytes.saturating_add(bytes.len() as u64);
-        self.matcher.feed(bytes);
-        let mut overflow = bytes;
-        if self.write_error.is_none() {
-            let output_room = self
-                .prefix_budget_bytes
-                .saturating_sub(self.output_prefix_bytes);
-            let keep = bytes.len().min(output_room);
-            if keep > 0 {
-                self.prefix_buffer.extend_from_slice(&bytes[..keep]);
-                self.output_prefix_bytes += keep;
-                overflow = &bytes[keep..];
-                if self.prefix_buffer.len() >= WRITE_BUFFER_BYTES {
-                    self.flush_prefix_buffer();
-                }
-            }
-        }
-        if !overflow.is_empty() {
-            self.push_tail(overflow);
-        }
-    }
-
-    fn push_tail(&mut self, bytes: &[u8]) {
-        if bytes.len() >= MAX_TAIL_BYTES {
-            self.tail.clear();
-            self.tail.extend(&bytes[bytes.len() - MAX_TAIL_BYTES..]);
-            return;
-        }
-        self.tail.extend(bytes.iter().copied());
-        while self.tail.len() > MAX_TAIL_BYTES {
-            self.tail.pop_front();
-        }
-    }
-
-    fn flush_prefix_buffer(&mut self) {
-        if self.prefix_buffer.is_empty() || self.write_error.is_some() {
-            self.prefix_buffer.clear();
-            return;
-        }
-        let bytes = std::mem::take(&mut self.prefix_buffer);
-        self.try_write_file_bytes(&bytes);
-        self.prefix_buffer = Vec::with_capacity(WRITE_BUFFER_BYTES);
-    }
-
-    fn try_write_file_bytes(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() || self.write_error.is_some() {
-            return;
-        }
-        let room = self.max_log_bytes.saturating_sub(self.file_bytes);
-        let keep = bytes.len().min(room);
-        if keep == 0 {
-            return;
-        }
-        match self.file.write_all(&bytes[..keep]) {
-            Ok(()) => self.file_bytes = self.file_bytes.saturating_add(keep),
-            Err(error) => self.write_error = Some(error.to_string()),
-        }
-    }
-
-    fn write_file_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
-        if bytes.len() > self.max_log_bytes.saturating_sub(self.file_bytes) {
-            return Err(io::Error::other("bounded gate log header exceeds file cap"));
-        }
-        self.file.write_all(bytes)?;
-        self.file_bytes = self.file_bytes.saturating_add(bytes.len());
-        Ok(())
-    }
-
-    pub(crate) fn finish(&mut self) -> CaptureSummary {
-        if self.finished {
-            return CaptureSummary {
-                output_bytes: self.output_bytes,
-                incomplete: self.write_error.is_some(),
-            };
-        }
-        self.finished = true;
-        self.flush_prefix_buffer();
-        let truncated = self.output_bytes > self.output_prefix_bytes as u64;
-        if truncated && self.write_error.is_none() {
-            let tail_bytes = self.tail.len();
-            let omitted = self
-                .output_bytes
-                .saturating_sub(self.output_prefix_bytes as u64)
-                .saturating_sub(tail_bytes as u64);
-            let mut footer = format!(
-                "\naethyme: {} output capture truncated; observed {} bytes; retained {} prefix and {} tail bytes; omitted {} middle bytes\n",
-                self.output_kind, self.output_bytes, self.output_prefix_bytes, tail_bytes, omitted
-            );
-            let matched = self.matcher.matched_patterns();
-            if !matched.is_empty() {
-                footer.push_str("aethyme: classifier evidence observed in complete ");
-                footer.push_str(self.output_kind);
-                footer.push_str(" stream: ");
-                footer.push_str(&matched.join("; "));
-                footer.push('\n');
-            }
-            if self.matcher.saw_test_timeout_text() {
-                footer.push_str("aethyme: test timeout text observed in complete ");
-                footer.push_str(self.output_kind);
-                footer.push_str(" stream\n");
-            }
-            footer.truncate(footer.len().min(FOOTER_RESERVE_BYTES));
-            self.try_write_file_bytes(footer.as_bytes());
-            // The reserved space guarantees the complete tail fits unless an
-            // earlier filesystem error made capture incomplete.
-            if self.write_error.is_none() {
-                let tail = self.tail.iter().copied().collect::<Vec<_>>();
-                self.try_write_file_bytes(&tail);
-            }
-        }
-        if self.write_error.is_none()
-            && let Err(error) = self.file.flush()
-        {
-            self.write_error = Some(error.to_string());
-        }
-        CaptureSummary {
-            output_bytes: self.output_bytes,
-            incomplete: self.write_error.is_some(),
-        }
-    }
-
-    pub(crate) fn append_note_after_finish(&mut self, bytes: &[u8]) {
-        if !self.finished {
-            self.write_note(bytes);
-            return;
-        }
-        let reserve = FINAL_NOTE_RESERVE_BYTES.min(bytes.len());
-        self.try_write_file_bytes(&bytes[..reserve]);
-    }
-
-    pub(crate) fn write_error(&self) -> Option<&str> {
-        self.write_error.as_deref()
-    }
-
-    pub(crate) fn sync_data(&mut self) -> io::Result<()> {
-        self.flush_prefix_buffer();
-        if let Some(error) = &self.write_error {
-            return Err(io::Error::other(error.clone()));
-        }
-        self.file.sync_data()
-    }
-}
-
-const DFA_COLUMNS: usize = 128;
-const MAX_DFA_STATES: usize = 475;
-const MAX_TEST_TIMEOUT_DFA_STATES: usize = 64;
-const NO_DFA_STATE: u16 = u16::MAX;
-
-struct DfaNode {
-    transitions: [u16; DFA_COLUMNS],
-    failure: u16,
-    outputs: u64,
-}
-
-impl DfaNode {
-    fn new() -> Self {
-        Self {
-            transitions: [NO_DFA_STATE; DFA_COLUMNS],
-            failure: 0,
-            outputs: 0,
-        }
-    }
-}
-
-struct PatternDfa {
-    nodes: Vec<DfaNode>,
-}
-
-static CLASSIFIER_DFA: OnceLock<PatternDfa> = OnceLock::new();
-static NON_CACHEABLE_TEST_TIMEOUT_DFA: OnceLock<PatternDfa> = OnceLock::new();
-
-fn classifier_dfa() -> &'static PatternDfa {
-    CLASSIFIER_DFA.get_or_init(|| build_dfa(CLASSIFIER_PATTERNS, MAX_DFA_STATES, "classifier"))
-}
-
-fn non_cacheable_test_timeout_dfa() -> &'static PatternDfa {
-    NON_CACHEABLE_TEST_TIMEOUT_DFA.get_or_init(|| {
-        build_dfa(
-            NON_CACHEABLE_TEST_TIMEOUT_PATTERNS,
-            MAX_TEST_TIMEOUT_DFA_STATES,
-            "non-cacheable test-timeout",
-        )
-    })
-}
-
-fn build_dfa(patterns: &[&str], max_states: usize, kind: &str) -> PatternDfa {
-    assert!(
-        patterns.len() <= u64::BITS as usize,
-        "DFA pattern mask is too small"
-    );
-    let mut nodes = Vec::with_capacity(max_states);
-    nodes.push(DfaNode::new());
-
-    for (pattern_index, pattern) in patterns.iter().enumerate() {
-        let mut state = 0usize;
-        for byte in pattern.bytes() {
-            let column = byte.to_ascii_lowercase() as usize;
-            debug_assert!(column < DFA_COLUMNS);
-            let next = nodes[state].transitions[column];
-            state = if next == NO_DFA_STATE {
-                assert!(nodes.len() < max_states, "{kind} DFA state cap exceeded");
-                let next = u16::try_from(nodes.len()).expect("pattern DFA fits in u16");
-                nodes[state].transitions[column] = next;
-                nodes.push(DfaNode::new());
-                next as usize
-            } else {
-                next as usize
-            };
-        }
-        nodes[state].outputs |= 1u64 << pattern_index;
-    }
-
-    let mut pending = VecDeque::with_capacity(nodes.len());
-    for column in 0..DFA_COLUMNS {
-        let next = nodes[0].transitions[column];
-        if next == NO_DFA_STATE {
-            nodes[0].transitions[column] = 0;
-        } else {
-            nodes[next as usize].failure = 0;
-            pending.push_back(next);
-        }
-    }
-
-    while let Some(state) = pending.pop_front() {
-        let state_index = state as usize;
-        let failure_index = nodes[state_index].failure as usize;
-        nodes[state_index].outputs |= nodes[failure_index].outputs;
-
-        for column in 0..DFA_COLUMNS {
-            let next = nodes[state_index].transitions[column];
-            if next == NO_DFA_STATE {
-                nodes[state_index].transitions[column] = nodes[failure_index].transitions[column];
-            } else {
-                nodes[next as usize].failure = nodes[failure_index].transitions[column];
-                pending.push_back(next);
-            }
-        }
-    }
-
-    debug_assert!(nodes.len() <= max_states);
-    PatternDfa { nodes }
-}
-
-#[derive(Default)]
-struct PatternMatcher {
-    state: u16,
-    matched: u64,
-    timeout_state: u16,
-    saw_test_timeout_text: bool,
-}
-
-impl PatternMatcher {
-    fn feed(&mut self, bytes: &[u8]) {
-        let dfa = classifier_dfa();
-        let timeout_dfa = non_cacheable_test_timeout_dfa();
-        for byte in bytes {
-            let folded = byte.to_ascii_lowercase();
-            self.state = if folded.is_ascii() {
-                dfa.nodes[self.state as usize].transitions[folded as usize]
-            } else {
-                0
-            };
-            self.matched |= dfa.nodes[self.state as usize].outputs;
-            self.timeout_state = if folded.is_ascii() {
-                timeout_dfa.nodes[self.timeout_state as usize].transitions[folded as usize]
-            } else {
-                0
-            };
-            self.saw_test_timeout_text |=
-                timeout_dfa.nodes[self.timeout_state as usize].outputs != 0;
-        }
-    }
-
-    fn matched_patterns(&self) -> Vec<&'static str> {
-        CLASSIFIER_PATTERNS
-            .iter()
-            .enumerate()
-            .filter_map(|(index, pattern)| {
-                (self.matched & (1u64 << index) != 0).then_some(*pattern)
-            })
-            .collect()
-    }
-
-    fn saw_test_timeout_text(&self) -> bool {
-        self.saw_test_timeout_text
-    }
 }
 
 #[cfg(test)]
@@ -687,124 +304,6 @@ mod classifier_tests {
             assert_eq!(matcher.matched, expected, "chunk sequence seed {seed}");
         }
     }
-}
-
-#[cfg(unix)]
-pub(crate) fn set_nonblocking<R: AsRawFd>(reader: &R) -> io::Result<()> {
-    let fd = reader.as_raw_fd();
-    // SAFETY: fcntl reads and updates flags on this live pipe descriptor.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: O_NONBLOCK ensures a readiness race cannot leave the worker
-    // stuck in read after the bounded drain deadline.
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-pub(crate) fn set_nonblocking<R>(_reader: &R) -> io::Result<()> {
-    Err(unsupported_pipe_capture())
-}
-
-#[cfg(unix)]
-pub(crate) fn drain_pipe<R: Read + AsRawFd + Send + 'static>(
-    mut reader: R,
-    collector: Arc<Mutex<BoundedGateLog>>,
-    stop: Arc<AtomicBool>,
-    first_output_ms: Arc<AtomicI64>,
-    drain_failed: Arc<AtomicBool>,
-    drain_error: Arc<Mutex<Option<String>>>,
-    started: Instant,
-) -> io::Result<()> {
-    let fd = reader.as_raw_fd();
-    let mut buffer = [0u8; READ_BUFFER_BYTES];
-    loop {
-        if stop.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let mut pollfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
-            revents: 0,
-        };
-        // SAFETY: poll receives a valid pointer to one initialized pollfd.
-        let polled = unsafe { libc::poll(&mut pollfd, 1, POLL_INTERVAL_MS) };
-        if polled < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            record_drain_error(&drain_failed, &drain_error, &error);
-            return Err(error);
-        }
-        if polled == 0 {
-            continue;
-        }
-        loop {
-            if stop.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            match reader.read(&mut buffer) {
-                Ok(0) => return Ok(()),
-                Ok(count) => {
-                    first_output_ms
-                        .compare_exchange(
-                            -1,
-                            started.elapsed().as_millis().min(i64::MAX as u128) as i64,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        )
-                        .unwrap_or_else(|recorded| recorded);
-                    let mut state = collector
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state.record_output(&buffer[..count]);
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) => {
-                    record_drain_error(&drain_failed, &drain_error, &error);
-                    return Err(error);
-                }
-            }
-        }
-    }
-}
-
-#[cfg(not(unix))]
-pub(crate) fn drain_pipe<R: Read + Send + 'static>(
-    _reader: R,
-    _collector: Arc<Mutex<BoundedGateLog>>,
-    _stop: Arc<AtomicBool>,
-    _first_output_ms: Arc<AtomicI64>,
-    drain_failed: Arc<AtomicBool>,
-    drain_error: Arc<Mutex<Option<String>>>,
-    _started: Instant,
-) -> io::Result<()> {
-    let error = unsupported_pipe_capture();
-    record_drain_error(&drain_failed, &drain_error, &error);
-    Err(error)
-}
-
-#[cfg(not(unix))]
-fn unsupported_pipe_capture() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        "bounded nonblocking gate pipe capture is unavailable on this platform",
-    )
-}
-
-fn record_drain_error(failed: &AtomicBool, slot: &Mutex<Option<String>>, error: &io::Error) {
-    if let Ok(mut message) = slot.lock()
-        && message.is_none()
-    {
-        *message = Some(error.to_string());
-    }
-    failed.store(true, Ordering::Release);
 }
 
 #[cfg(test)]

@@ -47,6 +47,23 @@ fn only_an_edit_of_a_governed_path_opens_the_catalogue() {
     for private in ["src/lease.rs", "conversation-two", "Path leases"] {
         assert!(!governed.contains(private), "{governed}");
     }
+    // A prompt of an agent holding records loads the catalogue once and
+    // reads the session's branch without a Git child. The first prompt also
+    // builds the session view, which asks Git itself; the next one does not.
+    let held = json!({"session_id":"conversation-two","prompt":"mirror quota"});
+    row(&f, "UserPromptSubmit", &held);
+    let held: Value = serde_json::from_str(&row(&f, "UserPromptSubmit", &held)).unwrap();
+    assert!(
+        held["phase_timings_ms"]["knowledge_branch"].is_number(),
+        "{held}"
+    );
+    // A row leaves out a count of one when the span has a timing, so a load
+    // that took a millisecond shows only there.
+    let timed = u64::from(held["phase_timings_ms"]["knowledge_snapshot"].is_number());
+    let loads = held["phase_counts"]["knowledge_snapshot"].as_u64();
+    assert_eq!(loads.unwrap_or(timed), 1, "{held}");
+    let children = held["git_child_by_subcommand"].to_string();
+    assert!(!children.contains("rev_parse"), "{held}");
     // Nor does a prompt of an agent that was shown nothing.
     let prompt = json!({"session_id":"conversation-three","prompt":"mirror quota"});
     let prompt = row(&f, "UserPromptSubmit", &prompt);
@@ -91,4 +108,29 @@ fn unreadable_rules_change_no_verdict_and_give_nothing() {
     std::fs::write(&rules, valid).unwrap();
     let refused = run();
     assert!(refused.contains("Path leases"), "{refused}");
+}
+
+#[test]
+fn a_stop_leaves_the_artifact_sweep_to_session_start() {
+    let f = Fixture::new(false);
+    let stop = row(&f, "Stop", &json!({"session_id":"conversation-one"}));
+    assert!(stop.contains("open_contract_backfill"), "{stop}");
+    let sweep = ["open_gc_inline_sweep", "open_gc_worker_admission"];
+    // Nor does a waited-for hook ask Git which checkout it is in.
+    assert!(!stop.contains("rev_parse"), "{stop}");
+    let edit = json!({"session_id":"conversation-one","tool_name":"Edit",
+        "tool_input":{"file_path":f.worktree.join("src/other.rs")}});
+    let edit = row(&f, "PreToolUse", &edit);
+    assert!(!edit.contains("rev_parse"), "{edit}");
+    for span in sweep {
+        assert!(!stop.contains(span), "{stop}");
+    }
+    let start = row(
+        &f,
+        "SessionStart",
+        &json!({"session_id":"conversation-one"}),
+    );
+    for span in sweep {
+        assert!(start.contains(span), "{start}");
+    }
 }

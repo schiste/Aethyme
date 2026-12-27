@@ -1,5 +1,7 @@
 use super::*;
 use std::process::Command;
+mod plan;
+mod signature;
 
 fn git(root: &Path, args: &[&str]) {
     let result = Command::new("git")

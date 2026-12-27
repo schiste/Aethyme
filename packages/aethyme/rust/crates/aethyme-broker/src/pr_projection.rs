@@ -25,14 +25,33 @@
 //! is a list of [`PrProjectionAction`] values carrying the `gh` arguments a
 //! caller passes to `broker gh`; the judgement is testable without a network.
 
+use crate::quality_report::QualityReport;
+use crate::review_trigger::{ClassificationConflict, CommitClassification, ReviewType};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+mod actions;
+mod comment;
+mod comment_lookup;
+mod defaults;
+mod labels;
+mod owned;
+mod policy;
+mod project;
+mod state;
 
-use crate::quality_report::QualityReport;
-use crate::review_trigger::{ClassificationConflict, CommitClassification, ReviewType};
+pub use comment::render_comment;
+pub use comment_lookup::find_owned_comment;
+pub use comment_lookup::rest_comment_id;
+pub(crate) use defaults::default_label_prefix;
+use defaults::default_projection_schema_version;
+use defaults::default_true;
+use labels::desired_labels;
+use labels::label_color;
+use labels::label_description;
+pub use project::project;
 
 /// Current shape of the `[review.projection]` table.
 pub const PR_PROJECTION_SCHEMA_VERSION: u32 = 1;
@@ -75,41 +94,6 @@ pub enum ProjectedReviewState {
     /// looks to see what Aethyme actually did, and a waiver shown as a tick
     /// would make the comment assert a review that never ran (#172).
     Waived,
-}
-
-impl ProjectedReviewState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Requested => "requested",
-            Self::Running => "running",
-            Self::Satisfied => "satisfied",
-            Self::Deferred => "deferred",
-            Self::Skipped => "skipped",
-            Self::Failed => "failed",
-            Self::Waived => "waived",
-        }
-    }
-
-    /// Whether this state still owes the pull request an answer.
-    fn outstanding(self) -> bool {
-        matches!(self, Self::Requested | Self::Running | Self::Deferred)
-    }
-
-    /// A glyph per state, for the comment's status list.
-    ///
-    /// None of these may be `\u{2022}`: the list they render into is already a
-    /// Markdown bullet list, so a bullet here reads as a doubled bullet.
-    fn icon(self) -> &'static str {
-        match self {
-            Self::Requested => "\u{25cb}",
-            Self::Running => "…",
-            Self::Satisfied => "✓",
-            Self::Deferred => "⏸",
-            Self::Skipped => "–",
-            Self::Failed => "✗",
-            Self::Waived => "⊘",
-        }
-    }
 }
 
 /// One dimension's standing, as Aethyme recorded it.
@@ -215,37 +199,6 @@ pub struct PrProjectionPolicy {
     pub create_missing_labels: bool,
 }
 
-fn default_projection_schema_version() -> u32 {
-    PR_PROJECTION_SCHEMA_VERSION
-}
-
-fn default_true() -> bool {
-    true
-}
-
-pub(crate) fn default_label_prefix() -> String {
-    "aethyme/".to_string()
-}
-
-impl Default for PrProjectionPolicy {
-    fn default() -> Self {
-        Self {
-            schema_version: PR_PROJECTION_SCHEMA_VERSION,
-            enabled: false,
-            comment: true,
-            label_prefix: default_label_prefix(),
-            label_areas: true,
-            label_surfaces: true,
-            label_risk: true,
-            label_size: true,
-            label_reviews: true,
-            reserved: BTreeSet::new(),
-            protected_labels: BTreeSet::new(),
-            create_missing_labels: true,
-        }
-    }
-}
-
 /// Why a projection policy could not be used.
 #[derive(Debug, thiserror::Error)]
 pub enum PrProjectionError {
@@ -275,80 +228,6 @@ pub enum PrProjectionError {
     EmptyLabelPrefix { path: String },
 }
 
-impl PrProjectionPolicy {
-    /// Load from `.aethyme/config.toml`, defaulting to disabled when the file or
-    /// the table is absent.
-    pub fn load(root: &Path) -> Result<Self, PrProjectionError> {
-        // `.aethyme/config.toml`, `.yaml` or `.yml` (#1223), as TOML text.
-        let Some((path, text)) =
-            aethyme_config::read_config_toml(&root.join(aethyme_config::CONFIG_DIR), "config")?
-        else {
-            return Ok(Self::default());
-        };
-        let display = path.display().to_string();
-        let value: toml::Value = text.parse().map_err(|source| PrProjectionError::Parse {
-            path: display.clone(),
-            source,
-        })?;
-        let Some(table) = value
-            .get("review")
-            .and_then(|review| review.get("projection"))
-        else {
-            return Ok(Self::default());
-        };
-        let policy: Self = table
-            .clone()
-            .try_into()
-            .map_err(|source| PrProjectionError::Parse {
-                path: display.clone(),
-                source,
-            })?;
-        policy.validate(&display)?;
-        Ok(policy)
-    }
-
-    fn validate(&self, path: &str) -> Result<(), PrProjectionError> {
-        if self.schema_version > PR_PROJECTION_SCHEMA_VERSION {
-            return Err(PrProjectionError::UnsupportedSchema {
-                path: path.to_string(),
-                found: self.schema_version,
-                supported: PR_PROJECTION_SCHEMA_VERSION,
-            });
-        }
-        // An empty prefix would make every label in the repository look like
-        // one of ours, and reconciliation would remove all of them.
-        if self.label_prefix.trim().is_empty() {
-            return Err(PrProjectionError::EmptyLabelPrefix {
-                path: path.to_string(),
-            });
-        }
-        Ok(())
-    }
-
-    /// Keep the broker's hands off the labels a human applies to exempt a
-    /// change from `[review.boundaries]`. An exempt label under `label_prefix`
-    /// would otherwise read as an unrecognised label of the broker's own and be
-    /// removed on the next tick, erasing the only record of the exemption.
-    pub fn reserve_boundary_exemptions(&mut self, boundaries: Option<&crate::BoundaryPolicy>) {
-        for label in boundaries.iter().flat_map(|policy| &policy.exempt_labels) {
-            if let Some(suffix) = label.strip_prefix(&self.label_prefix) {
-                self.protected_labels.insert(suffix.to_string());
-            }
-        }
-    }
-
-    fn owns(&self, label: &str) -> bool {
-        let suffix = label.trim_start_matches(&self.label_prefix as &str);
-        label.starts_with(&self.label_prefix)
-            && !self.reserved.contains(suffix)
-            && !self.protected_labels.contains(suffix)
-    }
-
-    fn label(&self, kind: &str, value: &str) -> String {
-        format!("{}{kind}:{value}", self.label_prefix)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // What GitHub currently shows
 // ---------------------------------------------------------------------------
@@ -375,41 +254,6 @@ pub struct PrProjectionFacts {
     /// comment then writes nothing rather than risk a duplicate or an edit to
     /// somebody else's comment.
     pub rule_comments: Option<std::collections::BTreeMap<String, OwnedComment>>,
-}
-
-/// Find the comment Aethyme owns among a pull request's comments.
-///
-/// Takes `(id, body)` pairs so the caller keeps its own `gh` JSON shape. The
-/// *first* match wins: if a duplicate was ever created, editing the older one
-/// consistently is better than alternating between them.
-pub fn find_owned_comment<'a>(
-    comments: impl IntoIterator<Item = (i64, &'a str)>,
-) -> Option<OwnedComment> {
-    comments
-        .into_iter()
-        .find(|(_, body)| body.contains(COMMENT_MARKER))
-        .map(|(id, body)| OwnedComment {
-            id,
-            body: body.to_string(),
-        })
-}
-
-/// The REST comment id, recovered from a comment's `url`.
-///
-/// `gh pr view --json comments` reports `id` as a GraphQL node id
-/// (`IC_kwDOQ07FcM8AAAABUHRMPQ`) and never as a number, while the endpoint that
-/// edits a comment -- `repos/<owner>/<name>/issues/comments/<id>` -- takes the
-/// REST integer. That integer appears nowhere in the payload except the
-/// `#issuecomment-<id>` fragment of the comment's own URL, so this is where it
-/// has to come from.
-///
-/// Reading the node id as a number instead is not a parse that fails loudly: it
-/// yields "no comments at all", which is indistinguishable from a pull request
-/// Aethyme has never commented on -- and the projection answers that by writing
-/// a fresh comment, every sweep, forever.
-pub fn rest_comment_id(url: &str) -> Option<i64> {
-    url.rsplit_once("#issuecomment-")
-        .and_then(|(_, id)| id.parse().ok())
 }
 
 // ---------------------------------------------------------------------------
@@ -448,368 +292,9 @@ pub enum PrProjectionAction {
     },
 }
 
-impl PrProjectionAction {
-    /// Arguments for `aethyme broker advanced gh --repo <repository> -- <these>`.
-    ///
-    /// `repository` must be the same `owner/name` the outer broker command
-    /// asserts. A `gh api` write names it literally, with `-X`: the #566 ref
-    /// guard lets an API write through without acknowledgement only in the
-    /// exact form `api -X <METHOD> repos/<repository>/<allowlisted path>`, so
-    /// `{owner}`/`{repo}` placeholders or `--method` would be refused. No
-    /// `--repo`/`-R` flag ever appears here; the target is resolved once.
-    pub fn gh_args(&self, pull_request: i64, repository: &str) -> Vec<String> {
-        let pr = pull_request.to_string();
-        match self {
-            Self::CreateComment { body } => {
-                vec![
-                    "pr".into(),
-                    "comment".into(),
-                    pr,
-                    "--body".into(),
-                    body.clone(),
-                ]
-            }
-            Self::UpdateComment { comment_id, body } => vec![
-                "api".into(),
-                "-X".into(),
-                "PATCH".into(),
-                format!("repos/{repository}/issues/comments/{comment_id}"),
-                "-f".into(),
-                format!("body={body}"),
-            ],
-            Self::CreateLabel {
-                name,
-                color,
-                description,
-            } => vec![
-                "label".into(),
-                "create".into(),
-                name.clone(),
-                "--color".into(),
-                color.clone(),
-                "--description".into(),
-                description.clone(),
-            ],
-            // One `gh` call for the whole set: each call is a coordinated
-            // operation that takes the repository write lock, and a pull request
-            // with six labels should not queue six times.
-            Self::AddLabels { names } => {
-                vec![
-                    "pr".into(),
-                    "edit".into(),
-                    pr,
-                    "--add-label".into(),
-                    names.join(","),
-                ]
-            }
-            Self::RemoveLabels { names } => {
-                vec![
-                    "pr".into(),
-                    "edit".into(),
-                    pr,
-                    "--remove-label".into(),
-                    names.join(","),
-                ]
-            }
-        }
-    }
-
-    /// The `--reason` for the coordinated write.
-    pub fn reason(&self, pull_request: i64) -> String {
-        match self {
-            Self::CreateComment { .. } | Self::UpdateComment { .. } => {
-                format!("project aethyme review record onto pull request #{pull_request}")
-            }
-            Self::CreateLabel { name, .. } => {
-                format!("create namespaced review label {name}")
-            }
-            Self::AddLabels { .. } | Self::RemoveLabels { .. } => {
-                format!("reconcile aethyme review labels on pull request #{pull_request}")
-            }
-        }
-    }
-}
-
-/// Colour for a label kind. Fixed per kind rather than hashed, so the palette
-/// stays legible and a label's colour never changes under an operator.
-fn label_color(kind: &str, value: &str) -> &'static str {
-    match (kind, value) {
-        ("risk", "critical" | "high") => "b60205",
-        ("risk", "low" | "none") => "c2e0c6",
-        ("risk", _) => "fbca04",
-        ("size", "large") => "d93f0b",
-        ("size", "trivial") => "c2e0c6",
-        ("size", _) => "bfd4f2",
-        ("area", _) => "0e8a16",
-        ("surface", _) => "1d76db",
-        ("review", _) => "5319e7",
-        ("boundary", _) => "b60205",
-        _ => "ededed",
-    }
-}
-
-fn label_description(kind: &str, value: &str) -> String {
-    match kind {
-        "area" => format!("Declared area: {value}"),
-        "surface" => format!("Declared surface: {value}"),
-        "risk" => format!("Risk: {value}"),
-        "size" => format!("Change size: {value}"),
-        "review" => format!("Review outstanding: {value}"),
-        "boundary" => format!("Change boundary: {value}"),
-        _ => format!("{kind}: {value}"),
-    }
-}
-
-/// Labels the record implies, each with the kind it came from.
-fn desired_labels(
-    policy: &PrProjectionPolicy,
-    projection: &ReviewProjection,
-) -> BTreeMap<String, (&'static str, String)> {
-    let mut desired = BTreeMap::new();
-    let mut add = |kind: &'static str, value: &str| {
-        desired.insert(policy.label(kind, value), (kind, value.to_string()));
-    };
-    if policy.label_areas {
-        for area in &projection.classification.areas {
-            add("area", area);
-        }
-    }
-    if policy.label_surfaces {
-        for surface in &projection.classification.surfaces {
-            add("surface", surface);
-        }
-    }
-    if policy.label_risk {
-        match (&projection.change, &projection.classification.risk) {
-            (Some(change), _) => add("risk", &change.risk),
-            (None, Some(risk)) => add("risk", risk),
-            (None, None) => {}
-        }
-    }
-    if policy.label_size
-        && let Some(change) = &projection.change
-    {
-        add("size", change.tier.as_str());
-    }
-    // A crossed boundary is always labelled when projection is on: the label is
-    // how a reviewer finds crossings, and `level = "off"` is the only way to
-    // silence it.
-    if let Some(boundary) = projection
-        .change
-        .as_ref()
-        .and_then(|change| change.boundary.as_ref())
-        && boundary.is_reportable()
-        && boundary.status == crate::BoundaryStatus::Crossed
-    {
-        add(crate::boundaries::BOUNDARY_LABEL_KIND, "crossed");
-    }
-    if policy.label_reviews
-        && projection
-            .reviews
-            .iter()
-            .any(|review| review.state == ProjectedReviewState::Waived)
-    {
-        add("review", "waived");
-    }
-    if policy.label_reviews {
-        for review in &projection.reviews {
-            if review.state.outstanding() {
-                add("review", &review.review_type);
-            }
-        }
-    }
-    for label in &projection.rule_labels {
-        let name = format!("{}{label}", policy.label_prefix);
-        // A reserved suffix is a human's decision; a rule never writes it.
-        if policy.owns(&name) {
-            desired.insert(name, ("rule", label.clone()));
-        }
-    }
-    desired
-}
-
-/// Everything to do to bring one pull request in line with the record.
-///
-/// Empty when there is nothing to change, which is the steady state: running
-/// this on every tick of an unchanged pull request must cost zero writes.
-pub fn project(
-    policy: &PrProjectionPolicy,
-    projection: &ReviewProjection,
-    facts: &PrProjectionFacts,
-) -> Vec<PrProjectionAction> {
-    if !policy.enabled {
-        return Vec::new();
-    }
-    let mut actions = Vec::new();
-
-    if policy.comment {
-        let rendered = render_comment(projection);
-        let body = match (&projection.quality_report, &facts.owned_comment) {
-            (Some(report), _) => crate::merge_quality_report_section(Some(&rendered), report),
-            (None, Some(existing)) => {
-                crate::preserve_quality_report_section(&rendered, &existing.body)
-            }
-            (None, None) => rendered,
-        };
-        match &facts.owned_comment {
-            // Byte-identical is the common case and must not produce a write:
-            // an edit posts a "edited" event that people receive as activity.
-            Some(existing) if existing.body.trim() == body.trim() => {}
-            Some(existing) => actions.push(PrProjectionAction::UpdateComment {
-                comment_id: existing.id,
-                body,
-            }),
-            None => actions.push(PrProjectionAction::CreateComment { body }),
-        }
-    }
-
-    let desired = desired_labels(policy, projection);
-    let current: BTreeSet<&str> = facts.current_labels.iter().map(String::as_str).collect();
-
-    if policy.create_missing_labels {
-        for (name, (kind, value)) in &desired {
-            if !facts.repository_labels.contains(name) {
-                actions.push(PrProjectionAction::CreateLabel {
-                    name: name.clone(),
-                    color: label_color(kind, value).to_string(),
-                    description: label_description(kind, value),
-                });
-            }
-        }
-    }
-
-    let to_add: Vec<String> = desired
-        .keys()
-        .filter(|name| !current.contains(name.as_str()))
-        // A label we cannot create and the repository does not have would make
-        // `gh pr edit` fail for the whole set, taking the applicable labels with
-        // it. Drop it instead and let the rest land.
-        .filter(|name| policy.create_missing_labels || facts.repository_labels.contains(*name))
-        .cloned()
-        .collect();
-    if !to_add.is_empty() {
-        actions.push(PrProjectionAction::AddLabels { names: to_add });
-    }
-
-    // Only ours, only under our prefix, never a reserved one.
-    let to_remove: Vec<String> = facts
-        .current_labels
-        .iter()
-        .filter(|name| policy.owns(name))
-        .filter(|name| !desired.contains_key(*name))
-        .cloned()
-        .collect();
-    if !to_remove.is_empty() {
-        actions.push(PrProjectionAction::RemoveLabels { names: to_remove });
-    }
-
-    actions
-}
-
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
-
-/// The body of the owned comment.
-///
-/// A pure function of the record, with everything ordered deterministically, so
-/// that re-rendering an unchanged record produces an identical string and
-/// [`project`] emits no write. Sorting is not cosmetic here -- it is what makes
-/// the idempotence claim true.
-pub fn render_comment(projection: &ReviewProjection) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "{COMMENT_MARKER}");
-    let _ = writeln!(out, "### Aethyme review");
-    let _ = writeln!(out);
-
-    if projection.reviews.is_empty() {
-        let _ = writeln!(out, "No review dimensions apply to this change.");
-    } else {
-        for review in &projection.reviews {
-            let _ = write!(
-                out,
-                "- {} **{}** — {}",
-                review.state.icon(),
-                review.review_type,
-                review.state.as_str()
-            );
-            match &review.detail {
-                Some(detail) => {
-                    let _ = writeln!(out, " ({detail})");
-                }
-                None => {
-                    let _ = writeln!(out);
-                }
-            }
-        }
-    }
-
-    if let Some(change) = &projection.change {
-        out.push('\n');
-        out.push_str(&crate::change_summary_line(change));
-        out.push('\n');
-        if let Some(boundary) = change.boundary.as_ref().filter(|b| b.is_reportable()) {
-            out.push('\n');
-            out.push_str(&boundary.summary_line());
-            out.push('\n');
-        }
-    }
-
-    let classification = &projection.classification;
-    if !classification.is_empty() {
-        let _ = writeln!(out);
-        let _ = writeln!(out, "**Declared by the author**");
-        for (label, values) in [
-            ("Area", &classification.areas),
-            ("Surface", &classification.surfaces),
-        ] {
-            if !values.is_empty() {
-                let joined = values.iter().cloned().collect::<Vec<_>>().join(", ");
-                let _ = writeln!(out, "- {label}: {joined}");
-            }
-        }
-        if let Some(risk) = &classification.risk {
-            let _ = writeln!(out, "- Risk: {risk}");
-        }
-    }
-
-    if !projection.conflicts.is_empty() {
-        let _ = writeln!(out);
-        let _ = writeln!(out, "**Declaration does not match the diff**");
-        for conflict in &projection.conflicts {
-            let _ = writeln!(
-                out,
-                "- `{}` declared, but the change touches {}",
-                conflict.declared_area,
-                conflict
-                    .contradicted_by
-                    .iter()
-                    .map(|path| format!("`{path}`"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-        }
-        // Stated explicitly because the natural reading of a mismatch is that
-        // the review was skipped. It never is -- the union rule guarantees it.
-        let _ = writeln!(out);
-        let _ = writeln!(out, "A declaration can add a review; it never removes one.");
-    }
-
-    if let Some(head) = &projection.head {
-        let _ = writeln!(out);
-        let _ = writeln!(
-            out,
-            "<sub>For commit `{head}`. Maintained by Aethyme.</sub>"
-        );
-    }
-
-    if let Some(report) = &projection.quality_report {
-        let _ = writeln!(out);
-        out.push_str(&crate::render_quality_report(report));
-    }
-
-    out
-}
 
 impl From<aethyme_config::ConfigSourceError> for PrProjectionError {
     fn from(error: aethyme_config::ConfigSourceError) -> Self {

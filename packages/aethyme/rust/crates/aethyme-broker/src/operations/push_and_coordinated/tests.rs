@@ -2692,6 +2692,65 @@ fn redaction_keeps_audit_shape_without_secret_values() {
 }
 
 #[test]
+fn a_github_setting_is_journaled_without_its_value() {
+    let journaled = |argv: &[&str]| -> Vec<String> {
+        let value = redacted_command(OperationProvider::Github, &args(argv)).unwrap();
+        assert!(!value.contains("hunter2"), "{argv:?}: {value}");
+        serde_json::from_str(&value).unwrap()
+    };
+    for command in ["secret", "variable"] {
+        for (value, kept) in [
+            (&["-b", "hunter2"][..], &["-b", "[REDACTED]"][..]),
+            (&["-bhunter2"], &["-b[REDACTED]"]),
+            (&["-b=hunter2"], &["-b=[REDACTED]"]),
+            (&["--body", "hunter2"], &["--body", "[REDACTED]"]),
+            (&["--body=hunter2"], &["--body=[REDACTED]"]),
+            (&["-b", "-hunter2"], &["-b", "[REDACTED]"]),
+            (&["hunter2"], &["[REDACTED]"]),
+            (&["--unknown", "hunter2"], &["--unknown", "[REDACTED]"]),
+        ] {
+            let mut argv = vec![command, "-R", "o/r", "set", "NAME", "--no-store"];
+            argv.extend(value);
+            argv.extend(["--env", "prod", "-oacme"]);
+            let mut expected = vec!["gh", command, "-R", "o/r", "set", "NAME", "--no-store"];
+            expected.extend(kept);
+            expected.extend(["--env", "prod", "-oacme"]);
+            assert_eq!(journaled(&argv), expected);
+        }
+    }
+}
+
+#[test]
+fn short_github_text_flags_are_redacted_like_their_long_forms() {
+    for (argv, expected) in [
+        (
+            &["pr", "create", "-t", "private", "-bprivate", "-B", "main"][..],
+            &["-t", "[REDACTED]", "-b[REDACTED]", "-B", "main"][..],
+        ),
+        (
+            &["api", "repos/o/r/x", "-fkey=private", "-Fkey=private"],
+            &["repos/o/r/x", "-f[REDACTED]", "-F[REDACTED]"],
+        ),
+        (
+            &["release", "create", "-n", "private", "v1"],
+            &["create", "-n", "[REDACTED]", "v1"],
+        ),
+        (
+            &["label", "edit", "-dprivate\u{e9}", "bug"],
+            &["edit", "-d[REDACTED]", "bug"],
+        ),
+        // Switches here: the argument after them must stay readable.
+        (&["pr", "merge", "-d", "12"], &["merge", "-d", "12"]),
+        (&["pr", "create", "-d", "-B", "x"], &["-d", "-B", "x"]),
+    ] {
+        let value = redacted_command(OperationProvider::Github, &args(argv)).unwrap();
+        let stored: Vec<String> = serde_json::from_str(&value).unwrap();
+        assert!(!value.contains("private"), "{value}");
+        assert!(stored.ends_with(&args(expected)), "{value}");
+    }
+}
+
+#[test]
 fn review_thread_journal_retains_scope_inputs_and_redacts_the_reply_body() {
     let args = review_thread_api(
         crate::gh_ref_guard::REVIEW_THREAD_REPLY_QUERY,
@@ -2924,6 +2983,16 @@ fn only_deleted_or_forced_push_destinations_are_rewrites() {
         );
     }
     assert_eq!(rewritten(&["push", "origin", "--delete", "main"]), ["main"]);
+    // Git completes `heads/main` to `refs/heads/main`.
+    for argv in [
+        &["push", "origin", "+HEAD:heads/main"][..],
+        &["push", "--force", "origin", "HEAD:heads/main"],
+        &["push", "origin", ":heads/main"],
+        &["push", "origin", "--delete", "heads/main"],
+    ] {
+        assert_eq!(rewritten(argv), ["main"], "{argv:?}");
+    }
+    assert!(git_push_branch_targets(&args(&["push", "origin", "+HEAD:heads/"])).is_err());
     assert!(rewritten(&["update-ref", "refs/heads/main", "abc"]).contains(&"main".to_string()));
     assert_eq!(rewritten(&["branch", "-D", "main"]), ["main"]);
 }

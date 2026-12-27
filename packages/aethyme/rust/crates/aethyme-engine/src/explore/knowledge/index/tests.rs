@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(unix)]
+mod open;
 
 #[cfg(unix)]
 #[test]

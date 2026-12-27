@@ -1,5 +1,7 @@
-//! The one catalogue change allowed in a session worktree: marking wording the
-//! owner has approved. Callers establish that approval before calling.
+//! Marking wording the owner has approved: the one storage write transaction
+//! allowed in a linked session worktree. `knowledge publish` also changes the
+//! catalogue there, by writing it in an isolated copy and copying the files
+//! back. Callers establish the approval before calling.
 use super::*;
 use aethyme_graph_schema::knowledge::profiles::Authority;
 

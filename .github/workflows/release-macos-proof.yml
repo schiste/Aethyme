@@ -1,0 +1,46 @@
+name: Report the macOS release smoke test
+
+# Posts the commit status that release.yml waits for before it publishes the
+# macOS release. smoke-macos-release.sh runs the drafted archive on an Apple
+# Silicon Mac and prints the command that dispatches this workflow. It can post
+# that one status and nothing else, so the broker need not allow commit statuses.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Released version, X.Y.Z"
+        required: true
+        type: string
+      digest:
+        description: "SHA-256 of the archive that was run"
+        required: true
+        type: string
+      result:
+        description: "Result of the smoke test"
+        required: true
+        type: choice
+        options: [success, failure]
+
+permissions:
+  contents: read
+  statuses: write
+
+jobs:
+  report:
+    name: Report the macOS release smoke test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Post the status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          DIGEST: ${{ inputs.digest }}
+          RESULT: ${{ inputs.result }}
+        run: bash .github/scripts/post-macos-smoke-proof.sh "$VERSION" "$DIGEST" "$RESULT"

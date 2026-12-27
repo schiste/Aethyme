@@ -14,6 +14,13 @@
 //! tested without a process table or a database, and so the rule that
 //! releases someone's worktree is readable in one place.
 
+mod survey;
+mod verdict;
+
+pub use survey::abandoned;
+pub use survey::survey;
+pub use verdict::decide;
+
 /// What the broker observed about one session, with liveness already
 /// resolved by the caller.
 ///
@@ -76,65 +83,6 @@ impl AbandonmentVerdict {
 pub struct AbandonmentDecision {
     pub session_id: i64,
     pub verdict: AbandonmentVerdict,
-}
-
-/// Decide whether a single session's agent should be treated as gone.
-///
-/// A live agent is never abandoned regardless of how long it has been quiet:
-/// an agent thinking for three hours is not an agent that left, and taking
-/// its worktree would destroy work in progress. That check comes first for
-/// exactly that reason.
-pub fn decide(activity: &SessionActivity, now_ms: i64, window_ms: i64) -> AbandonmentVerdict {
-    if activity.closed {
-        return AbandonmentVerdict::AlreadyClosed;
-    }
-    if activity.agent_alive == Some(true) {
-        return AbandonmentVerdict::AgentAlive;
-    }
-    // A window of zero disables the lane outright. It is the documented way
-    // for a repository to keep the old unbounded-hold behaviour, so it must
-    // never be read as "abandon immediately".
-    if window_ms <= 0 {
-        return AbandonmentVerdict::Waiting {
-            remaining_ms: i64::MAX,
-        };
-    }
-    let last_seen = activity.last_activity_at.max(activity.created_at);
-    let idle_ms = now_ms.saturating_sub(last_seen);
-    // A clock that runs backwards (a restored snapshot, a corrected system
-    // clock) yields a negative idle time. Treating that as "very idle" would
-    // reap live sessions, so it counts as inside the window.
-    if idle_ms >= window_ms {
-        AbandonmentVerdict::Abandoned { idle_ms }
-    } else {
-        AbandonmentVerdict::Waiting {
-            remaining_ms: window_ms.saturating_sub(idle_ms),
-        }
-    }
-}
-
-/// Judge every observed session, preserving input order.
-pub fn survey(
-    activities: &[SessionActivity],
-    now_ms: i64,
-    window_ms: i64,
-) -> Vec<AbandonmentDecision> {
-    activities
-        .iter()
-        .map(|activity| AbandonmentDecision {
-            session_id: activity.session_id,
-            verdict: decide(activity, now_ms, window_ms),
-        })
-        .collect()
-}
-
-/// The session ids whose agents the broker may treat as gone.
-pub fn abandoned(activities: &[SessionActivity], now_ms: i64, window_ms: i64) -> Vec<i64> {
-    survey(activities, now_ms, window_ms)
-        .into_iter()
-        .filter(|decision| decision.verdict.is_abandoned())
-        .map(|decision| decision.session_id)
-        .collect()
 }
 
 #[cfg(test)]

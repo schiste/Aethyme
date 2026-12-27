@@ -58,11 +58,49 @@ pub fn process_file(fixer: &dyn Fixer, file_path: &Path) -> Option<FixProposal> 
 pub fn process_directory(fixer: &dyn Fixer, directory: &Path) -> Vec<FixProposal> {
     let mut fixes = Vec::new();
     for entry in walk::rglob_all(directory) {
+        // A symlinked file is skipped: the rewrite would land on its
+        // target, which the safety engine never assessed.
         if entry.is_file
+            && !entry.path.is_symlink()
             && let Some(proposal) = process_file(fixer, &entry.path)
         {
             fixes.push(proposal);
         }
     }
     fixes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Shout;
+
+    impl Fixer for Shout {
+        fn fix_type(&self) -> &'static str {
+            "shout"
+        }
+        fn can_fix(&self, _file_path: &Path) -> bool {
+            true
+        }
+        fn fix(&self, _file_path: &Path, content: &str) -> Option<String> {
+            Some(content.to_uppercase())
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn symlinked_files_are_not_rewritten() {
+        let tmp = crate::testsupport::tmpdir("walk-links");
+        let repo = tmp.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::write(tmp.join("outside.txt"), "outside").unwrap();
+        std::fs::write(repo.join("real.txt"), "real").unwrap();
+        std::os::unix::fs::symlink(tmp.join("outside.txt"), repo.join("link.txt")).unwrap();
+        let proposed: Vec<PathBuf> = process_directory(&Shout, &repo)
+            .into_iter()
+            .map(|proposal| proposal.file_path)
+            .collect();
+        assert_eq!(proposed, vec![repo.join("real.txt")]);
+    }
 }

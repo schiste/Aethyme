@@ -20,8 +20,9 @@ fn framed(root: &Path, frame: &Value, write: bool, bounded: bool) -> Option<Valu
             let value = process(root, write, || {
                 // Stdin already bounded the entire encoded frame. The public
                 // in-memory API has no transport limit, so retain its byte check.
-                if !bounded && args.to_string().len() > 65536 {
-                    return None;
+                if !bounded {
+                    let (size, allowed) = (args.to_string().len(), limits::REQUEST_BYTES);
+                    limits::check("bytes in the request", size, allowed, SEND_LESS).ok()?;
                 }
                 Request::deserialize(args).ok()
             });
@@ -46,7 +47,16 @@ pub(super) fn run_with(args: &[String], mut observer: Option<&mut dyn Observer>)
     let output_once = |mode: &str, reply: Value, observer: &mut Option<&mut dyn Observer>| {
         if matches!(
             mode,
-            "enroll" | "mint-id" | "curate" | "editorial" | "ask" | "apply" | "approve" | "reject"
+            "enroll"
+                | "mint-id"
+                | "curate"
+                | "editorial"
+                | "ask"
+                | "apply"
+                | "approve"
+                | "reject"
+                | "coverage"
+                | "publish"
         ) {
             meter::capture(mode, &reply);
         }
@@ -56,6 +66,10 @@ pub(super) fn run_with(args: &[String], mut observer: Option<&mut dyn Observer>)
                 .as_str()
                 .unwrap_or("Usage: aethyme knowledge approve|reject <number> ...")
                 .to_string(),
+            // Text for a reader, unless `--json` left it out of the reply.
+            "coverage" | "publish" => reply["result"]["text"]
+                .as_str()
+                .map_or_else(|| reply.to_string(), str::to_owned),
             _ => reply.to_string(),
         };
         let mut out = std::io::stdout().lock();
@@ -70,6 +84,9 @@ pub(super) fn run_with(args: &[String], mut observer: Option<&mut dyn Observer>)
             "Usage: aethyme knowledge <operation>
 
   brief <task>              Compact evidence and pinned next requests
+  coverage [--json] [<dir>] Which tracked source files have knowledge (read only)
+  publish --allow-write [--confirm <digest>]
+                            Preview, then apply, the selected passages
   ask <record-id> ...       Print the approval question to show the owner
   approve|reject <number>   Record the owner's answer; the owner runs it, not an agent
   apply                     Apply the owner's typed approvals in this checkout
@@ -87,6 +104,18 @@ Enrollment and ID generation also require AETHYME_KNOWLEDGE_K2=1
 and an isolated Git repository. The HTML view is read-only."
         );
         return 0;
+    }
+    if let Some(usage) = super::help::usage(args) {
+        println!("{usage}");
+        return 0;
+    }
+    if mode == Some("coverage") {
+        let reply = super::covered::command(args);
+        return output_once("coverage", reply, &mut observer);
+    }
+    if mode == Some("publish") {
+        let reply = super::publish::command(args);
+        return output_once("publish", reply, &mut observer);
     }
     if matches!(mode, Some("enroll" | "mint-id" | "curate")) {
         let reply = super::enrollment::run(args);
@@ -133,10 +162,15 @@ and an isolated Git repository. The HTML view is read-only."
     let _session = (mode == Some("mcp") && !write).then(|| store::ReadSession::begin(&root));
     loop {
         let mut line = String::new();
-        match input.by_ref().take(65537).read_line(&mut line) {
+        let most = limits::REQUEST_BYTES;
+        match input.by_ref().take(most as u64 + 1).read_line(&mut line) {
             Ok(0) => return if mode == Some("mcp") { 0 } else { 2 },
-            Ok(n) if n <= 65536 => {}
-            _ => return 2,
+            Ok(n) if n <= most => {}
+            Ok(_) => {
+                eprintln!("The request line is over the limit of {most} bytes. {SEND_LESS}");
+                return 2;
+            }
+            Err(_) => return 2,
         }
         let reply = if mode == Some("mcp") {
             if let Some(recorder) = observer.as_deref_mut() {

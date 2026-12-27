@@ -17,10 +17,19 @@ fn test_item(node: &SyntaxNode) -> bool {
     node.children().filter_map(ast::Attr::cast).any(|attr| {
         let text = attr.syntax().text().to_string();
         let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        // `test` as a direct member of `all(...)`: the item cannot exist
+        // outside a test build. `any(...)` and `not(test)` can, and count.
+        let all_requires_test = compact.strip_prefix("#[cfg(all(").is_some_and(|rest| {
+            rest.starts_with("test,")
+                || rest.strip_suffix("))]").is_some_and(|flat| {
+                    !flat.contains('(') && flat.split(',').any(|part| part == "test")
+                })
+        });
         matches!(
             compact.as_str(),
             "#[test]" | "#[cfg(test)]" | "#[tokio::test]"
-        )
+        ) || compact.starts_with("#[tokio::test(")
+            || all_requires_test
     })
 }
 

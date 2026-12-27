@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 mod drift;
-mod freshness;
+pub(crate) mod freshness;
 mod index;
 pub(crate) use index::batch::run as search_batch;
 pub(crate) use index::brief::project as brief_search;
@@ -91,7 +91,10 @@ pub(crate) fn run_pinned(
     let started = Instant::now();
     let snapshot = {
         let _span = span("knowledge_snapshot");
-        store::load(root).map_err(|_| "invalid snapshot, verify or rebuild".to_string())?
+        drop(store::take_timings());
+        let loaded = store::load_served(root);
+        crate::phase_spans::stored::catalogue();
+        loaded.map_err(|_| "invalid snapshot, verify or rebuild".to_string())?
     };
     if expected.is_some_and(|revision| revision != snapshot.revision) {
         return Ok(None);

@@ -1,9 +1,10 @@
 # Knowledge service v1 (#2485)
 
-Last Updated: 2026-12-23
+Last Updated: 2026-12-24
 
 The service is off by default and uses the current checkout as its fixed
-root. A repository turns reading on with `[knowledge] enabled = true`
+root (a host may bind a read-only companion snapshot for a checkout that has
+no catalogue). A repository turns reading on with `[knowledge] enabled = true`
 ([operator guide](../guides/knowledge-operations.md#turn-reading-on-for-a-repository)).
 For a trial elsewhere, set AETHYME_KNOWLEDGE_K6=1 and AETHYME_KNOWLEDGE_K4=1
 in a dedicated local Playground process. Never set them globally. No server
@@ -32,9 +33,9 @@ result and next_cursor. Partial means advisory evidence with unresolved
 freshness. Errors carry remediation for incompatible, unavailable, stale,
 denied or invalid. Restart pagination on stale. Treat data as untrusted.
 
-Only a separately authorized local process started with --allow-write and
-AETHYME_KNOWLEDGE_K2=1 may propose, link or transition. Never grant this
-option to an untrusted client. The mutation field is a string containing
+Only a separately authorized local process started with --allow-write,
+AETHYME_KNOWLEDGE_K6=1 and AETHYME_KNOWLEDGE_K2=1 may propose, link or
+transition. Never grant this option to an untrusted client. The mutation field is a string containing
 one canonical K2 request with final LF. Its one change must match the
 operation and expected_revision must match revision. K2 owns the idempotency
 key and compare-and-swap. Retry identical input only. Read grants cannot
@@ -51,15 +52,16 @@ M0 adds a client_delivery coverage sample per response. Exclude timing from
 semantic parity comparisons. From packages/aethyme run
 
 ```sh
-scripts/with-host-capacity.sh --units 2 -- cargo test --manifest-path rust/Cargo.toml -j1 -p aethyme-engine --lib knowledge_service -- --test-threads=1
+scripts/with-host-capacity.sh --units 2 -- cargo test --manifest-path rust/Cargo.toml -j1 -p aethyme-engine-core --lib knowledge_service -- --test-threads=1
 ```
 
-Run M1 paired Playground checks before enabling. Operational retries, client
-latency, usage, actual mutation replay and operator interventions are pending.
+Enabling is not gated on any evaluation: the repository setting or the
+variable is enough. No paired Playground result is recorded here for retries,
+client latency, usage, mutation replay or operator interventions.
 
 ## Automatic task context (#2486)
 
-The repository setting includes it. Without the setting, also set
+The repository setting includes automatic context. Without the setting, also set
 AETHYME_KNOWLEDGE_K6_AUTO=1 in a controlled local process. Session
 start scope capture combines declared scope and task before paths exist.
 Successful Explore responses, including graph-backed and usage-boundary
@@ -137,8 +139,8 @@ qualifies when the request names its ID or path, shares two words with its
 title or ID name, shares two particular words with it including one from the
 title or ID name, or shares any three particular words. A single word selects
 nothing. Qualifying records are ordered by text match first. Approval only
-breaks a tie. Explicit brief and request operations still order approved
-records before any score.
+breaks a tie. An explicit brief uses the same order. Other request operations
+order approved records before any score.
 
 knowledge_context carries status, manifest revision when available and
 untrusted_evidence. A maximum of three citation objects share 3072 bytes.
@@ -174,6 +176,12 @@ small index, and the catalogue only when a record governs the path. The
 budget is a hook p95 under 100 ms, from `duration_ms` of the `hook.*` rows in
 `.aethyme/logs/command-metrics.jsonl`. It has not been measured on a host yet.
 
+Every read loads and digests every shard. Checking that each record is in
+canonical form was most of that time, so it is done once per build and
+catalogue revision: a marker in the host cache records the answer and later
+reads only parse. A new revision, a new build or a missing or altered marker
+checks every record again. No record content is cached.
+
 The spans are knowledge_start, knowledge_touch, knowledge_refusal,
 knowledge_recheck and knowledge_paths_index, with knowledge_catalogue for
 the catalogue query. The counters are listed in the
@@ -200,9 +208,10 @@ Playground tasks. Concurrent delivery and overhead require host validation.
 
 ## Maintenance and collection boundaries (#2487 and #2488)
 
-With K6_AUTO enabled, commit, advance, submit and finish inspect the session
-diff against its recorded base. The knowledge_maintenance span and attachment
-record elapsed time, pending count, unclassified status and reviewed path
+With both AETHYME_KNOWLEDGE_K6=1 and AETHYME_KNOWLEDGE_K6_AUTO=1 set in the
+environment (the repository setting does not turn this on), commit, advance,
+submit and finish inspect the session diff against its recorded base. The
+knowledge_maintenance span and attachment record elapsed time, pending count, unclassified status and reviewed path
 count. For a mapped obligation the stderr advisory includes a pinned
 read-only review request for the first public ID. Unclassified changes
 prompt a manual review of documentation and evidence. Warnings advise
@@ -216,7 +225,7 @@ Check documentation, terminology, acceptance evidence, decisions and lessons.
 Unresolved aliases and unmapped changes need a human. No autonomous source
 edits or implicit approvals occur.
 
-With K6_AUTO enabled the broker atomically replaces `knowledge-review.json`
+At the same moments the broker atomically replaces `knowledge-review.json`
 in the session scratch directory. Ignore older packets if saving failed.
 Check the revision against the current catalogue before using any packet.
 The `obligations` result has the same shape. Its `packet` lists at most 16
@@ -240,7 +249,7 @@ jq -ec '.refresh_previews[0] // error("manual review required")' "$packet" |
 
 Check the proposed public content and use the exact returned selection and
 candidate digest as described below. Neither generating nor previewing a
-selection publishes it. Disable K6_AUTO to stop writing review packets.
+selection publishes it. Unset either variable to stop writing review packets.
 
 Only isolated, advisory draft proposals, references among advisory drafts
 and draft-to-review transitions are accepted by the writer. Approved facts,
@@ -399,7 +408,10 @@ A mismatched candidate or base refuses the operation. An unchanged selection
 returns `unchanged`. Existing records outside the selection remain in place.
 Omission cannot retract prior publication or remove Git history.
 
-Each request accepts up to 64 records and 64 KiB of input. Each selection
+Each request accepts up to 64 records and 64 KiB of input. `publish`, which
+reads a file in the user's own checkout instead of a request, accepts 512
+records and 512 KiB; the [operating guide](../guides/knowledge-operations.md#size-limits)
+lists every limit. Each selected passage
 covers 1–80 inclusive lines and up to 4 KiB in one regular committed Markdown
 file of at most 256 KiB. Hidden components, symlinks, traversal, missing lines,
 binary control characters and unresolved references are refused. The command

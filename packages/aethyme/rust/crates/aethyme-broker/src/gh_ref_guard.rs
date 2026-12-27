@@ -25,6 +25,37 @@
 
 use sha2::{Digest, Sha256};
 
+mod api;
+mod api_writes;
+mod argument_shapes;
+mod assessment;
+mod issue_writes;
+mod pr_rules;
+mod review_threads;
+mod thread_scopes;
+
+use api::assess_api;
+use api_writes::is_plain_label;
+use api_writes::is_safe_write;
+use argument_shapes::is_close_or_reopen;
+use argument_shapes::is_hex_sha;
+use argument_shapes::is_number;
+use argument_shapes::unverifiable;
+pub(crate) use assessment::assess;
+pub(crate) use issue_writes::is_issue_dependency_write;
+pub(crate) use issue_writes::is_sub_issue_removal;
+pub(crate) use issue_writes::is_sub_issue_write;
+use pr_rules::assess_download;
+use pr_rules::assess_pr_base;
+use pr_rules::assess_pr_merge;
+use pr_rules::require_explicit_head;
+pub(crate) use review_threads::is_review_thread_lookup;
+pub(crate) use review_threads::is_review_thread_node_id;
+use review_threads::parse_review_thread_request;
+use review_threads::parsed_review_thread_request;
+pub(crate) use thread_scopes::review_thread_mutation_fields;
+pub(crate) use thread_scopes::review_thread_resource_scope;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Verdict {
     NoRefWrite,
@@ -125,215 +156,8 @@ const NO_REF_WRITE: &[(&str, &str)] = &[
 /// next token as their value; no `=`-joined or clustered spelling is
 /// accepted, and nothing that sets a method or a body.
 const API_READ_FLAGS: &[&str] = &["--paginate", "--slurp", "-i", "--include", "--silent"];
+
 const API_READ_PAIRS: &[&str] = &["-q", "--jq", "-t", "--template", "-H", "--header"];
-
-fn unverifiable(why: impl Into<String>) -> Verdict {
-    Verdict::Unverifiable(why.into())
-}
-
-/// Assess `gh <args>` run against `repository` (`owner/name`, the exact
-/// `--repo` the broker hands gh).
-pub(crate) fn assess(args: &[String], repository: &str) -> Verdict {
-    let tokens: Vec<&str> = args.iter().map(String::as_str).collect();
-    let Some((&command, rest)) = tokens.split_first() else {
-        return unverifiable("no gh command");
-    };
-    let action = rest.first().copied().unwrap_or("");
-    if command == "api" {
-        return assess_api(rest, repository);
-    }
-    // `--web` runs the configured browser, which is a command.
-    if rest.iter().any(|token| *token == "--web" || *token == "-w") {
-        return unverifiable("`--web` / `-w` opens a browser, which runs a configurable command");
-    }
-    // A download writes files. Only the exact forms that write into the
-    // working directory are accepted; any destination is unverifiable.
-    if matches!(command, "run" | "release") && action == "download" {
-        return assess_download(command, &rest[1..]);
-    }
-    if command == "pr" && action == "merge" {
-        return assess_pr_merge(&rest[1..]);
-    }
-    if command == "pr" && matches!(action, "close" | "reopen") && is_close_or_reopen(&rest[1..]) {
-        return Verdict::NoRefWrite;
-    }
-    if let ["pr", "update-branch", number] = tokens.as_slice()
-        && is_number(number)
-    {
-        return Verdict::PrUpdateBranch((*number).to_string());
-    }
-    if command == "pr" && action == "create" {
-        // Without an explicit head, gh pushes the current branch with git,
-        // which runs the repository's configuration.
-        if let Err(why) = require_explicit_head(&rest[1..]) {
-            return unverifiable(why);
-        }
-        return assess_pr_base(&rest[1..]);
-    }
-    if command == "pr" && action == "edit" {
-        return assess_pr_base(&rest[1..]);
-    }
-    if NO_REF_WRITE.iter().any(|(known, known_action)| {
-        *known == command && (*known_action == "*" || *known_action == action)
-    }) {
-        return Verdict::NoRefWrite;
-    }
-    unverifiable(format!(
-        "`gh {command} {action}` is not on the broker's list of gh commands that cannot write \
-         a branch ref (an alias, an extension, or a command that can delete or rewrite one)"
-    ))
-}
-
-/// `pr create` must name its head as exactly one separate `--head <name>` or
-/// `-H <name>` pair; any other spelling, or none, could make gh push.
-fn require_explicit_head(tokens: &[&str]) -> Result<(), String> {
-    let mut head = false;
-    let mut iter = tokens.iter();
-    while let Some(&token) = iter.next() {
-        if matches!(token, "--head" | "-H") {
-            match iter.next() {
-                Some(name) if !head && !name.is_empty() && !name.starts_with('-') => head = true,
-                _ => return Err("a repeated or missing --head value".into()),
-            }
-        } else if token.starts_with("--head")
-            || token
-                .strip_prefix('-')
-                .is_some_and(|cluster| !cluster.starts_with('-') && cluster.contains('H'))
-        {
-            return Err(format!(
-                "head option spelled {token:?}; use `--head <name>`"
-            ));
-        }
-    }
-    if head {
-        Ok(())
-    } else {
-        Err("`gh pr create` without --head pushes the current branch with git".into())
-    }
-}
-
-/// `pr edit|create` may set the base only as a separate `--base <name>` or
-/// `-B <name>` pair, at most once. Any other token that could spell the base
-/// option (`--base=…`, `-Bname`, a cluster containing `B`) is unverifiable.
-fn assess_pr_base(tokens: &[&str]) -> Verdict {
-    let mut base = None;
-    let mut iter = tokens.iter();
-    while let Some(&token) = iter.next() {
-        if matches!(token, "--base" | "-B") {
-            match (iter.next(), base.is_none()) {
-                (Some(name), true) if !name.is_empty() && !name.starts_with('-') => {
-                    base = Some((*name).to_string());
-                }
-                _ => return unverifiable("a repeated or missing --base value"),
-            }
-        } else if token.starts_with("--base")
-            || token
-                .strip_prefix('-')
-                .is_some_and(|cluster| !cluster.starts_with('-') && cluster.contains('B'))
-        {
-            return unverifiable(format!(
-                "base option spelled {token:?}; use `--base <name>`"
-            ));
-        }
-    }
-    match base {
-        Some(base) => Verdict::PrBase(base),
-        None => Verdict::NoRefWrite,
-    }
-}
-
-/// A download with no destination of its own: one optional positional
-/// operand and only name or pattern filters, each as a separate pair. Every
-/// destination option (`-D`, `--dir`, `-O`, `--output`, `--clobber`,
-/// `--archive` ...) and any other token is unverifiable.
-fn assess_download(command: &str, tokens: &[&str]) -> Verdict {
-    let filters: &[&str] = if command == "run" {
-        &["-n", "--name", "-p", "--pattern"]
-    } else {
-        &["-p", "--pattern"]
-    };
-    let mut operand = false;
-    let mut iter = tokens.iter();
-    while let Some(&token) = iter.next() {
-        if filters.contains(&token) {
-            match iter.next() {
-                Some(value) if !value.starts_with('-') => continue,
-                _ => return unverifiable("a download filter without a value"),
-            }
-        }
-        if !token.starts_with('-') && !operand {
-            operand = true;
-            continue;
-        }
-        return unverifiable(format!(
-            "`gh {command} download` token {token:?} can choose where files are written; \
-             only a download into the working directory is accepted"
-        ));
-    }
-    Verdict::DownloadHere
-}
-
-/// Exactly `<N> [--comment <text>|-c <text>]` after `pr close` or `pr reopen`:
-/// neither form touches a ref. `pr close -d` and every other option are left
-/// to the shared-branch and ownership checks (#393).
-fn is_close_or_reopen(tokens: &[&str]) -> bool {
-    match tokens {
-        [number] => is_number(number),
-        // A comment starting with `-` could be read as an option, `-d`
-        // among them, by a parser that differs from this one; refuse it.
-        [number, "--comment" | "-c", text] => is_number(number) && !text.starts_with('-'),
-        _ => false,
-    }
-}
-
-fn is_number(token: &str) -> bool {
-    !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-/// A lowercase hex object id. A head-deleting merge additionally requires it
-/// to equal the full head commit the guard reads, so a short value can only
-/// make GitHub refuse the merge, never widen what is checked.
-fn is_hex_sha(token: &str) -> bool {
-    (1..=64).contains(&token.len())
-        && token
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn assess_pr_merge(tokens: &[&str]) -> Verdict {
-    let mut number = None;
-    let mut method = None;
-    let mut deletes_head = false;
-    let mut match_head_commit = None;
-    let mut iter = tokens.iter();
-    while let Some(&token) = iter.next() {
-        match token {
-            "--merge" | "--squash" | "--rebase" if method.is_none() => method = Some(token),
-            "-d" | "--delete-branch" if !deletes_head => deletes_head = true,
-            "--match-head-commit" if match_head_commit.is_none() => match iter.next() {
-                Some(sha) if is_hex_sha(sha) => match_head_commit = Some((*sha).to_string()),
-                _ => return unverifiable("--match-head-commit needs a lowercase hex sha"),
-            },
-            _ if is_number(token) && number.is_none() => number = Some(token.to_string()),
-            _ => {
-                return unverifiable(format!(
-                    "`gh pr merge` token {token:?} is outside the exact form \
-                     `pr merge <N> --merge|--squash|--rebase [-d] [--match-head-commit <sha>]`"
-                ));
-            }
-        }
-    }
-    match (number, method) {
-        (Some(number), Some(_)) => Verdict::PrMerge {
-            number,
-            deletes_head,
-            match_head_commit,
-        },
-        _ => unverifiable(
-            "`gh pr merge` needs a PR number and exactly one of --merge, --squash or --rebase",
-        ),
-    }
-}
 
 /// Endpoints a `gh api` write may target without acknowledgement, as
 /// segment patterns after `repos/<owner>/<repo>/`: `N` is a decimal number,
@@ -364,206 +188,13 @@ const SAFE_WRITE_ENDPOINTS: &[(&[&str], &[&str])] = &[
 /// does not anticipate.
 const ISSUE_PATCH_FIELDS: &[&str] = &["title", "body", "state", "labels[]", "assignees[]"];
 
-fn is_plain_label(segment: &str) -> bool {
-    !segment.is_empty()
-        && segment
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-}
-
-/// The [`SAFE_WRITE_ENDPOINTS`] entry `path` matches exactly for
-/// `repository`, if any.
-fn safe_write_endpoint(
-    path: &str,
-    repository: &str,
-) -> Option<&'static (&'static [&'static str], &'static [&'static str])> {
-    let rest = path
-        .strip_prefix("repos/")?
-        .strip_prefix(repository)?
-        .strip_prefix('/')?;
-    let segments: Vec<&str> = rest.split('/').collect();
-    SAFE_WRITE_ENDPOINTS.iter().find(|(pattern, _)| {
-        pattern.len() == segments.len()
-            && pattern
-                .iter()
-                .zip(&segments)
-                .all(|(want, got)| match *want {
-                    "N" => is_number(got),
-                    "L" => is_plain_label(got),
-                    literal => literal == *got,
-                })
-    })
-}
-
-/// An exact allowlisted write: `-X <METHOD>` once, one endpoint, plain
-/// `-f`/`-F key=value` fields (no `@file`), and optional output filters.
-fn is_safe_write(tokens: &[&str], repository: &str) -> bool {
-    let mut method = None;
-    let mut endpoint = None;
-    let mut fields = Vec::new();
-    let mut iter = tokens.iter();
-    while let Some(&token) = iter.next() {
-        match token {
-            "-X" if method.is_none() => method = iter.next().copied(),
-            "-f" | "-F" => match iter.next() {
-                Some(field) => fields.push((token, *field)),
-                None => return false,
-            },
-            "--silent" => {}
-            "-q" | "--jq" => {
-                if iter.next().is_none() {
-                    return false;
-                }
-            }
-            _ if !token.starts_with('-') && endpoint.is_none() => endpoint = Some(token),
-            _ => return false,
-        }
-    }
-    let (Some(method), Some(endpoint)) = (method, endpoint) else {
-        return false;
-    };
-    let Some((pattern, methods)) = safe_write_endpoint(endpoint, repository) else {
-        return false;
-    };
-    if !methods.contains(&method) {
-        return false;
-    }
-    // Sub-issue mutations carry exactly one numeric database ID. Do not allow
-    // arbitrary request fields or replace_parent, which can move a child.
-    if *pattern == ["issues", "N", "sub_issues"] || *pattern == ["issues", "N", "sub_issue"] {
-        return matches!(fields.as_slice(), [("-F", field)]
-            if field.strip_prefix("sub_issue_id=")
-                .and_then(|value| value.parse::<u64>().ok())
-                .is_some_and(|id| id > 0));
-    }
-    if (*pattern == ["issues", "N", "dependencies", "blocked_by"]
-        || *pattern == ["issues", "N", "dependencies", "blocked_by", "N"])
-        && endpoint
-            .split('/')
-            .nth(4)
-            .and_then(|value| value.parse::<u64>().ok())
-            .is_none_or(|number| number == 0)
-    {
-        return false;
-    }
-    if *pattern == ["issues", "N", "dependencies", "blocked_by"] {
-        return matches!(fields.as_slice(), [("-F", field)]
-            if field.strip_prefix("issue_id=")
-                .and_then(|value| value.parse::<u64>().ok())
-                .is_some_and(|id| id > 0));
-    }
-    if *pattern == ["issues", "N", "dependencies", "blocked_by", "N"] {
-        return fields.is_empty()
-            && endpoint
-                .rsplit('/')
-                .next()
-                .and_then(|value| value.parse::<u64>().ok())
-                .is_some_and(|id| id > 0);
-    }
-    let issue_patch = *pattern == ["issues", "N"];
-    fields.iter().all(|(flag, field)| {
-        let Some((key, value)) = field.split_once('=') else {
-            return false;
-        };
-        let plain_key = !key.is_empty()
-            && key
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'[' | b']'));
-        // `-F key=@file` reads a file the broker cannot see.
-        let plain_value = !(*flag == "-F" && value.starts_with('@'));
-        plain_key && plain_value && (!issue_patch || ISSUE_PATCH_FIELDS.contains(&key))
-    })
-}
-
-/// Only exact, issue-only sub-issue requests can use the issue relationship
-/// lock. The repository-specific guard still verifies the target before execution.
-pub(crate) fn is_sub_issue_write(args: &[String]) -> bool {
-    let [api, flag, method, endpoint, field_flag, field] = args else {
-        return false;
-    };
-    if api != "api" || flag != "-X" || field_flag != "-F" {
-        return false;
-    }
-    let parts: Vec<&str> = endpoint.split('/').collect();
-    let ["repos", owner, repo, "issues", _, resource] = parts.as_slice() else {
-        return false;
-    };
-    if owner.is_empty()
-        || repo.is_empty()
-        || !matches!(
-            (method.as_str(), *resource),
-            ("POST", "sub_issues") | ("DELETE", "sub_issue")
-        )
-    {
-        return false;
-    }
-    is_safe_write(
-        &[flag, method, endpoint, field_flag, field],
-        &format!("{owner}/{repo}"),
-    )
-}
-
-pub(crate) fn is_sub_issue_removal(args: &[String]) -> bool {
-    is_sub_issue_write(args) && args.get(2).is_some_and(|method| method == "DELETE")
-}
-
-/// Exact native dependency requests can share the issue-only lock; all other
-/// forms remain subject to the general reference-write guard.
-pub(crate) fn is_issue_dependency_write(args: &[String]) -> bool {
-    let (method, endpoint, tokens): (&str, &str, Vec<&str>) = match args {
-        [api, flag, method, endpoint, field_flag, field]
-            if api == "api" && flag == "-X" && method == "POST" && field_flag == "-F" =>
-        {
-            (
-                method,
-                endpoint,
-                vec![flag, method, endpoint, field_flag, field],
-            )
-        }
-        [api, flag, method, endpoint] if api == "api" && flag == "-X" && method == "DELETE" => {
-            (method, endpoint, vec![flag, method, endpoint])
-        }
-        _ => return false,
-    };
-    let parts: Vec<&str> = endpoint.split('/').collect();
-    let (owner, repo, issue) = match parts.as_slice() {
-        [
-            "repos",
-            owner,
-            repo,
-            "issues",
-            issue,
-            "dependencies",
-            "blocked_by",
-        ] if method == "POST" => (*owner, *repo, *issue),
-        [
-            "repos",
-            owner,
-            repo,
-            "issues",
-            issue,
-            "dependencies",
-            "blocked_by",
-            _,
-        ] if method == "DELETE" => (*owner, *repo, *issue),
-        _ => return false,
-    };
-    if !is_plain_label(owner)
-        || !is_plain_label(repo)
-        || matches!(owner, "." | "..")
-        || matches!(repo, "." | "..")
-        || issue.parse::<u64>().ok().is_none_or(|id| id == 0)
-    {
-        return false;
-    }
-    is_safe_write(&tokens, &format!("{owner}/{repo}"))
-}
-
 /// The only GraphQL mutations Aethyme supports for review-thread conversations.
 /// Keep these queries exact: GraphQL can perform unrelated writes, including
 /// ref updates, in the same request.
 pub(crate) const REVIEW_THREAD_REPLY_QUERY: &str = "mutation($threadId: ID!, $body: String!) { addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $threadId, body: $body}) { comment { id } } }";
+
 pub(crate) const REVIEW_THREAD_RESOLVE_QUERY: &str = "mutation($threadId: ID!) { resolveReviewThread(input: {threadId: $threadId}) { thread { id isResolved } } }";
+
 pub(crate) const REVIEW_THREAD_LOOKUP_QUERY: &str = "query($threadId: ID!) { node(id: $threadId) { ... on PullRequestReviewThread { id pullRequest { number repository { nameWithOwner } } } } }";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -579,189 +210,6 @@ struct ReviewThreadRequest<'a> {
     thread_id: &'a str,
     query_value_index: usize,
     thread_id_value_index: usize,
-}
-
-/// IDs are used as GraphQL variables and are retained as opaque, single-token
-/// values for lock-scope recovery.
-pub(crate) fn is_review_thread_node_id(value: &str) -> bool {
-    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_graphic())
-}
-
-/// Parse an exact review-thread lookup or mutation from the arguments after
-/// `gh api`. Unknown flags, extra GraphQL fields and additional mutations
-/// remain unverifiable.
-fn parse_review_thread_request<'a>(tokens: &[&'a str]) -> Option<ReviewThreadRequest<'a>> {
-    let mut method = None;
-    let mut endpoint = None;
-    let mut query: Option<(&str, usize)> = None;
-    let mut thread_id: Option<(&str, usize)> = None;
-    let mut body = None;
-    let mut index = 0;
-
-    while index < tokens.len() {
-        let token = tokens[index];
-        index += 1;
-        match token {
-            "-X" | "--method" if method.is_none() => {
-                method = Some(tokens.get(index).copied()?);
-                index += 1;
-            }
-            "-f" | "-F" => {
-                let value_index = index;
-                let field = *tokens.get(index)?;
-                index += 1;
-                let (name, value) = field.split_once('=')?;
-                // `-F key=@file` reads outside this command's reviewed input.
-                if token == "-F" && value.starts_with('@') {
-                    return None;
-                }
-                match name {
-                    "query" if query.is_none() => query = Some((value, value_index)),
-                    "threadId" if thread_id.is_none() => thread_id = Some((value, value_index)),
-                    "body" if body.is_none() => body = Some(value),
-                    _ => return None,
-                }
-            }
-            _ if token.starts_with('-') => return None,
-            _ if endpoint.is_none() => endpoint = Some(token),
-            _ => return None,
-        }
-    }
-
-    if method? != "POST" || endpoint? != "graphql" {
-        return None;
-    }
-    let (query, query_value_index) = query?;
-    let (thread_id, thread_id_value_index) = thread_id?;
-    if !is_review_thread_node_id(thread_id) {
-        return None;
-    }
-    let kind = match (query, body.is_some()) {
-        (REVIEW_THREAD_LOOKUP_QUERY, false) => ReviewThreadRequestKind::Lookup,
-        (REVIEW_THREAD_REPLY_QUERY, true) => ReviewThreadRequestKind::Reply,
-        (REVIEW_THREAD_RESOLVE_QUERY, false) => ReviewThreadRequestKind::Resolve,
-        _ => return None,
-    };
-    Some(ReviewThreadRequest {
-        kind,
-        thread_id,
-        query_value_index,
-        thread_id_value_index,
-    })
-}
-
-fn parsed_review_thread_request(args: &[String]) -> Option<ReviewThreadRequest<'_>> {
-    let tokens: Vec<&str> = args.iter().map(String::as_str).collect();
-    let ["api", rest @ ..] = tokens.as_slice() else {
-        return None;
-    };
-    parse_review_thread_request(rest)
-}
-
-pub(crate) fn is_review_thread_lookup(args: &[String]) -> bool {
-    parsed_review_thread_request(args)
-        .is_some_and(|request| request.kind == ReviewThreadRequestKind::Lookup)
-}
-
-/// Safe scope and the two non-secret GraphQL field values retained in the
-/// durable journal so a crashed operation's scope can be recomputed. Reply
-/// bodies are still redacted.
-pub(crate) fn review_thread_mutation_fields(args: &[String]) -> Option<(String, [usize; 2])> {
-    let parsed = parsed_review_thread_request(args)?;
-    if parsed.kind == ReviewThreadRequestKind::Lookup {
-        return None;
-    }
-    Some((
-        parsed.thread_id.to_string(),
-        [
-            parsed.query_value_index + 1,
-            parsed.thread_id_value_index + 1,
-        ],
-    ))
-}
-
-pub(crate) fn review_thread_resource_scope(args: &[String]) -> Option<String> {
-    let (thread_id, _) = review_thread_mutation_fields(args)?;
-    let digest = format!("{:x}", Sha256::digest(thread_id.as_bytes()));
-    Some(format!("pull/review-thread/{digest}"))
-}
-
-fn assess_api(tokens: &[&str], repository: &str) -> Verdict {
-    if let Some(request) = parse_review_thread_request(tokens) {
-        return match request.kind {
-            ReviewThreadRequestKind::Lookup => Verdict::NoRefWrite,
-            ReviewThreadRequestKind::Reply | ReviewThreadRequestKind::Resolve => Verdict::SafeWrite,
-        };
-    }
-    if is_safe_write(tokens, repository) {
-        return Verdict::SafeWrite;
-    }
-    if let ["-X", "DELETE", path] = tokens {
-        return match branch_ref_path(path, repository) {
-            Some(branch) => Verdict::DeleteBranch(branch),
-            None => unverifiable(format!(
-                "`gh api -X DELETE {path}` is not exactly \
-                 repos/{repository}/git/refs/heads/<branch>"
-            )),
-        };
-    }
-    // A read: one endpoint, and only allowlisted read flags.
-    let mut endpoint = None;
-    let mut iter = tokens.iter();
-    while let Some(&token) = iter.next() {
-        if API_READ_FLAGS.contains(&token) {
-            continue;
-        }
-        if API_READ_PAIRS.contains(&token) {
-            let header = matches!(token, "-H" | "--header");
-            match iter.next() {
-                // Only content-negotiation headers: anything else might
-                // override the method.
-                Some(value)
-                    if !header || {
-                        let value = value.to_ascii_lowercase();
-                        value.starts_with("accept:") || value.starts_with("x-github-api-version:")
-                    } =>
-                {
-                    continue;
-                }
-                _ => return unverifiable("a gh api header or value the broker cannot vouch for"),
-            }
-        }
-        if !token.starts_with('-') && endpoint.is_none() {
-            endpoint = Some(token);
-            continue;
-        }
-        return unverifiable(format!(
-            "`gh api` token {token:?} can set a method or a body; only a plain GET or the exact \
-             `-X DELETE repos/<owner>/<repo>/git/refs/heads/<branch>` is accepted"
-        ));
-    }
-    match endpoint {
-        Some(endpoint) if !endpoint.to_ascii_lowercase().contains("graphql") => Verdict::NoRefWrite,
-        Some(_) => unverifiable("gh api graphql can run a mutation"),
-        None => unverifiable("gh api without an endpoint"),
-    }
-}
-
-/// The branch in exactly `repos/<owner>/<repo>/git/refs/heads/<branch>`.
-/// Only plain branch characters; no encoding, dot segments, doubled or
-/// trailing slashes, so the path GitHub routes is the path checked.
-fn branch_ref_path(path: &str, repository: &str) -> Option<String> {
-    let branch = path
-        .strip_prefix("repos/")?
-        .strip_prefix(repository)?
-        .strip_prefix("/git/refs/heads/")?;
-    let plain = |segment: &str| {
-        !segment.is_empty()
-            && segment != "."
-            && segment != ".."
-            && !segment.ends_with(".lock")
-            && segment
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-    };
-    branch.split('/').all(plain).then(|| branch.to_string())
 }
 
 #[cfg(test)]

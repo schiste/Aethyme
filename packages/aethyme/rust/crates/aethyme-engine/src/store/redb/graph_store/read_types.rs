@@ -3,6 +3,11 @@
 
 use super::*;
 
+mod match_signals;
+mod node_accessors;
+mod surface_kinds;
+pub(super) use surface_kinds::{is_surface_stored_kind, stored_kind_from_surface_kind};
+
 // ── Read primitives ─────────────────────────────────────────────────────────
 // Mirror the surface of `super::super::read` (live functions only —
 // `subgraph` and `files_in_area` were dead code in the SurrealDB version
@@ -52,84 +57,6 @@ pub enum StoredNode {
     Config(ConfigNode),
     Surface(SurfaceNode),
     Unresolved(UnresolvedNode),
-}
-
-impl StoredNode {
-    pub fn id(&self) -> &str {
-        match self {
-            Self::Repository(node) => &node.id,
-            Self::Directory(node) => &node.id,
-            Self::File(node) => &node.id,
-            Self::Area(node) => &node.id,
-            Self::Function(node) => node.id.as_str(),
-            Self::Class(node) => node.id.as_str(),
-            Self::Doc(node) => &node.id,
-            Self::Config(node) => &node.id,
-            Self::Surface(node) => node.id.as_str(),
-            Self::Unresolved(node) => node.id.as_str(),
-        }
-    }
-
-    pub fn kind(&self) -> StoredNodeKind {
-        match self {
-            Self::Repository(_) => StoredNodeKind::Repository,
-            Self::Directory(_) => StoredNodeKind::Directory,
-            Self::File(_) => StoredNodeKind::File,
-            Self::Area(_) => StoredNodeKind::Area,
-            Self::Function(_) => StoredNodeKind::Function,
-            Self::Class(_) => StoredNodeKind::Class,
-            Self::Doc(_) => StoredNodeKind::Doc,
-            Self::Config(_) => StoredNodeKind::Config,
-            Self::Surface(node) => stored_kind_from_surface_kind(node.kind),
-            Self::Unresolved(_) => StoredNodeKind::Unresolved,
-        }
-    }
-
-    pub fn path(&self) -> Option<&str> {
-        match self {
-            Self::Repository(node) => Some(&node.root_path),
-            Self::Directory(node) => Some(&node.path),
-            Self::File(node) => Some(&node.path),
-            Self::Area(node) => Some(&node.path_prefix),
-            Self::Function(node) => Some(node.file_path.as_str()),
-            Self::Class(node) => Some(node.file_path.as_str()),
-            Self::Doc(node) => Some(&node.path),
-            Self::Config(node) => Some(&node.path),
-            Self::Surface(node) => Some(node.file_path.as_str()),
-            Self::Unresolved(node) => Some(node.file_path.as_str()),
-        }
-    }
-}
-
-pub(super) fn stored_kind_from_surface_kind(kind: SurfaceKind) -> StoredNodeKind {
-    match kind {
-        SurfaceKind::BehaviorTestSurface => StoredNodeKind::BehaviorTestSurface,
-        SurfaceKind::CliSurface => StoredNodeKind::CliSurface,
-        SurfaceKind::CredentialOperation => StoredNodeKind::CredentialOperation,
-        SurfaceKind::JobSurface => StoredNodeKind::JobSurface,
-        SurfaceKind::MiddlewareInstallation => StoredNodeKind::MiddlewareInstallation,
-        SurfaceKind::ProxySurface => StoredNodeKind::ProxySurface,
-        SurfaceKind::QueueSurface => StoredNodeKind::QueueSurface,
-        SurfaceKind::RouteSurface => StoredNodeKind::RouteSurface,
-        SurfaceKind::WebhookSurface => StoredNodeKind::WebhookSurface,
-        SurfaceKind::WorkerSurface => StoredNodeKind::WorkerSurface,
-    }
-}
-
-pub(super) fn is_surface_stored_kind(kind: StoredNodeKind) -> bool {
-    matches!(
-        kind,
-        StoredNodeKind::BehaviorTestSurface
-            | StoredNodeKind::CliSurface
-            | StoredNodeKind::CredentialOperation
-            | StoredNodeKind::JobSurface
-            | StoredNodeKind::MiddlewareInstallation
-            | StoredNodeKind::ProxySurface
-            | StoredNodeKind::QueueSurface
-            | StoredNodeKind::RouteSurface
-            | StoredNodeKind::WebhookSurface
-            | StoredNodeKind::WorkerSurface
-    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,28 +127,6 @@ pub struct SymbolMatchSignals {
     pub path: bool,
     pub area: bool,
     pub basename: bool,
-}
-
-impl SymbolMatchSignals {
-    pub(super) fn signal_count(&self) -> u8 {
-        self.exact as u8
-            + self.case_insensitive as u8
-            + self.prefix as u8
-            + self.component as u8
-            + self.path as u8
-            + self.area as u8
-            + self.basename as u8
-    }
-
-    pub(super) fn merge(&mut self, other: Self) {
-        self.exact |= other.exact;
-        self.case_insensitive |= other.case_insensitive;
-        self.prefix |= other.prefix;
-        self.component |= other.component;
-        self.path |= other.path;
-        self.area |= other.area;
-        self.basename |= other.basename;
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

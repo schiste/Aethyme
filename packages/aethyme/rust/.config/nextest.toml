@@ -33,5 +33,10 @@ failure-output = "immediate-final"
 # timeout (the first run of this profile sat in one step for over an hour).
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# Read times with 64 and 512 knowledge records are printed for people.
+[[profile.ci.overrides]]
+filter = 'test(/^knowledge_scale_cli::/)'
+success-output = "immediate"
+
 [profile.ci.junit]
 path = "junit.xml"

@@ -27,16 +27,32 @@
 //! As elsewhere in this area, nothing here performs anything. The output is a
 //! [`ReviewDispatchAction`] an adapter executes.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-
-use serde::{Deserialize, Serialize};
-
 use crate::chau7_tabs::{Chau7Tab, workspace_tab_ids};
 use crate::review_execution::Chau7Teardown;
 use crate::review_ledger::{RefusalClass, ReviewRequest};
 use crate::review_report::ReviewReportingPolicy;
 use crate::review_trigger::ReviewType;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+mod defaults;
+mod dispatch;
+mod policy;
+mod prompt;
+mod routes;
+mod routing_defaults;
+mod sandbox;
+mod workspaces;
+
+use defaults::default_max_concurrent;
+use defaults::default_routing_schema_version;
+use defaults::default_stale_after_minutes;
+pub use dispatch::dispatch_review;
+use dispatch::sanitize_segment;
+pub use prompt::review_prompt;
+use routing_defaults::default_workspace_root;
+pub use workspaces::finished_workspaces;
 
 /// Current shape of the `[review.routing]` table.
 pub const REVIEW_ROUTING_SCHEMA_VERSION: u32 = 1;
@@ -101,29 +117,6 @@ pub struct ReviewRoute {
     pub stale_after_minutes: u32,
 }
 
-fn default_max_concurrent() -> u32 {
-    2
-}
-
-fn default_stale_after_minutes() -> u32 {
-    6 * 60
-}
-
-impl Default for ReviewRoute {
-    fn default() -> Self {
-        // Recording is the only backend that cannot surprise an operator with a
-        // process or a comment, so it is what an unconfigured type gets.
-        Self {
-            backend: ReviewBackend::Record,
-            mention: None,
-            instructions: None,
-            on_refusal: BTreeMap::new(),
-            max_concurrent: default_max_concurrent(),
-            stale_after_minutes: default_stale_after_minutes(),
-        }
-    }
-}
-
 /// Where a review goes when its declared backend refuses.
 ///
 /// Deliberately not a [`ReviewRoute`]: a fallback has no fallback of its own.
@@ -153,22 +146,6 @@ pub struct ReviewFallback {
     pub stale_after_minutes: u32,
 }
 
-impl ReviewFallback {
-    /// The route this fallback stands in for.
-    ///
-    /// `on_refusal` is empty by construction, which is what stops a chain.
-    fn as_route(&self) -> ReviewRoute {
-        ReviewRoute {
-            backend: self.backend,
-            mention: self.mention.clone(),
-            instructions: self.instructions.clone(),
-            on_refusal: BTreeMap::new(),
-            max_concurrent: self.max_concurrent,
-            stale_after_minutes: self.stale_after_minutes,
-        }
-    }
-}
-
 /// The `[review.routing]` table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -186,26 +163,6 @@ pub struct ReviewRoutingPolicy {
     pub default_route: ReviewRoute,
     #[serde(default)]
     pub route: BTreeMap<ReviewType, ReviewRoute>,
-}
-
-fn default_routing_schema_version() -> u32 {
-    REVIEW_ROUTING_SCHEMA_VERSION
-}
-
-fn default_workspace_root() -> String {
-    ".aethyme/reviews".to_string()
-}
-
-impl Default for ReviewRoutingPolicy {
-    fn default() -> Self {
-        Self {
-            schema_version: REVIEW_ROUTING_SCHEMA_VERSION,
-            enabled: false,
-            workspace_root: default_workspace_root(),
-            default_route: ReviewRoute::default(),
-            route: BTreeMap::new(),
-        }
-    }
 }
 
 /// Why a routing policy could not be used.
@@ -243,148 +200,6 @@ pub enum ReviewRoutingError {
         review_type: String,
         class: String,
     },
-}
-
-impl ReviewRoutingPolicy {
-    /// Load from `.aethyme/config.toml`, defaulting to disabled when the file or
-    /// the table is absent.
-    pub fn load(root: &Path) -> Result<Self, ReviewRoutingError> {
-        // `.aethyme/config.toml`, `.yaml` or `.yml` (#1223), as TOML text.
-        let Some((path, text)) =
-            aethyme_config::read_config_toml(&root.join(aethyme_config::CONFIG_DIR), "config")?
-        else {
-            return Ok(Self::default());
-        };
-        let display = path.display().to_string();
-        let value: toml::Value = text.parse().map_err(|source| ReviewRoutingError::Parse {
-            path: display.clone(),
-            source,
-        })?;
-        let Some(table) = value.get("review").and_then(|review| review.get("routing")) else {
-            return Ok(Self::default());
-        };
-        let policy: Self =
-            table
-                .clone()
-                .try_into()
-                .map_err(|source| ReviewRoutingError::Parse {
-                    path: display.clone(),
-                    source,
-                })?;
-        policy.validate(&display)?;
-        Ok(policy)
-    }
-
-    fn validate(&self, path: &str) -> Result<(), ReviewRoutingError> {
-        if self.schema_version > REVIEW_ROUTING_SCHEMA_VERSION {
-            return Err(ReviewRoutingError::UnsupportedSchema {
-                path: path.to_string(),
-                found: self.schema_version,
-                supported: REVIEW_ROUTING_SCHEMA_VERSION,
-            });
-        }
-        // A mention-less provider route would post a comment nobody is
-        // listening for, and look from the outside exactly like a review that
-        // was requested and never answered.
-        let default_name = "default".to_string();
-        let routes = std::iter::once((&default_name, &self.default_route)).chain(self.route.iter());
-        for (review_type, route) in routes {
-            if route.backend == ReviewBackend::ProviderComment && route.mention.is_none() {
-                return Err(ReviewRoutingError::MentionRequired {
-                    path: path.to_string(),
-                    review_type: review_type.clone(),
-                });
-            }
-            for (class, fallback) in &route.on_refusal {
-                if fallback.backend == ReviewBackend::ProviderComment && fallback.mention.is_none()
-                {
-                    return Err(ReviewRoutingError::MentionRequired {
-                        path: path.to_string(),
-                        review_type: review_type.clone(),
-                    });
-                }
-                // Escaping to the thing that just refused is not an escape.
-                // It reads as a configured recovery and behaves as a second
-                // refusal, which is worse than declaring nothing: the operator
-                // believes the dimension has an exit.
-                //
-                // The mention is part of the identity, so provider A falling
-                // back to provider B is a real edge and is allowed.
-                if fallback.backend == route.backend && fallback.mention == route.mention {
-                    return Err(ReviewRoutingError::FallbackIsNoOp {
-                        path: path.to_string(),
-                        review_type: review_type.clone(),
-                        class: class.label().to_string(),
-                    });
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub fn route_for(&self, review_type: &str) -> &ReviewRoute {
-        self.route.get(review_type).unwrap_or(&self.default_route)
-    }
-
-    /// The declared escape for `review_type` when its backend refused with
-    /// `class`, if the repository declared one.
-    pub fn fallback_for(&self, review_type: &str, class: RefusalClass) -> Option<&ReviewFallback> {
-        self.route_for(review_type).on_refusal.get(&class)
-    }
-
-    /// The route that should actually perform this review.
-    ///
-    /// `refused` is what the *previous* attempt at this exact dimension came
-    /// back with, read from the ledger rather than remembered: a refusal is
-    /// already a durable row, so a dispatcher that restarts between the
-    /// refusal and the retry still takes the same edge (#175).
-    ///
-    /// Owned rather than borrowed because a fallback is not a `ReviewRoute` in
-    /// the policy -- there is no `&ReviewRoute` to hand back.
-    pub fn effective_route(&self, review_type: &str, refused: Option<RefusalClass>) -> ReviewRoute {
-        let route = self.route_for(review_type);
-        match refused.and_then(|class| route.on_refusal.get(&class)) {
-            Some(fallback) => fallback.as_route(),
-            None => route.clone(),
-        }
-    }
-
-    /// Where a Chau7 review of `review_type` on `pull_request` runs.
-    ///
-    /// Derived, never stored. The workspace path *is* the identity of an
-    /// in-flight review: a tab sitting in it means that review is already
-    /// running, so nothing has to be persisted for the check to be correct
-    /// after a restart.
-    pub fn workspace(&self, repo_root: &Path, pull_request: i64, review_type: &str) -> String {
-        let root = Path::new(&self.workspace_root);
-        let base = if root.is_absolute() {
-            root.to_path_buf()
-        } else {
-            repo_root.join(&self.workspace_root)
-        };
-        base.join(format!("pr-{pull_request}"))
-            .join(sanitize_segment(review_type))
-            .display()
-            .to_string()
-    }
-}
-
-/// Keep a review type usable as one path segment.
-///
-/// A type is free-form because the dimension set is repository policy, and a
-/// repository that writes `security/authn` must not thereby get a nested
-/// directory that no longer matches what the identity check looks for.
-fn sanitize_segment(value: &str) -> String {
-    value
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -434,213 +249,6 @@ pub enum ReviewDispatchAction {
     },
 }
 
-impl ReviewDispatchAction {
-    pub fn review_type(&self) -> &str {
-        match self {
-            Self::SpawnChau7Review { review_type, .. }
-            | Self::MentionOnPullRequest { review_type, .. }
-            | Self::RecordOnly { review_type, .. }
-            | Self::Defer { review_type, .. } => review_type,
-        }
-    }
-
-    /// Arguments for `aethyme broker advanced gh --repo <owner/name> -- <these>`, for
-    /// the one variant that talks to GitHub.
-    pub fn gh_args(&self) -> Option<Vec<String>> {
-        match self {
-            Self::MentionOnPullRequest {
-                pull_request, body, ..
-            } => Some(vec![
-                "pr".into(),
-                "comment".into(),
-                pull_request.to_string(),
-                "--body".into(),
-                body.clone(),
-            ]),
-            _ => None,
-        }
-    }
-}
-
-/// Route one requested review.
-///
-/// `tabs` is the live Chau7 snapshot and `in_flight` the reviews already
-/// running, both observed. Deriving the slot count from observation rather than
-/// from a stored counter is what makes this safe to run after a crash: a
-/// dispatcher that died between deciding and spawning leaves no phantom slot.
-///
-/// `refused` is how the previous attempt at this dimension ended, and selects
-/// a declared `on_refusal` edge when there is one. `None` is both "first
-/// attempt" and "the last one did not refuse", which route identically -- the
-/// edge exists to escape a refusal, so nothing else may take it.
-#[allow(clippy::too_many_arguments)]
-pub fn dispatch_review(
-    policy: &ReviewRoutingPolicy,
-    reporting: &ReviewReportingPolicy,
-    repo_root: &Path,
-    repository: &str,
-    review_type: &str,
-    pull_request: i64,
-    head: &str,
-    tabs: &[Chau7Tab],
-    in_flight: &[InFlightReview],
-    refused: Option<RefusalClass>,
-) -> ReviewDispatchAction {
-    if !policy.enabled {
-        return ReviewDispatchAction::RecordOnly {
-            review_type: review_type.to_string(),
-            why: "review routing is not enabled for this repository".into(),
-        };
-    }
-    let route = &policy.effective_route(review_type, refused);
-    match route.backend {
-        ReviewBackend::Record => ReviewDispatchAction::RecordOnly {
-            review_type: review_type.to_string(),
-            why: "routed to record only; CI carries the check".into(),
-        },
-        ReviewBackend::ProviderComment => {
-            let mention = route.mention.as_deref().unwrap_or_default();
-            ReviewDispatchAction::MentionOnPullRequest {
-                review_type: review_type.to_string(),
-                pull_request,
-                body: format!(
-                    "@{mention} please review this pull request for **{review_type}**.\n\n\
-                     Requested by Aethyme for commit `{head}`."
-                ),
-            }
-        }
-        ReviewBackend::Chau7 => {
-            let workspace = policy.workspace(repo_root, pull_request, review_type);
-
-            // The workspace is occupied. Checked before the slot count, so a
-            // repeated tick reports the truth rather than "no slots" -- an
-            // operator reading the second would go looking for a capacity
-            // problem.
-            //
-            // A tab is evidence of occupancy and nothing more. It is not
-            // evidence that a review is in progress: the reviewer's shell is
-            // interactive, so a finished reviewer sits at its prompt looking
-            // exactly like a working one, and this message said "a review is
-            // already running" about both until 2026-09-12. The ledger is what
-            // knows which -- and [`finished_workspaces`] is what turns the
-            // finished case into a closed tab instead of a defer that never
-            // ends.
-            if !workspace_tab_ids(tabs, &workspace).is_empty() {
-                return ReviewDispatchAction::Defer {
-                    review_type: review_type.to_string(),
-                    why: format!(
-                        "a tab still occupies {workspace}; the next tick reclaims it if its \
-                         review is settled"
-                    ),
-                };
-            }
-
-            if route.max_concurrent > 0 {
-                let running = in_flight
-                    .iter()
-                    .filter(|review| review.review_type == review_type)
-                    .count();
-                if running >= route.max_concurrent as usize {
-                    return ReviewDispatchAction::Defer {
-                        review_type: review_type.to_string(),
-                        why: format!(
-                            "{running} of {} {review_type} reviews already in flight",
-                            route.max_concurrent
-                        ),
-                    };
-                }
-            }
-
-            ReviewDispatchAction::SpawnChau7Review {
-                review_type: review_type.to_string(),
-                pull_request,
-                prompt: review_prompt(
-                    review_type,
-                    repository,
-                    pull_request,
-                    head,
-                    &workspace,
-                    reporting,
-                    route.instructions.as_deref(),
-                ),
-                sandbox: Box::new(ReviewerSandbox::for_workspace(&workspace)),
-                workspace,
-            }
-        }
-    }
-}
-
-/// Reviewer workspaces this tick should reclaim.
-///
-/// The counterpart to [`dispatch_review`], and the answer to the question that
-/// function deliberately does not ask: a tab occupies a workspace, but is
-/// anyone still using it?
-///
-/// The signal is the ledger, not the tab. Tab status cannot answer this --
-/// `running` is what Chau7 reports for a shell that is thinking and for one
-/// sitting at its prompt with the review posted an hour ago, and the reviewer
-/// shell is interactive, so it never exits to report anything else. So a
-/// dimension is finished exactly when no row for it still
-/// [`ReviewRequestState::occupies_a_slot`], which covers every way a review
-/// can end: reported `satisfied` by the reviewer, `failed` by a reviewer that
-/// could not conclude, or `abandoned` by the staleness sweep for one that
-/// never came back.
-///
-/// Keyed on the dimension rather than on one row, because the workspace is
-/// per pull request and per dimension and outlives any single head. A reviewer
-/// working on the current head holds a live row, so its tab is never in this
-/// list even though older settled rows for the same dimension are.
-///
-/// `rows` must already carry this tick's expiries. Reading them straight from
-/// the database would make a dry run plan a teardown a real run would not, and
-/// the point of the dry run is that it prints what would happen.
-pub fn finished_workspaces(
-    policy: &ReviewRoutingPolicy,
-    repo_root: &Path,
-    pull_request: i64,
-    rows: &[ReviewRequest],
-    tabs: &[Chau7Tab],
-) -> Vec<Chau7Teardown> {
-    let mut live: BTreeSet<&str> = BTreeSet::new();
-    let mut seen: BTreeSet<&str> = BTreeSet::new();
-    for row in rows {
-        // Only this pull request's own rows. The caller passes them already
-        // scoped, but a workspace path is derived from `pull_request` below
-        // and reclaiming a neighbour's tab on a mismatch would be silent.
-        if row.pr_number != pull_request {
-            continue;
-        }
-        seen.insert(row.review_type.as_str());
-        if row.state.occupies_a_slot() {
-            live.insert(row.review_type.as_str());
-        }
-    }
-
-    let mut teardown = Vec::new();
-    for review_type in seen.difference(&live) {
-        // Only Chau7 routes have a workspace. A dimension re-routed to
-        // `record` since its tab was spawned still has one on disk, which is
-        // why the tab list decides this and the current policy does not.
-        let workspace = policy.workspace(repo_root, pull_request, review_type);
-        let tab_ids = workspace_tab_ids(tabs, &workspace);
-        if tab_ids.is_empty() {
-            continue;
-        }
-        let sandbox = ReviewerSandbox::for_workspace(&workspace);
-        teardown.push(Chau7Teardown {
-            review_type: (*review_type).to_string(),
-            pull_request,
-            post_comment_args: sandbox.post_args(pull_request, false),
-            post_request_changes_args: sandbox.post_args(pull_request, true),
-            sandbox,
-            workspace,
-            tab_ids,
-            why: format!("every {review_type} review of #{pull_request} has settled"),
-        });
-    }
-    teardown
-}
-
 // ---------------------------------------------------------------------------
 // The reviewer's sandbox
 // ---------------------------------------------------------------------------
@@ -661,12 +269,16 @@ pub const REVIEWER_SCRUBBED_ENV: &[&str] = &[
 
 /// The pull request's diff, written by the adapter before the reviewer starts.
 pub const REVIEW_DIFF_FILE: &str = "pr.diff";
+
 /// `gh pr view --json` metadata, written by the adapter alongside the diff.
 pub const REVIEW_METADATA_FILE: &str = "pr.json";
+
 /// The review body the reviewer writes and the adapter posts.
 pub const REVIEW_BODY_FILE: &str = "review.md";
+
 /// Present when the reviewer wants the review posted as `--request-changes`.
 pub const REVIEW_REQUEST_CHANGES_MARKER: &str = "request-changes";
+
 /// The empty directory `GH_CONFIG_DIR` names, so `gh` finds no stored login.
 pub const REVIEW_GH_CONFIG_DIR: &str = "gh-config";
 
@@ -701,131 +313,6 @@ pub struct ReviewerSandbox {
     /// does not inherit the adapter's environment -- scrubbing the adapter's
     /// own would change nothing the reviewer sees.
     pub command_prefix: Vec<String>,
-}
-
-impl ReviewerSandbox {
-    pub fn for_workspace(workspace: &str) -> Self {
-        let outbox = format!("{}.review", workspace.trim_end_matches('/'));
-        let file = |name: &str| format!("{outbox}/{name}");
-        let gh_config_dir = file(REVIEW_GH_CONFIG_DIR);
-        let env_remove: Vec<String> = REVIEWER_SCRUBBED_ENV
-            .iter()
-            .map(|name| (*name).to_string())
-            .collect();
-        let env_set: Vec<(String, String)> = [
-            // `gh` reads its login from here; an empty directory is no login.
-            ("GH_CONFIG_DIR", gh_config_dir.as_str()),
-            // git may not ask a human, or a helper program, for a password.
-            ("GIT_TERMINAL_PROMPT", "0"),
-            ("GIT_ASKPASS", "/usr/bin/false"),
-            ("SSH_ASKPASS", "/usr/bin/false"),
-            // An empty `credential.helper` resets the helper list, so the
-            // keychain and `gh auth git-credential` are never consulted.
-            ("GIT_CONFIG_COUNT", "1"),
-            ("GIT_CONFIG_KEY_0", "credential.helper"),
-            ("GIT_CONFIG_VALUE_0", ""),
-            // With the agent socket gone, stop git's ssh falling back to key
-            // files on disk or to the user's ssh config.
-            (
-                "GIT_SSH_COMMAND",
-                "ssh -F /dev/null -o IdentitiesOnly=yes -o IdentityFile=/dev/null \
-                 -o BatchMode=yes",
-            ),
-        ]
-        .into_iter()
-        .map(|(name, value)| (name.to_string(), value.to_string()))
-        .collect();
-        let mut command_prefix = vec!["env".to_string()];
-        for name in &env_remove {
-            command_prefix.push("-u".to_string());
-            command_prefix.push(name.clone());
-        }
-        for (name, value) in &env_set {
-            command_prefix.push(format!("{name}={value}"));
-        }
-        Self {
-            diff_file: file(REVIEW_DIFF_FILE),
-            metadata_file: file(REVIEW_METADATA_FILE),
-            body_file: file(REVIEW_BODY_FILE),
-            request_changes_marker: file(REVIEW_REQUEST_CHANGES_MARKER),
-            gh_config_dir,
-            env_remove,
-            env_set,
-            command_prefix,
-            outbox,
-        }
-    }
-
-    /// `gh` arguments that post [`Self::body_file`] as the review, for the
-    /// adapter to run through `aethyme broker advanced gh`. The adapter adds `--repo`.
-    pub fn post_args(&self, pull_request: i64, request_changes: bool) -> Vec<String> {
-        vec![
-            "pr".into(),
-            "review".into(),
-            pull_request.to_string(),
-            if request_changes {
-                "--request-changes".into()
-            } else {
-                "--comment".into()
-            },
-            "--body-file".into(),
-            self.body_file.clone(),
-        ]
-    }
-}
-
-/// The prompt a spawned reviewer receives.
-///
-/// Bounded on purpose. An agent told to "review this" reads the whole
-/// repository; an agent told which pull request, which dimension, and where
-/// the diff is reads the diff. The instruction not to push is not decoration
-/// -- a reviewer with a checkout can commit, and a review that edited the code
-/// under review is no longer a review -- but it is not the control either:
-/// [`ReviewerSandbox`] is, because a prompt can be countermanded by the diff
-/// it asks the reviewer to read.
-///
-/// Three parts, in descending order of how much a repository may change them.
-/// The task is generated and fixed. The reporting half comes from
-/// [`ReviewReportingPolicy`], so a repository chooses its severity ladder and
-/// its posting lane but never whether findings are tagged and located at all.
-/// `instructions` is free text and last, for what only this repository knows.
-pub fn review_prompt(
-    review_type: &str,
-    repository: &str,
-    pull_request: i64,
-    head: &str,
-    workspace: &str,
-    reporting: &ReviewReportingPolicy,
-    instructions: Option<&str>,
-) -> String {
-    let sandbox = ReviewerSandbox::for_workspace(workspace);
-    let mut prompt = format!(
-        "Review pull request #{pull_request} in {repository} (head `{head}`) for \
-         **{review_type}**.\n\n\
-         - Read the diff from `{diff}` and the pull request's title, body and base \
-           from `{metadata}`; the checkout in this directory is at that head.\n\
-         - Limit the review to {review_type}. Another reviewer covers the rest.\n\
-         - Do not commit, push, or edit the branch under review.\n\
-         - This session has no GitHub credentials, on purpose: `gh`, `git push` and \
-           `aethyme broker advanced gh` will fail. Do not try to work around that; everything \
-           you need is in the files above, and the broker posts your review.\n\n",
-        diff = sandbox.diff_file,
-        metadata = sandbox.metadata_file,
-    );
-    prompt.push_str(&reporting.instructions(
-        review_type,
-        repository,
-        pull_request,
-        head,
-        &sandbox.body_file,
-        &sandbox.request_changes_marker,
-    ));
-    if let Some(extra) = instructions {
-        prompt.push('\n');
-        prompt.push_str(extra.trim_end());
-        prompt.push('\n');
-    }
-    prompt
 }
 
 impl From<aethyme_config::ConfigSourceError> for ReviewRoutingError {

@@ -38,3 +38,26 @@ fn event_gaps_are_independent_of_attribution() {
     assert_eq!(w["event_coverage"], 0.5);
     assert_eq!(w["reasons"], json!(["event_gap", "open_events"]));
 }
+
+#[test]
+fn delivery_counts_missing_evidence_and_keeps_known_moments_only() {
+    let row = |status: &str, included: u64, moment: &str| {
+        let selected = u64::from(status == "verify_revision");
+        json!({"knowledge_delivery":{"schema_version":1,"status":status,"mode":"append","written":true,
+            "selected":selected,"selected_bytes":selected * 10,"included":u64::from(included > 0),
+            "included_bytes":included,"moment":moment}})
+    };
+    let summary = super::delivery::summary(&[
+        row("missing", 0, "start"),
+        row("verify_revision", 10, "private words"),
+        row("verify_revision", 10, "touch"),
+    ]);
+    assert_eq!(summary["samples"], 3);
+    assert_eq!(summary["without_evidence"], 1);
+    assert_eq!(summary["with_evidence_emitted"], 2);
+    assert_eq!(
+        summary["emitted_by_moment"],
+        json!({"start":0,"touch":1,"refusal":0,"recheck":0})
+    );
+    assert!(!summary.to_string().contains("private"));
+}

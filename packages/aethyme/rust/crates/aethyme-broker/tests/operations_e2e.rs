@@ -366,6 +366,33 @@ fn destructive_push(fixture: &PushFixture, refspecs: &[&str]) -> CoordinatedComm
 }
 
 #[test]
+fn a_rewrite_of_the_default_branch_is_refused_however_it_is_spelled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut fixture, _other_worktree, _other) = cross_session_fixture(tmp.path());
+    let before = git_output(&fixture.worktree, &["ls-remote", "origin"]);
+    for refspecs in [
+        &[":main"][..],
+        &[":refs/heads/main"],
+        &[":heads/main"],
+        &["--delete", "heads/main"],
+        &["+HEAD:heads/main"],
+    ] {
+        let request = destructive_push(&fixture, refspecs);
+        let error = fixture
+            .broker
+            .run_coordinated_operation(request)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("refusing to delete or rewrite main"),
+            "{refspecs:?}: {error}"
+        );
+    }
+    let after = git_output(&fixture.worktree, &["ls-remote", "origin"]);
+    assert_eq!(after, before);
+}
+
+#[test]
 fn destructive_write_to_another_live_sessions_branch_is_refused_and_names_the_owner() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut fixture, _other_worktree, other) = cross_session_fixture(tmp.path());
@@ -374,6 +401,8 @@ fn destructive_write_to_another_live_sessions_branch_is_refused_and_names_the_ow
         &[":agent/other"][..],
         &["--delete", "agent/other"],
         &["+HEAD:refs/heads/agent/other"],
+        &[":heads/agent/other"],
+        &["+HEAD:heads/agent/other"],
     ] {
         let request = destructive_push(&fixture, refspecs);
         let error = fixture

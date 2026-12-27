@@ -20,7 +20,7 @@ path = "src/lib.rs"
 # actually querying the new fragments (later in Phase 4).
 [[bin]]
 name = "aethyme-graph-index"
-path = "src/bin/aethyme-graph-index.rs"
+path = "src/bin/aethyme-graph-index/main.rs"
 
 # `aethyme-graph-query` (Phase 4.3) — read-side CLI exercising
 # the FragmentStore API. Sibling to aethyme-graph-index: index

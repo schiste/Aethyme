@@ -62,10 +62,10 @@ impl Snapshot {
             let row = codec::line(entry)?;
             budget = budget
                 .checked_sub(row.len())
-                .ok_or("knowledge snapshot exceeds read budget")?;
+                .ok_or("knowledge snapshot exceeds read budget of 128 MiB")?;
             shard.extend(row);
             if shard.len() > 32 * 1024 * 1024 {
-                return Err("domain exceeds shard limit".into());
+                return Err("domain exceeds shard limit of 32 MiB".into());
             }
         }
         let mut changed = BTreeMap::new();

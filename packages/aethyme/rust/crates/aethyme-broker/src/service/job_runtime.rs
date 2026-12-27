@@ -1,5 +1,11 @@
 //! Explicit, repository-bound GC planning. Nothing applies a cleanup plan.
 
+use super::job_protocol::{self as wire, Error, ErrorCode, Method, Reply, Status};
+use super::jobs::{JobCompletion, JobError, JobOperation, JobRequest, JobStore};
+use super::transport::{DirectoryIdentity, RuntimeDirectory, Server, owner};
+use crate::Broker;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -8,18 +14,41 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+mod context_identity;
+mod context_record;
+mod errors;
+mod handling;
+mod opening;
+mod private_files;
+mod refusal;
+mod repository;
+mod running;
+mod selection;
 
-use super::job_protocol::{self as wire, Error, ErrorCode, Method, Reply, Status};
-use super::jobs::{JobCompletion, JobError, JobOperation, JobRequest, JobStore};
-use super::transport::{DirectoryIdentity, RuntimeDirectory, Server, owner};
-use crate::Broker;
+use context_identity::context_identity_decision;
+use context_record::context_digest;
+use context_record::live_context_volumes;
+use context_record::read_context_volumes;
+use context_record::write_context_volumes;
+use errors::bounded;
+use errors::error;
+use errors::job_error;
+use errors::other;
+use private_files::identity;
+use private_files::named_private_file;
+use private_files::private_file;
+use selection::now_ms;
+use selection::plan;
+pub(crate) use selection::selected_repository_identity;
 
 const DATABASE: &str = "broker-service-jobs.sqlite";
+
 const CONTEXT: &str = "broker-service-jobs-context.json";
+
 const CONTEXT_VOLUMES: &str = "broker-service-jobs-context-volumes.json";
+
 const MAX_JOB_MS: i64 = 30 * 60 * 1000;
+
 const MAX_OUTSTANDING: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,44 +56,6 @@ const MAX_OUTSTANDING: usize = 128;
 struct FileIdentity {
     device: u64,
     inode: u64,
-}
-
-fn identity(metadata: &fs::Metadata) -> FileIdentity {
-    FileIdentity {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-    }
-}
-
-fn private_file(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file()
-        || metadata.uid() != owner()
-        || metadata.mode() & 0o077 != 0
-        || metadata.nlink() != 1
-        || identity(&metadata) != identity(&fs::symlink_metadata(path)?)
-    {
-        return Err(io::Error::other("unsafe service job file"));
-    }
-    Ok(file)
-}
-
-// Once SQLite owns a connection, do not open and close another descriptor for
-// its database inode: POSIX closes can release that process's live locks.
-fn named_private_file(path: &Path) -> io::Result<fs::Metadata> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_file()
-        || metadata.uid() != owner()
-        || metadata.mode() & 0o077 != 0
-        || metadata.nlink() != 1
-    {
-        return Err(io::Error::other("unsafe service job file"));
-    }
-    Ok(metadata)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,49 +67,6 @@ struct Repository {
     uuid: String,
     root_identity: FileIdentity,
     common_identity: FileIdentity,
-}
-
-impl Repository {
-    fn open(path: &Path) -> io::Result<(Self, Broker)> {
-        let mut broker = Broker::open_snapshot(path).map_err(other)?;
-        let binding = broker
-            .store()
-            .repository_worktree_binding()
-            .map_err(other)?;
-        let scope = broker
-            .store()
-            .binding_scope
-            .clone()
-            .ok_or_else(|| io::Error::other("repository identity unavailable"))?;
-        // Reuse the selected-owner snapshot validation, including canonical
-        // repository/common/database paths, rather than treating a UUID alone
-        // as proof that this database belongs to the selected repository.
-        let verified = crate::BrokerStore::open_snapshot_at_in_repo(
-            &scope.repository_root,
-            &scope.broker_db_path,
-        )
-        .map_err(other)?;
-        if verified.repository_worktree_binding().map_err(other)? != binding {
-            return Err(io::Error::other("repository binding changed during open"));
-        }
-        let uuid = scope
-            .repository_uuid
-            .filter(|uuid| Some(uuid) == binding.repository_uuid.as_ref())
-            .ok_or_else(|| io::Error::other("job service requires a verified repository UUID"))?;
-        let repository = Self {
-            root_identity: identity(&fs::metadata(&scope.repository_root)?),
-            common_identity: identity(&fs::metadata(&scope.git_common_dir)?),
-            root: scope.repository_root,
-            common_dir: scope.git_common_dir,
-            broker_database: scope.broker_db_path,
-            uuid,
-        };
-        Ok((repository, broker))
-    }
-
-    fn key(&self) -> io::Result<String> {
-        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self)?)))
-    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -149,18 +97,14 @@ struct ContextVolumes {
     common: Option<[u8; 16]>,
 }
 
-impl ContextVolumes {
-    fn any_known(&self) -> bool {
-        self.runtime.is_some() || self.root.is_some() || self.common.is_some()
-    }
-}
-
 /// The context's saved device numbers differ from the live ones, and the
 /// volume UUIDs recorded with that exact context name the live volumes.
 pub(crate) const SERVICE_CONTEXT_REPROOF_VOLUME_UUID: &str = "volume_uuid";
+
 /// Prefix of the reported reason when a saved context names other volumes
 /// than the live objects, or cannot prove that it names the same ones.
 pub(crate) const SERVICE_CONTEXT_VOLUME_REFUSED: &str = "service_context_volume_refused";
+
 /// Prefix of the reported reason when a saved context names other objects:
 /// a path, the repository UUID or an inode differs, or the context itself is
 /// malformed. No volume evidence can change these.
@@ -174,225 +118,9 @@ struct ContextRefusal {
     condition: String,
 }
 
-impl ContextRefusal {
-    fn volume(condition: String) -> Self {
-        Self {
-            prefix: SERVICE_CONTEXT_VOLUME_REFUSED,
-            condition,
-        }
-    }
-
-    fn identity(condition: &str) -> Self {
-        Self {
-            prefix: SERVICE_CONTEXT_IDENTITY_REFUSED,
-            condition: condition.to_owned(),
-        }
-    }
-
-    fn into_error(self) -> io::Error {
-        io::Error::other(format!(
-            "service job context identity changed ({}: {})",
-            self.prefix, self.condition
-        ))
-    }
-}
-
 /// What an operator can do about a context refused for good.
 const REVIEW_HINT: &str = "review and remove broker-service-jobs-context.json and \
      broker-service-jobs.sqlite in the service directory to start fresh";
-
-/// Same-volume decision for one group of objects that share a volume.
-/// `Ok(true)`: the devices differ and the recorded UUID proves the volume.
-fn volume_group_decision(
-    object: &'static str,
-    devices_match: bool,
-    saved_volume: Option<[u8; 16]>,
-    live_volume: Option<[u8; 16]>,
-) -> Result<bool, String> {
-    if devices_match {
-        return match (saved_volume, live_volume) {
-            (Some(saved), Some(live)) if saved != live => Err(format!(
-                "{object}: the device matches but the recorded volume UUID names another volume; \
-                 {REVIEW_HINT}"
-            )),
-            _ => Ok(false),
-        };
-    }
-    let Some(live_volume) = live_volume else {
-        return Err(format!(
-            "{object}: the device differs and the live volume UUID is unknown"
-        ));
-    };
-    let Some(saved_volume) = saved_volume else {
-        return Err(format!(
-            "{object}: the device differs and no volume UUIDs are recorded for this context; \
-             {REVIEW_HINT}"
-        ));
-    };
-    if saved_volume == live_volume {
-        Ok(true)
-    } else {
-        Err(format!(
-            "{object}: the device differs and its recorded volume UUID names another volume"
-        ))
-    }
-}
-
-/// Decide whether a saved context still names the live runtime directory,
-/// singleton lock, job database and repository. `Ok(None)`: every saved
-/// field matches as before; `Ok(Some)` names the rule that proves renumbered
-/// devices; `Err` names the first condition that failed. Paths, the
-/// repository UUID and every inode must always match. A device number is
-/// assigned at mount time and macOS renumbers an external volume when it
-/// returns in another disk slot, so a differing device is accepted only when
-/// the live volume UUID is known and equals the one recorded with this exact
-/// context; otherwise the exact device comparison stays. With equal devices a
-/// recorded UUID naming another volume is refused too: a different disk in
-/// the same slot can repeat device and inode numbers.
-fn context_identity_decision(
-    saved: &Context,
-    saved_volumes: Option<&ContextVolumes>,
-    live_directory: DirectoryIdentity,
-    live_repository: &Repository,
-    live_database: FileIdentity,
-    live_volumes: &ContextVolumes,
-) -> Result<Option<&'static str>, ContextRefusal> {
-    let saved_repository = &saved.repository;
-    if saved_repository.root != live_repository.root
-        || saved_repository.common_dir != live_repository.common_dir
-        || saved_repository.broker_database != live_repository.broker_database
-        || saved_repository.uuid != live_repository.uuid
-    {
-        return Err(ContextRefusal::identity(
-            "the repository root, common directory, broker database path or repository UUID differs",
-        ));
-    }
-    if saved_repository.root_identity.inode != live_repository.root_identity.inode
-        || saved_repository.common_identity.inode != live_repository.common_identity.inode
-    {
-        return Err(ContextRefusal::identity(
-            "the repository root or common Git directory inode differs",
-        ));
-    }
-    if saved.directory.inode != live_directory.inode
-        || saved.directory.lock_inode != live_directory.lock_inode
-        || saved.database.inode != live_database.inode
-    {
-        return Err(ContextRefusal::identity(
-            "the runtime directory, singleton lock or job database inode differs",
-        ));
-    }
-    let saved_runtime = [
-        saved.directory.device,
-        saved.directory.lock_device,
-        saved.database.device,
-    ];
-    let live_runtime = [
-        live_directory.device,
-        live_directory.lock_device,
-        live_database.device,
-    ];
-    let runtime_renumbered = volume_group_decision(
-        "the runtime directory",
-        saved_runtime == live_runtime,
-        saved_volumes.and_then(|volumes| volumes.runtime),
-        live_volumes.runtime,
-    )
-    .map_err(ContextRefusal::volume)?;
-    if runtime_renumbered
-        && (saved_runtime
-            .iter()
-            .any(|device| *device != saved_runtime[0])
-            || live_runtime.iter().any(|device| *device != live_runtime[0]))
-    {
-        return Err(ContextRefusal::volume(
-            "the runtime directory, singleton lock and job database do not share one device".into(),
-        ));
-    }
-    let root_renumbered = volume_group_decision(
-        "the repository root",
-        saved_repository.root_identity.device == live_repository.root_identity.device,
-        saved_volumes.and_then(|volumes| volumes.root),
-        live_volumes.root,
-    )
-    .map_err(ContextRefusal::volume)?;
-    let common_renumbered = volume_group_decision(
-        "the common Git directory",
-        saved_repository.common_identity.device == live_repository.common_identity.device,
-        saved_volumes.and_then(|volumes| volumes.common),
-        live_volumes.common,
-    )
-    .map_err(ContextRefusal::volume)?;
-    Ok((runtime_renumbered || root_renumbered || common_renumbered)
-        .then_some(SERVICE_CONTEXT_REPROOF_VOLUME_UUID))
-}
-
-fn context_digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-
-/// The volume UUIDs recorded for exactly `context_bytes`, if any. Anything
-/// unusable reads as none, which keeps the exact device comparison.
-fn read_context_volumes(directory: &Path, context_bytes: &[u8]) -> Option<ContextVolumes> {
-    let file = private_file(&directory.join(CONTEXT_VOLUMES)).ok()?;
-    let mut bytes = Vec::new();
-    file.take(4097).read_to_end(&mut bytes).ok()?;
-    if bytes.len() > 4096 {
-        return None;
-    }
-    let volumes: ContextVolumes = serde_json::from_slice(&bytes).ok()?;
-    (volumes.schema_version == 1 && volumes.context_sha256 == context_digest(context_bytes))
-        .then_some(volumes)
-}
-
-fn write_context_volumes(directory: &RuntimeDirectory, volumes: &ContextVolumes) -> io::Result<()> {
-    let bytes = serde_json::to_vec(volumes)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(directory.path())?;
-    temporary.write_all(&bytes)?;
-    temporary.as_file().sync_all()?;
-    directory.validate()?;
-    temporary
-        .persist(directory.path().join(CONTEXT_VOLUMES))
-        .map_err(|error| error.error)?;
-    File::open(directory.path())?.sync_all()
-}
-
-fn live_context_volumes(directory: &RuntimeDirectory, repository: &Repository) -> ContextVolumes {
-    let runtime = directory.identity();
-    ContextVolumes {
-        schema_version: 1,
-        context_sha256: String::new(),
-        runtime: crate::volume_identity::volume_identity(
-            directory.path(),
-            runtime.device,
-            runtime.inode,
-        )
-        .uuid(),
-        root: crate::volume_identity::volume_identity(
-            &repository.root,
-            repository.root_identity.device,
-            repository.root_identity.inode,
-        )
-        .uuid(),
-        common: crate::volume_identity::volume_identity(
-            &repository.common_dir,
-            repository.common_identity.device,
-            repository.common_identity.inode,
-        )
-        .uuid(),
-    }
-}
-
-pub(crate) fn selected_repository_identity(path: &Path) -> io::Result<wire::RepositoryIdentity> {
-    let (repository, broker) = Repository::open(path)?;
-    drop(broker);
-    Ok(wire::RepositoryIdentity {
-        key: repository.key()?,
-        repository_uuid: repository.uuid,
-        root: repository.root,
-        common_dir: repository.common_dir,
-    })
-}
 
 type Planner =
     dyn Fn(&Repository, &JobOperation, Instant) -> Result<serde_json::Value, String> + Send + Sync;
@@ -405,397 +133,6 @@ pub(crate) struct JobRuntime {
     generation: String,
     store: Mutex<JobStore>,
     planner: Arc<Planner>,
-}
-
-impl JobRuntime {
-    pub(crate) fn open(server: &Server, repository: &Path) -> io::Result<Arc<Self>> {
-        Self::open_with_planner(server, repository, Arc::new(plan))
-    }
-
-    fn open_with_planner(
-        server: &Server,
-        path: &Path,
-        planner: Arc<Planner>,
-    ) -> io::Result<Arc<Self>> {
-        let directory = server.runtime_directory()?;
-        let (repository, _) = Repository::open(path)?;
-        let context_path = directory.path().join(CONTEXT);
-        let database_path = directory.path().join(DATABASE);
-        let live_volumes = live_context_volumes(&directory, &repository);
-        let previous = match private_file(&context_path) {
-            Ok(file) => {
-                let mut bytes = Vec::new();
-                file.take(65537).read_to_end(&mut bytes)?;
-                if bytes.len() > 65536 {
-                    return Err(io::Error::other("oversized service job context"));
-                }
-                let context: Context = serde_json::from_slice(&bytes)?;
-                if context.schema_version != 1
-                    || context.worker_generation.len() != 32
-                    || !context
-                        .worker_generation
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit())
-                {
-                    return Err(ContextRefusal::identity(
-                        "the context schema version is unsupported or its worker generation is malformed",
-                    )
-                    .into_error());
-                }
-                let live_database = identity(&private_file(&database_path)?.metadata()?);
-                let saved_volumes = read_context_volumes(directory.path(), &bytes);
-                match context_identity_decision(
-                    &context,
-                    saved_volumes.as_ref(),
-                    directory.identity(),
-                    &repository,
-                    live_database,
-                    &live_volumes,
-                ) {
-                    Ok(None) => {}
-                    // The service runs outside the CLI's per-command metric
-                    // recorder, so the acceptance is reported on stderr, the
-                    // service's diagnostic channel; a refusal is the returned
-                    // error.
-                    Ok(Some(rule)) => eprintln!(
-                        "[coordination] service job context re-proved by volume UUID \
-                         (rule {rule}): {}",
-                        directory.path().display()
-                    ),
-                    Err(refusal) => return Err(refusal.into_error()),
-                }
-                Some(context)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                // A crash before context publication cannot have accepted a
-                // request. Preserve any leftover database for explicit review.
-                let file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(&database_path)?;
-                file.sync_all()?;
-                None
-            }
-            Err(error) => return Err(error),
-        };
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let sidecar = directory.path().join(format!("{DATABASE}{suffix}"));
-            match private_file(&sidecar) {
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-        }
-        let database = identity(&private_file(&database_path)?.metadata()?);
-        let mut store = JobStore::open_private(&database_path).map_err(other)?;
-        directory.validate()?;
-        if identity(&named_private_file(&database_path)?) != database {
-            return Err(io::Error::other("service job database changed during open"));
-        }
-        // The retained directory capability holds the exact permanent lock;
-        // context matching above refuses replacement of that lock or directory.
-        if let Some(previous) = previous {
-            store
-                .interrupt_worker(&previous.worker_generation, now_ms()?)
-                .map_err(other)?;
-        }
-        let generation = store.new_worker_generation().map_err(other)?;
-        let context = Context {
-            schema_version: 1,
-            directory: directory.identity(),
-            repository: repository.clone(),
-            database,
-            worker_generation: generation.clone(),
-        };
-        let bytes = serde_json::to_vec(&context)?;
-        let mut temporary = tempfile::NamedTempFile::new_in(directory.path())?;
-        temporary.write_all(&bytes)?;
-        temporary.as_file().sync_all()?;
-        directory.validate()?;
-        temporary
-            .persist(&context_path)
-            .map_err(|error| error.error)?;
-        File::open(directory.path())?.sync_all()?;
-        let mut verified = Vec::new();
-        private_file(&context_path)?
-            .take(65537)
-            .read_to_end(&mut verified)?;
-        if verified != bytes {
-            return Err(io::Error::other("service context readback differs"));
-        }
-        // Recorded after the context, bound to its bytes: a crash in between
-        // leaves a context without UUIDs, which keeps the exact comparison.
-        if live_volumes.any_known() {
-            let volumes = ContextVolumes {
-                context_sha256: context_digest(&bytes),
-                ..live_volumes
-            };
-            crate::warn_unrecorded(
-                "record the service job context volumes",
-                write_context_volumes(&directory, &volumes),
-            );
-        }
-        Ok(Arc::new(Self {
-            repository_key: repository.key()?,
-            directory,
-            database,
-            repository,
-            generation,
-            store: Mutex::new(store),
-            planner,
-        }))
-    }
-
-    fn store(&self) -> io::Result<MutexGuard<'_, JobStore>> {
-        let store = self
-            .store
-            .lock()
-            .map_err(|_| io::Error::other("job store worker panicked"))?;
-        self.directory.validate()?;
-        if identity(&named_private_file(&self.directory.path().join(DATABASE))?) != self.database {
-            return Err(io::Error::other("service job database was replaced"));
-        }
-        Ok(store)
-    }
-
-    pub(crate) fn handle_scoped(
-        &self,
-        method: &Method,
-        repository_key: Option<&str>,
-    ) -> Result<Reply, Error> {
-        // This identity is immutable for the retained runtime capability.
-        // Check every request, rather than trusting a prior handshake which
-        // could have described a service that has since been replaced.
-        if repository_key.is_some_and(|key| key != self.repository_key) {
-            return Err(error(
-                ErrorCode::RepositoryMismatch,
-                "service repository identity differs",
-            ));
-        }
-        self.handle(method)
-    }
-
-    pub(crate) fn handle(&self, method: &Method) -> Result<Reply, Error> {
-        let mut store = self.store().map_err(|e| error(ErrorCode::Unavailable, e))?;
-        match method {
-            Method::Repository {} => Ok(Reply::Repository {
-                identity: wire::RepositoryIdentity {
-                    key: self.repository_key.clone(),
-                    repository_uuid: self.repository.uuid.clone(),
-                    root: self.repository.root.clone(),
-                    common_dir: self.repository.common_dir.clone(),
-                },
-            }),
-            Method::Submit {
-                idempotency_key,
-                operation,
-                deadline_ms,
-            } => {
-                let now = now_ms().map_err(|e| error(ErrorCode::Unavailable, e))?;
-                let previous = store
-                    .find_request(&self.repository_key, idempotency_key)
-                    .map_err(job_error)?;
-                if previous.is_none() {
-                    if *deadline_ms <= now || *deadline_ms > now.saturating_add(MAX_JOB_MS) {
-                        return Err(error(
-                            ErrorCode::InvalidRequest,
-                            "job deadline must be within the next 30 minutes",
-                        ));
-                    }
-                    if store
-                        .outstanding_count(&self.repository_key)
-                        .map_err(job_error)?
-                        >= MAX_OUTSTANDING
-                    {
-                        return Err(error(
-                            ErrorCode::Unavailable,
-                            "outstanding job limit reached",
-                        ));
-                    }
-                }
-                let submission = store
-                    .submit(
-                        &JobRequest {
-                            repository: self.repository_key.clone(),
-                            idempotency_key: idempotency_key.clone(),
-                            operation: operation.clone(),
-                            deadline_ms: *deadline_ms,
-                        },
-                        now,
-                    )
-                    .map_err(job_error)?;
-                Ok(Reply::Submitted {
-                    job: Status::from(&submission.job),
-                    joined: submission.joined,
-                })
-            }
-            Method::Lookup { idempotency_key } => Ok(Reply::Lookup {
-                job: store
-                    .find_request(&self.repository_key, idempotency_key)
-                    .map_err(job_error)?
-                    .as_ref()
-                    .map(Status::from),
-            }),
-            Method::Status { job_id }
-            | Method::Cancel { job_id }
-            | Method::ResultChunk { job_id, .. } => {
-                let job = store.get(*job_id).map_err(job_error)?;
-                if job.repository != self.repository_key {
-                    return Err(error(
-                        ErrorCode::NotFound,
-                        "job is outside this service repository",
-                    ));
-                }
-                match method {
-                    Method::Status { .. } => Ok(Reply::Status {
-                        job: Status::from(&job),
-                    }),
-                    Method::Cancel { .. } => Ok(Reply::CancelRequested {
-                        job: Status::from(
-                            &store
-                                .request_cancel(
-                                    *job_id,
-                                    now_ms().map_err(|e| error(ErrorCode::Unavailable, e))?,
-                                )
-                                .map_err(job_error)?,
-                        ),
-                    }),
-                    Method::ResultChunk { offset, .. } => match job.completion {
-                        Some(JobCompletion::Succeeded { result }) => wire::result_chunk(
-                            *job_id,
-                            &serde_json::to_string(&result)
-                                .map_err(|e| error(ErrorCode::Internal, e))?,
-                            *offset,
-                        ),
-                        _ => Err(error(ErrorCode::NotReady, "job has no successful result")),
-                    },
-                    _ => unreachable!(),
-                }
-            }
-        }
-    }
-
-    pub(crate) fn run(&self, stop: &AtomicBool, local_stop: &AtomicBool) -> io::Result<()> {
-        while !stop.load(Ordering::Acquire) && !local_stop.load(Ordering::Acquire) {
-            let claim = self
-                .store()?
-                .claim_next(&self.generation, now_ms()?)
-                .map_err(other)?;
-            let Some(claim) = claim else {
-                std::thread::sleep(Duration::from_millis(50));
-                continue;
-            };
-            let job = self.store()?.get(claim.job().id).map_err(other)?;
-            let completion = if job.repository != self.repository_key {
-                JobCompletion::Failed {
-                    message: "job repository does not match this service".into(),
-                }
-            } else if job.cancellation_requested
-                || stop.load(Ordering::Acquire)
-                || local_stop.load(Ordering::Acquire)
-            {
-                JobCompletion::Cancelled
-            } else {
-                let remaining = job.deadline_ms.saturating_sub(now_ms()?).min(MAX_JOB_MS);
-                if remaining <= 0 {
-                    JobCompletion::Failed {
-                        message: "job deadline elapsed before execution".into(),
-                    }
-                } else {
-                    let deadline = Instant::now() + Duration::from_millis(remaining as u64);
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        (self.planner)(&self.repository, &job.operation, deadline)
-                    }))
-                    .unwrap_or_else(|_| Err("GC planner panicked; work was not retried".into()));
-                    if self
-                        .store()?
-                        .get(job.id)
-                        .map_err(other)?
-                        .cancellation_requested
-                    {
-                        JobCompletion::Cancelled
-                    } else {
-                        match result {
-                            Ok(result) => JobCompletion::Succeeded { result },
-                            Err(message) => JobCompletion::Failed {
-                                message: bounded(&message),
-                            },
-                        }
-                    }
-                }
-            };
-            let mut store = self.store()?;
-            match store.complete(&claim, &completion, now_ms()?) {
-                Ok(_) => {}
-                Err(JobError::Invalid(message)) => {
-                    store
-                        .complete(
-                            &claim,
-                            &JobCompletion::Failed {
-                                message: bounded(&message),
-                            },
-                            now_ms()?,
-                        )
-                        .map_err(other)?;
-                }
-                Err(error) => return Err(other(error)),
-            }
-        }
-        Ok(())
-    }
-}
-
-fn plan(
-    expected: &Repository,
-    operation: &JobOperation,
-    deadline: Instant,
-) -> Result<serde_json::Value, String> {
-    let (current, mut broker) = Repository::open(&expected.root).map_err(|e| e.to_string())?;
-    if &current != expected {
-        return Err("repository identity changed before execution".into());
-    }
-    let JobOperation::GcPlan {
-        include_active_gate_cache,
-        full_scan,
-    } = operation;
-    let plan = broker
-        .gc_plan_for_service(*include_active_gate_cache, *full_scan, deadline)
-        .map_err(|e| e.to_string())?;
-    serde_json::to_value(plan).map_err(|e| e.to_string())
-}
-
-fn now_ms() -> io::Result<i64> {
-    i64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(other)?
-            .as_millis(),
-    )
-    .map_err(other)
-}
-
-fn other(error: impl std::fmt::Display) -> io::Error {
-    io::Error::other(error.to_string())
-}
-fn bounded(message: &str) -> String {
-    message.chars().take(1024).collect()
-}
-fn error(code: ErrorCode, message: impl std::fmt::Display) -> Error {
-    Error {
-        code,
-        message: bounded(&message.to_string()),
-    }
-}
-fn job_error(value: JobError) -> Error {
-    let code = match &value {
-        JobError::Invalid(_) => ErrorCode::InvalidRequest,
-        JobError::IdempotencyConflict => ErrorCode::IdempotencyConflict,
-        JobError::NotFound(_) => ErrorCode::NotFound,
-        _ => ErrorCode::Unavailable,
-    };
-    error(code, value)
 }
 
 #[cfg(test)]

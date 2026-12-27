@@ -11,34 +11,83 @@
 //! host-wide deleter unlinks it later, after its own open-file observation.
 //! Anything kept is retried on the next run, its reason recorded.
 
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-
 use super::retire::RetireRun;
 use crate::Broker;
 use crate::session_scratch::{FailureScope, MoveFailure, Refusal, ScratchRecord, ScratchRecords};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+mod availability;
+mod blocked_closes;
+mod closed_removal;
+mod command_temp_lifecycle;
+mod creation;
+mod keep_checks;
+mod pass_cursor;
+mod pass_limits;
+mod phase_progress;
+mod phase_state;
+mod phase_timing;
+mod record_checks;
+mod record_class_checks;
+mod record_lookup;
+mod record_removal;
+mod record_updates;
+mod retirement_removal;
+mod usage_records;
+
+#[cfg(test)]
+pub(crate) use availability::scratch_instruction;
+use blocked_closes::keep_command_temp;
+use blocked_closes::resume_after;
+use keep_checks::is_refusal_keep;
+use keep_checks::kept_counter;
+use pass_cursor::lap_quota;
+use pass_cursor::lap_starts;
+use pass_cursor::merged_cursor;
+use pass_cursor::rotate_after;
+use pass_limits::lap_min_per_pass;
+use pass_limits::measured_per_pass;
+use pass_limits::moves_per_phase;
+use pass_limits::share_budget;
+use phase_timing::list_done_container;
+use phase_timing::measure_due;
+use phase_timing::pending_phase_deadline;
+use record_checks::classify_budget;
+use record_checks::full_listing_due;
+use record_checks::record_class;
+use record_checks::signals_to_clear;
 
 /// Broker metadata key holding every recorded scratch directory.
 pub(crate) const SESSION_SCRATCH_RECORDS_KEY: &str = "session_scratch.records";
+
 /// Bytes the deleter freed removing scratch directories, all runs.
 const SESSION_SCRATCH_FREED_KEY: &str = "session_scratch.bytes_freed_total";
+
 /// The longest one retirement run spends retiring scratch directories (the
 /// moves are O(1) renames; this bounds the per-directory proofs).
 pub(crate) const SCRATCH_RETIRE_BUDGET: Duration = Duration::from_secs(5);
+
 /// The longest one retirement run spends measuring live scratch directories.
 const SCRATCH_MEASURE_BUDGET: Duration = Duration::from_secs(2);
+
 /// The fresh open-file observation a replaced directory gets right before
 /// its rename.
 const SUPERSEDED_PROCESS_USE_BUDGET: Duration = Duration::from_secs(10);
+
 /// Unrecorded container entries named per run, at most.
 const UNRECORDED_NAMES_MAX: usize = 20;
+
 /// Finished command runs moved per scratch directory per run, at most.
 const FINISHED_RUNS_PER_PASS: usize = 64;
+
 /// Finished command runs counted per scratch directory for the ledger.
 const FINISHED_RUNS_COUNTED_MAX: usize = 4096;
+
 /// Broker metadata key holding where each phase of the last scratch pass
 /// stopped ([`ScratchRetireCursor`]).
 pub(crate) const SESSION_SCRATCH_CURSOR_KEY: &str = "session_scratch.retire_cursor";
+
 /// Failed moves in a row after which a phase stops for this run (a systemic
 /// failure, [`MoveFailure::systemic`], stops it at once when it affects the
 /// whole process, and closes only its pool or volume otherwise, see
@@ -48,10 +97,13 @@ pub(crate) const SESSION_SCRATCH_CURSOR_KEY: &str = "session_scratch.retire_curs
 /// failed moves in a row within one record, after which the phase passes
 /// to the next record.
 const MOVE_FAILURES_BEFORE_STOP: usize = 3;
+
 /// Moves attempted per phase per run, at most.
 const MOVES_PER_PHASE: usize = 256;
+
 /// The attachment counting failed moves by `<subject>.<step>.<cause>`.
 const MOVE_FAILURES_ATTACHMENT: &str = "scratch_move_failures";
+
 /// The longest one pass spends on the filesystem while it classifies
 /// records: the listing of each pool's scratch container, clearing the
 /// finished-run signals it found, and listing the done containers of the
@@ -60,31 +112,39 @@ const MOVE_FAILURES_ATTACHMENT: &str = "scratch_move_failures";
 /// cut short. The full listing lap and the probes of closed records have
 /// their own, smaller budgets.
 const SCRATCH_CLASSIFY_BUDGET: Duration = Duration::from_secs(2);
+
 /// How often every open session's done container is listed whatever the
 /// finished-run signals say: the backstop for a marker whose signal could
 /// not be written, or that a broker without signals wrote. A lap starts at
 /// most this often, and never while the previous one is unfinished.
 const SCRATCH_FULL_LISTING_INTERVAL_MS: i64 = 60 * 60 * 1000;
+
 /// A full listing lap is paced to reach its last record this long after it
 /// started (half the interval): each pass lists its share of the lap, not
 /// the whole lap at once.
 const SCRATCH_LAP_SPREAD_MS: i64 = 30 * 60 * 1000;
+
 /// Lap listings a pass owes at least while records are left in the lap, so
 /// a repository with few records goes round in one pass.
 const SCRATCH_LAP_MIN_PER_PASS: usize = 8;
+
 /// The longest one pass spends on its share of the full listing lap (at
 /// least one listing when it owes any).
 const SCRATCH_LAP_BUDGET: Duration = Duration::from_millis(500);
+
 /// The longest one pass spends probing closed records for a gone directory
 /// (at least one probe when there is a closed record).
 const SCRATCH_PROBE_BUDGET: Duration = Duration::from_millis(500);
+
 /// Broker metadata key holding the measurement lap of live scratch
 /// directories ([`MeasureLap`]).
 const SESSION_SCRATCH_MEASURE_KEY: &str = "session_scratch.measure_lap";
+
 /// A measurement lap starts at most this often after the last one went
 /// round; between laps a pass walks nothing and the ledger shows the last
 /// complete lap.
 const SCRATCH_MEASURE_INTERVAL_MS: i64 = 15 * 60 * 1000;
+
 /// How far past the lane's own deadline the scratch pass may start new
 /// work. With an item already in flight (at most one fresh open-file
 /// observation of a replaced directory, 10 s, and one rename), a retirement
@@ -101,47 +161,6 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static MEASURED_PER_PASS_FOR_TEST: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
-}
-
-fn lap_min_per_pass() -> usize {
-    #[cfg(test)]
-    if let Some(min) = LAP_MIN_PER_PASS_FOR_TEST.with(std::cell::Cell::get) {
-        return min;
-    }
-    SCRATCH_LAP_MIN_PER_PASS
-}
-
-/// Records one pass measures at most (no cap outside tests: the budget
-/// bounds it).
-fn measured_per_pass() -> usize {
-    #[cfg(test)]
-    if let Some(cap) = MEASURED_PER_PASS_FOR_TEST.with(std::cell::Cell::get) {
-        return cap;
-    }
-    usize::MAX
-}
-
-/// A share of the classification with its own cap: never more than the
-/// classification budget (so a test that sets that budget to zero sets
-/// these too).
-fn share_budget(cap: Duration) -> Duration {
-    classify_budget().min(cap)
-}
-
-fn moves_per_phase() -> usize {
-    #[cfg(test)]
-    if let Some(limit) = MOVES_PER_PHASE_FOR_TEST.with(std::cell::Cell::get) {
-        return limit;
-    }
-    MOVES_PER_PHASE
-}
-
-fn classify_budget() -> Duration {
-    #[cfg(test)]
-    if let Some(budget) = CLASSIFY_BUDGET_FOR_TEST.with(std::cell::Cell::get) {
-        return budget;
-    }
-    SCRATCH_CLASSIFY_BUDGET
 }
 
 /// Where each phase of the last scratch retirement pass stopped: the key of
@@ -198,19 +217,6 @@ struct RunsVisit {
     found_none: bool,
 }
 
-/// `items` (in key order) rotated to start after `cursor`: the records the
-/// previous pass did not reach come first, then the ones it did.
-fn rotate_after<'a, T>(mut items: Vec<(&'a str, T)>, cursor: Option<&str>) -> Vec<(&'a str, T)> {
-    if let Some(cursor) = cursor {
-        let split = items.partition_point(|(key, _)| *key <= cursor);
-        items.rotate_left(split);
-        if split > 0 {
-            crate::phase_telemetry::add("session_scratch_retire_cursor_resumed", Duration::ZERO);
-        }
-    }
-    items
-}
-
 /// What the scratch pass does with a record, from its session's state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecordClass {
@@ -222,120 +228,8 @@ enum RecordClass {
     Unknown,
 }
 
-/// The class of `record` given its session's status (`Ok(None)`: no such
-/// session; `Err`: the store could not answer).
-fn record_class(
-    record: &ScratchRecord,
-    status: Result<Option<crate::SessionStatus>, ()>,
-) -> RecordClass {
-    if record.superseded {
-        return RecordClass::Retire;
-    }
-    match status {
-        Ok(Some(status)) if !status.is_closed() => RecordClass::Open,
-        Ok(_) => RecordClass::Retire,
-        Err(()) => RecordClass::Unknown,
-    }
-}
-
-/// The cursor to store after a pass: this pass's `next`, with the due set
-/// merged into the one stored now (`stored`, which a concurrent pass may
-/// have extended since this pass read it) rather than replacing it: the
-/// union, minus the keys this pass proved need no listing (`dropped`) and
-/// the keys whose record no longer `exists`.
-fn merged_cursor(
-    stored: &ScratchRetireCursor,
-    next: &ScratchRetireCursor,
-    dropped: &std::collections::BTreeSet<String>,
-    exists: impl Fn(&str) -> bool,
-) -> ScratchRetireCursor {
-    let listing_due = stored
-        .listing_due
-        .union(&next.listing_due)
-        .filter(|key| !dropped.contains(*key) && exists(key))
-        .cloned()
-        .collect();
-    ScratchRetireCursor {
-        listing_due,
-        ..next.clone()
-    }
-}
-
-/// The finished-run signals of one pool's container a pass may clear: a
-/// signal whose record was stored as due, or whose record this pass knows is
-/// not open (retired), or one whose scratch entry is not in the container at
-/// all (an orphan). A signal of a record this pass did not read (created
-/// since) or could not classify stays for the next pass.
-fn signals_to_clear(
-    pool: &Path,
-    listing: &crate::session_scratch::ContainerListing,
-    due: &std::collections::BTreeSet<String>,
-    class_of: impl Fn(&str) -> Option<RecordClass>,
-) -> Vec<String> {
-    listing
-        .signals
-        .iter()
-        .filter(|entry| {
-            let key = pool
-                .join(crate::session_scratch::SCRATCH_CONTAINER)
-                .join(entry)
-                .to_string_lossy()
-                .into_owned();
-            due.contains(&key)
-                || class_of(&key) == Some(RecordClass::Retire)
-                || (class_of(&key).is_none() && !listing.entries.contains(*entry))
-        })
-        .cloned()
-        .collect()
-}
-
-/// Whether a full listing lap is due at `now_ms`, the last one having
-/// started at `started_ms` (a clock that went back starts one too).
-fn full_listing_due(started_ms: Option<i64>, now_ms: i64) -> bool {
-    started_ms.is_none_or(|started| {
-        now_ms < started || now_ms - started >= SCRATCH_FULL_LISTING_INTERVAL_MS
-    })
-}
-
-/// Whether a pass at `now_ms` starts a full listing lap: none is in
-/// progress (an unfinished lap goes on rather than starting over, so a lap
-/// slower than the interval still goes round), and one is due.
-fn lap_starts(cursor: &ScratchRetireCursor, now_ms: i64) -> bool {
-    !cursor.lap_open && full_listing_due(cursor.full_listing_started_ms, now_ms)
-}
-
-/// Lap listings a pass owes `elapsed_ms` into a lap over `open` records of
-/// which `reached` were reached already: enough to keep pace to reach the
-/// last one [`SCRATCH_LAP_SPREAD_MS`] after the lap started, and at least
-/// [`SCRATCH_LAP_MIN_PER_PASS`]. A clock that went back owes the minimum.
-fn lap_quota(open: usize, reached: usize, elapsed_ms: i64) -> usize {
-    let elapsed = u128::try_from(elapsed_ms.clamp(0, SCRATCH_LAP_SPREAD_MS)).unwrap_or(0);
-    let spread = u128::try_from(SCRATCH_LAP_SPREAD_MS).unwrap_or(1);
-    let target = usize::try_from((open as u128 * elapsed).div_ceil(spread)).unwrap_or(usize::MAX);
-    target.saturating_sub(reached).max(lap_min_per_pass())
-}
-
 fn is_zero_usize(value: &usize) -> bool {
     *value == 0
-}
-
-/// One by-path listing of `record`'s done container, timed under `span`
-/// (one span per listing, so the phase counts give the per-listing
-/// latency); an unreadable container is counted.
-fn list_done_container(
-    record: &ScratchRecord,
-    span: &'static str,
-    report: &mut ScratchRetireReport,
-) -> crate::session_scratch::RunsHint {
-    let hint = {
-        let _span = crate::phase_telemetry::span(span);
-        crate::session_scratch::finished_runs_hint(record)
-    };
-    if hint == crate::session_scratch::RunsHint::Unknown {
-        report.listing_unknown += 1;
-        crate::phase_telemetry::add("session_scratch_retire_listing_unknown", Duration::ZERO);
-    }
-    hint
 }
 
 /// What one measurement lap of live scratch directories found so far.
@@ -380,29 +274,6 @@ struct MeasureLap {
     last_completed_ms: Option<i64>,
 }
 
-/// Whether a pass at `now_ms` measures: a lap is in progress, none ever
-/// went round, the last one went round [`SCRATCH_MEASURE_INTERVAL_MS`] ago
-/// or more, or the clock went back.
-fn measure_due(lap: &MeasureLap, now_ms: i64) -> bool {
-    lap.started_ms.is_some()
-        || lap.last_completed_ms.is_none_or(|completed| {
-            now_ms < completed || now_ms - completed >= SCRATCH_MEASURE_INTERVAL_MS
-        })
-}
-
-/// The finished-runs phase's deadline: the pass's budget from `started`,
-/// but never less than half of it from `now` (a closed directory's fresh
-/// observation can use the closed share and more), and never past
-/// `latest`.
-fn pending_phase_deadline(
-    started: Instant,
-    budget: Duration,
-    now: Instant,
-    latest: Instant,
-) -> Instant {
-    (started + budget).max(now + budget / 2).min(latest)
-}
-
 /// One phase of a scratch pass: its deadline, its move cap, and its stop
 /// rule for failed moves.
 struct Phase {
@@ -411,95 +282,6 @@ struct Phase {
     failures_in_a_row: usize,
     stopped: bool,
     last_done: Option<String>,
-}
-
-impl Phase {
-    fn new(deadline: Instant) -> Self {
-        Self {
-            deadline,
-            attempted: 0,
-            failures_in_a_row: 0,
-            stopped: false,
-            last_done: None,
-        }
-    }
-
-    /// The end of one record's visit in the finished-runs phase: a visit
-    /// that ended on a failed move counts toward the stop rule, any other
-    /// resets it.
-    fn note_record(&mut self, ended_failing: bool, stop_counter: &'static str) {
-        let before = self.failures_in_a_row;
-        self.failures_in_a_row = if ended_failing {
-            self.failures_in_a_row + 1
-        } else {
-            0
-        };
-        if before < MOVE_FAILURES_BEFORE_STOP && self.failures_in_a_row >= MOVE_FAILURES_BEFORE_STOP
-        {
-            crate::phase_telemetry::add(stop_counter, Duration::ZERO);
-        }
-    }
-
-    /// A systemic failure: the phase stops at once.
-    fn stop_systemic(&mut self, report: &mut ScratchRetireReport, stop_counter: &'static str) {
-        if self.failures_in_a_row < MOVE_FAILURES_BEFORE_STOP {
-            crate::phase_telemetry::add(stop_counter, Duration::ZERO);
-        }
-        self.failures_in_a_row = MOVE_FAILURES_BEFORE_STOP;
-        report.stopped_after_failures = true;
-        self.stopped = true;
-    }
-
-    /// Whether the phase may go on: no stop for failures, time left, and
-    /// moves left under the cap. Marks it stopped otherwise.
-    fn may_start(&mut self, report: &mut ScratchRetireReport) -> bool {
-        if self.failures_in_a_row >= MOVE_FAILURES_BEFORE_STOP {
-            report.stopped_after_failures = true;
-            self.stopped = true;
-            return false;
-        }
-        if Instant::now() >= self.deadline || self.attempted >= moves_per_phase() {
-            report.more_remaining = true;
-            self.stopped = true;
-            return false;
-        }
-        true
-    }
-
-    /// [`Self::may_start`], counting one more move attempted when so.
-    fn may_continue(&mut self, report: &mut ScratchRetireReport) -> bool {
-        let go_on = self.may_start(report);
-        if go_on {
-            self.attempted += 1;
-        }
-        go_on
-    }
-
-    /// The outcome of one item: a failed move counts toward the stop rule
-    /// (one whose cause affects the whole process, `stop_now`, stops the
-    /// phase at once); anything else resets it.
-    fn note(&mut self, failure: Option<MoveFailure>, stop_now: bool, stop_counter: &'static str) {
-        let before = self.failures_in_a_row;
-        self.failures_in_a_row = match failure {
-            Some(_) if stop_now => MOVE_FAILURES_BEFORE_STOP,
-            Some(_) => self.failures_in_a_row + 1,
-            None => 0,
-        };
-        if before < MOVE_FAILURES_BEFORE_STOP && self.failures_in_a_row >= MOVE_FAILURES_BEFORE_STOP
-        {
-            crate::phase_telemetry::add(stop_counter, Duration::ZERO);
-        }
-    }
-
-    /// The cursor to store: where it stopped (`previous` when it judged
-    /// nothing), or nothing once it went round.
-    fn cursor(&self, previous: Option<String>) -> Option<String> {
-        if self.stopped {
-            self.last_done.clone().or(previous)
-        } else {
-            None
-        }
-    }
 }
 
 /// The pools and volumes a systemic failure closed for the rest of a pass:
@@ -514,61 +296,8 @@ struct Blocked {
     devices: std::collections::BTreeSet<u64>,
 }
 
-impl Blocked {
-    /// Close `record`'s pool or volume after the systemic `failure`; false
-    /// when the failure affects the whole process (nothing is closed and
-    /// the caller stops the phase).
-    fn close(&mut self, failure: MoveFailure, record: &ScratchRecord) -> bool {
-        match failure.scope() {
-            FailureScope::Process => false,
-            FailureScope::Pool => {
-                crate::phase_telemetry::add("session_scratch_retire_pool_closed", Duration::ZERO);
-                self.pools.insert(record.pool.clone());
-                true
-            }
-            FailureScope::Volume => {
-                crate::phase_telemetry::add("session_scratch_retire_volume_closed", Duration::ZERO);
-                self.devices.insert(record.device);
-                true
-            }
-        }
-    }
-
-    /// Whether `record` is in a pool or on a volume closed for this pass:
-    /// it is passed (counted, and retried on a later lap).
-    fn skips(&self, record: &ScratchRecord, report: &mut ScratchRetireReport) -> bool {
-        let skip = self.pools.contains(&record.pool) || self.devices.contains(&record.device);
-        if skip {
-            report.skipped_closed_scope += 1;
-            crate::phase_telemetry::add("session_scratch_retire_skipped_closed", Duration::ZERO);
-        }
-        skip
-    }
-}
-
-/// The run cursor to keep for a record: the last run judged in this visit,
-/// else the cursor the visit started from.
-fn resume_after(last_judged: Option<&str>, after: Option<&str>) -> Option<String> {
-    last_judged.or(after).map(str::to_owned)
-}
-
-/// Count one finished command run kept, by reason.
-fn keep_command_temp(report: &mut ScratchRetireReport, reason: &str) {
-    report.command_temps_kept += 1;
-    *report
-        .command_temps_kept_by_reason
-        .entry(reason.to_owned())
-        .or_default() += 1;
-}
-
 /// The instruction shown with an available scratch directory.
 pub(crate) const SCRATCH_INSTRUCTION: &str = "Put build output (pass it as a tool's --target-dir, --out-dir or output path) and temporary files in this directory instead of the system temp folder; commands the broker runs for the session get it as $AETHYME_SESSION_SCRATCH_DIR, and the broker removes it when the session is finished, closed or cleaned.";
-
-/// The instruction shown with an available scratch directory.
-#[cfg(test)]
-pub(crate) fn scratch_instruction() -> &'static str {
-    SCRATCH_INSTRUCTION
-}
 
 /// What `start`, `--reuse` and `--adopt` report about the session's scratch
 /// directory.
@@ -578,23 +307,6 @@ pub(crate) struct SessionScratch {
     pub(crate) path: Option<PathBuf>,
     /// The instruction when it has one; why not otherwise.
     pub(crate) note: String,
-}
-
-impl SessionScratch {
-    fn available(path: PathBuf) -> Self {
-        Self {
-            path: Some(path),
-            note: SCRATCH_INSTRUCTION.to_string(),
-        }
-    }
-
-    fn unavailable(reason: impl Into<String>) -> Self {
-        crate::phase_telemetry::add("session_scratch_unavailable", Duration::ZERO);
-        Self {
-            path: None,
-            note: reason.into(),
-        }
-    }
 }
 
 /// What one retirement run did with scratch directories.
@@ -656,1362 +368,6 @@ pub(crate) struct ScratchRetireReport {
     pub skipped_closed_scope: usize,
     /// Keeps to write into the records, once per pass: key and reason.
     keeps_to_record: Vec<(String, String)>,
-}
-
-/// The phase counter of one keep, by reason.
-fn kept_counter(code: &str) -> &'static str {
-    match code {
-        "session_unknown" => "session_scratch_kept_session_unknown",
-        "process_using_scratch" => "session_scratch_kept_process_using_scratch",
-        "process_use_unknown" => "session_scratch_kept_process_use_unknown",
-        "lifecycle_busy" => "session_scratch_kept_lifecycle_busy",
-        "changed" => "session_scratch_kept_changed",
-        "not_a_recorded_scratch" => "session_scratch_kept_not_a_recorded_scratch",
-        "not_a_real_directory" => "session_scratch_kept_not_a_real_directory",
-        "foreign_container" => "session_scratch_kept_foreign_container",
-        "identity_changed" => "session_scratch_kept_identity_changed",
-        "crosses_device" => "session_scratch_kept_crosses_device",
-        "move_failed" => "session_scratch_kept_move_failed",
-        "pool_unavailable" => "session_scratch_kept_pool_unavailable",
-        _ => "session_scratch_kept_other",
-    }
-}
-
-/// Keeps that no retry lifts by itself: the directory is not the one
-/// recorded (or could not be re-identified after a remount).
-fn is_refusal_keep(code: &str) -> bool {
-    matches!(
-        code,
-        "not_a_recorded_scratch"
-            | "not_a_real_directory"
-            | "foreign_container"
-            | "identity_changed"
-            | "crosses_device"
-    )
-}
-
-impl Broker {
-    /// Every recorded scratch directory of this repository.
-    pub(crate) fn session_scratch_records(&self) -> ScratchRecords {
-        self.meta_json(SESSION_SCRATCH_RECORDS_KEY)
-    }
-
-    /// The session's current (not replaced) record.
-    fn current_scratch_record(&self, session_id: i64) -> Option<ScratchRecord> {
-        self.session_scratch_records()
-            .into_values()
-            .filter(|record| record.session_id == session_id && !record.superseded)
-            .max_by_key(|record| record.created_ms)
-    }
-
-    /// The session's scratch directory, when one is recorded and still a
-    /// directory. Read-only: never creates one.
-    pub(crate) fn session_scratch_dir(&self, session_id: i64) -> Option<PathBuf> {
-        let path = self.current_scratch_record(session_id)?.path();
-        path.is_dir().then_some(path)
-    }
-
-    /// The session's scratch directory, created when it has none (or the
-    /// recorded one is gone) and the session is open with its checkout in a
-    /// broker-owned pool. Never fails the caller: an unavailable directory is
-    /// reported with its reason.
-    pub(crate) fn ensure_session_scratch(&self, session_id: i64) -> SessionScratch {
-        let session = match self.store_ref().session(session_id) {
-            Ok(session) => session,
-            Err(error) => {
-                return SessionScratch::unavailable(format!("session lookup failed: {error}"));
-            }
-        };
-        if let Some(record) = self.current_scratch_record(session_id) {
-            match crate::session_scratch::verify(&record) {
-                Ok(_) => {
-                    let path = record.path();
-                    crate::session_scratch::remember_for_commands(session_id, &path);
-                    crate::phase_telemetry::add("session_scratch_existing", Duration::ZERO);
-                    return SessionScratch::available(path);
-                }
-                Err(Refusal::Missing) if crate::session_scratch::pool_unavailable(&record) => {
-                    // The volume is not mounted: the directory is out of
-                    // reach, not gone. Keep the record (the retirement lane
-                    // applies the same rule) and make nothing new.
-                    crate::phase_telemetry::add(
-                        "session_scratch_unavailable_pool_unavailable",
-                        Duration::ZERO,
-                    );
-                    return SessionScratch::unavailable(format!(
-                        "the volume holding the recorded scratch directory {} is not available; the record is kept",
-                        record.path().display()
-                    ));
-                }
-                Err(Refusal::Missing) => {
-                    // Removed by hand: forget it and make a fresh one below.
-                    self.forget_scratch_record(&record);
-                    crate::phase_telemetry::add("session_scratch_recreated", Duration::ZERO);
-                }
-                Err(Refusal::IdentityChanged | Refusal::CrossesDevice)
-                    if self.reidentify_scratch_record(&record).is_some() =>
-                {
-                    let path = record.path();
-                    crate::session_scratch::remember_for_commands(session_id, &path);
-                    return SessionScratch::available(path);
-                }
-                Err(refusal) => {
-                    return SessionScratch::unavailable(format!(
-                        "the recorded scratch directory {} is refused ({}); it is kept for review",
-                        record.path().display(),
-                        refusal.code()
-                    ));
-                }
-            }
-        }
-        if session.status.is_closed() || session.cleanup_state != crate::SessionCleanupState::Open {
-            return SessionScratch::unavailable("the session is closed");
-        }
-        let worktree = Path::new(&session.worktree_path);
-        let Some(pool) = self.trash_pool_for(&session, worktree) else {
-            crate::phase_telemetry::add("session_scratch_unavailable_not_in_pool", Duration::ZERO);
-            return SessionScratch::unavailable(
-                "the session's checkout is not in a broker-owned worktree pool (adopted checkouts get none)",
-            );
-        };
-        let record = match crate::session_scratch::create(&pool, session_id) {
-            Ok(record) => record,
-            Err(error) => {
-                crate::phase_telemetry::add("session_scratch_create_failed", Duration::ZERO);
-                return SessionScratch::unavailable(format!("cannot create it: {error}"));
-            }
-        };
-        let path = record.path();
-        let key = record.key();
-        let stored = self.update_meta_json(
-            SESSION_SCRATCH_RECORDS_KEY,
-            |records: &mut ScratchRecords| {
-                records.insert(key.clone(), record.clone());
-            },
-        );
-        if let Err(error) = stored {
-            // Never leave a directory nothing would retire: it is empty, so
-            // one `rmdir` undoes it.
-            crate::warn_unrecorded(
-                "remove an unrecorded scratch directory",
-                std::fs::remove_dir(&path),
-            );
-            crate::phase_telemetry::add("session_scratch_record_failed", Duration::ZERO);
-            return SessionScratch::unavailable(format!("cannot record it: {error}"));
-        }
-        crate::session_scratch::remember_for_commands(session_id, &path);
-        SessionScratch::available(path)
-    }
-
-    /// The variable naming the session's scratch directory, for a command
-    /// the broker runs for it (created on first use for a session started
-    /// before scratch directories existed). Empty when it has none. The
-    /// temp-directory variables (`TMPDIR`, `TMP`, `TEMP`) are deliberately
-    /// left alone: see [`crate::session_scratch`].
-    pub(crate) fn session_scratch_environment(&self, session_id: i64) -> Option<(String, String)> {
-        let path = self.ensure_session_scratch(session_id).path?;
-        Some((
-            crate::session_scratch::SESSION_SCRATCH_ENV.to_owned(),
-            path.to_string_lossy().into_owned(),
-        ))
-    }
-
-    /// A temp directory for one command the broker runs for the session
-    /// ([`crate::command_temp`]): `None` when the repository opted out, the
-    /// session has no scratch directory, or the command keeps the inherited
-    /// temp folder (each counted). Dropping it ends the run.
-    pub(crate) fn command_temp_for_session(
-        &self,
-        session_id: i64,
-    ) -> Option<crate::command_temp::CommandTemp> {
-        let _span = crate::phase_telemetry::span("command_temp_prepare");
-        if !self.remember_command_temp_policy(session_id) {
-            crate::phase_telemetry::add("command_temp_opted_out", Duration::ZERO);
-            return None;
-        }
-        let Some(scratch) = self.ensure_session_scratch(session_id).path else {
-            crate::phase_telemetry::add("command_temp_no_scratch", Duration::ZERO);
-            return None;
-        };
-        // Temp writes land on the pool's volume: below the gate headroom
-        // (the classifier the storage sweeps use) the command keeps the
-        // inherited temp folder.
-        if crate::command_temp::pressured(crate::disk_headroom::available_headroom(&scratch)) {
-            crate::phase_telemetry::add("command_temp_skipped_pressure", Duration::ZERO);
-            return None;
-        }
-        crate::command_temp::CommandTemp::create(&scratch)
-    }
-
-    /// Read the repository's `[command_temp]` policy and remember it for the
-    /// commands this process spawns for `session_id` (gates); true when on.
-    /// Also asks for the retirement run when the session's finished runs
-    /// are past their threshold.
-    pub(crate) fn remember_command_temp_policy(&self, session_id: i64) -> bool {
-        let enabled = crate::command_temp::CommandTempPolicy::load(self.main_root()).enabled;
-        crate::command_temp::remember_enabled(session_id, enabled);
-        crate::node_compile_cache::remember_for_session(session_id, self.main_root());
-        self.request_retirement_for_command_temps(session_id);
-        enabled
-    }
-
-    /// End a command's run (dropping its guard) and check the session's
-    /// finished runs against the request thresholds.
-    pub(crate) fn finish_command_temp(
-        &self,
-        session_id: i64,
-        temp: Option<crate::command_temp::CommandTemp>,
-    ) {
-        if let Some(temp) = temp {
-            drop(temp);
-            self.request_retirement_for_command_temps(session_id);
-        }
-    }
-
-    /// Request the checkout retirement run (the same request finish and
-    /// close make) when a run finished past a threshold in this process, or
-    /// when `session_id`'s finished runs awaiting removal reach
-    /// [`crate::command_temp::RETIREMENT_REQUEST_RUNS`] or
-    /// [`crate::command_temp::RETIREMENT_REQUEST_BYTES`]. Nothing is deleted
-    /// here; below the thresholds the periodic run takes them.
-    pub(crate) fn request_retirement_for_command_temps(&self, session_id: i64) {
-        let _span = crate::phase_telemetry::span("command_temp_backlog_check");
-        let mut wanted = crate::command_temp::take_retirement_wanted();
-        if !wanted && let Some(record) = self.current_scratch_record(session_id) {
-            let finished = crate::session_scratch::finished_runs(
-                &record,
-                crate::command_temp::RETIREMENT_REQUEST_RUNS,
-            );
-            let bytes = finished
-                .iter()
-                .map(|run| run.marker.bytes)
-                .fold(0_u64, u64::saturating_add);
-            wanted = finished.len() >= crate::command_temp::RETIREMENT_REQUEST_RUNS
-                || bytes >= crate::command_temp::RETIREMENT_REQUEST_BYTES
-                || finished.iter().any(|run| run.marker.large());
-        }
-        if wanted {
-            crate::phase_telemetry::add("command_temp_retirement_requested", Duration::ZERO);
-            self.request_checkout_retirement_run();
-        }
-    }
-
-    /// Replace the session's scratch directory with a fresh one (`start
-    /// --reuse`): the old one is marked replaced, so the retirement lane
-    /// removes it once no process uses it, and a new one is created.
-    pub(crate) fn fresh_session_scratch(&self, session_id: i64) -> SessionScratch {
-        let mut replaced = 0_usize;
-        let marked = self.update_meta_json(
-            SESSION_SCRATCH_RECORDS_KEY,
-            |records: &mut ScratchRecords| {
-                replaced = 0;
-                for record in records.values_mut() {
-                    if record.session_id == session_id && !record.superseded {
-                        record.superseded = true;
-                        replaced += 1;
-                    }
-                }
-            },
-        );
-        if let Err(error) = marked {
-            return SessionScratch::unavailable(format!(
-                "cannot replace the previous scratch directory: {error}"
-            ));
-        }
-        if replaced > 0 {
-            crate::phase_telemetry::add("session_scratch_superseded", Duration::ZERO);
-            self.request_checkout_retirement_run();
-        }
-        self.ensure_session_scratch(session_id)
-    }
-
-    /// A session closed: when it has a scratch directory, ask for a
-    /// retirement run so it is removed soon rather than at the next idle run.
-    pub(crate) fn note_session_scratch_closed(&self, session_id: i64) {
-        if self.current_scratch_record(session_id).is_some() {
-            self.request_checkout_retirement_run();
-        }
-    }
-
-    /// After a remount changed the volume's device number, re-identify the
-    /// record ([`crate::session_scratch::reidentify`]) and store its new
-    /// device. `None` when it cannot be re-identified (the caller keeps it).
-    fn reidentify_scratch_record(&self, record: &ScratchRecord) -> Option<ScratchRecord> {
-        let updated = crate::session_scratch::reidentify(record).ok()?;
-        let key = record.key();
-        let stored = self.update_meta_json(
-            SESSION_SCRATCH_RECORDS_KEY,
-            |records: &mut ScratchRecords| {
-                if let Some(stored) = records.get_mut(&key)
-                    && (stored.device, stored.inode) == (record.device, record.inode)
-                {
-                    stored.device = updated.device;
-                }
-            },
-        );
-        match stored {
-            Ok(()) => Some(updated),
-            Err(error) => {
-                crate::warn_unrecorded::<(), _>(
-                    "record a re-identified scratch directory",
-                    Err(error),
-                );
-                None
-            }
-        }
-    }
-
-    fn forget_scratch_record(&self, record: &ScratchRecord) {
-        let key = record.key();
-        crate::warn_unrecorded(
-            "forget a scratch directory record",
-            self.update_meta_json(
-                SESSION_SCRATCH_RECORDS_KEY,
-                |records: &mut ScratchRecords| {
-                    if records
-                        .get(&key)
-                        .is_some_and(|stored| stored.inode == record.inode)
-                    {
-                        records.remove(&key);
-                    }
-                },
-            ),
-        );
-    }
-
-    fn remember_scratch_keep(
-        &self,
-        record: &ScratchRecord,
-        code: &str,
-        report: &mut ScratchRetireReport,
-    ) {
-        *report.kept.entry(code.to_string()).or_default() += 1;
-        crate::phase_telemetry::add(kept_counter(code), Duration::ZERO);
-        report
-            .keeps_to_record
-            .push((record.key(), code.to_string()));
-    }
-
-    /// Write the pass's keeps into the records: one rewrite of the records,
-    /// not one per kept directory.
-    fn record_scratch_keeps(&self, report: &mut ScratchRetireReport) {
-        let keeps = std::mem::take(&mut report.keeps_to_record);
-        if keeps.is_empty() {
-            return;
-        }
-        crate::warn_unrecorded(
-            "record kept scratch directories",
-            self.update_meta_json(
-                SESSION_SCRATCH_RECORDS_KEY,
-                |records: &mut ScratchRecords| {
-                    for (key, code) in &keeps {
-                        if let Some(stored) = records.get_mut(key) {
-                            stored.keep = Some(code.clone());
-                            stored.attempts = stored.attempts.saturating_add(1);
-                        }
-                    }
-                },
-            ),
-        );
-    }
-
-    /// The class of every record, by key: the sessions' states in one
-    /// store read (`BrokerStore::session_statuses`), or one
-    /// lookup per record when that read fails (counted), which gives the
-    /// same answers.
-    fn scratch_record_classes<'a>(
-        &self,
-        records: &'a crate::session_scratch::ScratchRecords,
-    ) -> std::collections::BTreeMap<&'a str, RecordClass> {
-        let _span = crate::phase_telemetry::span("session_scratch_retire_session_states");
-        let ids = records
-            .values()
-            .map(|record| record.session_id)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        let statuses = self.store_ref().session_statuses(&ids).ok();
-        if statuses.is_none() {
-            crate::phase_telemetry::add(
-                "session_scratch_retire_session_states_fallback",
-                Duration::ZERO,
-            );
-        }
-        records
-            .iter()
-            .map(|(key, record)| {
-                let status = match &statuses {
-                    Some(statuses) => Ok(statuses.get(&record.session_id).copied()),
-                    None => self.scratch_session_status(record.session_id),
-                };
-                (key.as_str(), record_class(record, status))
-            })
-            .collect()
-    }
-
-    /// One session's status by its own store lookup (`Ok(None)`: no such
-    /// session).
-    fn scratch_session_status(&self, session_id: i64) -> Result<Option<crate::SessionStatus>, ()> {
-        match self.store_ref().session(session_id) {
-            Ok(session) => Ok(Some(session.status)),
-            Err(crate::BrokerError::SessionNotFound(_)) => Ok(None),
-            Err(_) => Err(()),
-        }
-    }
-
-    /// Retire scratch directories whose session is closed (or gone), and
-    /// those replaced by a fresh one, then the finished command runs of open
-    /// sessions, within `budget`. See the module documentation for the rules.
-    ///
-    /// On the busiest repository a pass judged 650 records in key order
-    /// from the first one, with a descriptor walk from `/` per open session,
-    /// and its 5 s ran out before the newest sessions (whose ids sort last)
-    /// were reached: six passes in eight examined nothing. A cheap
-    /// classification then came first, but it still listed the done
-    /// container of every open session (about 600, nearly all without a
-    /// finished run): 2 to 3.4 s, never a whole lap in one pass. Now the
-    /// sessions' states are one store read, and a done container is listed
-    /// only when its record is due: a finished-run signal names it
-    /// ([`crate::session_scratch::signal_finished_run`]), its last listing
-    /// showed a finished run, or the hourly full listing lap reached it. The
-    /// run's open-file observation is taken outside the budget, the closed
-    /// directories and the command runs each get a share of it, and each
-    /// phase resumes after the record where the previous pass stopped.
-    ///
-    /// That design made the classification slower on the busiest
-    /// repository (2.1 to 5.6 s against about 2 s): the container listing
-    /// (0.02 to 1.9 s there, while the volume was busy) and the signal
-    /// clear ran outside the 2 s budget, at least one listing ran past it,
-    /// and the first full listing lap put every open record (about 600) due
-    /// at once, so every pass spent its whole budget listing 1 to 22 of
-    /// them. Now the budget is taken before the container listing, the
-    /// clear runs only when there is a signal to clear, the lap is paced
-    /// (its share of the records per pass, with its own 0.5 s budget), and
-    /// the probes of closed records have their own 0.5 s budget: an idle
-    /// pass costs one store read, one container listing and the lap's
-    /// share.
-    pub(crate) fn retire_session_scratch(
-        &self,
-        run: &mut RetireRun,
-        budget: Duration,
-        latest: Instant,
-    ) -> ScratchRetireReport {
-        let _span = crate::phase_telemetry::span("session_scratch_retire_pass");
-        let records = self.session_scratch_records();
-        let mut report = ScratchRetireReport {
-            records: records.len(),
-            ..ScratchRetireReport::default()
-        };
-        let mut pools =
-            std::collections::BTreeMap::<PathBuf, std::collections::BTreeSet<String>>::new();
-        for record in records.values() {
-            pools
-                .entry(record.pool.clone())
-                .or_default()
-                .insert(record.entry.clone());
-        }
-        let cursor: ScratchRetireCursor = self.meta_json(SESSION_SCRATCH_CURSOR_KEY);
-        let mut next = ScratchRetireCursor {
-            command_temp_runs: cursor
-                .command_temp_runs
-                .iter()
-                .filter(|(key, _)| records.contains_key(*key))
-                .map(|(key, run)| (key.clone(), run.clone()))
-                .collect(),
-            ..ScratchRetireCursor::default()
-        };
-        // Classify every record from its session's state (one store read,
-        // no filesystem access), then touch the filesystem only where there
-        // can be work, each step within its own budget: the classification
-        // (each pool's container listing, the signal clear, the listings of
-        // the records due for one, at least one), the full listing lap's
-        // paced share, and the probes of closed records whose directory may
-        // be gone. On the busiest repository one directory operation took
-        // from under 1 ms to about 1 s depending on what else used the
-        // volume, so every step counts its operations under a span of its
-        // own, and none runs outside a budget.
-        // Keys this pass proved need no listing: records it classified as
-        // retired, and records whose listing showed no finished run. The
-        // final cursor write removes them from the stored due set, and keeps
-        // every other key a concurrent pass stored.
-        let mut dropped = std::collections::BTreeSet::<String>::new();
-        let now_ms = crate::clock::epoch_ms();
-        let (mut closed, mut pending, mut due, containers, open) = {
-            let _classify = crate::phase_telemetry::span("session_scratch_retire_classify");
-            // Taken first: the container listing and the signal clear are
-            // charged to it too.
-            let deadline = (Instant::now() + classify_budget()).min(latest);
-            let classes = self.scratch_record_classes(&records);
-            let mut closed = Vec::new();
-            let mut open = std::collections::BTreeSet::<&str>::new();
-            for (key, record) in &records {
-                match classes.get(key.as_str()) {
-                    Some(RecordClass::Retire) => {
-                        dropped.insert(key.clone());
-                        closed.push((key.as_str(), record));
-                    }
-                    Some(RecordClass::Open) => {
-                        open.insert(key.as_str());
-                    }
-                    Some(RecordClass::Unknown) | None => {
-                        self.remember_scratch_keep(record, "session_unknown", &mut report);
-                    }
-                }
-            }
-
-            // What is due for a listing: what the last pass left due, and
-            // every record a finished-run signal names (one listing of each
-            // pool's container, which also yields the unrecorded entries).
-            let mut due = cursor
-                .listing_due
-                .iter()
-                .filter(|key| open.contains(key.as_str()))
-                .cloned()
-                .collect::<std::collections::BTreeSet<_>>();
-            next.full_listing_started_ms = cursor.full_listing_started_ms;
-            next.lap_open = cursor.lap_open;
-            next.lap_after = cursor.lap_after.clone();
-            next.lap_listed = cursor.lap_listed;
-            if lap_starts(&cursor, now_ms) {
-                crate::phase_telemetry::add("session_scratch_retire_full_listing", Duration::ZERO);
-                report.full_listing = true;
-                next.full_listing_started_ms = Some(now_ms);
-                next.lap_open = true;
-                next.lap_after = None;
-                next.lap_listed = 0;
-            }
-            let containers = {
-                let _signals = crate::phase_telemetry::span("session_scratch_retire_signals");
-                pools
-                    .keys()
-                    .map(|pool| (pool.clone(), crate::session_scratch::list_container(pool)))
-                    .collect::<std::collections::BTreeMap<_, _>>()
-            };
-            for (pool, listing) in &containers {
-                for entry in &listing.signals {
-                    report.signals += 1;
-                    let key = pool
-                        .join(crate::session_scratch::SCRATCH_CONTAINER)
-                        .join(entry)
-                        .to_string_lossy()
-                        .into_owned();
-                    if open.contains(key.as_str()) {
-                        due.insert(key);
-                    }
-                }
-            }
-            let to_clear = containers
-                .iter()
-                .map(|(pool, listing)| {
-                    let clear =
-                        signals_to_clear(pool, listing, &due, |key| classes.get(key).copied());
-                    (pool, clear)
-                })
-                .filter(|(_, clear)| !clear.is_empty())
-                .collect::<Vec<_>>();
-            // A signal is cleared only once what it made due is stored, and
-            // before any listing: a marker written after its container was
-            // listed signals again (its writer writes the signal after the
-            // marker), and one written before is seen by the listing. With
-            // nothing to clear, nothing is written here (the signals stay;
-            // the final cursor write stores what is due).
-            if !to_clear.is_empty() {
-                let _clear = crate::phase_telemetry::span("session_scratch_retire_signal_clear");
-                let stored = self.update_meta_json(
-                    SESSION_SCRATCH_CURSOR_KEY,
-                    |stored: &mut ScratchRetireCursor| {
-                        stored.listing_due.extend(due.iter().cloned());
-                    },
-                );
-                if stored.is_ok() {
-                    for (pool, clear) in &to_clear {
-                        crate::session_scratch::clear_finished_signals(pool, clear);
-                    }
-                } else {
-                    crate::phase_telemetry::add(
-                        "session_scratch_retire_signals_kept",
-                        Duration::ZERO,
-                    );
-                }
-            }
-
-            // List the due records, after the last one listed: a record with
-            // a finished run stays due (the finished-runs phase takes it), one
-            // without leaves.
-            let mut pending = Vec::new();
-            let mut without_runs = Vec::new();
-            let mut last_listed = None;
-            let ordered = rotate_after(
-                due.iter().map(|key| (key.as_str(), ())).collect(),
-                cursor.classify.as_deref(),
-            );
-            for (key, ()) in ordered {
-                if report.listed > 0 && Instant::now() >= deadline {
-                    report.classify_incomplete = true;
-                    crate::phase_telemetry::add(
-                        "session_scratch_retire_classify_stopped",
-                        Duration::ZERO,
-                    );
-                    break;
-                }
-                let Some((key, record)) = records.get_key_value(key) else {
-                    continue;
-                };
-                report.listed += 1;
-                last_listed = Some(key.clone());
-                match list_done_container(record, "session_scratch_retire_due_listing", &mut report)
-                {
-                    crate::session_scratch::RunsHint::Runs => pending.push((key.as_str(), record)),
-                    crate::session_scratch::RunsHint::NoRuns => without_runs.push(key.as_str()),
-                    // Unreadable (out of descriptors, denied, an I/O error):
-                    // it says nothing, so the record stays due.
-                    crate::session_scratch::RunsHint::Unknown => {}
-                }
-            }
-            for key in without_runs {
-                due.remove(key);
-                dropped.insert(key.to_owned());
-            }
-            next.classify = last_listed.or_else(|| cursor.classify.clone());
-            (closed, pending, due, containers, open)
-        };
-
-        // The full listing lap's share: the open records after where the lap
-        // stopped, in key order, as many as keep it on pace (at least one
-        // when it owes any), within its own budget. A record already due, or
-        // listed above, is reached without a listing of its own. One whose
-        // listing shows a finished run is taken this pass and stays due; one
-        // whose listing could not be read becomes due (listed again by the
-        // next pass); one with none needs nothing. The lap ends once it
-        // reached the last open record.
-        if next.lap_open {
-            let _lap = crate::phase_telemetry::span("session_scratch_retire_lap");
-            let lap_deadline = (Instant::now() + share_budget(SCRATCH_LAP_BUDGET)).min(latest);
-            let keys = open.iter().copied().collect::<Vec<_>>();
-            let start = next
-                .lap_after
-                .as_deref()
-                .map_or(0, |after| keys.partition_point(|key| *key <= after));
-            let owed = lap_quota(
-                keys.len(),
-                next.lap_listed,
-                now_ms - next.full_listing_started_ms.unwrap_or(now_ms),
-            );
-            let mut listed_now = 0_usize;
-            let mut went_round = true;
-            for key in &keys[start..] {
-                let key = *key;
-                if !due.contains(key) && !dropped.contains(key) {
-                    if listed_now >= owed || (listed_now > 0 && Instant::now() >= lap_deadline) {
-                        went_round = false;
-                        break;
-                    }
-                    let Some(record) = records.get(key) else {
-                        continue;
-                    };
-                    listed_now += 1;
-                    report.listed += 1;
-                    report.lap_listed += 1;
-                    match list_done_container(
-                        record,
-                        "session_scratch_retire_lap_listing",
-                        &mut report,
-                    ) {
-                        crate::session_scratch::RunsHint::Runs => {
-                            due.insert(key.to_owned());
-                            pending.push((key, record));
-                        }
-                        crate::session_scratch::RunsHint::Unknown => {
-                            due.insert(key.to_owned());
-                        }
-                        crate::session_scratch::RunsHint::NoRuns => {}
-                    }
-                }
-                next.lap_after = Some(key.to_owned());
-                next.lap_listed += 1;
-            }
-            if went_round {
-                crate::phase_telemetry::add("session_scratch_retire_lap_completed", Duration::ZERO);
-                next.lap_open = false;
-                next.lap_after = None;
-                next.lap_listed = 0;
-            } else {
-                let reached = next
-                    .lap_after
-                    .as_deref()
-                    .map_or(0, |after| keys.partition_point(|key| *key <= after));
-                report.lap_remaining = keys.len() - reached;
-            }
-        }
-        // Both phases take their records in key order, each from its own
-        // cursor.
-        //
-        // Invariant: every closed (or replaced) record is classified on
-        // every pass, so the closed phase reaches each one within as many
-        // passes as there are closed records. A finished run's record is due
-        // from the pass after its marker was written (its signal), or within
-        // the full listing lap (started hourly, paced over half an hour, its
-        // share bounded per pass) when the signal could not be written; a due
-        // record is listed within as many passes as there are due records
-        // (at least one listing per pass, resuming after the last one), stays
-        // due while its listing shows a finished run, and is then judged by
-        // the finished-runs phase within as many passes as there are records
-        // with finished runs, plus one per finished run. All of this given
-        // passes whose open-file observation succeeds and whose moves do not
-        // fail with a cause that affects the whole process (out of
-        // descriptors). A failure confined to one pool's trash or store row,
-        // or to one volume, closes only that pool or volume for the pass; its
-        // records are retried on a later lap. A record cut short by the
-        // deadline or a move cap keeps a run cursor past the runs it judged.
-        closed.sort_by(|left, right| left.0.cmp(right.0));
-        pending.sort_by(|left, right| left.0.cmp(right.0));
-        closed = rotate_after(closed, cursor.closed.as_deref());
-        pending = rotate_after(pending, cursor.command_temps.as_deref());
-        // A closed record whose directory is proven gone (the same proof as
-        // a move's: the walk without links finds no entry, and the pool is
-        // on a mounted volume) has nothing to move: forget it now, with no
-        // open-file observation and no lifecycle claim. On a volume that is
-        // away it stays, and is judged as before. Probed in the closed
-        // phase's order (from its cursor), at least one, within their own
-        // budget.
-        if !closed.is_empty() {
-            let _probes = crate::phase_telemetry::span("session_scratch_retire_probes");
-            let probe_deadline = (Instant::now() + share_budget(SCRATCH_PROBE_BUDGET)).min(latest);
-            closed.retain(|(_, record)| {
-                if report.probed > 0 && Instant::now() >= probe_deadline {
-                    return true;
-                }
-                report.probed += 1;
-                let verified = {
-                    let _probe = crate::phase_telemetry::span("session_scratch_retire_probe");
-                    crate::session_scratch::verify(record)
-                };
-                match verified {
-                    Err(Refusal::Missing) if !crate::session_scratch::pool_unavailable(record) => {
-                        self.forget_scratch_record(record);
-                        report.forgotten_missing += 1;
-                        crate::phase_telemetry::add(
-                            "session_scratch_missing_forgotten_early",
-                            Duration::ZERO,
-                        );
-                        false
-                    }
-                    _ => true,
-                }
-            });
-        }
-        report.sessions_with_finished_runs = pending.len();
-        // The run's open-file observation, when this pass is the first to
-        // need it, before the budget starts: `lsof` alone can take 10 s on
-        // the busiest machine. The run keeps a failed observation, so when
-        // it failed nothing is judged and the cursors stay where they are.
-        let observed = (closed.is_empty() && pending.is_empty()) || run.process_use().is_ok();
-        if !observed {
-            report.process_use_unknown = true;
-            crate::phase_telemetry::add(
-                "session_scratch_retire_process_use_unknown",
-                Duration::ZERO,
-            );
-            next.closed = cursor.closed.clone();
-            next.command_temps = cursor.command_temps.clone();
-        } else {
-            let started = Instant::now();
-            let deadline = (started + budget).min(latest);
-            let closed_deadline = if pending.is_empty() {
-                deadline
-            } else {
-                (started + budget / 2).min(latest)
-            };
-            // A systemic failure confined to one pool or volume closes it
-            // for the rest of the pass; only one that affects the whole
-            // process stops a phase.
-            let mut blocked = Blocked::default();
-
-            let mut phase = Phase::new(closed_deadline);
-            for (key, record) in &closed {
-                if blocked.skips(record, &mut report) {
-                    phase.last_done = Some((*key).to_owned());
-                    continue;
-                }
-                if !phase.may_continue(&mut report) {
-                    break;
-                }
-                let failure = self.retire_closed_scratch(record, run, &mut report);
-                let stop_now = failure
-                    .is_some_and(|failure| failure.systemic() && !blocked.close(failure, record));
-                phase.note(
-                    failure,
-                    stop_now,
-                    "session_scratch_retire_stopped_after_failures",
-                );
-                phase.last_done = Some((*key).to_owned());
-            }
-            let closed_cursor = phase.cursor(cursor.closed.clone());
-
-            let mut phase = Phase::new(pending_phase_deadline(
-                started,
-                budget,
-                Instant::now(),
-                latest,
-            ));
-            for (key, record) in &pending {
-                if blocked.skips(record, &mut report) {
-                    phase.last_done = Some((*key).to_owned());
-                    continue;
-                }
-                if !phase.may_start(&mut report) {
-                    break;
-                }
-                let after = next.command_temp_runs.get(*key).cloned();
-                let visit = self.retire_finished_command_temps(
-                    record,
-                    after.as_deref(),
-                    run,
-                    &mut phase,
-                    &mut blocked,
-                    &mut report,
-                );
-                match visit.run_cursor {
-                    Some(run_name) => {
-                        next.command_temp_runs.insert((*key).to_owned(), run_name);
-                    }
-                    None => {
-                        next.command_temp_runs.remove(*key);
-                    }
-                }
-                // A record left before all its runs were judged (the
-                // deadline, the move cap, or a failure that affects the
-                // whole process) is not judged: the next pass starts with
-                // it, at its run cursor.
-                if !visit.judged {
-                    break;
-                }
-                // A verified listing that found no finished run (the hint
-                // listing saw a name the verified one refuses) leaves the
-                // due set: a new marker signals again.
-                if visit.found_none {
-                    due.remove(*key);
-                    dropped.insert((*key).to_owned());
-                }
-                phase.note_record(
-                    visit.ended_failing,
-                    "command_temp_retire_stopped_after_failures",
-                );
-                phase.last_done = Some((*key).to_owned());
-            }
-            let pending_cursor = phase.cursor(cursor.command_temps.clone());
-
-            next.closed = closed_cursor;
-            next.command_temps = pending_cursor;
-        }
-        // Records still due for a listing are more to do only when this pass
-        // retired or forgot something: a volume where listing is always slow
-        // but nothing is retired stays on the normal cadence.
-        if report.classify_incomplete
-            && report.retired + report.forgotten_missing + report.command_temps_retired > 0
-        {
-            report.more_remaining = true;
-        }
-        report.listing_due = due.len();
-        next.listing_due = due;
-        self.record_scratch_keeps(&mut report);
-
-        if next != cursor {
-            // Another pass may have stored due keys since this one read the
-            // cursor: merge, never replace, the due set. A key whose record
-            // is gone by now is dropped too, so the set cannot grow forever.
-            let current = self.session_scratch_records();
-            crate::warn_unrecorded(
-                "record where the scratch retirement pass stopped",
-                self.update_meta_json(
-                    SESSION_SCRATCH_CURSOR_KEY,
-                    |stored: &mut ScratchRetireCursor| {
-                        *stored =
-                            merged_cursor(stored, &next, &dropped, |key| current.contains_key(key));
-                    },
-                ),
-            );
-        }
-        // A stop after failed moves is not "more to do": the next periodic
-        // run retries, and a failure that never clears must not keep the
-        // lane on its busy cadence.
-        crate::phase_telemetry::attach(
-            "session_scratch_retire",
-            serde_json::json!({
-                "records": report.records,
-                "examined": report.examined,
-                "retired": report.retired,
-                "forgotten_missing": report.forgotten_missing,
-                "kept": report.kept,
-                "kept_causes": report.kept_causes,
-                "more_remaining": report.more_remaining,
-                "stopped_after_failures": report.stopped_after_failures,
-                "classify_incomplete": report.classify_incomplete,
-                "process_use_unknown": report.process_use_unknown,
-                "skipped_closed_scope": report.skipped_closed_scope,
-                "sessions_with_finished_runs": report.sessions_with_finished_runs,
-                "command_temps_retired": report.command_temps_retired,
-                "command_temps_kept": report.command_temps_kept,
-                "command_temps_kept_by_reason": report.command_temps_kept_by_reason,
-                "listed": report.listed,
-                "lap_listed": report.lap_listed,
-                "lap_remaining": report.lap_remaining,
-                "probed": report.probed,
-                "signals": report.signals,
-                "listing_due": report.listing_due,
-                "listing_unknown": report.listing_unknown,
-                "full_listing": report.full_listing,
-            }),
-        );
-        for (pool, recorded) in &pools {
-            let Some(listing) = containers.get(pool) else {
-                continue;
-            };
-            for name in
-                crate::session_scratch::unrecorded_in(listing, recorded, UNRECORDED_NAMES_MAX)
-            {
-                if report.unrecorded.len() >= UNRECORDED_NAMES_MAX {
-                    break;
-                }
-                crate::phase_telemetry::add("session_scratch_unrecorded", Duration::ZERO);
-                report.unrecorded.push(name);
-            }
-        }
-        report
-    }
-
-    /// Judge one scratch directory of a closed (or replaced) session and move
-    /// it into the trash when nothing uses it. The failure of a move that
-    /// failed, for the pass's stop rule.
-    fn retire_closed_scratch(
-        &self,
-        record: &ScratchRecord,
-        run: &mut RetireRun,
-        report: &mut ScratchRetireReport,
-    ) -> Option<MoveFailure> {
-        report.examined += 1;
-        let path = record.path();
-        let snapshot = match run.process_use() {
-            Ok(snapshot) => snapshot,
-            Err(_) => {
-                self.remember_scratch_keep(record, "process_use_unknown", report);
-                return None;
-            }
-        };
-        if crate::reclaim::open_file_snapshot_blocker_for_worktree(&snapshot, &path).is_some() {
-            self.remember_scratch_keep(record, "process_using_scratch", report);
-            return None;
-        }
-        // A replaced directory belongs to a session that is still open,
-        // whose agent may have entered it since the run's observation
-        // (which can be minutes old): ask again, right before the claim
-        // and the rename.
-        if record.superseded {
-            crate::phase_telemetry::add(
-                "session_scratch_superseded_fresh_observation",
-                Duration::ZERO,
-            );
-            let fresh = crate::session_holder::retirement_run_process_use_snapshot(
-                SUPERSEDED_PROCESS_USE_BUDGET,
-            );
-            if matches!(fresh, crate::reclaim::OpenFileSnapshot::Incomplete { .. }) {
-                self.remember_scratch_keep(record, "process_use_unknown", report);
-                return None;
-            }
-            if crate::reclaim::open_file_snapshot_blocker_for_worktree(&fresh, &path).is_some() {
-                self.remember_scratch_keep(record, "process_using_scratch", report);
-                return None;
-            }
-        }
-        // The rename, and the record it rests on, under the lifecycle
-        // claim taken without waiting: a foreground command never queues
-        // behind this pass.
-        let _claim = match self.try_claim_worktree_lifecycle("retire") {
-            Ok(Some(claim)) => claim,
-            Ok(None) | Err(_) => {
-                self.remember_scratch_keep(record, "lifecycle_busy", report);
-                return None;
-            }
-        };
-        let unchanged = self
-            .session_scratch_records()
-            .get(&record.key())
-            .is_some_and(|stored| stored.inode == record.inode && stored.device == record.device);
-        if !unchanged {
-            self.remember_scratch_keep(record, "changed", report);
-            return None;
-        }
-        // A remount gives the volume a new device number: re-identify
-        // under the claim before judging the identity.
-        let mut current = record.clone();
-        if matches!(
-            crate::session_scratch::verify(&current),
-            Err(Refusal::IdentityChanged | Refusal::CrossesDevice)
-        ) && let Some(updated) = self.reidentify_scratch_record(&current)
-        {
-            current = updated;
-        }
-        let moved = crate::session_scratch::move_to_trash(&current, &mut |dir, entry, row| {
-            self.record_checkout_trash_row(dir, entry, row)
-        });
-        match moved {
-            Ok(moved) => {
-                crate::warn_unrecorded(
-                    "confirm a scratch directory's trash entry",
-                    self.record_checkout_trash_row(&moved.trash_dir, &moved.entry, moved.row),
-                );
-                self.forget_scratch_record(record);
-                report.retired += 1;
-                crate::phase_telemetry::add("session_scratch_retired", Duration::ZERO);
-                None
-            }
-            Err(Refusal::Missing) if crate::session_scratch::pool_unavailable(record) => {
-                // The volume is not mounted (or an empty mount point stands
-                // in for it): the directory is not gone, only out of reach.
-                self.remember_scratch_keep(record, "pool_unavailable", report);
-                None
-            }
-            Err(Refusal::Missing) => {
-                self.forget_scratch_record(record);
-                report.forgotten_missing += 1;
-                crate::phase_telemetry::add("session_scratch_missing_forgotten", Duration::ZERO);
-                None
-            }
-            Err(refusal) => {
-                self.remember_scratch_keep(record, refusal.code(), report);
-                let Refusal::Failed(failure) = refusal else {
-                    return None;
-                };
-                let key = failure.key();
-                *report.kept_causes.entry(key.clone()).or_default() += 1;
-                crate::phase_telemetry::add_keyed(
-                    MOVE_FAILURES_ATTACHMENT,
-                    &format!("session_scratch.{key}"),
-                    Duration::ZERO,
-                );
-                Some(failure)
-            }
-        }
-    }
-
-    /// Move the finished command runs of an open session's scratch
-    /// directory into the pool's trash: none may be in use (the run's
-    /// open-file observation), and each must verify
-    /// ([`crate::session_scratch::move_finished_run_to_trash`]). The paced
-    /// host deleter unlinks them later, after its own observation. Every
-    /// keep is counted by reason.
-    ///
-    /// Runs are taken in name order after `after` (the record's run cursor),
-    /// so a run that fails every time cannot hide the runs behind it: a
-    /// failed move that is not systemic passes to the next run, and only
-    /// [`MOVE_FAILURES_BEFORE_STOP`] failed moves in a row pass to the next
-    /// record (the record is judged, its run cursor kept past them). A
-    /// systemic failure, the deadline or the move cap leaves the record
-    /// unjudged, its run cursor past the runs it judged. A systemic failure
-    /// confined to the record's pool or volume closes it for the pass
-    /// (`blocked`) and judges the record, its run cursor before the failing
-    /// run; only one that affects the whole process stops the phase.
-    fn retire_finished_command_temps(
-        &self,
-        record: &ScratchRecord,
-        after: Option<&str>,
-        run: &mut RetireRun,
-        phase: &mut Phase,
-        blocked: &mut Blocked,
-        report: &mut ScratchRetireReport,
-    ) -> RunsVisit {
-        if after.is_some() {
-            crate::phase_telemetry::add("command_temp_run_cursor_resumed", Duration::ZERO);
-        }
-        let listing =
-            crate::session_scratch::finished_runs_after(record, after, FINISHED_RUNS_PER_PASS);
-        let finished = listing.runs;
-        if finished.is_empty() {
-            return RunsVisit {
-                judged: true,
-                found_none: true,
-                ..RunsVisit::default()
-            };
-        }
-        let _span = crate::phase_telemetry::span("command_temp_retire");
-        let Ok(snapshot) = run.process_use() else {
-            for _ in &finished {
-                keep_command_temp(report, "process_use_unknown");
-            }
-            crate::phase_telemetry::add("command_temp_kept_process_use_unknown", Duration::ZERO);
-            return RunsVisit {
-                judged: true,
-                run_cursor: after.map(str::to_owned),
-                ended_failing: false,
-                found_none: false,
-            };
-        };
-        let mut failures_in_a_row = 0_usize;
-        let mut last_judged: Option<&str> = None;
-        for finished_run in &finished {
-            if !phase.may_continue(report) {
-                return RunsVisit {
-                    judged: false,
-                    run_cursor: resume_after(last_judged, after),
-                    ended_failing: false,
-                    found_none: false,
-                };
-            }
-            let path = finished_run.path(record);
-            if crate::reclaim::open_file_snapshot_blocker_for_worktree(&snapshot, &path).is_some() {
-                keep_command_temp(report, "in_use");
-                crate::phase_telemetry::add("command_temp_kept_in_use", Duration::ZERO);
-                failures_in_a_row = 0;
-                last_judged = Some(finished_run.name.as_str());
-                continue;
-            }
-            let moved = crate::session_scratch::move_finished_run_to_trash(
-                record,
-                finished_run,
-                &mut |dir, entry, row| self.record_checkout_trash_row(dir, entry, row),
-            );
-            let failure = match moved {
-                Ok(moved) => {
-                    crate::warn_unrecorded(
-                        "confirm a command temp directory's trash entry",
-                        self.record_checkout_trash_row(&moved.trash_dir, &moved.entry, moved.row),
-                    );
-                    if let Some(alias) = &finished_run.marker.alias {
-                        crate::command_temp::remove_alias(alias, &path);
-                    }
-                    crate::session_scratch::forget_finished_run(record, finished_run);
-                    report.command_temps_retired += 1;
-                    crate::phase_telemetry::add("command_temp_retired", Duration::ZERO);
-                    None
-                }
-                Err(Refusal::Missing) => {
-                    // The run is gone (removed by hand): drop its marker and
-                    // its alias, which no longer resolves.
-                    if let Some(alias) = &finished_run.marker.alias {
-                        crate::command_temp::remove_alias(alias, &path);
-                    }
-                    crate::session_scratch::forget_finished_run(record, finished_run);
-                    crate::phase_telemetry::add("command_temp_missing_forgotten", Duration::ZERO);
-                    None
-                }
-                Err(Refusal::Failed(failure)) => {
-                    let key = failure.key();
-                    keep_command_temp(report, &format!("move_failed.{key}"));
-                    crate::phase_telemetry::add("command_temp_kept_move_failed", Duration::ZERO);
-                    crate::phase_telemetry::add_keyed(
-                        MOVE_FAILURES_ATTACHMENT,
-                        &format!("command_temp.{key}"),
-                        Duration::ZERO,
-                    );
-                    Some(failure)
-                }
-                Err(refusal) => {
-                    keep_command_temp(report, refusal.code());
-                    crate::phase_telemetry::add("command_temp_kept_refused", Duration::ZERO);
-                    None
-                }
-            };
-            match failure {
-                Some(failure) if failure.systemic() && blocked.close(failure, record) => {
-                    // Confined to this record's pool or volume: the record
-                    // is judged (its run cursor before the failing run, so
-                    // a later lap retries it first) and the phase goes on
-                    // with the other pools.
-                    return RunsVisit {
-                        judged: true,
-                        run_cursor: resume_after(last_judged, after),
-                        ended_failing: true,
-                        found_none: false,
-                    };
-                }
-                Some(failure) if failure.systemic() => {
-                    phase.stop_systemic(report, "command_temp_retire_stopped_after_failures");
-                    return RunsVisit {
-                        judged: false,
-                        run_cursor: resume_after(last_judged, after),
-                        ended_failing: true,
-                        found_none: false,
-                    };
-                }
-                Some(_) => failures_in_a_row += 1,
-                None => failures_in_a_row = 0,
-            }
-            last_judged = Some(finished_run.name.as_str());
-            if failures_in_a_row >= MOVE_FAILURES_BEFORE_STOP {
-                crate::phase_telemetry::add(
-                    "command_temp_record_passed_after_failures",
-                    Duration::ZERO,
-                );
-                return RunsVisit {
-                    judged: true,
-                    run_cursor: resume_after(last_judged, after),
-                    ended_failing: true,
-                    found_none: false,
-                };
-            }
-        }
-        RunsVisit {
-            judged: true,
-            run_cursor: if listing.complete {
-                None
-            } else {
-                resume_after(last_judged, after)
-            },
-            ended_failing: failures_in_a_row > 0,
-            found_none: false,
-        }
-    }
-
-    /// Measure the live scratch directories and write this repository's
-    /// scratch usage into the storage ledger; `freed` is what the deleter
-    /// freed removing scratch directories in this run.
-    ///
-    /// The walk is a lap spread over passes ([`MeasureLap`]): a pass walks
-    /// the records after where the lap stopped, in key order, within
-    /// [`SCRATCH_MEASURE_BUDGET`] (at least one), and a new lap starts only
-    /// [`SCRATCH_MEASURE_INTERVAL_MS`] after the last one went round. On the
-    /// busiest repository the previous walk, from the first record every
-    /// pass, spent its whole 2 s on every pass, never went round, and so
-    /// reported only the first records' bytes, always as partial. Between
-    /// laps a pass walks nothing. The ledger shows the last complete lap
-    /// (the lap in progress, as partial, until one went round); the counts
-    /// of directories, kept and refused come from the records every pass.
-    pub(crate) fn record_session_scratch_usage(&self, freed: u64) {
-        let _span = crate::phase_telemetry::span("session_scratch_measure");
-        let freed_total = self
-            .store_ref()
-            .meta_get(SESSION_SCRATCH_FREED_KEY)
-            .ok()
-            .flatten()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(0)
-            .saturating_add(freed);
-        if freed > 0 {
-            crate::warn_unrecorded(
-                "record bytes freed from scratch directories",
-                self.store_ref()
-                    .meta_set(SESSION_SCRATCH_FREED_KEY, &freed_total.to_string()),
-            );
-        }
-        let records = self.session_scratch_records();
-        let now_ms = crate::clock::epoch_ms();
-        let mut lap: MeasureLap = self.meta_json(SESSION_SCRATCH_MEASURE_KEY);
-        let due = measure_due(&lap, now_ms);
-        let mut measured = 0_usize;
-        if due {
-            if lap.started_ms.is_none() {
-                crate::phase_telemetry::add("session_scratch_measure_lap_started", Duration::ZERO);
-                lap.started_ms = Some(now_ms);
-                lap.after = None;
-                lap.so_far = MeasureTotals::default();
-            }
-            let deadline = Instant::now() + SCRATCH_MEASURE_BUDGET;
-            let mut went_round = true;
-            let after = lap.after.clone();
-            for (key, record) in records
-                .iter()
-                .filter(|(key, _)| after.as_deref().is_none_or(|after| key.as_str() > after))
-            {
-                if measured > 0 && (Instant::now() >= deadline || measured >= measured_per_pass()) {
-                    went_round = false;
-                    break;
-                }
-                measured += 1;
-                let (bytes, complete) = {
-                    let _walk = crate::phase_telemetry::span("session_scratch_measure_record");
-                    crate::session_scratch::measure(&record.path(), deadline)
-                };
-                let totals = &mut lap.so_far;
-                totals.measured += 1;
-                totals.partial |= !complete;
-                totals.bytes = totals.bytes.saturating_add(bytes);
-                if bytes > totals.largest_bytes {
-                    totals.largest_bytes = bytes;
-                    totals.largest_session_id = Some(record.session_id);
-                }
-                // Finished command runs awaiting removal, from their markers
-                // (sizes measured at finish; nothing is walked again here).
-                for finished in
-                    crate::session_scratch::finished_runs(record, FINISHED_RUNS_COUNTED_MAX)
-                {
-                    totals.finished_runs += 1;
-                    totals.finished_run_bytes = totals
-                        .finished_run_bytes
-                        .saturating_add(finished.marker.bytes);
-                }
-                lap.after = Some(key.clone());
-            }
-            if went_round {
-                crate::phase_telemetry::add(
-                    "session_scratch_measure_lap_completed",
-                    Duration::ZERO,
-                );
-                lap.last = Some(std::mem::take(&mut lap.so_far));
-                lap.last_completed_ms = Some(now_ms);
-                lap.started_ms = None;
-                lap.after = None;
-            }
-            let stored = lap.clone();
-            crate::warn_unrecorded(
-                "record where the scratch measurement lap stopped",
-                self.update_meta_json(SESSION_SCRATCH_MEASURE_KEY, |current: &mut MeasureLap| {
-                    *current = stored.clone();
-                }),
-            );
-        } else {
-            crate::phase_telemetry::add("session_scratch_measure_not_due", Duration::ZERO);
-        }
-        let shown = lap.last.clone().unwrap_or_else(|| MeasureTotals {
-            partial: true,
-            ..lap.so_far.clone()
-        });
-        let usage = crate::storage_ledger::SessionScratchUsage {
-            directories: records.len(),
-            bytes: shown.bytes,
-            largest_bytes: shown.largest_bytes,
-            largest_session_id: shown.largest_session_id,
-            kept: records
-                .values()
-                .filter(|record| record.keep.is_some())
-                .count(),
-            refused: records
-                .values()
-                .filter(|record| record.keep.as_deref().is_some_and(is_refusal_keep))
-                .count(),
-            partial: shown.partial,
-            bytes_freed_total: freed_total,
-            observed_at_ms: now_ms,
-            finished_runs: shown.finished_runs,
-            finished_run_bytes: shown.finished_run_bytes,
-        };
-        crate::phase_telemetry::attach(
-            "session_scratch_usage",
-            serde_json::json!({
-                "directories": usage.directories,
-                "bytes": usage.bytes,
-                "largest_bytes": usage.largest_bytes,
-                "kept": usage.kept,
-                "refused": usage.refused,
-                "partial": usage.partial,
-                "bytes_freed_this_run": freed,
-                "finished_runs": usage.finished_runs,
-                "finished_run_bytes": usage.finished_run_bytes,
-                "measure_due": due,
-                "measured": measured,
-                "lap_open": lap.started_ms.is_some(),
-            }),
-        );
-        if let Some(host_state) = self.storage_context().host_state_dir.as_deref() {
-            crate::warn_unrecorded(
-                "record session scratch usage in the storage ledger",
-                crate::storage_ledger::record_session_scratch_usage(
-                    host_state,
-                    &self.main_root().to_string_lossy(),
-                    usage,
-                ),
-            );
-        }
-    }
 }
 
 #[cfg(test)]

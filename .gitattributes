@@ -4,3 +4,6 @@
 # `--include-generated` is passed, and GitHub collapses them in diffs.
 packages/aethyme-eval/*/results/** linguist-generated
 packages/aethyme-eval/benchmarks/*/results/** linguist-generated
+
+# Embedded with include_str!, which keeps the bytes of the checkout.
+packages/aethyme/rust/crates/aethyme-enhance/src/agents/broker_reference.md text eol=lf

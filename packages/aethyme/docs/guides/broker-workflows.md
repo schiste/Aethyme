@@ -1217,10 +1217,18 @@ ship, still parses, is ignored, and `broker status` reports one
   the push: the last fetched copy is compared and `default_branch_note` says
   so.
 - **`broker start` starts from the latest default branch.** It fetches
-  exactly the default branch (one ref, at most ten seconds) before choosing
-  the base. If the fetch fails, the session starts from the cached copy and
-  says how old it is (`start_base.cached_ref_age_seconds`). `start --reuse` and `--adopt` fetch
+  exactly the default branch (one ref, within the configured Git timeout,
+  at most 30 seconds) before choosing the base. If the fetch fails, an
+  implicit start refuses and creates no worktree. `--base <commit>` starts
+  anyway and records the fetch error and the cached copy's age
+  (`start_base.cached_ref_age_seconds`). `start --reuse` and `--adopt` fetch
   too and report how far the worktree drifted (`default_branch`).
+- **Brokered fetches write no commit-graph.** They default to `--quiet
+  --no-tags --no-write-commit-graph`; pass `--write-commit-graph` to ask for
+  one. A coordinated fetch that exits with an error is recorded `failed` and
+  does not block writes: local refs may already have moved, and running it
+  again is safe. See
+  [the exact rule](../architecture/cross-process-consumers.md#a-fetch-that-exited-is-failed-fetches-write-no-commit-graph-2026-12-24).
 - **`broker sync --session <id>` catches a session up when it is safe.** The
   tree must be clean and nothing in progress; it fetches, simulates, and then
   rebases an unpublished branch or merges the default branch into a published

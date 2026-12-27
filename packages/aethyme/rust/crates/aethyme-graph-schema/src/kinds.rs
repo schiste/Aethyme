@@ -8,33 +8,27 @@
 //!
 //! ## Ordering is load-bearing
 //!
-//! Variant order in this enum determines the bincode discriminant tag.
-//! Per the schema doc's "no schema versioning" principle, this order is
-//! **forever** — adding a variant must append to the end of its category
-//! group, never insert into the middle. Old fragments compiled against
-//! an earlier ordering would deserialize to the wrong variant if the
-//! discriminants drifted.
+//! bincode stores a variant by its position in the enum. Per the schema doc's
+//! "no schema versioning" principle, existing positions are **forever**: a new
+//! variant goes at the very end of the enum, whatever its category. Appending
+//! it to the end of an earlier category would renumber every variant after it,
+//! and stored fragments would decode as the wrong ones.
 //!
-//! The ordering rule:
-//!
-//! 1. Group by category, in this order:
-//!    containers → callables → type-defining → sub-symbol →
-//!    non-code → partial-knowledge → surface-flow. Surface-flow was
-//!    tail-appended after the initial set to preserve bincode discriminants.
-//! 2. Within a group, order by the canonical snake_case name's
-//!    alphabetical order. This is enforced by `tests/kinds.rs`.
-//! 3. New variants append to the end of their group, never insert.
-//!    Yes, this means new variants break alphabetical order within
-//!    the group — that's the cost of "no schema versioning". The
-//!    alphabetical rule applies to the initial set, not to
-//!    additions. Tests assert the initial set is alphabetical;
-//!    tests do not assert alphabetical order across additions.
-//!
-//! This rule produces a deterministic, reviewable diff when new kinds are
-//! added: the new variant always lands at the tail of its category. A
-//! diff that inserts mid-list is a contract violation.
+//! The initial set is grouped by category (containers, callables,
+//! type-defining, sub-symbol, non-code, partial-knowledge) and alphabetical by
+//! canonical name within each. `Package` and then the surface-flow group were
+//! added after it. `tests/kinds.rs` also asserts that each category is one
+//! contiguous block, so a variant added at the end for an earlier category
+//! needs that test changed. `tests/determinism.rs` pins the tag to the index
+//! in `ALL_NODE_KINDS`.
 
 use serde::{Deserialize, Serialize};
+
+mod category;
+mod errors;
+
+pub use category::{ALL_NODE_KIND_CATEGORIES, NodeKindCategory};
+pub use errors::{UnknownNodeKind, UnknownNodeKindCategory};
 
 /// Every kind of node the graph admits. See module docs for the ordering
 /// rule.
@@ -77,8 +71,7 @@ pub enum NodeKind {
     /// unit. One repository can contain many packages (monorepo);
     /// one package can contain many modules.
     ///
-    /// Appended to the tail of the Containers group per the
-    /// "no schema versioning" ordering rule — see module docs.
+    /// Out of alphabetical order: added after the initial Containers set.
     Package,
 
     // ─── Callables (alphabetical) ────────────────────────────────────
@@ -357,59 +350,6 @@ impl NodeKind {
     }
 }
 
-/// Categories of node kinds, used for tier-decision and query routing.
-///
-/// Categories are part of the schema's stable surface: they appear in
-/// derived facts (`is_callable`, `is_type_definition`) and in query
-/// filters. Adding a new category is a contract change; reordering is
-/// a contract change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NodeKindCategory {
-    Container,
-    Callable,
-    TypeDefining,
-    SubSymbol,
-    NonCode,
-    PartialKnowledge,
-    SurfaceFlowNode,
-}
-
-impl NodeKindCategory {
-    /// Canonical snake_case name. Mirrors [`NodeKind::name`] in shape and
-    /// rationale: provides a string form that doesn't require pulling
-    /// `serde_json` into production code paths just to log a category.
-    pub const fn name(self) -> &'static str {
-        match self {
-            NodeKindCategory::Container => "container",
-            NodeKindCategory::Callable => "callable",
-            NodeKindCategory::TypeDefining => "type_defining",
-            NodeKindCategory::SubSymbol => "sub_symbol",
-            NodeKindCategory::NonCode => "non_code",
-            NodeKindCategory::PartialKnowledge => "partial_knowledge",
-            NodeKindCategory::SurfaceFlowNode => "surface_flow_node",
-        }
-    }
-
-    /// Inverse of [`NodeKindCategory::name`]. Mirrors
-    /// [`NodeKind::from_name`]'s `Result` shape so that consumers see a
-    /// uniform error-handling pattern across the two enums.
-    pub fn from_name(name: &str) -> Result<NodeKindCategory, UnknownNodeKindCategory> {
-        Ok(match name {
-            "container" => NodeKindCategory::Container,
-            "callable" => NodeKindCategory::Callable,
-            "type_defining" => NodeKindCategory::TypeDefining,
-            "sub_symbol" => NodeKindCategory::SubSymbol,
-            "non_code" => NodeKindCategory::NonCode,
-            "partial_knowledge" => NodeKindCategory::PartialKnowledge,
-            "surface_flow_node" => NodeKindCategory::SurfaceFlowNode,
-            _ => {
-                return Err(UnknownNodeKindCategory { given: name.into() });
-            }
-        })
-    }
-}
-
 /// Every variant in declaration order. Used by tests and any consumer
 /// that needs to iterate the full kind set (e.g., schema validation,
 /// docs generation).
@@ -460,68 +400,3 @@ pub const ALL_NODE_KINDS: &[NodeKind] = &[
     NodeKind::WebhookSurface,
     NodeKind::WorkerSurface,
 ];
-
-/// Every category in declaration order. Parallel to [`ALL_NODE_KINDS`]:
-/// gives consumers a canonical iteration handle that does not depend on
-/// reflecting the enum. Order is the same as the source enum, which
-/// matches the bincode discriminant order — keep in sync.
-pub const ALL_NODE_KIND_CATEGORIES: &[NodeKindCategory] = &[
-    NodeKindCategory::Container,
-    NodeKindCategory::Callable,
-    NodeKindCategory::TypeDefining,
-    NodeKindCategory::SubSymbol,
-    NodeKindCategory::NonCode,
-    NodeKindCategory::PartialKnowledge,
-    NodeKindCategory::SurfaceFlowNode,
-];
-
-/// Returned by [`NodeKind::from_name`] when the given string does not
-/// match any known node kind. Carries the rejected string so the caller
-/// can produce informative diagnostics without re-passing the input.
-///
-/// The field is `Box<str>` rather than `String` for memory compactness
-/// (16 bytes vs. 24 on 64-bit). Construction is cheap because the input
-/// is typically a borrowed `&str` from an outer parse loop; we own a
-/// copy here so the error can outlive the input.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct UnknownNodeKind {
-    given: Box<str>,
-}
-
-impl UnknownNodeKind {
-    /// The string the caller passed that did not match any node kind.
-    pub fn given(&self) -> &str {
-        &self.given
-    }
-}
-
-impl std::fmt::Display for UnknownNodeKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "unknown node kind: {:?}", self.given)
-    }
-}
-
-impl std::error::Error for UnknownNodeKind {}
-
-/// Returned by [`NodeKindCategory::from_name`] when the given string
-/// does not match any known category. Mirrors [`UnknownNodeKind`] in
-/// shape; see that type's docs for the rationale.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct UnknownNodeKindCategory {
-    given: Box<str>,
-}
-
-impl UnknownNodeKindCategory {
-    /// The string the caller passed that did not match any category.
-    pub fn given(&self) -> &str {
-        &self.given
-    }
-}
-
-impl std::fmt::Display for UnknownNodeKindCategory {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "unknown node kind category: {:?}", self.given)
-    }
-}
-
-impl std::error::Error for UnknownNodeKindCategory {}

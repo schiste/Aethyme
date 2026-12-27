@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use aethyme_broker::{BrokerStore, NewSession, SessionOrigin};
 
 fn main() {
+    aethyme_engine::build_identity::install("broker-stress-worker", "");
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 4 {
         eprintln!("usage: broker-stress-worker <db-path> <worker-id> <ops>");

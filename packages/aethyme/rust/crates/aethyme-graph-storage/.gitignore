@@ -1,0 +1,2 @@
+# `src/coverage/` is source code, not a coverage report.
+!src/coverage/

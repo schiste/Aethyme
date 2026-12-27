@@ -212,4 +212,12 @@ mod tests {
             other => panic!("expected completion, got {other:?}"),
         }
     }
+
+    #[test]
+    fn an_empty_command_fails_and_a_failed_run_has_no_output() {
+        let outcome = SystemCommandRunner.run(&[], None, None, None);
+        assert_eq!(outcome, RunOutcome::Failed);
+        assert_eq!(outcome.stdout_text(), "");
+        assert!(!outcome.succeeded());
+    }
 }
