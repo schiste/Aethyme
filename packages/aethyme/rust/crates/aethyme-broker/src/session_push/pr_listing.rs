@@ -32,25 +32,60 @@ impl BaseBranchFiles {
     }
 }
 
-/// The open pull request whose head is exactly `branch`, from `gh pr list`
-/// JSON. Anything unparseable is "none found" -- creation then fails loudly
-/// on the post-create lookup rather than trusting a guess.
-pub(super) fn parse_pull_request_list(stdout: &str, branch: &str) -> Option<SessionPullRequest> {
-    let value: serde_json::Value = serde_json::from_str(stdout.trim()).ok()?;
-    value.as_array()?.iter().find_map(|pr| {
-        (pr["headRefName"].as_str() == Some(branch)
-            && pr["state"]
-                .as_str()
-                .is_some_and(|state| state.eq_ignore_ascii_case("open")))
-        .then(|| SessionPullRequest {
+/// How many pull requests one lookup lists. `gh` lists 30 unless told, which
+/// enough forks using our branch name could fill.
+pub(super) const PULL_REQUEST_LOOKUP_LIMIT: usize = 100;
+
+/// The open pull request of this repository whose head is exactly `branch`,
+/// from `gh pr list` JSON.
+///
+/// `gh pr list --head` matches the branch name in every fork, so only an
+/// explicit `isCrossRepository: false` makes a pull request ours, wherever it
+/// stands in the list. `Ok(None)` is a proven absence, on which a caller may
+/// open one. An answer that leaves it open is an error naming what is missing:
+/// guessing either way would adopt a stranger's pull request or open a second
+/// one beside ours.
+pub(super) fn parse_pull_request_list(
+    stdout: &str,
+    branch: &str,
+) -> Result<Option<SessionPullRequest>, String> {
+    let value: serde_json::Value = serde_json::from_str(stdout.trim())
+        .map_err(|error| format!("GitHub's pull request listing is not JSON ({error})"))?;
+    let listed = value
+        .as_array()
+        .ok_or("GitHub's pull request listing is not a list")?;
+    let on_branch = || {
+        listed.iter().filter(|pr| {
+            pr["headRefName"].as_str() == Some(branch)
+                && pr["state"]
+                    .as_str()
+                    .is_some_and(|state| state.eq_ignore_ascii_case("open"))
+        })
+    };
+    if let Some(pr) = on_branch().find(|pr| pr["isCrossRepository"].as_bool() == Some(false)) {
+        return Ok(Some(SessionPullRequest {
             url: pr["url"].as_str().unwrap_or_default().to_string(),
             number: pr["number"].as_i64().unwrap_or_default(),
             state: pr["state"].as_str().unwrap_or_default().to_string(),
             created: false,
             ci_skips_drafts: false,
             draft: pr["isDraft"].as_bool().unwrap_or(false),
-        })
-    })
+        }));
+    }
+    if let Some(pr) = on_branch().find(|pr| pr["isCrossRepository"].as_bool().is_none()) {
+        return Err(format!(
+            "GitHub did not say whether pull request #{} on {branch} comes from a fork",
+            pr["number"].as_i64().unwrap_or_default()
+        ));
+    }
+    if listed.len() >= PULL_REQUEST_LOOKUP_LIMIT {
+        return Err(format!(
+            "{} pull requests use the branch name {branch} and none of those listed is this \
+             repository's; the list may be cut short",
+            listed.len()
+        ));
+    }
+    Ok(None)
 }
 
 pub(super) fn parse_complete_pull_request_list(
@@ -63,5 +98,11 @@ pub(super) fn parse_complete_pull_request_list(
             reason: "GitHub pull request listing exceeded the broker capture limit; refusing to assume no matching pull request exists".into(),
         });
     }
-    Ok(parse_pull_request_list(stdout, branch))
+    parse_pull_request_list(stdout, branch).map_err(|unknown| {
+        BrokerOpError::InvalidCoordinatedOperation {
+            reason: format!(
+                "{unknown}; no pull request was adopted or opened. Run the same command again"
+            ),
+        }
+    })
 }

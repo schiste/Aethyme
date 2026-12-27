@@ -44,7 +44,7 @@ comments_json() {
 }
 draft=${AETHYME_FAKE_DRAFT:-false}
 if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
-  printf '[{"number":7,"url":"https://github.com/acme/project/pull/7","state":"OPEN","headRefName":"%s","isDraft":%s}]\n' "$AETHYME_FAKE_BRANCH" "$draft"
+  printf '[{"number":7,"url":"https://github.com/acme/project/pull/7","state":"OPEN","headRefName":"%s","isDraft":%s,"isCrossRepository":false}]\n' "$AETHYME_FAKE_BRANCH" "$draft"
   exit 0
 fi
 if [ "$1" = "api" ] && [ "$2" = "graphql" ] && [ "${4#query=query AethymeReviewSnapshot}" != "$4" ]; then

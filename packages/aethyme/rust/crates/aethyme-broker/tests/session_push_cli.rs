@@ -26,12 +26,15 @@ const FAKE_GH: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$AETHYME_FAKE_GH_LOG"
 state="$AETHYME_FAKE_PR_STATE"
 if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  # Another repository's pull request on the same branch name is listed first.
+  others=
+  if [ -f "${state}.others" ]; then others=$(cat "${state}.others"); fi
   if [ -f "$state" ]; then
     branch=$(sed -n '1p' "$state")
     draft=$(sed -n '2p' "$state")
-    printf '[{"number":7,"url":"https://github.com/acme/project/pull/7","state":"OPEN","headRefName":"%s","isDraft":%s}]\n' "$branch" "$draft"
+    printf '[%s{"number":7,"url":"https://github.com/acme/project/pull/7","state":"OPEN","headRefName":"%s","isDraft":%s,"isCrossRepository":false}]\n' "${others:+$others,}" "$branch" "$draft"
   else
-    printf '[]\n'
+    printf '[%s]\n' "$others"
   fi
   exit 0
 fi
@@ -1413,6 +1416,68 @@ fn pr_opens_one_draft_and_then_reuses_it_unchanged() {
     assert_eq!(second["pr"]["created"], false);
     assert_eq!(second["pr"]["draft"], true);
     assert_eq!(fixture.gh_log().matches("pr create").count(), 1);
+}
+
+impl Fixture {
+    /// List `#5` on the session's branch before anything else, with
+    /// `provenance` as GitHub's `isCrossRepository` field.
+    fn list_another_pull_request_first(&self, session: i64, provenance: &str) {
+        let branch = self.branch_of(session);
+        std::fs::write(
+            self.storage.owner_path().join("pr-state.others"),
+            format!(
+                r#"{{"number":5,"url":"https://github.com/acme/project/pull/5","state":"OPEN","headRefName":"{branch}","isDraft":false{provenance}}}"#
+            ),
+        )
+        .unwrap();
+    }
+}
+
+/// A fork may use our branch name. Its pull request is never adopted: ours is
+/// opened beside it, and found again although the fork's is listed first.
+#[test]
+fn a_forks_pull_request_on_our_branch_name_is_never_taken_as_ours() {
+    let fixture = Fixture::new();
+    fixture.authorize(true);
+    let (session, _) = fixture.session_with_commit();
+    fixture.list_another_pull_request_first(session, r#","isCrossRepository":true"#);
+
+    let first = json(&fixture.push(session, &["--pr"]));
+    assert_eq!(first["pr"]["number"], 7, "{first:#}");
+    assert_eq!(first["pr"]["created"], true, "{first:#}");
+
+    let second = json(&fixture.push(session, &["--pr"]));
+    assert_eq!(second["pr"]["number"], 7, "{second:#}");
+    assert_eq!(second["pr"]["created"], false, "{second:#}");
+    assert_eq!(fixture.gh_log().matches("pr create").count(), 1);
+}
+
+/// GitHub not saying where a pull request comes from neither makes it ours nor
+/// proves ours is absent, so nothing is opened until it answers.
+#[test]
+fn an_unplaced_pull_request_is_neither_adopted_nor_duplicated() {
+    let fixture = Fixture::new();
+    fixture.authorize(true);
+    let (session, _) = fixture.session_with_commit();
+    fixture.list_another_pull_request_first(session, "");
+
+    let output = fixture.push(session, &["--pr"]);
+    assert!(
+        !output.status.success(),
+        "an unplaced pull request was taken as an answer: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        stderr(&output).contains("did not say whether pull request #5"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!fixture.gh_log().contains("pr create"));
+
+    // Once GitHub answers, the same command succeeds.
+    fixture.list_another_pull_request_first(session, r#","isCrossRepository":true"#);
+    let pushed = json(&fixture.push(session, &["--pr"]));
+    assert_eq!(pushed["pr"]["number"], 7, "{pushed:#}");
 }
 
 #[test]
