@@ -1401,6 +1401,32 @@ fn macos_tests_run_the_workspace_suite_per_release() {
     assert!(macos.contains("  group: macos-tests-${{ github.ref }}\n  cancel-in-progress: true"));
     assert!(!macos.contains("github.event."));
 
+    // A lost shard report fails no shard (it stopped v0.8.293 after every test
+    // had passed). The tests and the uploads the shards need still do.
+    for (text, build, shard) in [
+        (&macos, "  macos-tests-build:", "  macos-tests-shard:"),
+        (&oss, "  rust-tests-build:", "  rust-tests-shard:"),
+        (
+            &workflow("aethyme-gates.yml"),
+            "  cargo-test-build:",
+            "  cargo-test-shard:",
+        ),
+    ] {
+        for (job, tolerant) in [
+            (shard, &["Upload the shard report"][..]),
+            (build, &["Install cargo-nextest"][..]),
+        ] {
+            let job_block = block(text, job).join("\n");
+            let found: Vec<&str> = job_block
+                .split("      - name: ")
+                .skip(1)
+                .filter(|step| step.contains("\n        continue-on-error: true"))
+                .filter_map(|step| step.lines().next())
+                .collect();
+            assert_eq!(found, tolerant, "{job}");
+        }
+    }
+
     for job in [
         "  macos-tests-build:",
         "  macos-tests-shard:",
