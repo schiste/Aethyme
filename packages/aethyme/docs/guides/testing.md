@@ -199,7 +199,7 @@ clippy, the `FAST_GUARD_SUITES` guards and `ci_validation`; a failure cancels
 the run), the workspace suite (it reuses an OSS CI run on the same commit that
 is running or passed, otherwise it dispatches one, and waits for it) and every
 platform build; the attach job needs all of them. After the suite and the
-Darwin build it also runs the macOS tests, which do not gate the release.
+Darwin build it also runs the macOS tests, and publishes only once they pass.
 
 On a schedule, `macos-nightly.yml` runs the workspace suite, examples and
 doctests on macOS, warms the cache and measures coverage on Linux, and

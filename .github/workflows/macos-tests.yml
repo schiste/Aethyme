@@ -19,8 +19,8 @@ name: macOS tests
 # Not on pull requests: the per-pull-request macOS job removed on 2026-10-06
 # waited 6-10 min for a runner and blocked every merge on it.
 #
-# Not a required check and not a release gate: release.yml's attach job does
-# not wait for it.
+# A release gate since 2026-12-27: release.yml publishes nothing until this
+# suite passed on the tag. Not a required check on pull requests.
 #
 # Runner: every macOS job runs on `macos-26-intel`. Free Apple Silicon
 # machines are too scarce: 28% of `macos-15` jobs between 2026-12-12 and

@@ -185,6 +185,18 @@ mod tests {
         );
     }
 
+    /// The command tests accept an lsof that did not answer in time, so this
+    /// one proves it is read at all, with time enough for a loaded machine.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn lsof_lists_the_directory_of_this_process() {
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        match process_cwds(me(), std::time::Duration::from_secs(240)) {
+            Cwds::Known(cwds) => assert!(cwds.contains(&here), "{here:?} not in {cwds:?}"),
+            Cwds::Unknown(why) => panic!("{why}"),
+        }
+    }
+
     #[test]
     fn a_linked_scratch_root_or_scratchpad_is_not_walked() {
         let tmp = tempfile::tempdir().unwrap();
