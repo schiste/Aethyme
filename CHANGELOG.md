@@ -4,6 +4,12 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [Unreleased]
+
+### Security
+
+- **The local operation journal no longer stores some credentials passed to `broker advanced git` and `broker advanced gh`.** It kept values behind bundled flags (`gh api -if token=...`), in headers such as `Cookie` and `X-Api-Key`, in the user part of URLs in Git settings, and in query parameters. Existing journal rows are not rewritten: replace any credential passed that way.
+
 ## [0.8.292] - 2026-12-27
 
 Agents start fewer Git processes and can now share a maintenance schedule across repositories on the same host.

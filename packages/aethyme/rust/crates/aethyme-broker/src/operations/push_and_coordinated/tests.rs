@@ -2898,6 +2898,122 @@ fn redaction_hides_github_credential_header_values() {
     );
 }
 
+fn journaled(provider: OperationProvider, argv: &[&str]) -> Vec<String> {
+    let value = redacted_command(provider, &args(argv)).unwrap();
+    assert!(!value.contains("s3cr3t"), "{argv:?}: {value}");
+    serde_json::from_str::<Vec<String>>(&value).unwrap()[1..].to_vec()
+}
+
+#[test]
+fn a_value_behind_bundled_switches_is_redacted() {
+    for (argv, expected) in [
+        (
+            &["api", "x", "-if", "token=s3cr3t"][..],
+            &["api", "x", "-if", "[REDACTED]"][..],
+        ),
+        (
+            &["api", "x", "-ifkey=s3cr3t"],
+            &["api", "x", "-if[REDACTED]"],
+        ),
+        (
+            &["api", "x", "-iH", "Cookie: s3cr3t"],
+            &["api", "x", "-iH", "Cookie: [REDACTED]"],
+        ),
+        (
+            &["pr", "create", "-db", "s3cr3t", "-B", "main"],
+            &["pr", "create", "-db", "[REDACTED]", "-B", "main"],
+        ),
+        // `-f` is `--fill` here: it must not swallow the flag after it.
+        (
+            &["pr", "create", "-f", "-b", "s3cr3t"],
+            &["pr", "create", "-f", "-b", "[REDACTED]"],
+        ),
+        (
+            &["-R", "o/r", "pr", "review", "-ab", "s3cr3t"],
+            &["-R", "o/r", "pr", "review", "-ab", "[REDACTED]"],
+        ),
+        // Nothing to hide: the call stays readable.
+        (
+            &["api", "x", "-iXPOST", "-i"],
+            &["api", "x", "-iXPOST", "-i"],
+        ),
+        (&["pr", "merge", "-ds", "12"], &["pr", "merge", "-ds", "12"]),
+        (
+            &["pr", "create", "-H", "owner:branch"],
+            &["pr", "create", "-H", "owner:branch"],
+        ),
+    ] {
+        assert_eq!(journaled(OperationProvider::Github, argv), expected);
+    }
+}
+
+#[test]
+fn headers_are_hidden_unless_known_to_be_plain() {
+    for (header, expected) in [
+        ("Cookie: s3cr3t", "Cookie: [REDACTED]"),
+        ("X-Api-Key: s3cr3t", "X-Api-Key: [REDACTED]"),
+        ("s3cr3t", "[REDACTED]"),
+        ("Content-Type: text/plain", "Content-Type: text/plain"),
+        (
+            "X-GitHub-Api-Version: 2022-11-28",
+            "X-GitHub-Api-Version: 2022-11-28",
+        ),
+    ] {
+        assert_eq!(
+            journaled(OperationProvider::Github, &["api", "-H", header, "user"]),
+            ["api", "-H", expected, "user"]
+        );
+    }
+}
+
+#[test]
+fn credentials_inside_urls_are_redacted() {
+    for (setting, expected) in [
+        (
+            "url.https://x-access-token:s3cr3t@github.com/.insteadOf=https://github.com/",
+            "url.https://[REDACTED]@github.com/.insteadOf=https://github.com/",
+        ),
+        (
+            "http.proxy=http://user:s3cr3t=/x@proxy:8080",
+            "http.proxy=http://[REDACTED]@proxy:8080",
+        ),
+        (
+            "credential.helper=!echo password=s3cr3t",
+            "credential.helper=[REDACTED]",
+        ),
+        (
+            "url.ssh://git@github.com/.insteadOf=https://github.com/",
+            "url.ssh://git@github.com/.insteadOf=https://github.com/",
+        ),
+    ] {
+        assert_eq!(
+            journaled(OperationProvider::Git, &["-c", setting, "push"]),
+            ["-c", expected, "push"]
+        );
+    }
+    let endpoint = "repos/o/r/pulls/7/comments?access_token=s3cr3t&per_page=5";
+    let stored = journaled(OperationProvider::Github, &["api", endpoint]);
+    assert_eq!(
+        stored,
+        [
+            "api",
+            "repos/o/r/pulls/7/comments?access_token=[REDACTED]&per_page=5"
+        ]
+    );
+    assert_eq!(
+        resource_lock_scope(OperationProvider::Github, &stored).as_deref(),
+        Some("pull/7/comments"),
+        "a journaled call must still name its lock scope"
+    );
+    assert_eq!(
+        journaled(
+            OperationProvider::Git,
+            &["push", "https://host/r.git?private_token=s3cr3t"]
+        ),
+        ["push", "https://host/r.git?private_token=[REDACTED]"]
+    );
+}
+
 #[test]
 fn github_target_cannot_be_overridden_after_the_broker_boundary() {
     let err = crate::resolve_github_target(
