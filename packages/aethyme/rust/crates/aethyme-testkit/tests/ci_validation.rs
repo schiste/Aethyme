@@ -57,6 +57,14 @@ fn ready_pull_requests_run_scoped_read_only_regressions() {
             );
         }
     }
+    // The event can describe a base older than the shallow merge checkout.
+    let scope = block(&ci, "  scope:").join("\n");
+    assert!(scope.contains("fetch-depth: 2"));
+    assert!(scope.contains("BASE=$(git rev-parse --verify HEAD^1)"));
+    assert!(scope.contains(r#"echo "base=$BASE" >> "$GITHUB_OUTPUT""#));
+    assert!(scope.contains("base: ${{ steps.paths.outputs.base }}"));
+    assert!(block(&ci, "  rust:").contains(&"          BASE: ${{ needs.scope.outputs.base }}"));
+    assert!(!ci.contains("github.event.pull_request.base.sha"));
     assert!(ci.contains(r#"git diff --no-renames --name-only -z "$BASE" HEAD"#));
     assert!(ci.contains("python3 .github/scripts/pr-regression.py"));
     for (job, flag, run) in [
