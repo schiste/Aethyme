@@ -83,6 +83,8 @@ mod doctor_debris;
 mod e1_browser;
 #[path = "e1_composition.rs"]
 mod e1_composition;
+#[path = "env_ops_cli.rs"]
+mod env_ops_cli;
 #[path = "env_trust_cli.rs"]
 mod env_trust_cli;
 #[path = "exec_guard_cli.rs"]
@@ -267,6 +269,8 @@ mod start_reuse_cli;
 mod start_task_overlap_cli;
 #[path = "status_compact_cli.rs"]
 mod status_compact_cli;
+#[path = "status_display_cli.rs"]
+mod status_display_cli;
 #[path = "status_metadata.rs"]
 mod status_metadata;
 #[path = "status_observation.rs"]

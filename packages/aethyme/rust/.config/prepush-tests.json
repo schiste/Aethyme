@@ -1251,47 +1251,47 @@
   },
   {
    "binary": "aethyme-broker",
-   "test": "auto_cleanup::fail_closed_removal_tests::auto_cleanup_preserves_candidate_after_git_removal_timeout",
+   "test": "auto_cleanup::tests::apply_rechecks::auto_cleanup_preserves_candidate_after_git_removal_timeout",
    "seconds": 5.6
   },
   {
    "binary": "aethyme-broker",
-   "test": "auto_cleanup::tests::apply_refuses_raw_checkout_path_retargeted_to_candidate_without_db_change",
+   "test": "auto_cleanup::tests::cohorts::apply_refuses_raw_checkout_path_retargeted_to_candidate_without_db_change",
    "seconds": 6.4
   },
   {
    "binary": "aethyme-broker",
-   "test": "auto_cleanup::tests::automatic_retirement_closes_old_unbound_sessions_after_the_existing_window",
+   "test": "auto_cleanup::tests::session_retirement::automatic_retirement_closes_old_unbound_sessions_after_the_existing_window",
    "seconds": 5.3
   },
   {
    "binary": "aethyme-broker",
-   "test": "auto_cleanup::tests::automatic_retirement_defers_a_busy_database_writer_without_waiting",
+   "test": "auto_cleanup::tests::session_retirement::automatic_retirement_defers_a_busy_database_writer_without_waiting",
    "seconds": 6.4
   },
   {
    "binary": "aethyme-broker",
-   "test": "auto_cleanup::tests::checked_worktree_activity_uses_the_gitdir_pointer_not_checkout_basename",
+   "test": "auto_cleanup::tests::live_paths::checked_worktree_activity_uses_the_gitdir_pointer_not_checkout_basename",
    "seconds": 5.3
   },
   {
    "binary": "aethyme-broker",
-   "test": "auto_cleanup::tests::explicit_artifact_use_apply_retains_marker_with_unavailable_start_token",
+   "test": "auto_cleanup::tests::marker_apply::explicit_artifact_use_apply_retains_marker_with_unavailable_start_token",
    "seconds": 11.7
   },
   {
    "binary": "aethyme-broker",
-   "test": "auto_cleanup::tests::explicit_artifact_use_apply_returns_prior_progress_when_later_marker_changes",
+   "test": "auto_cleanup::tests::marker_apply::explicit_artifact_use_apply_returns_prior_progress_when_later_marker_changes",
    "seconds": 5.5
   },
   {
    "binary": "aethyme-broker",
-   "test": "auto_cleanup::tests::marker_review_refuses_pending_churn_that_touches_the_checkout",
+   "test": "auto_cleanup::tests::marker_review::marker_review_refuses_pending_churn_that_touches_the_checkout",
    "seconds": 6.5
   },
   {
    "binary": "aethyme-broker",
-   "test": "auto_cleanup::tests::marker_review_settles_a_marker_left_by_a_session_replace_stale_retired",
+   "test": "auto_cleanup::tests::marker_review::marker_review_settles_a_marker_left_by_a_session_replace_stale_retired",
    "seconds": 5.7
   },
   {

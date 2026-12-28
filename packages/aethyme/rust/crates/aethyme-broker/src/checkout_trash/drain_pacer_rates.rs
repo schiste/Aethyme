@@ -14,7 +14,7 @@ impl DrainPacer {
             .unlinks_per_second()
             .or(self.unpaced_cap)
             .map(|rate| self.ceiling.map_or(rate, |ceiling| rate.min(ceiling)))
-            .map(|rate| (rate / self.share.max(1)).max(1))
+            .map(|rate| (rate / self.share.running()).max(1))
     }
 
     pub(super) fn resample(&mut self) -> DeleterPace {
