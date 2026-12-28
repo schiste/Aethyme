@@ -1128,7 +1128,12 @@ fn profiles_report_pools_names_ports_and_dependencies() {
 
     let components = |list: &str| units("", &format!("units = 0\ncomponents = [{list}]"));
     let process = |name: &str, rest: &str| {
-        format!("{{ name = \"{name}\", runtime = \"process\", start = \"x\", {rest} }}")
+        let rest = if rest.is_empty() {
+            String::new()
+        } else {
+            format!(", {rest}")
+        };
+        format!("{{ name = \"{name}\", runtime = \"process\", start = \"x\"{rest} }}")
     };
     assert_reports(
         &components(&process("A", "")),

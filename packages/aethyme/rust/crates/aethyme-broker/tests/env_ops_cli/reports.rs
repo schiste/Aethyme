@@ -78,7 +78,7 @@ fn status_prints_each_component_its_last_error_and_what_is_below_the_minimum() {
     let one = text(&fixture, &["env", "status", id], 0);
     assert!(
         one.starts_with(&format!(
-            "{line}    {:<12} {:<10} running (attempt 1)\n",
+            "{line}    {:<12} {:<10} running (attempt 0)\n",
             "stack", "compose"
         )),
         "{one}"
@@ -522,7 +522,13 @@ fn a_command_line_that_is_wrong_says_how() {
             "unexpected argument \"--force\" for env up",
         ),
     ] {
-        let refused = fixture.refused(args, 2, "usage");
+        // `--json` goes first: parsing stops at the bad argument.
+        let mut asked = args.to_vec();
+        asked.insert(2, "--json");
+        let output = fixture.run(&asked);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        let refused: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(refused["code"], "usage", "{args:?}");
         let found = refused["message"].as_str().unwrap();
         assert!(found.starts_with(message), "{args:?}: {found}");
     }

@@ -97,7 +97,7 @@ fn a_prebuild_builds_once_and_its_template_is_listed() {
             entry["kind"].as_str().unwrap(),
             "db",
             entry["digest"].as_str().unwrap(),
-            entry["bytes"]
+            entry["bytes"].as_u64().unwrap()
         )
     );
 
