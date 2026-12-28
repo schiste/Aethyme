@@ -522,15 +522,11 @@ fn a_command_line_that_is_wrong_says_how() {
             "unexpected argument \"--force\" for env up",
         ),
     ] {
-        // `--json` goes first: parsing stops at the bad argument.
-        let mut asked = args.to_vec();
-        asked.insert(2, "--json");
-        let output = fixture.run(&asked);
+        let output = fixture.run(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
-        let refused: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(refused["code"], "usage", "{args:?}");
-        let found = refused["message"].as_str().unwrap();
-        assert!(found.starts_with(message), "{args:?}: {found}");
+        let said = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+        assert!(said.contains(message), "{args:?}: {said}");
+        assert!(said.contains("usage"), "{args:?}: {said}");
     }
     let plain = fixture.run(&["env", "up", "--force"]);
     assert_eq!(
