@@ -38,5 +38,10 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 filter = 'test(/^knowledge_scale_cli::/)'
 success-output = "immediate"
 
+# A ten-second promise about one command: measure it with nothing beside it.
+[[profile.ci.overrides]]
+filter = 'test(=inspection_budget_cli::interactive_reads_stay_under_ten_seconds_with_sixty_five_sessions)'
+threads-required = "num-test-threads"
+
 [profile.ci.junit]
 path = "junit.xml"

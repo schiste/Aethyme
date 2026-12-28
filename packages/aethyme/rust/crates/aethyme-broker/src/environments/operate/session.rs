@@ -61,7 +61,7 @@ pub(super) fn open(
         .ok_or_else(|| environment_failure("host state directory is unavailable".into()))?;
     let mut warning = None;
     let holder_pid = if ensure_supervisor {
-        match std::env::current_exe().and_then(|exe| supervisor::ensure_running(&root, &exe)) {
+        match supervisor::ensure_running_self(&root) {
             Ok(status) => status.pid.map(|pid| pid as u32),
             Err(error) => {
                 warning = Some(format!(

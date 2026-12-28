@@ -6,10 +6,13 @@
 //! with everything that depends on it, at every commit.
 
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 
+mod registration;
 #[cfg(test)]
 mod tests;
+
+pub use registration::is_installed;
+use registration::unregistered;
 
 static IDENTITY: OnceLock<BuildIdentity> = OnceLock::new();
 
@@ -43,17 +46,6 @@ pub fn install(revision: &str, commit: &str) {
 /// installed, so an unidentified build never matches any other process.
 pub fn current() -> &'static BuildIdentity {
     IDENTITY.get_or_init(unregistered)
-}
-
-fn unregistered() -> BuildIdentity {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
-    let label = format!("unregistered-{}-{nanos}", std::process::id());
-    BuildIdentity {
-        revision: label.clone(),
-        commit: label,
-    }
 }
 
 /// `<version> (build_revision=<revision> build_commit=<commit>)`: the identity

@@ -34,6 +34,13 @@ fn an_unregistered_identity_is_stable_in_its_process_and_matches_no_other() {
 }
 
 #[test]
+fn a_program_that_installed_nothing_is_not_an_aethyme_program() {
+    assert!(!is_installed());
+    let _ = current();
+    assert!(!is_installed(), "reading the identity installs none");
+}
+
+#[test]
 #[should_panic(expected = "installed once, before its first use")]
 fn installing_after_the_first_use_is_refused() {
     let _ = current();

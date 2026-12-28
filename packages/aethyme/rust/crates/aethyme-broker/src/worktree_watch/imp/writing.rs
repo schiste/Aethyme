@@ -49,14 +49,8 @@ pub(in super::super) fn request_supervisor() {
         let Some(root) = crate::environments::logs::environments_directory() else {
             return;
         };
-        let Ok(executable) = std::env::current_exe() else {
-            return;
-        };
         std::thread::spawn(move || {
-            hint(crate::environments::supervisor::ensure_running(
-                &root,
-                &executable,
-            ));
+            hint(crate::environments::supervisor::ensure_running_self(&root));
         });
     });
 }
