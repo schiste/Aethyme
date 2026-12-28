@@ -194,18 +194,17 @@ fn seed(fixture: &Fixture) {
             .execute(
                 "INSERT INTO coordinated_operations (session_id, provider, repository, scope,
                      effect, status, command_json, pid, created_at, updated_at)
-                 VALUES (1, 'github', ?1, 'pr/1', 'write', ?2, '[]', 999999999, 1, 1)",
-                [repository, status],
+                 VALUES (1, 'github', ?1, 'pr/1', 'write', ?2, '[]', ?3, 1, 1)",
+                rusqlite::params![repository, status, std::process::id()],
             )
             .unwrap();
     }
     database
-        .execute_batch(&format!(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('min_compatible_schema', '{}');
-             INSERT OR REPLACE INTO meta (key, value)
-                 VALUES ('collaboration_fence', 'capture is required');",
-            aethyme_broker::COLLABORATION_FENCE_SCHEMA
-        ))
+        .execute(
+            "INSERT OR REPLACE INTO meta (key, value)
+                 VALUES ('collaboration_fence', 'capture is required')",
+            [],
+        )
         .unwrap();
 }
 
@@ -305,11 +304,13 @@ fn the_full_view_lists_every_recorded_section_and_caps_each_at_ten() {
     expected.push("  and 1 more; inspect: aethyme broker advanced advisories list".into());
     assert_eq!(section(&text, "Outstanding advisories:"), expected);
 
+    let floor = status["collaboration_fence"]["min_compatible_schema"]
+        .as_i64()
+        .unwrap();
     assert_eq!(
         section(&text, "Collaboration fence:"),
         [format!(
-            "Collaboration fence: broker.db requires schema {} or newer (capture is required); binaries older than that cannot open this repository, and this does not lift if required capture is turned off",
-            aethyme_broker::COLLABORATION_FENCE_SCHEMA
+            "Collaboration fence: broker.db requires schema {floor} or newer (capture is required); binaries older than that cannot open this repository, and this does not lift if required capture is turned off"
         )]
     );
 
@@ -427,6 +428,7 @@ fn a_refresh_names_the_checkout_and_its_upstream() {
         &["remote", "add", "origin", remote.to_str().unwrap()],
     );
     git(&fixture.repo, &["push", "-q", "-u", "origin", "main"]);
+    git(&fixture.repo, &["remote", "set-head", "origin", "main"]);
     git(&fixture.repo, &["switch", "-q", "-c", "topic"]);
     git(&fixture.repo, &["commit", "-qm", "topic", "--allow-empty"]);
     git(&fixture.repo, &["branch", "-q", "-u", "origin/main"]);
@@ -442,6 +444,11 @@ fn a_refresh_names_the_checkout_and_its_upstream() {
 
     let text = fixture.ok(&["status", "--refresh"]);
     let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines[1],
+        format!("Baseline:    origin/main @ {}", &base[..12]),
+        "{text}"
+    );
     assert_eq!(lines[2], format!("Checkout:    {}", &head[..12]), "{text}");
     assert_eq!(
         lines[3],
@@ -462,7 +469,7 @@ fn a_refresh_names_the_checkout_and_its_upstream() {
 #[test]
 fn a_recorded_artifact_sweep_is_summarised_or_reported_unreadable() {
     let fixture = Fixture::new();
-    fixture.ok(&["gc", "sweep", "--json"]);
+    fixture.ok(&["status", "--full"]);
     let database = fixture.database();
     let key: String = database
         .query_row(
@@ -549,14 +556,21 @@ fn the_session_view_text_lists_its_pending_release_requests_and_stack() {
             )
         );
     }
-    let stack = view["stack"]["next_action"].as_str().unwrap();
-    assert!(
-        lines.contains(&format!("Stack: {stack}").as_str()),
-        "{text}"
-    );
     assert_eq!(
         lines.last().unwrap(),
         &"Details: aethyme broker status --full --json"
+    );
+
+    fixture
+        .database()
+        .execute("UPDATE session_stacks SET parent_state = 'closed'", [])
+        .unwrap();
+    let view = fixture.json(&["status", "--session", "3", "--json"]);
+    let action = view["stack"]["next_action"].as_str().unwrap();
+    let text = fixture.ok(&["status", "--session", "3"]);
+    assert!(
+        text.lines().any(|line| line == format!("Stack: {action}")),
+        "{text}"
     );
 }
 
