@@ -9243,3 +9243,21 @@ backlogs. Watch p95 Git counts per command, wait time, unknown overlap
 results, oldest pending requests, reclaimed bytes and foreground latency.
 Roll back if any validation changes, a repository starves or the metrics
 do not improve. Never use lower process counts as proof of data safety.
+
+### Cleanup that keeps failing waits longer (2026-12-28)
+
+A checkout whose move into the trash fails (`checkout_park_refused_trash_refused`)
+is now remembered in `checkout_park.refused` like the other lasting refusals:
+not examined again for 2 hours unless the session's activity moves. On Mockup
+one such checkout was tried in 242 of 252 passes in 11.5 hours, cost 98 minutes,
+and made nearly every run ask for another one a minute later.
+
+A compaction that was tried and did not happen is tried again after a quarter
+of its request's age, at least 10 minutes and at most 24 hours (counter
+`checkout_compaction_backed_off`). It was 10 minutes whatever the age. A pass
+put off as a whole (no time, a busy lock) keeps its fixed delay.
+
+The cause on Mockup was an environment left in `starting` by an `up` that was
+killed: `down` told every caller to wait for an operation that no longer
+existed. `starting` and `waking` can now move to `destroying`. `down` takes the
+environment's operation lock first, so a live start or wake is still refused.

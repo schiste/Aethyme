@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// The shortest and longest wait before a failed compaction is tried again.
+const FAILED_COMPACTION_RETRY_MIN_MS: i64 = 10 * 60_000;
+const FAILED_COMPACTION_RETRY_MAX_MS: i64 = 24 * 3_600_000;
+
 impl BrokerStore {
     pub(crate) fn due_checkout_cleanup_compactions(
         &self,
@@ -45,6 +49,41 @@ impl BrokerStore {
                    AND compact_completed_at_ms IS NULL",
                 params![session_id, retry_after_ms, now_ms],
             )?;
+        }
+        Ok(updated)
+    }
+
+    /// Put off compactions that were tried and did not happen, each for a
+    /// quarter of its request's age within the bounds above. A cause that has
+    /// lasted for weeks is not asked about every ten minutes, and a new
+    /// request still is.
+    pub(crate) fn back_off_failed_checkout_compactions(
+        &mut self,
+        session_ids: &[i64],
+        now_ms: i64,
+    ) -> Result<usize, BrokerError> {
+        let mut updated = 0usize;
+        for session_id in session_ids {
+            updated += self.conn.execute(
+                "UPDATE closed_checkout_cleanup_requests
+                 SET compact_retry_after_ms =
+                         ?2 + MIN(MAX((?2 - compact_requested_at_ms) / 4, ?3), ?4),
+                     last_progress_at_ms = ?2
+                 WHERE session_id = ?1 AND compact_requested_at_ms IS NOT NULL
+                   AND compact_completed_at_ms IS NULL",
+                params![
+                    session_id,
+                    now_ms,
+                    FAILED_COMPACTION_RETRY_MIN_MS,
+                    FAILED_COMPACTION_RETRY_MAX_MS
+                ],
+            )?;
+        }
+        if updated > 0 {
+            crate::phase_telemetry::add(
+                "checkout_compaction_backed_off",
+                std::time::Duration::ZERO,
+            );
         }
         Ok(updated)
     }
