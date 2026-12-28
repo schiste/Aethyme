@@ -845,6 +845,8 @@ registered repositories, and empty leftover worktree roots (see the CLI
 reference). Spans `storage_artifact_age` (the step),
 `storage_artifact_age_discover` (finding targets in one root or checkout),
 `storage_artifact_age_target` (judging one target),
+`cargo_target_last_unit_write` (reading when Cargo last compiled a unit of one
+profile, also under a gate cache's ranking),
 `storage_artifact_age_remove` (renaming one aside and deleting it),
 `storage_artifact_age_prune` (pruning one target in use) and
 `storage_artifact_age_leftover_roots`; counters
@@ -5862,6 +5864,21 @@ Introduced 2026-11-17. This corrects the guarantee stated in the previous sectio
 
 Covered by `bounded_output.rs`, `auto_cleanup.rs` and `session_auto_close.rs` tests.
 
+### Trash deleter threads share one rate; failed commits name their cause
+
+Introduced 2026-12-28.
+
+- The deleter threads of a catch-up slice share the pace's rate among those still deleting. Each used to hold a fixed third, so a slice with one entry left ran at a third of the rate. The total never exceeds the pace. `checkout_trash_drain.initial_unlinks_per_second` is now the whole drain's rate (2000, not 1998, for `steady`), and a share taken over from a finished thread is not counted in `pace_changes`.
+- `broker commit` records `outcome_reason: "wrapped_command_failed"` (or `wrapped_command_signalled`) when `git commit` itself failed, a commit hook's refusal included, and Aethyme's own checks passed. It was `failed_unclassified`. Exit code and output are unchanged; `broker metrics` counts these under `wrapped_command_failures`, not `failures`.
+
+Covered by `checkout_trash.rs` and `broker/leases.rs` tests.
+
+### Child output is read when it arrives
+
+Introduced 2026-12-28. Every bounded reader of a child's output waits on the pipes instead of sleeping a fixed time between reads. Durations of `subprocess_git`, `subprocess_other` and `git_child_by_operation` therefore drop for calls with long output, most of all in background-priority workers, where macOS stretches a 10 ms sleep to about 80 ms: the earlier figures counted those sleeps as child time and are not comparable. `child_exit_wait_slept` counts children that were still running 5 ms after closing their output, and so cost a timed sleep.
+
+Covered by `bounded_output/readiness.rs` tests.
+
 ### Closed checkouts are retired at close: archive if needed, rename, delete
 
 Introduced 2026-11-17. Changes consumers may see:
@@ -9265,3 +9282,22 @@ The cause on Mockup was an environment left in `starting` by an `up` that was
 killed: `down` told every caller to wait for an operation that no longer
 existed. `starting` and `waking` can now move to `destroying`. `down` takes the
 environment's operation lock first, so a live start or wake is still refused.
+
+### Background runs skip repeated empty work (2026-12-28)
+
+Measured on Mockup (19,500 cleaned sessions, 42 open) over 11.5 hours of 0.8.293:
+
+- The build-cache sweep resolved every open checkout's path again for each
+  cleaned session, so a 30 s pass spent about 25 s in the kernel and seldom
+  finished a lap. The paths are resolved once per pass; the removal still asks
+  again under the lifecycle claim.
+- The cleaned lap read and sorted every cleaned session for each page of 64,
+  and looked up each one's path before asking whether its folder exists. It
+  walks by id and asks for the folder first.
+- The worker started a retirement lane process on all 391 runs; 31 retired
+  anything. It is not started while the last one reached its end with nothing
+  to judge, no work was signalled since that run started, and 10 minutes have
+  not passed (counter `checkout_retirement_lane_nothing_new`;
+  `last_started_ms` is new in the lane record).
+- A pass that only took the host's deletion slot no longer counts as having
+  acted, so the next soft-triggered pass waits the idle window.

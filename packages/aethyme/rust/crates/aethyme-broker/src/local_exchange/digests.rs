@@ -26,7 +26,7 @@ pub(super) fn decode_lower_hex(value: &str, max_bytes: usize) -> Result<Vec<u8>,
         return Err(ExchangeError::Limit);
     }
     let mut decoded = Vec::with_capacity(value.len() / 2);
-    for pair in value.as_bytes().chunks_exact(2) {
+    for pair in value.as_bytes().as_chunks::<2>().0 {
         let Some(high) = hex_digit(pair[0]) else {
             return Err(invalid("lowercase hex payload"));
         };

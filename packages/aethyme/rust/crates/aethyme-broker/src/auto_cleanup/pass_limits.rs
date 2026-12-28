@@ -38,3 +38,11 @@ pub(super) const CLEANUP_COHORT_UNBOUNDED_PAGE_CAP: usize = 128;
 /// The background compact lane admits an archive attempt only when it can
 /// reserve this much time after the alias snapshot and ownership proof.
 pub(crate) const AUTO_COMPACTION_MIN_BUDGET: Duration = Duration::from_secs(60);
+
+/// Closed checkouts whose leaked artifact-use markers one apply pass may
+/// reconcile; the rest wait for the next pass.
+pub(super) const AUTO_RECONCILE_MAX_CHECKOUTS_PER_PASS: usize = 16;
+
+/// Bound discovery of ignored roots before whole-checkout cleanup considers
+/// their existing policy classifications.
+pub(super) const IGNORED_PATH_LISTING_BUDGET: Duration = Duration::from_secs(15);

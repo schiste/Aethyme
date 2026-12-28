@@ -22,7 +22,7 @@ are experimental or internal:
 ## Before Opening An Issue
 
 - Check the root README and `packages/aethyme/docs/getting-started/quickstart.md`.
-- Include the exact command, operating system, Python version, Rust version, and
-  relevant error output.
+- Include the exact command, operating system, the output of `aethyme --version`,
+  and relevant error output.
 - Do not include secrets, access tokens, private repository contents, or
   customer data.

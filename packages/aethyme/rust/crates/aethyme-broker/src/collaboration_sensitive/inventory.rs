@@ -86,10 +86,7 @@ pub(super) fn prepare_inventory(
             unknown.push(name.to_string());
             continue;
         }
-        let entries = match fs::read_dir(&path) {
-            Ok(entries) => entries.collect::<Result<Vec<_>, _>>()?,
-            Err(error) => return Err(error.into()),
-        };
+        let entries = fs::read_dir(&path)?.collect::<Result<Vec<_>, _>>()?;
         for entry in entries {
             let child = match entry.file_name().into_string() {
                 Ok(child) => child,

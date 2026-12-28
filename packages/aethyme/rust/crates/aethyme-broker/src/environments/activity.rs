@@ -71,6 +71,28 @@ pub enum BusyState {
     Capped,
 }
 
+/// Why an environment is (not) idle, for status output and tests.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Idleness {
+    Pinned {
+        until: i64,
+    },
+    Busy,
+    Probed,
+    Recent {
+        last_activity_at: i64,
+        idle_after: i64,
+    },
+    Idle {
+        last_activity_at: i64,
+        idle_for_ms: i64,
+        /// A command is still running, past `max_exec_busy_seconds`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        busy_capped: bool,
+    },
+}
+
 #[cfg(test)]
 mod cap_tests {
     use super::{BusyState, busy_cap_reached, busy_state_for_directory_error};
@@ -106,26 +128,4 @@ mod cap_tests {
             Some(false)
         );
     }
-}
-
-/// Why an environment is (not) idle, for status output and tests.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum Idleness {
-    Pinned {
-        until: i64,
-    },
-    Busy,
-    Probed,
-    Recent {
-        last_activity_at: i64,
-        idle_after: i64,
-    },
-    Idle {
-        last_activity_at: i64,
-        idle_for_ms: i64,
-        /// A command is still running, past `max_exec_busy_seconds`.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        busy_capped: bool,
-    },
 }

@@ -4,15 +4,35 @@ use super::*;
 
 impl Broker {
     /// Whether the worker should start the retirement lane process: the
-    /// last strip pass counted closed checkouts on disk, and no lane
-    /// process of this repository is alive.
+    /// last strip pass counted closed checkouts on disk, the last lane run
+    /// left something or something changed since, and no lane process of
+    /// this repository is alive.
     pub(crate) fn checkout_retirement_lane_needed(&self, host_dir: &Path) -> bool {
-        self.checkout_retirement_progress()
+        if self
+            .checkout_retirement_progress()
             .strip
             .backlog
             .closed_folders
-            > 0
-            && !self.checkout_retirement_lane_present(host_dir)
+            == 0
+        {
+            return false;
+        }
+        let signal = match self
+            .store_ref()
+            .meta_get(crate::gc::pass_pacing::WORK_SIGNAL_KEY)
+        {
+            Ok(None) => 0,
+            Ok(Some(value)) => value.parse().unwrap_or(i64::MAX),
+            Err(_) => i64::MAX,
+        };
+        if self
+            .checkout_retirement_lane_record()
+            .nothing_new(signal, crate::clock::epoch_ms())
+        {
+            crate::phase_telemetry::add("checkout_retirement_lane_nothing_new", Duration::ZERO);
+            return false;
+        }
+        !self.checkout_retirement_lane_present(host_dir)
     }
 
     /// Run the retirement lane for this repository until the closed backlog

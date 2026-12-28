@@ -104,7 +104,7 @@ impl Sample {
         let pct = |p: usize, min| (n >= min).then(|| sorted[(n * p).div_ceil(100) - 1]);
         let summary = |values: &[u64]| json!({"samples":values.len(),"mean":(!values.is_empty()).then(||values.iter().map(|n| *n as f64).sum::<f64>()/values.len() as f64)});
         json!({"n":n,"p50_ms":pct(50,1),"p95_ms":pct(95,20),"p99_ms":pct(99,100),
-            "success_rate":(n>0).then(||self.successes as f64/n as f64),
+            "success_rate":(n>0).then_some(self.successes as f64/n as f64),
             "incomplete":self.incomplete,"observed":self.observed,"expected":self.expected,
             "session_count":self.sessions.len(),"cpu_ms":summary(&self.cpu),
             "peak_rss_bytes":summary(&self.rss),"output_bytes":summary(&self.bytes),

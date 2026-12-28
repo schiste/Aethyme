@@ -98,6 +98,7 @@ pub(crate) use pace_types::DeleterPace;
 pub(crate) use pace_types::DrainNeed;
 pub(crate) use pace_types::HostPressure;
 pub(crate) use pressure::sample_host_pressure;
+use rate_share::RateShare;
 #[cfg(test)]
 use rate_window::DELETER_MAX_RATE_DEBT;
 #[cfg(test)]
@@ -159,6 +160,7 @@ mod open_errors;
 mod pace_types;
 mod parallel_removal;
 mod pressure;
+mod rate_share;
 mod rate_window;
 mod rebind_checks;
 mod rebind_refusal;
@@ -947,12 +949,6 @@ mod tests {
             5,
             "every row in exactly one part"
         );
-        assert_eq!(
-            DrainPacer::fixed(DeleterPace::Catchup)
-                .with_share(3)
-                .unlinks_per_second(),
-            Some(DELETER_CATCHUP_UNLINKS_PER_SECOND / 3)
-        );
 
         // The slice's free-space change is measured once, before the
         // threads start and after they join: here a scripted 1,000 then
@@ -994,6 +990,67 @@ mod tests {
             .cloned()
             .collect::<Vec<_>>();
         assert_eq!(left, vec![trashed[2].entry.clone()]);
+    }
+
+    /// The threads of a drain share its rate only while they run: each one
+    /// that finishes leaves its part to the others, whose limiter takes it
+    /// up at the next unlink, and the parts never add up to more than the
+    /// rate.
+    #[test]
+    fn a_finished_thread_leaves_its_part_of_the_rate_to_the_others() {
+        let rate = DELETER_CATCHUP_UNLINKS_PER_SECOND;
+        let mut pacers = RateShare::split(3)
+            .into_iter()
+            .map(|share| DrainPacer::fixed(DeleterPace::Catchup).with_share(share))
+            .collect::<Vec<_>>();
+        assert!(
+            pacers
+                .iter()
+                .all(|pacer| pacer.unlinks_per_second() == Some(rate / 3))
+        );
+        let mut last = pacers.remove(0);
+        let mut limiter = UnlinkLimiter::new(&mut last);
+        assert!(limiter.before_unlink());
+        assert_eq!(limiter.window.per_second, Some(rate / 3));
+        pacers.pop();
+        assert_eq!(pacers[0].unlinks_per_second(), Some(rate / 2));
+        assert!(limiter.before_unlink());
+        assert_eq!(limiter.window.per_second, Some(rate / 2));
+        pacers.clear();
+        assert!(limiter.before_unlink());
+        assert_eq!(limiter.window.per_second, Some(rate));
+        assert_eq!(limiter.pace_changes, 0, "the host's pressure did not move");
+    }
+
+    /// One entry keeps one of the three threads busy, and is still deleted
+    /// at the drain's whole rate, never above it.
+    #[test]
+    fn one_entry_is_deleted_at_the_whole_rate() {
+        let fixture = Fixture::new();
+        let checkout = fixture.checkout("alone");
+        for index in 0..600 {
+            std::fs::write(checkout.join(format!("file-{index}")), "x").unwrap();
+        }
+        let moved = fixture.trash(&checkout, 1).unwrap();
+        let mut rows = TrashRows::new();
+        rows.entry(moved.trash_dir.clone())
+            .or_default()
+            .insert(moved.entry.clone(), moved.row);
+        let started = Instant::now();
+        let report = drain_trash_parallel(
+            &mut rows,
+            Instant::now() + Duration::from_secs(600),
+            || DrainPacer::fixed(DeleterPace::Steady).with_ceiling(Some(300)),
+            3,
+            Some(crate::reclaim::OpenFileSnapshot::Complete(Vec::new())),
+            || Some(0),
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(report.entries_removed, 1, "{report:?}");
+        assert_eq!(report.initial_unlinks_per_second, Some(300));
+        // 600 files at 300 a second: 2 s, and 6 s at a third of the rate.
+        assert!(elapsed >= Duration::from_millis(1_600), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(5_500), "{elapsed:?}");
     }
 
     /// A drain catching up still deletes only recorded entries and never

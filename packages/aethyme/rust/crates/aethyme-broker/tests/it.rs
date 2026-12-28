@@ -67,18 +67,24 @@ mod composer_fixtures;
 mod config_formats;
 #[path = "console_cli.rs"]
 mod console_cli;
+#[path = "console_command_cli.rs"]
+mod console_command_cli;
 #[path = "context_selection_vectors.rs"]
 mod context_selection_vectors;
 #[path = "contract_v1.rs"]
 mod contract_v1;
 #[path = "coordination_signals_e2e.rs"]
 mod coordination_signals_e2e;
+#[path = "deliveries_command_cli.rs"]
+mod deliveries_command_cli;
 #[path = "doctor_debris.rs"]
 mod doctor_debris;
 #[path = "e1_browser.rs"]
 mod e1_browser;
 #[path = "e1_composition.rs"]
 mod e1_composition;
+#[path = "env_ops_cli.rs"]
+mod env_ops_cli;
 #[path = "env_trust_cli.rs"]
 mod env_trust_cli;
 #[path = "exec_guard_cli.rs"]
@@ -101,6 +107,8 @@ mod gate_cache_inventory;
 mod gate_trust_cli;
 #[path = "gates_cli.rs"]
 mod gates_cli;
+#[path = "gates_command_cli.rs"]
+mod gates_command_cli;
 #[path = "gc_sweep_cli.rs"]
 mod gc_sweep_cli;
 #[path = "gh_create_cli.rs"]
@@ -143,6 +151,8 @@ mod lease_release_finish_cli;
 mod lease_requests_cli;
 #[path = "leases_cli.rs"]
 mod leases_cli;
+#[path = "leases_command_cli.rs"]
+mod leases_command_cli;
 #[path = "leases_e2e.rs"]
 mod leases_e2e;
 #[path = "merge_chain_cli.rs"]
@@ -213,6 +223,8 @@ mod resolution_boundaries;
 mod resolution_fixtures;
 #[path = "resources_cli.rs"]
 mod resources_cli;
+#[path = "resources_command_cli.rs"]
+mod resources_command_cli;
 #[path = "review_boundaries_cli.rs"]
 mod review_boundaries_cli;
 #[path = "review_classification_cli.rs"]
@@ -229,6 +241,8 @@ mod review_rule_actions_cli;
 mod review_rule_comments_cli;
 #[path = "review_run_on_push_cli.rs"]
 mod review_run_on_push_cli;
+#[path = "review_run_steps_cli.rs"]
+mod review_run_steps_cli;
 #[path = "review_unknown_inputs_cli.rs"]
 mod review_unknown_inputs_cli;
 #[path = "service_protocol.rs"]
@@ -263,6 +277,8 @@ mod start_reuse_cli;
 mod start_task_overlap_cli;
 #[path = "status_compact_cli.rs"]
 mod status_compact_cli;
+#[path = "status_display_cli.rs"]
+mod status_display_cli;
 #[path = "status_metadata.rs"]
 mod status_metadata;
 #[path = "status_observation.rs"]

@@ -11,8 +11,8 @@ pub(crate) struct DrainPacer {
     /// `[cleanup] unattended_unlinks_per_second` when the repository sets
     /// it explicitly: the ceiling of every paced mode (never of unpaced).
     pub(super) ceiling: Option<u32>,
-    /// Deleter threads sharing the rate: each paces itself at its share.
-    pub(super) share: u32,
+    /// This drain's part of the rate among the threads still deleting.
+    pub(super) share: RateShare,
     /// The rate the unpaced mode (below the headroom) is held to: set in a
     /// process that raised its own disk I/O priority, where the OS throttle
     /// no longer bounds it.
@@ -34,7 +34,7 @@ impl DrainPacer {
             sample: HostPressure::default,
             pace,
             ceiling: None,
-            share: 1,
+            share: RateShare::whole(),
             unpaced_cap: None,
             yield_on_memory_critical: false,
             memory_critical: false,
@@ -49,7 +49,7 @@ impl DrainPacer {
             sample,
             pace: DeleterPace::for_need(need, host),
             ceiling: None,
-            share: 1,
+            share: RateShare::whole(),
             unpaced_cap: PRIORITY_RAISED
                 .load(Ordering::Relaxed)
                 .then_some(DELETER_CATCHUP_UNLINKS_PER_SECOND),
@@ -66,10 +66,10 @@ impl DrainPacer {
         self
     }
 
-    /// Pace one of `threads` deleter threads: its share of the rate, so the
-    /// threads together stay within it.
-    pub(crate) fn with_share(mut self, threads: u32) -> Self {
-        self.share = threads.max(1);
+    /// Pace one of several deleter threads at its `share` of the rate, so
+    /// the threads together stay within it.
+    pub(super) fn with_share(mut self, share: RateShare) -> Self {
+        self.share = share;
         self
     }
 

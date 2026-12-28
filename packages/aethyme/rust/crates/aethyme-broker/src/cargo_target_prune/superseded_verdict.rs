@@ -5,35 +5,25 @@ use super::*;
 /// Every unit of this profile that a newer generation superseded, with when
 /// that generation was built (the caller judges whether it is still used).
 pub(super) fn superseded_units(profile: &Path) -> Vec<Unit> {
-    let Ok(entries) = std::fs::read_dir(profile.join(".fingerprint")) else {
-        return Vec::new();
-    };
     let profile_name = profile
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut generations: BTreeMap<(String, Vec<String>), Vec<Unit>> = BTreeMap::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some((package, hash)) = unit_name(&name) else {
-            continue;
-        };
-        let path = entry.path();
-        if !is_real_directory(&path) {
-            continue;
-        }
-        let Some(facts) = fingerprint_facts(&path) else {
+    for unit in unit_directories(profile) {
+        let Some(facts) = fingerprint_facts(&unit.fingerprint) else {
             continue;
         };
         generations
-            .entry((package.to_string(), facts.kinds))
+            .entry((unit.package.clone(), facts.kinds))
             .or_default()
             .push(Unit {
+                layout: unit.layout,
                 profile: profile.to_path_buf(),
-                package: package.to_string(),
+                package: unit.package,
                 profile_name: profile_name.clone(),
-                directory_name: name.clone(),
-                hash: hash.to_string(),
+                directory_name: unit.name,
+                hash: unit.hash,
                 built_at: facts.built_at,
                 read_at: facts.read_at,
                 successor_built_at: facts.built_at,

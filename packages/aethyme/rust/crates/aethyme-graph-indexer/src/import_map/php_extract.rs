@@ -137,7 +137,7 @@ pub(super) fn extract_php(text: &str) -> Vec<RawRef> {
 /// marker is [`FUNCTION`], [`CONST`] or empty for a class.
 fn use_clauses(declaration: Node<'_>, text: &str) -> Vec<(String, String, Vec<&'static str>)> {
     let of = |node: Node<'_>| node.utf8_text(text.as_bytes()).unwrap_or("").to_string();
-    let kind_of = |node: Node<'_>| match node.child_by_field_name("type").map(&of).as_deref() {
+    let kind_of = |node: Node<'_>| match node.child_by_field_name("type").map(of).as_deref() {
         Some("function") => vec![FUNCTION],
         Some("const") => vec![CONST],
         _ => Vec::new(),

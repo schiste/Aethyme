@@ -129,7 +129,7 @@ pub(super) fn inventory_digest(
         hash.update(item.bytes.to_be_bytes());
     }
     for item in tables {
-        hash.update([b'd']);
+        hash.update(*b"d");
         hash.update((item.table_name.len() as u64).to_be_bytes());
         hash.update(item.table_name.as_bytes());
         hash.update(item.sha256.as_bytes());
@@ -137,7 +137,7 @@ pub(super) fn inventory_digest(
         hash.update(item.bytes.to_be_bytes());
     }
     for item in exports {
-        hash.update([b'e']);
+        hash.update(*b"e");
         hash.update((item.path.len() as u64).to_be_bytes());
         hash.update(item.path.as_bytes());
         hash.update((item.kind.len() as u64).to_be_bytes());
@@ -185,10 +185,7 @@ pub(super) fn external_exports(
         unknown.push("<unclassified-authority-history-root>".into());
         return Ok(exports);
     }
-    let entries = match fs::read_dir(&history) {
-        Ok(entries) => entries.collect::<Result<Vec<_>, _>>()?,
-        Err(error) => return Err(error.into()),
-    };
+    let entries = fs::read_dir(&history)?.collect::<Result<Vec<_>, _>>()?;
     let known: BTreeSet<String> = exports.iter().map(|item| item.path.clone()).collect();
     for entry in entries {
         let path = entry.path();

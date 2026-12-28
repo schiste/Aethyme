@@ -16,6 +16,10 @@ fn main() -> ExitCode {
     if let Some(code) = aethyme_broker::agent_supervisor::dispatch(&args) {
         return ExitCode::from(code);
     }
+    // `aethyme env ...`, which the router hands to the environments CLI.
+    if args.first().map(String::as_str) == Some("env") {
+        return ExitCode::from(aethyme_broker::environments::cli::run(&args[1..]));
+    }
     // `aethyme storage ...` (the host storage ledger and janitor).
     if args.first().map(String::as_str) == Some("storage") {
         return ExitCode::from(aethyme_broker::storage_ledger::cli::run(&args[1..]));

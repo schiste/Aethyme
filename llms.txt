@@ -1,0 +1,33 @@
+# Aethyme
+
+> Aethyme is a local-first command-line tool, written in Rust, that lets several AI coding agents (such as Claude Code and Codex) work on one Git repository without colliding. It gives each task its own worktree, warns about overlapping work, runs the repository's checks on the simulated merge, and delivers work through GitHub pull requests.
+
+Repository: https://github.com/schiste/Aethyme (public, Apache-2.0). Install with `brew install schiste/tap/aethyme`. Version 0.8, in active development. All links below are plain text and need no sign-in.
+
+## Start here
+
+- [README](https://raw.githubusercontent.com/schiste/Aethyme/main/README.md): what it does, when to use it, install, quick start, commands
+- [Installation](https://raw.githubusercontent.com/schiste/Aethyme/main/packages/aethyme/docs/getting-started/installation.md): platforms, signature checks, updates, Windows
+- [Quick start](https://raw.githubusercontent.com/schiste/Aethyme/main/packages/aethyme/docs/getting-started/quickstart.md): from a fresh machine to a first task
+- [Product surface](https://raw.githubusercontent.com/schiste/Aethyme/main/docs/product-surface.md): which commands are stable, advanced or internal
+
+## Guides
+
+- [Broker workflows](https://raw.githubusercontent.com/schiste/Aethyme/main/packages/aethyme/docs/guides/broker-workflows.md): preparation, leases, gates, reuse, handoffs, recovery
+- [Repository deployment](https://raw.githubusercontent.com/schiste/Aethyme/main/packages/aethyme/docs/guides/repository-deployment.md): setting up a repository, shared or local only
+- [Review routing](https://raw.githubusercontent.com/schiste/Aethyme/main/packages/aethyme/docs/guides/review-routing.md): which changes need which reviews
+- [Host resource coordination](https://raw.githubusercontent.com/schiste/Aethyme/main/packages/aethyme/docs/guides/host-resource-coordination.md): ports, databases and build capacity shared between agents
+- [Worktree cleanup](https://raw.githubusercontent.com/schiste/Aethyme/main/packages/aethyme/docs/guides/worktree-cleanup.md): when a finished worktree may be removed
+- [Troubleshooting](https://raw.githubusercontent.com/schiste/Aethyme/main/packages/aethyme/docs/guides/troubleshooting.md): common errors and what to do
+
+## Reference
+
+- [CLI reference](https://raw.githubusercontent.com/schiste/Aethyme/main/packages/aethyme/docs/reference/cli.md): every command and option (long)
+- [JSON contracts](https://raw.githubusercontent.com/schiste/Aethyme/main/docs/json-contracts.md): which JSON output is stable
+- [Security policy](https://raw.githubusercontent.com/schiste/Aethyme/main/SECURITY.md): reporting, and what the broker does not protect against
+
+## Optional
+
+- [Changelog](https://raw.githubusercontent.com/schiste/Aethyme/main/CHANGELOG.md): release history (long)
+- [Upgrading](https://raw.githubusercontent.com/schiste/Aethyme/main/UPGRADING.md): what to do when moving between versions
+- [Contributing](https://raw.githubusercontent.com/schiste/Aethyme/main/CONTRIBUTING.md): development setup and expectations

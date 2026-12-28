@@ -303,7 +303,9 @@ fn run_probe_using(
         .expect("probe target parent")
         .join("isolated-cargo-home");
     fs::create_dir_all(&cargo_home).expect("create isolated Cargo home");
-    let mut command = Command::new(env!("CARGO"));
+    // The Cargo of this run: the macOS tests are compiled on Linux, so the path
+    // known at compile time may not exist here.
+    let mut command = Command::new(std::env::var_os("CARGO").expect("Cargo sets CARGO"));
     clear_git_environment(&mut command);
     command
         .current_dir(current_dir)
@@ -352,9 +354,11 @@ fn run_probe_using(
     );
     let identity = identities[0].to_owned();
     let diagnostics = format!("{stdout}\n{stderr}");
+    // The line that runs the script ends with its path; the one that compiles
+    // it names it too, with more arguments after.
     let build_script_ran = stderr
         .lines()
-        .any(|line| line.contains("Running") && line.contains("build-script-build"));
+        .any(|line| line.contains("Running") && line.ends_with("/build_script_build`"));
     ProbeRun {
         identity,
         build_script_ran,
@@ -422,7 +426,10 @@ fn assert_git_pointer_older_than_probe_output(
     let output_time = fs::read_dir(&build_dir)
         .expect("read probe build outputs")
         .filter_map(Result::ok)
-        .map(|entry| entry.path().join("output"))
+        .filter_map(|package| fs::read_dir(package.path()).ok())
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|unit| unit.path().join("run/stdout"))
         .find(|output| fs::read_to_string(output).is_ok_and(|contents| contents.contains(&needle)))
         .and_then(|output| fs::metadata(output).ok()?.modified().ok())
         .expect("find source-identity build-script output time");
