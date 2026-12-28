@@ -3,9 +3,19 @@
 use super::*;
 
 /// Append the refusal and recovery commands when this entry prevents finish.
-pub(super) fn queue_blocks_finish(report: &mut FinishReport, entry: &MergeQueueEntry) -> bool {
+///
+/// With `abandoning` (`--abandon --reason`) a submission that has settled
+/// (conflicted, rejected or deferred) does not: its work is what the caller
+/// decided to leave behind. One still in flight does.
+pub(super) fn queue_blocks_finish(
+    report: &mut FinishReport,
+    entry: &MergeQueueEntry,
+    abandoning: bool,
+) -> bool {
     let session_id = report.session_id;
     match entry.status {
+        MergeStatus::Conflict | MergeStatus::Rejected if abandoning => false,
+        MergeStatus::Submitted if abandoning && submission_was_deferred(entry) => false,
         // Nothing promotes, so every verified entry stays `Verified`;
         // demanding a promotion before finish would block every
         // session permanently (#290 phase 2.2).
@@ -61,6 +71,23 @@ pub(super) fn queue_blocks_finish(report: &mut FinishReport, entry: &MergeQueueE
                 .push(format!("aethyme broker submit --session {session_id}"));
             true
         }
+        MergeStatus::Submitted | MergeStatus::Simulating if abandoning => {
+            report.warnings.push(format!(
+                "queue entry {} is still {}, and --abandon does not close under a submission in \
+                 flight; wait for it to settle, or, when no submit is running for this session \
+                 any more, submit again to replace the entry, then abandon",
+                entry.id,
+                entry.status.as_str()
+            ));
+            report
+                .next_commands
+                .push("aethyme broker advanced queue".into());
+            report
+                .next_commands
+                .push(format!("aethyme broker submit --session {session_id}"));
+            report.next_commands.push(abandon_command(session_id));
+            true
+        }
         MergeStatus::Submitted | MergeStatus::Simulating => {
             report.warnings.push(format!(
                 "queue entry {} is still {}; wait for it before finish",
@@ -74,4 +101,24 @@ pub(super) fn queue_blocks_finish(report: &mut FinishReport, entry: &MergeQueueE
         }
         MergeStatus::Superseded => false,
     }
+}
+
+/// Append the refusal for `--abandon` while a submit runs for this session,
+/// whether or not it has recorded its queue entry yet.
+pub(super) fn running_submission_blocks_abandon(report: &mut FinishReport) {
+    report.warnings.push(
+        "a submission is running for this session, and --abandon does not close under it; wait \
+         for it to end, then abandon"
+            .into(),
+    );
+    report
+        .next_commands
+        .push("aethyme broker advanced queue".into());
+    report
+        .next_commands
+        .push(abandon_command(report.session_id));
+}
+
+fn abandon_command(session_id: i64) -> String {
+    format!("aethyme broker finish --session {session_id} --abandon --reason \"<why>\"")
 }

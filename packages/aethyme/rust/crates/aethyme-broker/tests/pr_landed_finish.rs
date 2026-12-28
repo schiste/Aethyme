@@ -447,3 +447,148 @@ fn abandon_records_only_when_the_session_closes() {
     assert_eq!(closed.status, FinishStatus::Closed, "{closed:#?}");
     assert_eq!(abandonments(&mut broker, session), 1);
 }
+
+/// The recorded abandonments of `session`, as their payloads.
+fn abandonment_payloads(
+    broker: &mut common::FixtureBroker,
+    session: i64,
+) -> Vec<serde_json::Value> {
+    broker
+        .store()
+        .events_after(0, i64::MAX)
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            event.kind == events::BROKER_SESSION_ABANDONED_UNPUSHED
+                && event.session_id == Some(session)
+        })
+        .map(|event| serde_json::from_str(event.payload_json.as_deref().unwrap()).unwrap())
+        .collect()
+}
+
+/// A session with one commit whose latest submission is `status`.
+fn session_submitted_as(
+    broker: &mut common::FixtureBroker,
+    status: MergeStatus,
+    details: Option<&str>,
+) -> (i64, String, PathBuf, String, i64) {
+    let (session, branch, worktree) = session_with(broker, |worktree| {
+        write(worktree, "a.txt", "a changed\n");
+    });
+    let head = git(&worktree, &["rev-parse", "HEAD"]);
+    let base = git(broker.main_root(), &["rev-parse", "HEAD"]);
+    let entry = broker.store().submit(session, &head, &base).unwrap().id;
+    broker
+        .store()
+        .set_merge_status(entry, status, None, details)
+        .unwrap();
+    (session, branch, worktree, head, entry)
+}
+
+/// A submission that settled without landing stops a plain finish and not an
+/// explicit abandon, which records the work it leaves and keeps the branch.
+#[test]
+fn abandon_closes_over_a_settled_submission_and_records_the_work() {
+    for (status, details) in [
+        (MergeStatus::Conflict, None),
+        (MergeStatus::Rejected, None),
+        (MergeStatus::Submitted, Some("{\"deferred\":true}")),
+    ] {
+        let (_fixture, mut broker) = fixture();
+        let (session, branch, worktree, head, entry) =
+            session_submitted_as(&mut broker, status, details);
+
+        let plain = broker.finish_with_options(session, keep()).unwrap();
+        assert_eq!(plain.status, FinishStatus::Blocked, "{plain:#?}");
+        assert!(
+            plain
+                .warnings
+                .iter()
+                .any(|warning| warning.starts_with(&format!("latest submit qid {entry} "))),
+            "the submission is what blocks a plain finish: {plain:#?}"
+        );
+        assert_eq!(abandonment_payloads(&mut broker, session).len(), 0);
+
+        let closed = broker
+            .finish_abandoning_unpushed(session, keep(), "superseded elsewhere")
+            .unwrap();
+
+        assert_eq!(
+            closed.status,
+            FinishStatus::Closed,
+            "a settled submission ({status:?}) does not stop an abandon: {closed:#?}"
+        );
+        assert_eq!(closed.latest_queue_entry_id, Some(entry));
+        let recorded = abandonment_payloads(&mut broker, session);
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        assert_eq!(recorded[0]["head"], head.as_str());
+        assert_eq!(recorded[0]["unpushed_commits"], 1);
+        assert_eq!(recorded[0]["reason"], "superseded elsewhere");
+        assert_nothing_lost(&broker, &branch, &worktree, &head);
+    }
+}
+
+/// An entry still in flight keeps the session open under `--abandon`, records
+/// nothing, and names a way out that works.
+#[test]
+fn abandon_refuses_a_submission_in_flight_and_names_the_way_out() {
+    for status in [MergeStatus::Submitted, MergeStatus::Simulating] {
+        let (_fixture, mut broker) = fixture();
+        let (session, branch, worktree, head, entry) =
+            session_submitted_as(&mut broker, status, None);
+
+        let refused = broker
+            .finish_abandoning_unpushed(session, keep(), "no longer needed")
+            .unwrap();
+
+        assert_eq!(refused.status, FinishStatus::Blocked, "{refused:#?}");
+        assert!(!refused.closed);
+        assert!(
+            refused.warnings.contains(&format!(
+                "queue entry {entry} is still {}, and --abandon does not close under a \
+                 submission in flight; wait for it to settle, or, when no submit is running for \
+                 this session any more, submit again to replace the entry, then abandon",
+                status.as_str()
+            )),
+            "{refused:#?}"
+        );
+        assert_eq!(
+            refused.next_commands,
+            [
+                "aethyme broker advanced queue".to_string(),
+                format!("aethyme broker submit --session {session}"),
+                format!("aethyme broker finish --session {session} --abandon --reason \"<why>\""),
+            ]
+        );
+        assert_eq!(abandonment_payloads(&mut broker, session).len(), 0);
+        assert_nothing_lost(&broker, &branch, &worktree, &head);
+
+        // What the refusal says to do: submitting again settles the entry.
+        let submitted = broker.submit(session).unwrap();
+        assert_eq!(submitted.entry.status, MergeStatus::Verified);
+        let closed = broker
+            .finish_abandoning_unpushed(session, keep(), "no longer needed")
+            .unwrap();
+        assert_eq!(closed.status, FinishStatus::Closed, "{closed:#?}");
+        assert_eq!(abandonment_payloads(&mut broker, session).len(), 1);
+    }
+}
+
+/// `finish close --abandon` never read the submissions: it closes over a
+/// conflicted one and records the work it leaves.
+#[test]
+fn close_with_abandon_closes_over_a_conflicted_submission() {
+    let (_fixture, mut broker) = fixture();
+    let (session, branch, worktree, head, _) =
+        session_submitted_as(&mut broker, MergeStatus::Conflict, None);
+
+    broker
+        .close_abandoning_unpushed(session, "superseded elsewhere")
+        .unwrap();
+
+    assert!(broker.store().session(session).unwrap().status.is_closed());
+    let recorded = abandonment_payloads(&mut broker, session);
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0]["head"], head.as_str());
+    assert_nothing_lost(&broker, &branch, &worktree, &head);
+}
