@@ -3361,7 +3361,7 @@ fn populate_large_cache(target: &Path) {
 
 /// A fresh CLI pass resumes a persisted canonical cache marker in a closed
 /// session. Actual partial removal is covered by
-/// gc::tests::inline_partial_cache_removal_respects_spacing_and_resumes_afterward.
+/// gc::tests::autonomous_sweep::inline_partial_cache_removal_respects_spacing_and_resumes_afterward.
 #[test]
 fn a_closed_session_with_a_persisted_interrupted_cache_is_resumed_by_the_next_pass() {
     let (repo, container) = fixture(
