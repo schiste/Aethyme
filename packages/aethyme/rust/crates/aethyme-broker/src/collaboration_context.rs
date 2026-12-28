@@ -91,6 +91,7 @@ pub use cache::retrieve_cached;
 use cache_keys::cache_key_of;
 use cache_keys::epoch_of;
 use cache_store::Answer;
+use cache_store::Detail;
 use cache_store::Hooks;
 use cache_store::Read;
 use cache_store::lookup;
