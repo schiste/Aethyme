@@ -11265,7 +11265,10 @@ mod tests {
             &finished,
             std::slice::from_ref(&finished)
         ));
-        assert!(overlaps_live_worktree(&finished, &[nested_live.clone()]));
+        assert!(overlaps_live_worktree(
+            &finished,
+            std::slice::from_ref(&nested_live)
+        ));
         // Resolved once for many roots, a live path spelled through a link
         // still shelters the folder it names.
         let link = tmp.path().join("link");
