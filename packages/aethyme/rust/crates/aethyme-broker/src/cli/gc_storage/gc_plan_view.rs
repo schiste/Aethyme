@@ -449,3 +449,6 @@ pub(in super::super) fn render_gc_plan(plan: &crate::GcPlan, detail: bool, full_
         );
     }
 }
+
+#[cfg(test)]
+mod tests;
