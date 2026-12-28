@@ -2097,3 +2097,45 @@ fn an_unparsable_operation_check_holds_the_checkout() {
     std::fs::rename(&git_dir, root.join(".git")).unwrap();
     assert_eq!(head(root), from);
 }
+
+#[test]
+fn a_generated_file_edited_after_its_proof_is_not_replaced() {
+    let tmp = offline_repository();
+    let root = tmp.path();
+    let checkout = crate::git::GitRepo::discover(root).unwrap();
+    let file = root.join("README.md");
+    let backups = root.join(".aethyme/run/main-checkout-replaced");
+    std::fs::write(&file, "proven\n").unwrap();
+    let blob = checkout
+        .hash_working_files(&strings(&["README.md"]))
+        .unwrap()
+        .remove(0);
+    let replace = [Replacement {
+        path: "README.md".into(),
+        blob,
+        proof: "declared_regenerable",
+    }];
+    std::fs::write(&file, "edited since the proof\n").unwrap();
+
+    let refused = replace_generated_files(&checkout, root, &replace);
+
+    assert_eq!(
+        refused.unwrap_err(),
+        "a generated file changed after it was proven; nothing was replaced"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "edited since the proof\n"
+    );
+    assert!(!backups.exists(), "no backup set for a refusal");
+
+    // Control: the proven bytes are backed up there and replaced.
+    std::fs::write(&file, "proven\n").unwrap();
+    let backup = replace_generated_files(&checkout, root, &replace).unwrap();
+    assert!(backups.is_dir());
+    assert_eq!(
+        std::fs::read_to_string(backup.join("README.md")).unwrap(),
+        "proven\n"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "fixture\n");
+}

@@ -1298,3 +1298,62 @@ fn cleaned_ledger_reports_verified_absence_on_repeat_finish() {
         assert!(!worktree.exists());
     }
 }
+
+#[test]
+fn finish_refuses_a_conflicted_latest_submission_and_names_repair() {
+    let tmp = isolation::FixtureRepo::new();
+    git(tmp.path(), &["init", "-q", "-b", "main"]);
+    std::fs::write(tmp.path().join("README.md"), "fixture\n").unwrap();
+    std::fs::write(tmp.path().join(".gitignore"), "/.aethyme/\n").unwrap();
+    git(tmp.path(), &["add", "-A"]);
+    git(tmp.path(), &["commit", "-qm", "init"]);
+    aethyme_testkit::ensure_origin(tmp.path());
+    let mut broker = isolation::open(tmp.path());
+    let session = broker.start_worktree("conflicted", None).unwrap();
+    let worktree = PathBuf::from(&session.worktree_path);
+    std::fs::write(worktree.join("done.txt"), "done\n").unwrap();
+    git(&worktree, &["add", "-A"]);
+    git(&worktree, &["commit", "-qm", "done"]);
+    let head = git(&worktree, &["rev-parse", "HEAD"]);
+    let base = git(tmp.path(), &["rev-parse", "HEAD"]);
+    let entry = broker.store().submit(session.id, &head, &base).unwrap();
+    broker
+        .store()
+        .set_merge_status(entry.id, MergeStatus::Conflict, None, None)
+        .unwrap();
+
+    let report = broker
+        .finish_with_options(
+            session.id,
+            FinishOptions {
+                keep_worktree: true,
+            },
+        )
+        .unwrap();
+
+    assert_eq!(
+        report.next_commands,
+        [
+            format!("aethyme broker advanced repair --session {}", session.id),
+            format!("aethyme broker submit --session {}", session.id),
+        ],
+        "a conflict is what blocks, and these clear it: {report:#?}"
+    );
+    assert!(
+        report.warnings.contains(&format!(
+            "latest submit qid {} conflicted; repair and resubmit before finish",
+            entry.id
+        )),
+        "{report:#?}"
+    );
+    assert_eq!(report.status, aethyme_broker::FinishStatus::Blocked);
+    assert!(!report.closed);
+    assert!(
+        !broker
+            .store()
+            .session(session.id)
+            .unwrap()
+            .status
+            .is_closed()
+    );
+}

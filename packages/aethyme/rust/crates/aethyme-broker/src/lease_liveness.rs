@@ -904,4 +904,69 @@ mod tests {
             now
         );
     }
+
+    #[test]
+    fn only_a_stale_lease_that_no_longer_holds_is_released_by_grace() {
+        let view = |session_id, liveness, holds| LeaseLivenessView {
+            lease_id: session_id,
+            session_id,
+            path: "src/owned.rs".into(),
+            kind: crate::LeaseKind::Explicit,
+            liveness,
+            liveness_evidence: LeaseLivenessEvidence {
+                basis: "holder_gone",
+                holder_pid: None,
+                last_activity_at: 0,
+                stale_since: None,
+                grace_ends_at: None,
+                holds,
+            },
+        };
+
+        let released = released_by_grace(&[
+            view(1, LeaseLiveness::Stale, true),
+            view(2, LeaseLiveness::Stale, false),
+            view(3, LeaseLiveness::Released, false),
+        ]);
+
+        assert_eq!(
+            released,
+            std::collections::HashSet::from([2]),
+            "only a stale lease past its hold is released by grace"
+        );
+    }
+
+    #[test]
+    fn a_live_holder_is_never_recorded_gone_and_a_gone_one_only_once() {
+        let (_dir, mut store, id, holder) = shared_holder_fixture();
+        let alive = crate::session_holder::ProcessTable::parse(&format!(
+            "{} 1 {} {}\n",
+            holder.pid, holder.started, holder.command
+        ));
+        assert!(alive.is_alive(&holder), "the fixture's table holds it");
+        let gone_events = |store: &crate::BrokerStore| {
+            store
+                .events_after(0, i64::MAX)
+                .unwrap()
+                .into_iter()
+                .filter(|event| event.kind == crate::events::SESSION_HOLDER_GONE)
+                .count()
+        };
+
+        let recorded = record_gone_holders(&mut store, &[id], &alive).unwrap();
+        assert_eq!(recorded, Vec::<i64>::new(), "a live holder is not gone");
+        assert_eq!(gone_events(&store), 0);
+
+        let gone = crate::session_holder::ProcessTable::default();
+        assert_eq!(
+            record_gone_holders(&mut store, &[id], &gone).unwrap(),
+            vec![id]
+        );
+        assert_eq!(
+            record_gone_holders(&mut store, &[id], &gone).unwrap(),
+            Vec::<i64>::new(),
+            "the first sighting stands"
+        );
+        assert_eq!(gone_events(&store), 1);
+    }
 }

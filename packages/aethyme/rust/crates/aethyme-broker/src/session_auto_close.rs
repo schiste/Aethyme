@@ -7204,4 +7204,82 @@ mod lane_tests {
         assert_eq!(phase_count(&recorder, "session_closed_after_rescue"), 1);
         assert!(!is_open(&broker, session.id));
     }
+
+    /// The merged lane asks for running gates whatever the holder's binding:
+    /// a live one keeps a session whose gone holder had no task lease.
+    #[cfg(unix)]
+    #[test]
+    fn a_running_gate_keeps_a_merged_session_without_a_task_lease() {
+        let (_owner, _storage, mut broker) = fixture("");
+        // No grace and a sighting already on record, so that the claim itself
+        // keeps nothing.
+        std::fs::write(
+            broker.main_root().join(".aethyme/config.toml"),
+            format!("{CLASS_WINDOWS_OFF}[leases]\nstale_grace_minutes = 0\n"),
+        )
+        .unwrap();
+        let (session, _) = session(&mut broker, "gate running after merge", true);
+        link_pull_request(&mut broker, session.id, 11, Some(1));
+        broker
+            .store()
+            .claim_lease(session.id, "base.txt", None)
+            .unwrap();
+        quiet(&mut broker, &session, 3);
+        let holder = crate::session_holder::AgentProcess {
+            pid: i64::MAX,
+            started: "Mon Jan 1 00:00:00 2024".into(),
+            command: "fixture-agent".into(),
+        };
+        broker
+            .store()
+            .append_event(
+                crate::events::SESSION_HOLDER_GONE,
+                Some(session.id),
+                Some(&crate::events::session_holder_gone_payload(&holder)),
+            )
+            .unwrap();
+        let run_dir = crate::gates::running_dir(broker.main_root());
+        std::fs::create_dir_all(&run_dir).unwrap();
+        // SAFETY: getpgrp only reads this process's group id.
+        let group = unsafe { libc::getpgrp() };
+        let pidfile = run_dir.join(format!("{}-fixture.pid", session.id));
+        std::fs::write(&pidfile, format!("{group} fixture-tree\n")).unwrap();
+        let close = |broker: &mut crate::Broker| {
+            let mut table = gone_holder_table(broker, &session);
+            let outcome = broker
+                .try_close_merged_pull_request_session(
+                    session.id,
+                    now_ms(),
+                    2 * HOUR_MS,
+                    &mut table,
+                    true,
+                    None,
+                )
+                .unwrap();
+            (outcome, table.keep_reason())
+        };
+
+        let (outcome, kept_for) = close(&mut broker);
+
+        assert_eq!(
+            kept_for,
+            Some(crate::broker::AbandonmentKeepReason::GateRunning),
+            "a running gate keeps the session: {outcome:?}"
+        );
+        assert_eq!(
+            outcome,
+            crate::broker::AbandonedSessionCloseOutcome::OperationActive
+        );
+        assert!(is_open(&broker, session.id));
+        let leases = broker.store().session_leases(session.id).unwrap();
+        assert!(
+            !leases.is_empty() && leases.iter().all(|lease| lease.released_at.is_none()),
+            "the leases stay held under the gate: {leases:?}"
+        );
+
+        // Control: the gate ended.
+        std::fs::remove_file(&pidfile).unwrap();
+        let (outcome, _) = close(&mut broker);
+        assert_eq!(outcome, crate::broker::AbandonedSessionCloseOutcome::Closed);
+    }
 }
