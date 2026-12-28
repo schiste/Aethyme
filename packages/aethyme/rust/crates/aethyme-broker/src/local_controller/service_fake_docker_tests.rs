@@ -49,8 +49,13 @@ fn setup() -> Setup {
         stderr: digest(b""),
     }])
     .unwrap();
-    std::fs::write(repo.join("inventory.json"), inventory.canonical_bytes()).unwrap();
-    git(&repo, &["add", "inventory.json"]);
+    std::fs::create_dir_all(repo.join("harness")).unwrap();
+    std::fs::write(
+        repo.join("harness/inventory.json"),
+        inventory.canonical_bytes(),
+    )
+    .unwrap();
+    git(&repo, &["add", "harness/inventory.json"]);
     git(&repo, &["commit", "-qm", "behavior inventory"]);
     let head = CommitOid::parse(&git(&repo, &["rev-parse", "HEAD"])).unwrap();
     let harness = archive::retain_snapshot(&mut f.store, &repo, &head).unwrap();
@@ -204,6 +209,23 @@ impl Setup {
             .unwrap()
     }
 
+    /// Make every appointment write outlast a millisecond, so that a one
+    /// millisecond allowance has always passed before the first tick.
+    fn slow_down_appointments(&mut self) {
+        let rows: Vec<String> = (0..100).map(|n| format!("({n})")).collect();
+        self.f
+            .store
+            .connection()
+            .execute_batch(&format!(
+                "CREATE TEMP TABLE pause(n);
+                 INSERT INTO pause VALUES{};
+                 CREATE TEMP TRIGGER slow_appointment AFTER INSERT ON local_controller_services
+                 BEGIN SELECT count(*) FROM pause a, pause b, pause c; END;",
+                rows.join(",")
+            ))
+            .unwrap();
+    }
+
     /// The probe is all that ever reached Docker.
     fn assert_only_probed(&self) {
         for call in self.fake.calls() {
@@ -246,10 +268,14 @@ fn a_service_with_no_arrivals_stops_at_its_allowance_and_records_why() {
         ),
         "a nonce appoints once"
     );
+    s.slow_down_appointments();
     let mut brief = s.appointment("second");
     brief.max_elapsed_ms = 1;
     let report = s.serve(&brief, &go).unwrap();
-    assert_eq!(report.outcome, ServiceOutcome::Deadline);
+    assert_eq!(
+        (report.outcome, report.ticks),
+        (ServiceOutcome::Deadline, 0)
+    );
     s.assert_only_probed();
 }
 
