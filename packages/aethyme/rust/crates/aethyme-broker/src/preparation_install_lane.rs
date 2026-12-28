@@ -85,7 +85,7 @@ pub(super) fn try_short_lane(
         worktree,
         SHORT_INSTALL_LIMIT,
     ));
-    if memory_admission_for(&request) == MemoryAdmission::Critical {
+    if memory_admission_for(&request) >= MemoryAdmission::Critical {
         crate::phase_telemetry::add("install_slot_short_lane_closed_by_memory", Duration::ZERO);
         return None;
     }

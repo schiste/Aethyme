@@ -291,11 +291,18 @@ Usage:
       the MCP server trees of agents idle at least --idle-hours (exact PIDs
       re-verified just before each signal; never the agent). Dry run by
       default; an agent may need a restart to regain its servers.
+  aethyme broker resources memory [resume] [--json]
+      Show how much memory is available and which agent-started processes the
+      memory guard has paused. `resume` continues all of them now and keeps
+      the guard from pausing anything for 10 minutes.
   aethyme broker resources acquire <request.json> [--wait <duration>] [--grant-out <path>] [--json]
       Atomically reserve the full bundle. --wait bounds contention retries.
       --grant-out atomically creates a mode-0600 private grant and keeps the
       ownership token out of command output.
   aethyme broker resources run <request.json> [--wait <duration>] [--cleanup-command <shell>] [--json] -- <command> ...
+  aethyme broker resources run --units <1-6> [--label <name>] [--wait <duration>] [--json] -- <command> ...
+      With --units, no request file: the command waits for that share of the
+      6 units every heavy command on this host uses, and for memory.
       Store v2 holds capacity before spawn; fresh opens by older binaries fail.
       Supervised request IDs are one-shot. SQLite fences already-open old
       writers from releasing/reaping held allocations or exceeding the pool

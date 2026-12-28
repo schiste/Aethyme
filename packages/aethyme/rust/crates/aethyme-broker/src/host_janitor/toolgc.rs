@@ -19,6 +19,7 @@ pub use bounded_run::run_bounded_in;
 pub use notification::applescript_string;
 pub use notification::notification_text;
 pub use notification::notify;
+pub(crate) use notification::notify_titled;
 pub use step_removal::run_steps;
 pub use tool_path::resolve;
 pub use tool_path::search_path;

@@ -39,11 +39,17 @@ pub fn applescript_string(text: &str) -> String {
 /// Best-effort desktop notification through `osascript` (a LaunchAgent runs
 /// in the GUI session), bounded to 10 seconds. True when it was shown.
 pub fn notify(text: &str) -> bool {
+    notify_titled("Disk almost full", text)
+}
+
+/// [`notify`] under another title.
+pub(crate) fn notify_titled(title: &str, text: &str) -> bool {
     use crate::bounded_output::{LimitedOutput, output_limited};
     let _span = crate::phase_telemetry::span("host_janitor_notify");
     let script = format!(
-        "display notification {} with title \"Disk almost full\"",
-        applescript_string(text)
+        "display notification {} with title {}",
+        applescript_string(text),
+        applescript_string(title)
     );
     matches!(
         output_limited(

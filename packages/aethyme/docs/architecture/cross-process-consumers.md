@@ -9326,3 +9326,24 @@ Measured on Mockup (19,500 cleaned sessions, 42 open) over 11.5 hours of 0.8.293
   refused that state before.
 - A supervised command whose helper exits just before the broker's keep-alive
   ping now reports its real result. It used to end as an unconfirmed outcome.
+
+## Memory guard (2026-12-29)
+
+- The pre-tool hook reads the share of available memory for shell commands and
+  answers a test or build with advice below 20% and a refusal below 10%.
+  Counters: `hook_memory_advised`, `hook_memory_refused`. Phase span
+  `memory_guard_start`: the hook started the watcher.
+- `aethyme broker advanced resources __memory-guard` is that watcher: detached,
+  one per host (`memory-guard.lock`), macOS only, started only by an installed
+  `aethyme`. It records no command metric. `memory-guard.jsonl` in the host
+  state directory has one line per action: `ts_ms`, `event` (`paused`,
+  `pause_failed`, `resumed`, `resume_failed`), `available_pct`, `program`,
+  `footprint_mib`.
+- New: `resources memory [resume] [--json]` with `available_pct`, `watching`,
+  `paused[]`, `hold_until_ms`, `resumed`; and `resources run --units <1-6>`
+  without a request file.
+- Capacity with `pressure: memory` also follows the share of available memory.
+  A conflict reason may name the new level `exhausted`, at which even an empty
+  pool admits nothing. The code stays `resource_contention`.
+- On macOS, unattended deletion pauses below 20% of memory available, counted
+  as `memory_pause_ms` like critical pressure before.

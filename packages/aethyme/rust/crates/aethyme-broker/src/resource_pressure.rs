@@ -15,9 +15,9 @@ mod snapshot_totals;
 #[cfg(test)]
 use footprint::physical_footprint;
 #[cfg(target_os = "macos")]
-use footprint::physical_footprints;
+pub(crate) use footprint::physical_footprints;
 #[cfg(not(target_os = "macos"))]
-use footprint::physical_footprints;
+pub(crate) use footprint::physical_footprints;
 
 pub(crate) const SESSION_LIMIT: usize = 200;
 

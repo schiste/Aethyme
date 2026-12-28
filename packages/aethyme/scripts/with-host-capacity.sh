@@ -13,8 +13,8 @@
 # exits. A build of the workspace costs 3 units (the cargo-test gate's cost),
 # so at most two run at once on the host; use --units 2 for a single crate.
 # The request follows host memory pressure: at warning the pool admits 3 units
-# (one workspace build), at critical 1, and an empty pool always admits one
-# command, so builds slow to one at a time under pressure and never stop.
+# (one workspace build), at critical 1. An empty pool admits one command, so
+# builds slow to one at a time; only with almost no memory left do they wait.
 # --wait (default 30m) bounds the queueing; on expiry the command never starts
 # and the exit status is non-zero. The command's own exit status is returned.
 #

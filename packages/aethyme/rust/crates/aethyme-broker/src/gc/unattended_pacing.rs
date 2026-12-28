@@ -187,7 +187,15 @@ mod platform {
         let loaded = unsafe { libc::getloadavg(load.as_mut_ptr(), 1) } == 1;
         let (memory_elevated, memory_warning) = memory_sample_from_level(read.then_some(level));
         PressureSample {
-            memory_elevated,
+            // Unattended deletion can wait: it stops while memory is short,
+            // not only once the kernel calls it critical.
+            memory_elevated: if crate::memory_guard::available_pct()
+                .is_some_and(|pct| pct < crate::memory_guard::STOP_BELOW_PCT)
+            {
+                Some(true)
+            } else {
+                memory_elevated
+            },
             memory_warning,
             load_elevated: loaded.then(|| load_far_above_cores(load[0], cores)),
         }

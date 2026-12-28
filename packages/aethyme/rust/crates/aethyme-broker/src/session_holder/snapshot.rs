@@ -24,4 +24,9 @@ impl ProcessTable {
     pub fn snapshot() -> Option<Self> {
         Self::observe().into_table()
     }
+
+    /// Every listed process id.
+    pub(crate) fn pids(&self) -> impl Iterator<Item = i64> + '_ {
+        self.rows.keys().copied()
+    }
 }

@@ -161,7 +161,7 @@ pub(super) fn plan_allocations(
                             ));
                             rejected = true;
                         } else if bundle.follows_memory
-                            && used > 0
+                            && (used > 0 || memory == MemoryAdmission::Exhausted)
                             && used.saturating_add(bundle.requested_units)
                                 <= u128::from(bundle.limit)
                             && used.saturating_add(bundle.requested_units)

@@ -194,6 +194,8 @@ pub(super) struct Parsed {
     /// `resources pressure --reclaim-mcp` with `--idle-hours <n>`.
     pub(super) reclaim_mcp: bool,
     pub(super) idle_hours: Option<u64>,
+    /// `resources run --units`: the share of the host build pool.
+    pub(super) units: Option<u32>,
     /// `main-checkout rescue --fetch`: fetch the default branch first.
     pub(super) fetch: bool,
     pub(super) dry_run: bool,

@@ -34,6 +34,15 @@ pub(super) fn decide(
         return Some(HookOutcome::Deny(reason));
     }
 
+    // A test or build about to start while memory is short. Read before any
+    // repository state: it concerns the host, not this checkout.
+    let memory = (event == HookEvent::PreToolUse)
+        .then(|| crate::memory_guard::before_command(event_json))
+        .flatten();
+    if let Some(crate::memory_guard::Verdict::Refuse(reason)) = memory {
+        return Some(HookOutcome::Deny(reason));
+    }
+
     // A pre-tool event without a known write target has no coordination
     // decision to make. Classify it before opening any repository state.
     let (targets, primary) = if event == HookEvent::PreToolUse {
@@ -44,7 +53,10 @@ pub(super) fn decide(
         let primary = primary_checkout_findings(event_json, &cwd, &targets);
         if targets.is_empty() && primary.is_empty() {
             crate::phase_telemetry::add("hook_no_write_target", std::time::Duration::ZERO);
-            return Some(HookOutcome::Silent);
+            return Some(match memory {
+                Some(crate::memory_guard::Verdict::Advise(text)) => HookOutcome::Context(text),
+                _ => HookOutcome::Silent,
+            });
         }
         (targets, primary)
     } else {
