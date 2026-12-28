@@ -240,7 +240,10 @@ jobs:
   suite:
     name: Workspace suite
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # The suite itself takes about 20 minutes. The rest is for its jobs to wait
+    # for runners: with 45 minutes here, v0.8.295 cancelled a suite that had
+    # queued for 30 of them, with nine of ten shards passed.
+    timeout-minutes: 180
     permissions:
       actions: write
       contents: read

@@ -303,7 +303,9 @@ fn run_probe_using(
         .expect("probe target parent")
         .join("isolated-cargo-home");
     fs::create_dir_all(&cargo_home).expect("create isolated Cargo home");
-    let mut command = Command::new(env!("CARGO"));
+    // The Cargo of this run: the macOS tests are compiled on Linux, so the path
+    // known at compile time may not exist here.
+    let mut command = Command::new(std::env::var_os("CARGO").expect("Cargo sets CARGO"));
     clear_git_environment(&mut command);
     command
         .current_dir(current_dir)

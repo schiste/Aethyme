@@ -10,7 +10,9 @@ renamed test runs exactly once without the plan knowing it.
 download):
 
     gh run download <run> -p 'rust-tests-junit-shard-*' -D <dir>
-    python3 .github/scripts/nextest-shard-plan.py plan <dir> [<dir>...]
+    python3 .github/scripts/nextest-shard-plan.py plan [--shards 5] <dir> [<dir>...]
+
+Five shards are the macOS plan, made from the reports of a macos-tests.yml run.
 
 A group is a top-level test module (``name::``, across binaries) or, for a
 test outside any module, its exact name (``=name``).
@@ -26,6 +28,9 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 PLAN = Path(__file__).resolve().parent.parent / "nextest-shard-plan.txt"
+# The shard count names the platform: Linux runs ten shards, macOS five, which
+# is how many Macs GitHub lends an account at once.
+MACOS_PLAN = PLAN.with_name("nextest-shard-plan-macos.txt")
 # Module and test names are Rust identifiers; anything else would need
 # filterset escaping.
 GROUP = re.compile(r"=?[A-Za-z0-9_]+|[A-Za-z0-9_]+::")
@@ -94,7 +99,7 @@ def filterset(plan: str, spec: str) -> str:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--plan-file", type=Path, default=PLAN)
+    parser.add_argument("--plan-file", type=Path, help="default: the plan of that shard count")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("filter").add_argument("shard", help="I/N")
     plan = commands.add_parser("plan")
@@ -102,10 +107,12 @@ def main(argv: list[str]) -> int:
     plan.add_argument("--shards", type=int, default=10)
     plan.add_argument("--top", type=int, default=200)
     args = parser.parse_args(argv)
+    count = args.shard.partition("/")[2] if args.command == "filter" else str(args.shards)
+    plan_file = args.plan_file or (MACOS_PLAN if count == "5" else PLAN)
     if args.command == "filter":
-        print(filterset(args.plan_file.read_text(), args.shard))
+        print(filterset(plan_file.read_text(), args.shard))
     else:
-        args.plan_file.write_text(build_plan(durations(args.runs), args.shards, args.top))
+        plan_file.write_text(build_plan(durations(args.runs), args.shards, args.top))
     return 0
 
 
