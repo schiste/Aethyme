@@ -1053,18 +1053,20 @@ fn macos_nightly_warms_the_release_test_cache() {
     // The cache key names the architecture, so both must use one runner.
     assert!(warm.contains("runs-on: macos-26-intel") && build.contains("runs-on: macos-26-intel"));
     for shared in [
-        "toolchain: stable",
         "workspaces: packages/aethyme/rust",
         "shared-key: rust-tests-macos",
         "CARGO_PROFILE_DEV_DEBUG: \"0\"",
         "CARGO_PROFILE_TEST_DEBUG: \"0\"",
         "run: ../scripts/test-like-ci.sh --archive \"$RUNNER_TEMP/rust-tests.tar.zst\"",
         "uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
-        "uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87",
+        // The cache is named after every installed toolchain: only the pinned one may stay.
+        "uses: ./.github/actions/pinned-rust-only",
     ] {
         assert!(warm.contains(shared), "nightly warm job lacks {shared}");
         assert!(build.contains(shared), "release build lacks {shared}");
     }
+    let examples = block(&release, "  macos-tests-examples-doctests:").join("\n");
+    assert!(examples.contains("uses: ./.github/actions/pinned-rust-only"));
     assert!(warm.contains("save-if: true"));
     assert!(!warm.contains("needs:"));
 }

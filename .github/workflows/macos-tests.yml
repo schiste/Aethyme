@@ -116,9 +116,7 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: stable
+        uses: ./.github/actions/pinned-rust-only
 
       # A macOS-only key: it never restores or overwrites the Linux
       # `rust-tests` entry. rust-cache adds the runner's architecture to it
@@ -280,9 +278,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: stable
+        uses: ./.github/actions/pinned-rust-only
 
       # Restores the entry macos-tests-build saves from main.
       - name: Cache Rust build
