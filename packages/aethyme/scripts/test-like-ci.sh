@@ -12,6 +12,8 @@
 #     packages/aethyme/scripts/test-like-ci.sh --base origin/main -- -E 'test(lease)'
 #     packages/aethyme/scripts/test-like-ci.sh --archive "$RUNNER_TEMP/tests.tar.zst"
 #         # CI build job: compile the full workspace suite once into an archive
+#     packages/aethyme/scripts/test-like-ci.sh --archive FILE --with-examples
+#         # the same with the tests of the examples, which nextest leaves out
 #     packages/aethyme/scripts/test-like-ci.sh --from-archive FILE --partition hash:1/6
 #         # CI shard job: run one partition of that archive, with the CI profile
 #     packages/aethyme/scripts/test-like-ci.sh --from-archive FILE --partition plan:1/10
@@ -60,6 +62,7 @@ base_explicit=0
 package=""
 library=0
 archive_out=""
+with_examples=0
 archive_in=""
 partition=""
 print_selection=0
@@ -93,6 +96,9 @@ while [ $# -gt 0 ]; do
         --archive)
             archive_out="${2:?--archive needs a file}"
             shift 2 ;;
+        --with-examples)
+            with_examples=1
+            shift ;;
         --from-archive)
             archive_in="${2:?--from-archive needs a file}"
             shift 2 ;;
@@ -157,6 +163,11 @@ elif [ -n "$package" ] || [ "$library" -eq 1 ]; then
     coverage=focused
 elif [ "$coverage" = full ] && [ "$base_explicit" -eq 1 ]; then
     echo "error: --base only applies to changed-path selection" >&2
+    exit 2
+fi
+
+if [ "$with_examples" -eq 1 ] && [ -z "$archive_out" ]; then
+    echo "error: --with-examples only applies to --archive" >&2
     exit 2
 fi
 
@@ -309,7 +320,9 @@ test_command=()
 if [ "$coverage" = archive ]; then
     # `--timings` records where the compile time goes (target/cargo-timings).
     status=0
-    cargo nextest archive --locked --workspace --archive-file "$archive_out" --timings || status=$?
+    targets=()
+    [ "$with_examples" -eq 0 ] || targets=(--lib --bins --tests --examples)
+    cargo nextest archive --locked --workspace "${targets[@]+"${targets[@]}"}" --archive-file "$archive_out" --timings || status=$?
     elapsed=$(( $(date +%s) - started ))
     printf '\nWall time: %dm%02ds (archive build)\n' $((elapsed / 60)) $((elapsed % 60))
     exit "$status"

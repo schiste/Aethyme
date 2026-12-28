@@ -14,13 +14,14 @@ name: Release cache warm-up
 #   rust-fast-guards     release.yml fast gate `guards`
 #   rust-tests           OSS CI's workspace-suite build (the suite release.yml
 #                        dispatches), with its incremental state
+#   rust-tests-macos     macos-tests.yml's build on Linux, the same way
 #
 # Dispatch it on a branch to measure a cold run against a warm one: the cache
 # is then saved under that branch's ref.
 #
-# A push to main that changes the lockfile or the toolchain runs one job only,
-# `warm-tests`, and saves only the test build's incremental state, one entry a
-# day. That entry fits any lockfile and any version
+# A push to main that changes the lockfile or the toolchain runs
+# `warm-tests` and `warm-macos-tests` only, and saves only the test builds'
+# incremental state, one entry a day. That entry fits any lockfile and any version
 # (rustc-version-free-metadata.sh): a release branch used to compile every
 # workspace crate from scratch, because its new version renamed them all.
 on:
@@ -350,11 +351,49 @@ jobs:
           cargo nextest run --locked --workspace --no-run
           cargo test --locked --workspace --examples --no-run
 
+  # The same for the macOS suite, which macos-tests.yml compiles on Linux.
+  warm-macos-tests:
+    name: Warm macOS suite build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Only to delete superseded incremental cache entries after the save.
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build the test archive
+        id: build
+        uses: ./.github/actions/build-macos-tests
+        with:
+          archive: ${{ runner.temp }}/rust-tests.tar.zst
+          save-dependencies: "true"
+
+      - name: Save the kept compile results
+        if: ${{ success() && steps.build.outputs.incremental-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.build.outputs.incremental-path }}
+          key: ${{ steps.build.outputs.incremental-key }}
+
+      - name: Delete superseded compile results
+        if: ${{ success() && github.ref == 'refs/heads/main' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP_KEY: ${{ steps.build.outputs.incremental-key }}
+        run: .github/scripts/prune-superseded-caches.sh "test-incremental-macos-" "$KEEP_KEY"
+
   # After every job that saves a dependency cache, so the newest entry of each
   # family is the one just saved. The script only ever warns.
   prune-dependency-caches:
     name: Delete superseded dependency caches
-    needs: [warm-release-linux, warm-release-platform, warm-fast-gates, warm-tests]
+    needs: [warm-release-linux, warm-release-platform, warm-fast-gates, warm-tests, warm-macos-tests]
     if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
