@@ -330,6 +330,11 @@ pub(super) fn closed_checkout_with_notes(
 pub(super) const CACHEDIR_TAG: &str =
     "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag.\n";
 
+/// Lets a test remember a keep for files it wrote a moment ago, and
+/// restores the settle time when it ends.
+#[cfg(unix)]
+pub(super) struct RememberFreshFiles;
+
 #[cfg(unix)]
 impl RememberFreshFiles {
     pub(super) fn new() -> Self {

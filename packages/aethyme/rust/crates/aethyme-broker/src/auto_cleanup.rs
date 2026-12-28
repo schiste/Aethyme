@@ -38,6 +38,12 @@ use checkout_usage::{
     CAPACITY_PROBE_MIN_BUDGET, CHECKOUT_USAGE_MAX_AGE_MS, CHECKOUT_USAGE_REUSE_MS,
     RecordedCheckoutUsage, RemovalAttempt, removal_attempt_key, usage_under_pressure,
 };
+// Hooks through which tests steer a pass; the parts they steer read them here.
+#[cfg(test)]
+use cohort_scan_limits::{
+    AFTER_REMOVAL_COHORT_HOOK, GIT_REMOVAL_FAILS_PART_WAY, PUT_OFF_CURSOR_RACE,
+    RETIREMENT_EXHAUSTS_ITS_SHARE, SELECTION_EXHAUSTS_ITS_SHARE,
+};
 use cohort_scan_limits::{cleanup_cohort_page_cap, cleanup_cohort_scan_page_size};
 use cohort_types::{AutoCleanupCheckoutGroup, ClosedArtifactSessionSnapshot};
 use counting_scan::CountingRecordScan;
@@ -82,6 +88,7 @@ use pass_limits::{
     CLEANUP_COHORT_SCAN_ROWS_PER_SECOND, CLEANUP_COHORT_UNBOUNDED_PAGE_CAP,
     IGNORED_PATH_LISTING_BUDGET,
 };
+use path_absent_checks::ensure_auto_cleanup_path_absent;
 use policy_globs::{file_glob_set, validate_regenerable_glob};
 use priority_keep::{PriorityMemoEntry, StablePriorityKeep};
 use priority_memo::{PriorityMemo, PriorityOutcome};
@@ -90,6 +97,10 @@ use proof_git_command::{
 };
 use proof_git_run::{git, run_proof_git};
 use proof_git_seam::{PROOF_GIT_OUTPUT_LIMIT, PROOF_IGNORED_ENTRY_LIMIT, PROOF_IGNORED_PATH_BYTES};
+#[cfg(test)]
+use proof_git_seam::{
+    PROOF_GIT_OUTPUT_LIMIT_FOR_TEST, PROOF_GIT_PROGRAM_FOR_TEST, proof_git_seam_active,
+};
 use protected_name_checks::{PROTECTED_NAME_REASON, protected_ignored_path, regenerable_dir};
 use registration_checks::{
     registration_head, registration_names_checkout, resolve_branch_ref_in_common,

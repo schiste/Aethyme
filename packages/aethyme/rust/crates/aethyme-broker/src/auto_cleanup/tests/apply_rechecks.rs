@@ -361,7 +361,7 @@ fn auto_cleanup_preserves_candidate_after_git_removal_timeout() {
         ownership_reproof: None,
     };
 
-    let result = with_git_deadline(Duration::ZERO, || {
+    let result = crate::git::with_git_deadline(Duration::ZERO, || {
         broker.remove_auto_cleanup_candidate(&candidate, &proof)
     });
     assert!(result.is_err(), "expired Git budget must refuse removal");

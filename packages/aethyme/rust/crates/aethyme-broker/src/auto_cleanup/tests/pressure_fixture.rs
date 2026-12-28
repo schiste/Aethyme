@@ -1,7 +1,5 @@
 //! Scripted memory and load samples for a worker slice.
 
-use super::*;
-
 /// Install a pacer on a fake clock whose pressure signal replays
 /// `samples`, repeating the last.
 pub(super) fn install_scripted_pacer(
@@ -17,7 +15,7 @@ pub(super) fn install_scripted_pacer(
 }
 
 /// [`install_scripted_pacer`] at `rate`.
-pub(super) fn install_scripted_pacer_at(
+fn install_scripted_pacer_at(
     rate: crate::gc::unattended_pacing::UnlinkRate,
     samples: Vec<crate::gc::unattended_pacing::PressureSample>,
 ) -> (

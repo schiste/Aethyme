@@ -1,10 +1,7 @@
 //! Keeps remembered until the checkout changes.
 
 use super::*;
-
-/// Lets a test remember a keep for files it wrote a moment ago, and
-/// restores the settle time when it ends.
-struct RememberFreshFiles;
+use crate::auto_cleanup::fast_judging::database_keep;
 
 /// The database alone keeps a group inside its closed-worktree grace or
 /// one an open session uses, with the reasons and codes the full
