@@ -847,22 +847,65 @@ mod tests {
         );
     }
 
+    /// Hands the stream on to `output`, then tells the child it was written.
+    #[cfg(unix)]
+    struct ReleasingWriter {
+        output: File,
+        release: File,
+    }
+
+    #[cfg(unix)]
+    impl Write for ReleasingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let written = self.output.write(bytes)?;
+            self.release.write_all(b"\n")?;
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.output.flush()
+        }
+    }
+
+    /// The two streams are read in turn, so a child that writes both at once
+    /// can pass the stderr limit before its stdout was read, and what it had
+    /// printed is then dropped with the group. The child here waits, on a
+    /// named pipe, until its stdout is in the file.
     #[cfg(unix)]
     #[test]
     fn owned_group_stream_bounds_stderr_and_cleans_up_on_deadline() {
+        use std::os::unix::ffi::OsStrExt as _;
+
         let dir = tempfile::tempdir().unwrap();
         let output_path = dir.path().join("streamed");
-        let mut output_file = File::create(&output_path).unwrap();
+        let release_path = dir.path().join("release");
+        let encoded = std::ffi::CString::new(release_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the path is a valid terminated string, retained through mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(encoded.as_ptr(), 0o600) }, 0);
+        let mut writer = ReleasingWriter {
+            output: File::create(&output_path).unwrap(),
+            // Open for both, so that neither end waits for the other to open.
+            release: File::options()
+                .read(true)
+                .write(true)
+                .open(&release_path)
+                .unwrap(),
+        };
         let output = stream_stdout_to_writer_limited_in_owned_group(
-            Command::new("sh").args(["-c", "printf data; printf 12345 >&2"]),
-            Duration::from_secs(2),
+            Command::new("sh")
+                .args([
+                    "-c",
+                    "printf data; read -r written < \"$RELEASE\"; printf 12345 >&2",
+                ])
+                .env("RELEASE", &release_path),
+            Duration::from_secs(30),
             16,
             4,
-            &mut output_file,
+            &mut writer,
         )
         .unwrap();
         assert!(matches!(output, LimitedStreamOutput::StderrLimit));
-        drop(output_file);
+        drop(writer);
         assert_eq!(std::fs::read(&output_path).unwrap(), b"data");
 
         let mut output_file = File::create(&output_path).unwrap();

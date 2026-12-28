@@ -2610,7 +2610,11 @@ Under the push lane, `finish` and `finish close` refuse while the session
 holds such commits, naming `aethyme broker push --session <id>`; `finish`
 reports the count as `unpushed_commits`. `--abandon --reason "<why>"` closes
 anyway and records a `broker.session.abandoned_unpushed` event with the branch,
-head, count and reason. `--abandon` without a reason, or a reason without
+head, count and reason. For `finish`, a last submission that was rejected,
+conflicted or deferred does not stop the abandon; one still in flight does, and
+the refusal says to wait for it, or to submit again when no submit is running
+for the session any more. `finish close` never reads the submissions.
+`--abandon` without a reason, or a reason without
 `--abandon`, is refused. A repository with no remote is never refused: there
 is nowhere to push to.
 

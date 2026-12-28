@@ -7511,7 +7511,9 @@ reported under the early code and is not offered to the landed lane in that
 pass, which would have kept it too. An early keep counts as deferred in the
 retirement summary, as the same keep did later in the full judgement: a held
 claim under the deferred reason `LeaseLivenessUnavailable`, running work
-under `OperationActive`. Where the full judgement could have ended first as not
+under `OperationActive`. Since 2026-12-28 the full judgement also asks for a
+running gate (`gate_running`, `gates_unknown`, span `session_close_gates`) when
+the holder is gone or unbound without a task lease; the early look does not. Where the full judgement could have ended first as not
 due (`recent_activity`, `work_class_not_due`), which is not deferred, the
 pass now reports deferred work: the retirement request stays armed, the
 retirement issue reads as actionable, and the checkout-cleanup generation is
@@ -7745,7 +7747,9 @@ uncertain outcome installed again from the start. The changes:
   kept. After each step the tails are written to one log of at most 64 KiB,
   `preparation-output.log` in the session's scratch directory (retired with
   the session), or `.aethyme/run/preparation/session-<id>.output.log` when
-  the session has none. A failed step's message names the log.
+  the session has none. A failed step's message names the log. Since
+  2026-12-28 `submit prepare --json` forwards a step's stdout to stderr, so its
+  stdout holds exactly one JSON document; without `--json` nothing changed.
   - Counter `preparation_step_output_uncaptured`: the pipes could not be
     opened and the step's streams were inherited as before.
   - Counter `preparation_step_output_drain_timed_out`: a stream stayed open
