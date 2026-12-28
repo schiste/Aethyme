@@ -7747,7 +7747,9 @@ uncertain outcome installed again from the start. The changes:
   kept. After each step the tails are written to one log of at most 64 KiB,
   `preparation-output.log` in the session's scratch directory (retired with
   the session), or `.aethyme/run/preparation/session-<id>.output.log` when
-  the session has none. A failed step's message names the log.
+  the session has none. A failed step's message names the log. Since
+  2026-12-28 `submit prepare --json` forwards a step's stdout to stderr, so its
+  stdout holds exactly one JSON document; without `--json` nothing changed.
   - Counter `preparation_step_output_uncaptured`: the pipes could not be
     opened and the step's streams were inherited as before.
   - Counter `preparation_step_output_drain_timed_out`: a stream stayed open
