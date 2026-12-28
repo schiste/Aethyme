@@ -73,6 +73,24 @@ pub(crate) fn prune_superseded_units_in(
             }
             staging_ready = true;
         }
+        if unit.layout == UnitLayout::PerUnit {
+            // One directory holds the whole unit, so one rename takes it.
+            let directory = unit.profile.join("build").join(&unit.directory_name);
+            let bytes = unit_outputs(&directory)
+                .iter()
+                .fold(unit.bytes, |sum, output| sum.saturating_add(output.bytes));
+            sequence += 1;
+            let destination = staging.join(format!("{sequence:06}-{}-{}", unit.package, unit.hash));
+            if std::fs::rename(&directory, destination).is_ok() {
+                outcome.units += 1;
+                outcome.bytes = outcome.bytes.saturating_add(bytes);
+                outcome.staged.push(format!(
+                    "{}/build/{}",
+                    unit.profile_name, unit.directory_name
+                ));
+            }
+            continue;
+        }
         let outputs = outputs_by_profile
             .entry(unit.profile.clone())
             .or_insert_with(|| {
