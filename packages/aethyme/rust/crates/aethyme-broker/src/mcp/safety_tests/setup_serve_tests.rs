@@ -48,6 +48,9 @@ fn serve(host: &Host) -> Door {
     let port = crate::mcp::http::free_port().unwrap();
     let mut command = host.command(&["front-door", "serve", "--port", &port.to_string()]);
     block_sigterm(&mut command);
+    // `start` gives its child its own process group. Without one, the listener
+    // check alone refuses this process and hides the command-line check.
+    command.process_group(0);
     let mut child = command.spawn().unwrap();
     let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
     let ready = format!("listening on 127.0.0.1:{port}");
