@@ -241,6 +241,8 @@ mod review_rule_actions_cli;
 mod review_rule_comments_cli;
 #[path = "review_run_on_push_cli.rs"]
 mod review_run_on_push_cli;
+#[path = "review_run_steps_cli.rs"]
+mod review_run_steps_cli;
 #[path = "review_unknown_inputs_cli.rs"]
 mod review_unknown_inputs_cli;
 #[path = "service_protocol.rs"]
