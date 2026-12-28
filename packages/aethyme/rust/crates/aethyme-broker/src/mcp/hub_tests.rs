@@ -2006,6 +2006,9 @@ mod by_name {
                 ),
             };
             let hub = TestHub::start(|config| {
+                // These tests work between two clients. With the short default the
+                // hub ended first on a slow machine; dropping it still stops it.
+                config.empty_grace = Duration::from_secs(60);
                 config.accept_client_commands = false;
                 config.peers = Some(Arc::new(peer.clone()));
                 config.trusted = with_trust.then(|| TrustedAttach {
