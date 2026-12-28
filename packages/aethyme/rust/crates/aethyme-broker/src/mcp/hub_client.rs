@@ -33,6 +33,8 @@ mod connect_socket;
 mod hub_socket;
 mod launch;
 mod open_attach;
+#[cfg(test)]
+mod safety_tests;
 
 pub use attach_http::{HttpAttach, attach_http};
 pub use attach_stdio::{attach, replay_private};

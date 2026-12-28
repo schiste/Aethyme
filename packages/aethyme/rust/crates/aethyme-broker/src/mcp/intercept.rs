@@ -45,6 +45,8 @@ mod match_file;
 mod names;
 mod paths;
 mod run_shim;
+#[cfg(test)]
+mod run_shim_tests;
 mod shim_dir;
 mod shim_main;
 mod status;
