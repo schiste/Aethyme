@@ -98,7 +98,7 @@ fn a_container_run_that_prints_no_full_id_is_an_error() {
     let refused = fixture.refused(&["env", "up"], 1, "engine_error");
     assert_eq!(
         refused["message"],
-        "docker run printed \"abc123\", not a full container id"
+        "container engine: docker run printed \"abc123\", not a full container id"
     );
     // No identity was recorded, so nothing is stopped or removed.
     let changes = fixture.changes();
@@ -306,7 +306,7 @@ fn a_container_list_with_a_short_id_removes_nothing() {
     let refused = fixture.refused(&["env", "down", &env_id], 1, "engine_error");
     assert_eq!(
         refused["message"],
-        "docker printed a non-full container id \"abc123\""
+        "container engine: docker printed a non-full container id \"abc123\""
     );
     assert!(
         !fixture.changes().iter().any(|c| c.starts_with("rm ")),
