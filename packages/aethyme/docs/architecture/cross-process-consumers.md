@@ -5862,6 +5862,15 @@ Introduced 2026-11-17. This corrects the guarantee stated in the previous sectio
 
 Covered by `bounded_output.rs`, `auto_cleanup.rs` and `session_auto_close.rs` tests.
 
+### Trash deleter threads share one rate; failed commits name their cause
+
+Introduced 2026-12-28.
+
+- The deleter threads of a catch-up slice share the pace's rate among those still deleting. Each used to hold a fixed third, so a slice with one entry left ran at a third of the rate. The total never exceeds the pace. `checkout_trash_drain.initial_unlinks_per_second` is now the whole drain's rate (2000, not 1998, for `steady`), and a share taken over from a finished thread is not counted in `pace_changes`.
+- `broker commit` records `outcome_reason: "wrapped_command_failed"` (or `wrapped_command_signalled`) when `git commit` itself failed, a commit hook's refusal included, and Aethyme's own checks passed. It was `failed_unclassified`. Exit code and output are unchanged; `broker metrics` counts these under `wrapped_command_failures`, not `failures`.
+
+Covered by `checkout_trash.rs` and `broker/leases.rs` tests.
+
 ### Child output is read when it arrives
 
 Introduced 2026-12-28. Every bounded reader of a child's output waits on the pipes instead of sleeping a fixed time between reads. Durations of `subprocess_git`, `subprocess_other` and `git_child_by_operation` therefore drop for calls with long output, most of all in background-priority workers, where macOS stretches a 10 ms sleep to about 80 ms: the earlier figures counted those sleeps as child time and are not comparable. `child_exit_wait_slept` counts children that were still running 5 ms after closing their output, and so cost a timed sleep.

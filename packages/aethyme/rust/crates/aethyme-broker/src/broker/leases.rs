@@ -9,6 +9,7 @@ mod close_judgement;
 mod close_observations;
 mod close_waits;
 mod commit_args;
+mod commit_failure;
 mod decline_codes;
 mod decline_policy;
 mod directory_scan;
@@ -3208,6 +3209,37 @@ mod generic_guarded_exec_tests {
                 .contains(&"tracked.txt".to_owned()),
             "the staged edit must remain available for the user"
         );
+    }
+
+    /// A commit Git itself refuses (here: nothing staged) is the command's
+    /// own failure; one that also fails a broker check is not.
+    #[test]
+    fn a_commit_git_refuses_is_the_commands_own_failure() {
+        let (_repository, _storage, mut broker) = fixture();
+        let session = broker
+            .start_worktree("session-local commit with nothing staged", None)
+            .unwrap();
+        let worktree = PathBuf::from(&session.worktree_path)
+            .canonicalize()
+            .unwrap();
+        let mut report = broker
+            .guarded_commit_for_cli(
+                session.id,
+                &worktree,
+                &["-m".into(), "nothing staged".into()],
+                true,
+                false,
+                None,
+            )
+            .unwrap();
+        assert!(!report.ok);
+        assert!(!report.execution.command_success);
+        assert!(report.commit_command_failed_alone(), "{report:?}");
+        report.execution.ownership_ok = false;
+        assert!(!report.commit_command_failed_alone());
+        report.execution.ownership_ok = true;
+        report.post_commit_audit_complete = false;
+        assert!(!report.commit_command_failed_alone());
     }
 
     #[test]

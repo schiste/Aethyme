@@ -9,12 +9,15 @@ pub(super) struct UnlinkLimiter<'a> {
     pub(super) window: RateWindow,
     pub(super) sampled: Instant,
     pub(super) pace_changes: u64,
+    /// Threads sharing the rate when the window was last set.
+    pub(super) running: u32,
 }
 
 impl<'a> UnlinkLimiter<'a> {
     pub(super) fn new(pacer: &'a mut DrainPacer) -> Self {
         let now = Instant::now();
         Self {
+            running: pacer.share.running(),
             window: RateWindow::new(pacer.unlinks_per_second(), now),
             pacer,
             sampled: now,
@@ -31,6 +34,13 @@ impl<'a> UnlinkLimiter<'a> {
     /// Pace one unlink; `false` when the drain must stop now for memory
     /// pressure (only a yielding pacer asks that).
     pub(super) fn before_unlink(&mut self) -> bool {
+        let running = self.pacer.share.running();
+        if running != self.running {
+            // Another thread finished: its part of the rate is shared out.
+            // Not a pace change, which only the host's pressure makes.
+            self.running = running;
+            self.window = RateWindow::new(self.pacer.unlinks_per_second(), Instant::now());
+        }
         if self.sampled.elapsed() >= DELETER_PACE_RESAMPLE_EVERY {
             self.sampled = Instant::now();
             self.pacer.resample();
