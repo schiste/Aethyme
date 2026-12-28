@@ -105,6 +105,12 @@ impl Fixture {
             ),
         )
         .unwrap();
+        // What the commands themselves write must not make the checkout dirty.
+        std::fs::write(
+            root.join(".gitignore"),
+            "/.aethyme/*\n!/.aethyme/config.toml\n",
+        )
+        .unwrap();
         git(&root, &["init", "-q", "-b", "main"]);
         git(&root, &["add", "-A"]);
         git(&root, &["commit", "-qm", "init"]);
