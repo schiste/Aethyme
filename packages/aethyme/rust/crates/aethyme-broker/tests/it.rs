@@ -263,6 +263,8 @@ mod start_reuse_cli;
 mod start_task_overlap_cli;
 #[path = "status_compact_cli.rs"]
 mod status_compact_cli;
+#[path = "status_display_cli.rs"]
+mod status_display_cli;
 #[path = "status_metadata.rs"]
 mod status_metadata;
 #[path = "status_observation.rs"]
