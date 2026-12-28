@@ -55,11 +55,12 @@ mod worker_process;
 
 use discovery::{
     AdmissionDue, ArtifactCandidates, ArtifactExclusions, ArtifactScan, BoundedArtifactDiscovery,
-    artifact_witness_for_with_extras, collect_artifact_dirs_bounded,
+    artifact_witness_for_with_extras, canonical_worktrees, collect_artifact_dirs_bounded,
     collect_artifact_dirs_bounded_with_opaque_ignored_roots, collect_artifact_dirs_with_extras,
     collect_artifact_scan, collect_artifact_scan_until, days_between, declined_artifacts,
-    discover_ignored_directory_roots_bounded, is_real_directory, now_ms, overlaps_live_worktree,
-    recovery_archive_disposition, sum_inode_estimates,
+    discover_ignored_directory_roots_bounded, is_real_directory, now_ms,
+    overlaps_canonical_worktrees, overlaps_live_worktree, recovery_archive_disposition,
+    sum_inode_estimates,
 };
 #[cfg(test)]
 use discovery::{
@@ -191,17 +192,17 @@ use worker_lanes::{
 use worker_lanes::{
     AUTO_CHECKOUT_CLEANUP_FOREGROUND_RESERVE, AUTO_CHECKOUT_CLEANUP_WORKER_PASS_BUDGET,
     AUTO_COMPACT_BACKFILL_PAGE_SIZE, AUTO_COMPACT_BACKFILL_RETRY_MS,
-    AUTO_COMPACT_CHECKOUT_BATCH_SIZE, AUTO_COMPACT_CHECKOUT_RETRY_MS,
-    CLEANUP_COHORT_LAP_VERIFIED_KEY, CLEANUP_COHORT_UNRESOLVED_CURSOR_KEY,
-    CLEANUP_COHORT_UNRESOLVED_RETRIED_KEY, CLEANUP_COHORT_UNRESOLVED_RETRY_INTERVAL,
-    CLEANUP_COHORT_UNRESOLVED_RETRY_ROWS, CLEANUP_COHORT_UNRESOLVED_SCAN_ROWS,
-    COMPACT_INDEX_CATCH_UP_BUDGET, INLINE_PARTIAL_PASS_SPACING_MS,
-    PREPARATION_ROTATION_DEBT_PROBE_BUDGET, PREPARATION_ROTATION_DEBT_PROBE_MAX_ENTRIES,
-    SESSION_RETIREMENT_GC_LOCK_POLL, SESSION_RETIREMENT_GC_LOCK_WAIT,
-    SESSION_RETIREMENT_LOCK_BUSY_RETRY_MS, SESSION_RETIREMENT_WORKER_PASS_BUDGET,
-    SESSION_RETIREMENT_WORKER_RESERVE, SESSION_RETIREMENT_WORKER_RETRY_MS,
-    cleanup_cohort_full_lap_interval_ms, compact_checkout_pending_is_due, interval_elapsed,
-    last_artifact_sweep_lane, note_artifact_sweep_lane, run_compact_checkout_candidates,
+    AUTO_COMPACT_CHECKOUT_BATCH_SIZE, CLEANUP_COHORT_LAP_VERIFIED_KEY,
+    CLEANUP_COHORT_UNRESOLVED_CURSOR_KEY, CLEANUP_COHORT_UNRESOLVED_RETRIED_KEY,
+    CLEANUP_COHORT_UNRESOLVED_RETRY_INTERVAL, CLEANUP_COHORT_UNRESOLVED_RETRY_ROWS,
+    CLEANUP_COHORT_UNRESOLVED_SCAN_ROWS, COMPACT_INDEX_CATCH_UP_BUDGET,
+    INLINE_PARTIAL_PASS_SPACING_MS, PREPARATION_ROTATION_DEBT_PROBE_BUDGET,
+    PREPARATION_ROTATION_DEBT_PROBE_MAX_ENTRIES, SESSION_RETIREMENT_GC_LOCK_POLL,
+    SESSION_RETIREMENT_GC_LOCK_WAIT, SESSION_RETIREMENT_LOCK_BUSY_RETRY_MS,
+    SESSION_RETIREMENT_WORKER_PASS_BUDGET, SESSION_RETIREMENT_WORKER_RESERVE,
+    SESSION_RETIREMENT_WORKER_RETRY_MS, cleanup_cohort_full_lap_interval_ms,
+    compact_checkout_pending_is_due, interval_elapsed, last_artifact_sweep_lane,
+    note_artifact_sweep_lane, run_compact_checkout_candidates,
 };
 #[cfg(test)]
 use worker_process::host_deleter_lock_directory;
@@ -11264,7 +11265,17 @@ mod tests {
             &finished,
             std::slice::from_ref(&finished)
         ));
-        assert!(overlaps_live_worktree(&finished, &[nested_live]));
+        assert!(overlaps_live_worktree(
+            &finished,
+            std::slice::from_ref(&nested_live)
+        ));
+        // Resolved once for many roots, a live path spelled through a link
+        // still shelters the folder it names.
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(tmp.path().join("worktrees"), &link).unwrap();
+        let live = canonical_worktrees(&[link.join("finished/nested")]);
+        assert!(overlaps_canonical_worktrees(&finished, &live));
+        assert!(!overlaps_canonical_worktrees(&sibling, &live));
         assert!(!overlaps_live_worktree(&finished, &[sibling]));
         // A session adopted at an enclosing checkout does not shelter the
         // separate checkouts beneath it.

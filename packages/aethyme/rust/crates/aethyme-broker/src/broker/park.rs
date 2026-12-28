@@ -998,6 +998,31 @@ mod tests {
         assert_eq!(second.examined, 0, "{second:#?}");
     }
 
+    /// A move that keeps failing is not paid for on every run: the next pass
+    /// skips the session, leaves nothing for a soon rerun, and tries again
+    /// once the session's activity moves.
+    #[test]
+    fn a_failed_move_is_backed_off_until_activity_moves() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_owner, _storage, mut broker) = fixture();
+        let (session, worktree) = idle_pushed(&mut broker, "move keeps failing");
+        let pool = worktree.parent().unwrap().to_path_buf();
+        let original = std::fs::metadata(&pool).unwrap().permissions();
+        std::fs::set_permissions(&pool, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let first = pass(&mut broker);
+        std::fs::set_permissions(&pool, original).unwrap();
+        assert_eq!(first.refused.get("trash_refused"), Some(&1), "{first:#?}");
+        assert!(worktree.exists());
+        let second = pass(&mut broker);
+        assert_eq!(second.skipped_backoff, 1, "{second:#?}");
+        assert_eq!(second.examined, 0, "{second:#?}");
+        assert!(!second.more_remaining, "{second:#?}");
+        set_idle_since(&mut broker, &session, 9);
+        let third = pass(&mut broker);
+        assert_eq!(third.parked, 1, "{third:#?}");
+        crate::session_holder::set_process_use_snapshot_for_tests(None);
+    }
+
     /// Each refusal is counted under its own name, and the pass parks
     /// only the clean session.
     #[test]
@@ -1702,7 +1727,12 @@ mod tests {
         assert!(!broker.checkout_identity_proven(&session, &worktree, &head));
         let report = pass(&mut broker);
         assert_eq!(report.parked, 0, "{report:#?}");
+        assert_eq!(report.refused.get("trash_refused"), Some(&1));
         assert!(worktree.exists());
+        broker
+            .store()
+            .meta_set(CHECKOUT_PARK_REFUSED_KEY, "{}")
+            .unwrap();
         neuter_for_test(&[ParkCheck::IdentityProof]);
         let report = pass(&mut broker);
         neuter_for_test(&[]);

@@ -2457,3 +2457,65 @@ fn a_lease_database_that_cannot_be_opened_runs_no_step() {
     assert_eq!(counted.runs(), (0, 0));
     assert!(!counted.record_path().exists());
 }
+
+/// With `--json` stdout holds one JSON document, the report or the refusal,
+/// and what a step printed stays on stderr and in the step log. Without it a
+/// step's stdout is still the command's.
+#[test]
+fn json_preparation_keeps_step_output_off_stdout() {
+    let counted = Counted::new(
+        "mkdir -p node_modules && echo step-said-out && echo step-said-err >&2 \
+         && [ ! -e .aethyme/run/fail ]",
+    );
+    let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+
+    let prepared = counted.prepare();
+
+    assert!(prepared.status.success(), "{prepared:?}");
+    let report: serde_json::Value = serde_json::from_slice(&prepared.stdout)
+        .unwrap_or_else(|error| panic!("stdout is not one JSON document: {error}; {prepared:?}"));
+    assert_eq!(report["state"], "current", "{report}");
+    let stderr = text(&prepared.stderr);
+    assert!(
+        stderr.contains("step-said-out\n") && stderr.contains("step-said-err\n"),
+        "the step's output stays visible: {stderr}"
+    );
+    let mut logs = Vec::new();
+    find_step_logs(counted.temp.path(), &mut logs);
+    let log = std::fs::read_to_string(&logs[0]).unwrap();
+    assert!(
+        log.contains("--- stdout") && log.contains("step-said-out\n"),
+        "{log}"
+    );
+
+    // A failing step: the refusal is the one document.
+    let fail = counted.temp.path().join(".aethyme/run/fail");
+    std::fs::write(&fail, "").unwrap();
+    std::fs::write(counted.temp.path().join("Cargo.lock"), "changed\n").unwrap();
+    let failed = counted.prepare();
+    let message = failure_message(failed.clone());
+    assert!(message.contains("first"), "{message}");
+    assert!(text(&failed.stderr).contains("step-said-out\n"));
+
+    // For people nothing changed.
+    std::fs::remove_file(&fail).unwrap();
+    let shown = common::broker_cli(CLI, &["submit", "prepare", "--session", &counted.session])
+        .current_dir(counted.temp.path())
+        .env(
+            "AETHYME_HOST_STATE_DIR",
+            counted.temp.path().join("host-state"),
+        )
+        .env(
+            "AETHYME_HOST_CACHE_DIR",
+            counted.temp.path().join("host-cache"),
+        )
+        .output()
+        .unwrap();
+    assert!(shown.status.success(), "{shown:?}");
+    let stdout = text(&shown.stdout);
+    assert!(
+        stdout.contains("step-said-out\n") && stdout.contains("Preparation Current for session"),
+        "{shown:?}"
+    );
+    assert!(!text(&shown.stderr).contains("step-said-out"), "{shown:?}");
+}

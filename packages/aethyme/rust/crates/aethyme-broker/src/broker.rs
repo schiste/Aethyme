@@ -310,6 +310,9 @@ pub struct Broker {
     worktree_root_override: Option<PathBuf>,
     /// Exact executable implementing the private supervisor protocol for embedders.
     agent_supervisor_executable: Option<PathBuf>,
+    /// Where a preparation step's stdout is forwarded; stdout unless the
+    /// caller keeps its own stdout for one JSON document.
+    preparation_stdout: crate::preparation::step_output::Forward,
     /// Test-only host state directory for collaboration state (#660).
     collaboration_state_override: Option<PathBuf>,
     /// Set only while a bounded eligibility pass runs: the landing search

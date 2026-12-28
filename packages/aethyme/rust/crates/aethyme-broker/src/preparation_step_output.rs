@@ -3,7 +3,8 @@
 //! A step's stdout and stderr used to go straight to the terminal of whoever
 //! ran `prepare` and nowhere else, so a failed or interrupted install could
 //! not be attributed from any log. Each stream now passes through a pipe: the
-//! bytes are forwarded to the broker's own stdout and stderr as before, and
+//! bytes are forwarded to the broker's own stdout and stderr as before (both
+//! to stderr when stdout is kept for a JSON report, [`Forward`]), and
 //! the last [`TAIL_BYTES`] of each are kept. After every step the tails are
 //! written to one bounded log ([`LOG_MAX_BYTES`]) in the session's scratch
 //! directory, which is retired with the session, or beside the session's
@@ -23,6 +24,7 @@ mod log;
 mod tail;
 
 pub(crate) use capture::Capture;
+pub(crate) use capture::Forward;
 pub(crate) use capture::StepOutput;
 pub(crate) use capture::start;
 pub(crate) use log::bounded_log;
@@ -100,7 +102,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_child_writing_to_the_pipes_is_captured() {
-        let (capture, ends) = start().unwrap();
+        let (capture, ends) = start(Forward::Stdout).unwrap();
         let status = std::process::Command::new("sh")
             .args(["-c", "printf out; printf err >&2"])
             .stdout(ends.stdout)

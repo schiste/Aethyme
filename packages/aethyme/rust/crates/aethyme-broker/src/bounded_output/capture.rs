@@ -42,6 +42,7 @@ pub(super) fn owned_group_capture(
     let mut stderr = Vec::new();
     let mut stdout_closed = false;
     let mut stderr_closed = false;
+    let mut waiting = ExitWait::default();
     let mut last_stop_check = Instant::now();
     loop {
         if Instant::now() >= deadline {
@@ -134,6 +135,13 @@ pub(super) fn owned_group_capture(
                 stderr,
             })));
         }
-        std::thread::sleep(Duration::from_millis(10));
+        waiting.wait_for_output(
+            &[
+                (!stdout_closed).then_some(&stdout_reader as &dyn OutputPipe),
+                (!stderr_closed).then_some(&stderr_reader as &dyn OutputPipe),
+            ],
+            OUTPUT_WAIT,
+            deadline,
+        );
     }
 }

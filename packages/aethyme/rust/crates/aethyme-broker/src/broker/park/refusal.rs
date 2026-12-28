@@ -51,6 +51,10 @@ pub(crate) enum ParkRefusal {
     /// refusals (the refused map), which clears when the session's activity
     /// moves.
     CheckoutUnknownProducer,
+    /// The move into the trash failed and the checkout is still there. The
+    /// cause (an environment that cannot be destroyed, a folder that cannot
+    /// be renamed) usually outlasts a pass, and each attempt first pays for a
+    /// whole snapshot and holds the lifecycle claim, so it is backed off.
     TrashRefused,
     WorktreeState,
 }
@@ -164,6 +168,7 @@ impl ParkRefusal {
                 | Self::SnapshotTooLarge
                 | Self::SnapshotDeadline
                 | Self::CheckoutUnknownProducer
+                | Self::TrashRefused
         )
     }
 }

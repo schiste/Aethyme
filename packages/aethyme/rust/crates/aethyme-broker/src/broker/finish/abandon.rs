@@ -115,4 +115,25 @@ impl Broker {
         }
         Ok(report)
     }
+
+    /// Hold off submissions of this session while an explicit abandon closes
+    /// it: whether a submit already runs, and otherwise the lock that keeps
+    /// one from starting. Neither without an abandon.
+    pub(super) fn claim_submission_for_abandon(
+        &self,
+        session_id: i64,
+        abandon_reason: Option<&str>,
+    ) -> Result<(bool, Option<crate::file_lock::ExclusiveFileLock>), BrokerOpError> {
+        if abandon_reason.is_none() {
+            return Ok((false, None));
+        }
+        match crate::file_lock::ExclusiveFileLock::for_submission(&self.main_root, session_id) {
+            Ok(claim) => Ok((false, Some(claim))),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok((true, None)),
+            Err(source) => Err(BrokerOpError::OperationIo {
+                path: self.main_root.clone(),
+                source,
+            }),
+        }
+    }
 }
