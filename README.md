@@ -1,33 +1,53 @@
 # Aethyme
 
-> Local-first coordination and repository intelligence for AI coding agents.
+**Run several AI coding agents on one repository without them colliding.**
 
-Aethyme is a Rust-native CLI for running concurrent agent work safely in one
-repository. It gives each task an isolated worktree, tracks ownership and
-leases, runs repository-owned gates against the merged tree, and delivers
-verified work through GitHub pull requests. Its engine adds bounded,
-observable repository navigation when an agent needs context.
+[![Latest release](https://img.shields.io/github/v/release/schiste/Aethyme)](https://github.com/schiste/Aethyme/releases/latest)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-There is no hosted control plane to operate. Repository policy and broker state
-live in `.aethyme/`; the optional graph store is derived locally.
+Aethyme is a local-first command-line tool, written in Rust, that coordinates
+AI coding agents such as Claude Code and Codex. Each task gets its own Git
+worktree, and agents see who else is changing the same files. Before you merge,
+one command runs the repository's own checks on the *merged* result. Work is
+delivered through ordinary GitHub pull requests.
 
-## The product in three surfaces
+There is no hosted service and no account. Policy and state live in your
+repository's `.aethyme/` folder and in a per-user folder on your machine.
 
-| Surface | What it provides | Start with |
+**Status:** version 0.8, in active development, with frequent releases. Commands
+can still change between versions: read [UPGRADING.md](UPGRADING.md) and the
+[changelog](CHANGELOG.md) before a major jump.
+
+**Contents:** [What it does](#what-it-does) ·
+[When to use it](#when-to-use-it) · [Install](#install) ·
+[Quick start](#quick-start) · [How it works](#how-it-works) ·
+[Commands](#commands) · [Configuration](#configuration) ·
+[Data and network use](#data-and-network-use) ·
+[For AI agents reading this](#for-ai-agents-reading-this) ·
+[Architecture](#architecture) · [Development](#development) ·
+[Documentation](#documentation)
+
+## What it does
+
+| Area | What you get | Start with |
 | --- | --- | --- |
-| **Coordinate** | Sessions, worktrees, leases, gates, merge simulation, integration, handoffs, and guarded Git/GitHub operations. | `aethyme broker start --task "..." --short-name "..."` |
-| **Explore** | Deterministic repository orientation, bounded evidence, task context, graph queries, and verification targets. | `aethyme explore --repo . --request "..."` |
-| **Improve** | Readiness checks, repository-quality inspection, scorecards, and controlled autofixes. | `aethyme broker status readiness` |
+| **Coordinate** | One session and worktree per task, overlap warnings, checks on the simulated merge, draft pull requests, journaled Git and GitHub writes, handoffs and recovery. | `aethyme broker start --task "..." --short-name "..."` |
+| **Explore** | A ranked list of likely files with short source excerpts to verify, without any setup in the repository. | `aethyme explore --repo . --request "..."` |
+| **Environments** | Runnable environments per worktree, declared in one file, with ports and capacity reserved so they do not clash. | `aethyme env --help` |
+| **Host care** | A shared queue for heavy builds, and automatic cleanup of finished worktrees, build output and caches. | `aethyme storage status` |
+| **Improve** | Readiness checks, bounded quality reports and small automated fixes. | `aethyme broker status readiness` |
 
-The broker is the public front door. Explore and the lower-level graph and task
-commands are supporting repository intelligence for agents and operators.
+The broker (`aethyme broker`) is the main product. The rest supports it.
 
-## Why not plain worktrees?
+Optional or experimental, and off unless you turn them on: MCP server launching
+(`aethyme mcp`), reviewed product knowledge (`aethyme knowledge`), collaboration
+records (`aethyme collab`) and the symbol graph (`aethyme graph`).
 
-`git worktree` plus pull requests, or Claude Code's native worktree isolation,
-already give each agent its own checkout. That solves "two agents editing one
-directory". It does not solve what happens when their work meets. The broker
-adds that part:
+## When to use it
+
+`git worktree` with pull requests, or Claude Code's native worktree isolation,
+already gives each agent its own checkout. That solves "two agents editing one
+directory". Aethyme adds what happens when their work meets:
 
 | Concern | `git worktree` + PRs | Claude Code native worktrees | Aethyme broker |
 | --- | --- | --- | --- |
@@ -38,288 +58,279 @@ adds that part:
 | Serialized, journaled Git/GitHub writes | no | no | `broker advanced git` / `broker advanced gh` queue per repository and journal each write; an unknown remote outcome fails closed until `broker advanced operations reconcile` |
 | Recovery after conflicts or crashes | manual | manual | conflict notices with exact rebase steps (`.aethyme/broker-action-required.md`), `broker unblock`, `broker finish cleanup` with provenance checks |
 
-You do **not** need the broker when:
+You do **not** need it when:
 
-- one agent works at a time, in which case a plain branch or worktree is simpler;
-- there are no shared gates, so merged-tree verification has nothing to run;
-- every change already goes through a PR whose CI you trust, and agents never
-  touch the same files concurrently.
+- one agent works at a time: a plain branch or worktree is simpler;
+- the repository has no shared checks, so there is nothing to run on the merge;
+- every change already goes through a pull request whose CI you trust, and
+  agents never touch the same files at the same time.
 
-The broker costs a local SQLite database, one worktree per session, and a
-submit step that runs gates. It pays off when several agents share one
-repository and its gates, and when an unverified merge or a duplicated push
-is expensive.
+It costs a local SQLite database, one worktree per session and a step that runs
+your checks. It pays off when an unverified merge or a duplicated push is
+expensive.
 
-## Quick start
+It is a guardrail for cooperating agents, **not a sandbox**: an agent with a
+shell can bypass it. See the [threat model](SECURITY.md#threat-model).
 
-### 1. Install the Rust binaries
+## Install
 
-Supported release targets are Apple Silicon macOS, x86-64 and
-arm64 Linux (glibc), x86-64 Linux (musl, static, for Alpine and other
-non-glibc distributions), and Windows x64. A release contains the paired
-`aethyme` router and `aethyme-engine-cli` engine binary.
+You need Git 2.38 or later. The GitHub CLI (`gh`), signed in, is needed for
+pull requests.
 
-Intel Macs: 0.8.288 is the last version with a release build. An installed
-copy keeps working, and `install.sh --version 0.8.288` from that release
-installs it. To run a newer version, build both binaries from a clone of this
-repository:
-
-```bash
-cargo install --locked --path packages/aethyme/rust/crates/aethyme-cli
-cargo install --locked --path packages/aethyme/rust/crates/aethyme-engine
-```
-
-On arm64 Linux, only the glibc build exists; there is no arm64 musl archive,
-so Alpine and other non-glibc arm64 systems are not supported. Every release
-smoke-tests the arm64 archive on a native GitHub `ubuntu-24.04-arm` runner
-(`broker quick-test` and a graph refresh) before it is published, and pull
-requests that touch the installer, updater or release inputs also run the
-installer, update, rollback, two-worktree and host-lock tests there. Rollback
-works as on every other target: `aethyme update execute` keeps the previous
-binary pair as the single rollback bundle, and a failed download, checksum,
-staged smoke or activation leaves or restores the earlier pair.
-
-On Windows, download the `x86_64-pc-windows-msvc` zip and its Sigstore bundle
-(`<zip>.sigstore.json`) from the same GitHub release, and verify the archive
-before extracting the pair. The zip is signed on its own rather than listed in
-`release-manifest.json`, which every released `aethyme update` validates and
-which therefore lists tarballs only:
-
-~~~
-$tag = "v<version>"   # replace with the release tag you downloaded
-$archive = "aethyme-$tag-x86_64-pc-windows-msvc.zip"
-cosign verify-blob --bundle "$archive.sigstore.json" --certificate-identity "https://github.com/schiste/Aethyme/.github/workflows/release.yml@refs/tags/$tag" --certificate-oidc-issuer https://token.actions.githubusercontent.com $archive
-if ($LASTEXITCODE -ne 0) { throw "Windows release archive signature does not verify" }
-$install = Join-Path (Join-Path $env:LOCALAPPDATA "Aethyme") "bin"
-New-Item -ItemType Directory -Force -Path $install | Out-Null
-Expand-Archive -LiteralPath $archive -DestinationPath $install -Force
-$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-$pathEntries = @($userPath -split ";" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-if ($pathEntries -notcontains $install) {
-  [Environment]::SetEnvironmentVariable("Path", ((@($pathEntries) + $install) -join ";"), "User")
-}
-~~~
-
-Open a new terminal, then run aethyme --version and aethyme-engine-cli --version.
-Native Explore and graph navigation work when the repository has committed
-graph fragments under .aethyme/graph. Build the local store with
-aethyme-engine-cli index --repo <path>. Windows phase 1 does not generate
-committed fragments; generate them through the graph refresh workflow on a
-supported platform and commit them first.
-aethyme deploy --generated-only writes generated repository guidance. Broker
-commands and broker-backed graph lifecycle operations are not yet supported on
-Windows; use WSL2 for those workflows. See
-[docs/architecture/windows-port.md](packages/aethyme/docs/architecture/windows-port.md)
-for the phase boundary.
+| Platform | Homebrew | Installer script | Notes |
+| --- | --- | --- | --- |
+| macOS, Apple Silicon | yes | yes | |
+| Linux x86-64, glibc | yes | yes | |
+| Linux arm64, glibc | yes | yes | no musl build |
+| Linux x86-64, musl (Alpine) | no | yes | static binary |
+| Windows x64 | no | no | zip archive; no broker commands yet, use WSL2 for those |
+| macOS, Intel | no | 0.8.288 only | build newer versions from source |
 
 With Homebrew:
 
 ```bash
 brew install schiste/tap/aethyme
-aethyme --version
-aethyme-engine-cli --version
 ```
 
-The tap formula (Apple Silicon macOS, and glibc Linux on Intel and ARM) is
-updated by the release workflow for every stable release.
-
-Without Homebrew, use the installer. It picks the archive for your platform,
-including the musl build where `ldd` reports musl, and checks it against the
-release manifest's SHA-256:
+Or with the installer, which picks the right archive and checks its SHA-256:
 
 ```bash
 curl -fsSL https://github.com/schiste/Aethyme/releases/latest/download/install.sh | sh
+```
+
+Check that both programs are there and print the same version:
+
+```bash
 aethyme --version
 aethyme-engine-cli --version
 ```
 
-When `cosign` (Cosign 3) is on `PATH`, the installer also verifies the
-release manifest's keyless Sigstore signature against this repository's
-release workflow before installing, and stops if it fails. Without cosign it
-prints a one-line note and continues on checksums alone. `--no-verify-signature`
-skips the signature check. For the strictest installation, download and review
-`install.sh`, then run it with `--require-signature`: it fails when cosign is
-missing and also checks the installer file itself against the signed manifest
-(`--verify-signature` is the older spelling of the same flag). Installer users can review
-updates explicitly with `aethyme update check`, `aethyme update plan`, and
-`aethyme update execute --confirm <manifest-sha256>`.
+**Updates.** Copies installed by the script update themselves in the background;
+set `AETHYME_AUTO_UPDATE=off` to stop that and use `aethyme update plan`
+instead. Homebrew copies are updated with `brew upgrade aethyme`.
 
-Contributors can install from this checkout instead:
+The [installation guide](packages/aethyme/docs/getting-started/installation.md)
+covers signature checks, Windows, Intel Macs, building from source and rollback.
+
+## Quick start
+
+### 1. Try it safely
 
 ```bash
-cargo install --locked --path packages/aethyme/rust/crates/aethyme-cli
-cargo install --locked --path packages/aethyme/rust/crates/aethyme-engine
+aethyme broker quick-test
 ```
 
-### 2. Enroll a repository
+This runs the whole loop in a disposable repository and removes it afterwards.
 
-Aethyme is installed once per machine and deployed separately into each
-repository. For a reviewed, shared enrollment, plan against the exact remote
-default branch and authorize the printed digest:
+### 2. Look around a repository
+
+No setup is needed:
 
 ```bash
 cd /path/to/your-repo
+aethyme explore --repo . --request "Where are login sessions validated?" --format brief
+```
+
+The answer ranks files by text match. Treat it as a pointer and read the lines
+it names.
+
+### 3. Enroll the repository
+
+Aethyme is installed once per machine and set up separately in each repository.
+Review the plan, then confirm its digest:
+
+```bash
 aethyme deploy plan --repo . --diff
 aethyme deploy execute --repo . --confirm <plan-sha256>
 aethyme deploy verify --repo .
 ```
 
-The plan is read-only. Execution applies only the reviewed policy, broker
-configuration, gates, generated agent guidance, and hooks; it publishes through
-the broker and refuses if the reviewed repository state has changed.
+The plan changes nothing. `execute` publishes the reviewed policy, checks, agent
+guidance and hooks through the broker, and refuses if the repository has changed
+since the review.
 
-For an intentionally offline/manual enrollment, use the non-publishing path:
+Two other ways to enroll:
 
-```bash
-aethyme deploy --repo .
-aethyme deploy verify --repo .
-```
+- `aethyme deploy --repo .` prepares the files and leaves publishing to you.
+- `aethyme deploy --local-only --repo .` keeps everything out of the shared
+  repository, after a small committed bridge. See the
+  [deployment guide](packages/aethyme/docs/guides/repository-deployment.md).
 
-To keep the full policy clone-local, first commit the inert bridge and then
-activate local-only deployment:
+To connect Claude Code or Codex, so that they get coordination updates by
+themselves, run `aethyme plugin install`.
 
-```bash
-aethyme deploy bridge --repo .
-git add AGENTS.md CLAUDE.md
-git commit -m "docs: add optional local Aethyme bridge"
-aethyme deploy --local-only --repo .
-aethyme deploy verify --local-only --repo .
-```
-
-Graph support is opt-in and canonical. Enable it with
-`aethyme deploy --repo . --with-graph`, commit the enrollment, then follow the
-[graph refresh guide](packages/aethyme/docs/guides/graph-refresh.md). Ordinary
-and local-only deployment remain graph-free.
-
-Prove the local broker loop before starting real work:
+### 4. Run a task
 
 ```bash
-aethyme broker quick-test
-aethyme broker advanced verify-loop
-```
-
-`quick-test` uses a disposable repository. `verify-loop` also reports which
-integration tip was tested and detects movement during the check.
-
-### 3. Coordinate a task
-
-```bash
-aethyme broker status
-aethyme broker start --task "Describe the task" --short-name "Short label"
-# Change into the worktree printed by `broker start`.
-aethyme broker submit prepare status --session <id> --json
-# Follow next_action before running commands that need dependencies.
-aethyme broker advanced leases claim path/to/area --session <id>
-# Edit, test, and commit in that worktree.
-aethyme broker push --session <id> --pr
-aethyme broker submit --session <id>
-# Merge the pull request on GitHub, then:
+aethyme broker start --task "Fix the login timeout" --short-name "login timeout"
+# Change into the worktree it prints. Edit, test and commit there.
+aethyme broker push --session <id> --pr      # push the branch, open a draft PR
+aethyme broker submit --session <id>         # run the checks on the simulated merge
+# Review and merge the pull request on GitHub, then:
 aethyme broker finish --session <id>
 ```
 
-Use `aethyme broker start --adopt --task "..." --short-name "Short label"` for an existing dedicated worktree. Every new registration and reuse needs a concise `--short-name`; Chau7 tabs with a matching identity are renamed to `<session-id> - <short-name>`. If Chau7 is unavailable or cannot identify one tab safely, the session remains registered and the CLI reports the rename result.
-Run broad commands through `aethyme broker advanced exec --session <id> -- ...`; use
-`aethyme broker advanced git` and `aethyme broker advanced gh` for coordinated Git or GitHub
-mutations. Only committed work can be submitted.
+`submit` verifies; it never publishes or merges. A new worktree may not have its
+dependencies installed: `aethyme broker submit prepare status --session <id>`
+says what to do. If you already have a dedicated worktree, use
+`aethyme broker start --adopt`.
 
-`broker submit` simulates the merge, selects the affected repository gates,
-and reports whether the work verifies. It never publishes or merges changes.
-Work lands when the pull request opened by `broker push --pr` is merged on
-GitHub. The broker ignores legacy promotion modes.
+## How it works
 
-## Explore a repository
-
-`aethyme explore` is the bounded navigation path for agents. It runs through
-the Rust engine, starts the paired local engine daemon when needed, and
-returns candidate files, evidence, verification steps, confidence, and
-observability. If the optional graph is unavailable, it returns a degraded
-result that must be verified before it is treated as an answer.
-
-For the full agent-oriented loop, keep one saved `answer-json` result and feed
-that same file to both readers:
-
-```bash
-AETHYME_JSON="$(mktemp -t aethyme-explore.XXXXXX.json)"
-aethyme explore \
-  --repo "$PWD" \
-  --request "Find the files responsible for this behavior" \
-  --format answer-json \
-  --show-observability \
-  --depth 0 > "$AETHYME_JSON"
-aethyme explore-summary --from "$AETHYME_JSON"
-aethyme verify-targets \
-  --repo "$PWD" \
-  --from "$AETHYME_JSON" \
-  --max-targets 2 \
-  --max-lines 80
+```mermaid
+flowchart LR
+  A[start: session and worktree] --> B[edit and commit]
+  B --> C[push: branch and draft PR]
+  C --> D[submit: simulate the merge, run affected checks]
+  D -->|checks fail or conflict| B
+  D -->|verified| E[merge the PR on GitHub]
+  E --> F[finish: close the session, clean up]
 ```
 
-Lower-level commands are available for focused work:
+- **Session:** one task, with its own branch and worktree outside your main
+  checkout.
+- **Lease:** a note that a session is working on a path. Overlaps warn; they do
+  not block. Use `aethyme broker advanced exec` to enforce a write scope.
+- **Gate:** a check your repository declares in `.aethyme/gates.toml`, such as a
+  test or lint command. `submit` runs the ones the change affects, on the merge
+  of your work with the current default branch. Gates are read from the base, so
+  a change cannot weaken the checks that judge it.
+- **Coordinated writes:** `aethyme broker advanced git` and `gh` queue and journal
+  shared changes. If the outcome of a remote write is unknown, for example after
+  a crash, the broker stops until you reconcile it rather than retrying blindly.
+- **Cleanup:** a finished session's worktree is removed only when its work is
+  proven to exist elsewhere. When the broker cannot prove that, it keeps the
+  worktree and says why.
 
-```bash
-aethyme graph callers /path/to/repo <target> --json-output
-aethyme task pack --repo /path/to/repo --task "Explain this area" --json-output
-aethyme intents --request "Find public functions with no outside callers" --format compact-json
-```
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `aethyme broker status` | Sessions, overlaps, blockers and what to do next |
+| `aethyme broker start` | Start a task, or adopt or reuse a worktree |
+| `aethyme broker push --pr` | Push the session's branch and open a draft PR |
+| `aethyme broker submit` | Check the simulated merge |
+| `aethyme broker sync` | Catch up with the default branch when that is safe |
+| `aethyme broker finish` | Close a session |
+| `aethyme broker unblock` | List or clear blockers |
+| `aethyme broker gc plan` | Preview a cleanup; `gc apply` needs the plan's digest |
+| `aethyme explore` | Find where to look in a repository |
+| `aethyme env` | Runnable environments per worktree |
+| `aethyme deploy`, `aethyme upgrade` | Set up a repository, or migrate it to a newer version |
+| `aethyme update` | Update the installed programs |
+
+`aethyme --help` lists everything, and `aethyme broker <verb> --help` gives the
+exact options. Most commands accept `--json`, which is the better choice for
+scripts and agents. The [CLI reference](packages/aethyme/docs/reference/cli.md)
+has the details and the [JSON contracts](docs/json-contracts.md) say which
+output is stable.
+
+## Configuration
+
+| File in your repository | What it controls |
+| --- | --- |
+| `.aethyme/config.toml` | Broker policy: leases, delivery, review rules, cleanup |
+| `.aethyme/gates.toml` | The checks to run, and which paths trigger them |
+| `.aethyme/prepare.toml` | How a fresh worktree installs its dependencies |
+| `.aethyme/environments.toml` | Runnable environments (optional) |
+| `.aethyme/overrides/` | Your additions to the generated `AGENTS.md` and `CLAUDE.md` |
+
+Treat `gates.toml` in a repository you cloned like a Makefile: read it before
+running it, because gates run with your user's full access.
+
+## Data and network use
+
+- Aethyme has no server of its own. It talks to your Git remote, to GitHub (also
+  through `gh`), and to this repository's releases to look for updates.
+- Command timings are written to `.aethyme/logs/` on your machine.
+- Problem reports are saved locally and filed only after you confirm the exact
+  text. See [report capture](packages/aethyme/docs/guides/report-capture.md).
+- **On by default:** finished Codex and Claude Code transcripts are compressed
+  and moved to an archive after some days without activity, following a 24-hour
+  notice. `aethyme transcripts disable` turns this off, and
+  `aethyme transcripts restore` brings one back.
+- Your gates, environments and agents make their own network calls.
+
+## For AI agents reading this
+
+- The plain-text version of this page is
+  `https://raw.githubusercontent.com/schiste/Aethyme/main/README.md`.
+- [`llms.txt`](llms.txt) is a short index with direct links to the main
+  documents. Use it instead of browsing folders: GitHub's `robots.txt` asks AI
+  crawlers not to open `/tree/`, `/raw/` and `/commits/` pages on `github.com`.
+- **Working in a repository that uses Aethyme?** Read its `AGENTS.md` or
+  `CLAUDE.md` first, then run `aethyme broker status --json`. Start a session
+  before editing and stay in the worktree it gives you.
+- Prefer `--json` and read the `next_action` fields. Do not hide warnings with
+  `grep`, `head` or `2>/dev/null`.
 
 ## Architecture
 
-The shipped product lives in the Rust workspace at
-[`packages/aethyme/rust`](packages/aethyme/rust):
+The product is a Rust workspace in [`packages/aethyme/rust`](packages/aethyme/rust):
 
 | Component | Responsibility |
 | --- | --- |
-| `aethyme` / `aethyme-cli` | The single native command entrypoint and router. |
-| `aethyme-broker` | Sessions, external worktrees, leases, gates, merge queue, integration, events, reports, and publication coordination. |
-| `aethyme-engine` | Repository mapping, graph storage and traversal, Explore, and deterministic task-context packs. |
-| `aethyme-enhance` | Repository deployment, generated agent guidance, skills, hooks, and experience artifacts. |
-| `aethyme-quality` | Readiness, repository-quality analysis, scorecards, and controlled autofix behavior. |
-| `aethyme-engine-cli` | The paired local engine-daemon binary used by the router. |
+| `aethyme-cli` | The `aethyme` program: the single entry point |
+| `aethyme-broker` | Sessions, worktrees, leases, gates, coordinated writes, environments, cleanup |
+| `aethyme-engine` | Repository search, the optional graph and task context; also the `aethyme-engine-cli` program |
+| `aethyme-enhance` | Repository setup, generated agent guidance, skills and hooks |
+| `aethyme-quality` | Quality analysis and automated fixes |
 
-The shipped product path is 100% Rust: it needs no Python runtime, virtual
-environment, or pip installation. `packages/aethyme-eval` is a deliberately
-separate Python acceptance harness and does not belong to the product runtime.
-The old `python -m src.cli` path was removed and has no compatibility shim.
+The product needs no Python. `packages/aethyme-eval` is a separate Python test
+harness and is not shipped.
 
 ## Development
 
+The Rust version is pinned in [`rust-toolchain.toml`](rust-toolchain.toml).
 From the repository root:
 
 ```bash
-packages/aethyme/scripts/with-host-capacity.sh -- cargo build --manifest-path packages/aethyme/rust/Cargo.toml --workspace
-packages/aethyme/scripts/with-host-capacity.sh -- cargo test --manifest-path packages/aethyme/rust/Cargo.toml --workspace
+cargo build --manifest-path packages/aethyme/rust/Cargo.toml --workspace
+cargo test --manifest-path packages/aethyme/rust/Cargo.toml -p aethyme-broker <filter>
 cargo fmt --manifest-path packages/aethyme/rust/Cargo.toml --all -- --check
-packages/aethyme/scripts/with-host-capacity.sh -- cargo clippy --manifest-path packages/aethyme/rust/Cargo.toml --workspace --all-targets
+cargo clippy --manifest-path packages/aethyme/rust/Cargo.toml --workspace --all-targets
 ```
 
-The workspace test command above is the product test story. It includes unit tests,
-implementation-blind CLI suites that drive the built binaries, and repository
-hygiene tests for docs, templates, and contracts. See the
-[testing guide](packages/aethyme/docs/guides/testing.md) for the suite layout.
-
-When a binary update changes repository policy or embedded migrations, review
-the repository separately with `aethyme upgrade plan --repo . --diff`; binary
-updates and repository upgrades are intentionally independent.
+The full suite is large, so run the tests for what you changed and leave the rest
+to CI. If agents share your machine, put
+`packages/aethyme/scripts/with-host-capacity.sh --` before heavy commands so that
+they queue. See [CONTRIBUTING.md](CONTRIBUTING.md) and the
+[testing guide](packages/aethyme/docs/guides/testing.md).
 
 ## Documentation
 
-- [Public product surface](docs/product-surface.md) — canonical user journeys and command tiers.
-- [Repository deployment contract](packages/aethyme/docs/guides/repository-deployment.md) — reviewed enrollment, local-only mode, and recovery.
-- [Broker workflows](packages/aethyme/docs/guides/broker-workflows.md) — preparation, leases, gate evidence, reuse, handoffs, and recovery.
-- [CLI reference](packages/aethyme/docs/reference/cli.md) — command and contract details.
-- [Graph refresh guide](packages/aethyme/docs/guides/graph-refresh.md) — opt-in committed graph artifacts and local materialization.
-- [Contributing](CONTRIBUTING.md) — development setup and contribution expectations.
-- [Changelog](CHANGELOG.md) — user-visible release history.
+**Start here**
 
-## Security, support, and license
+- [Quick start, step by step](packages/aethyme/docs/getting-started/quickstart.md)
+- [Installation](packages/aethyme/docs/getting-started/installation.md)
+- [Product surface](docs/product-surface.md): which commands are stable
+- [Troubleshooting](packages/aethyme/docs/guides/troubleshooting.md)
 
-- [Security policy](SECURITY.md)
-- [Support](SUPPORT.md)
-- [Code of conduct](CODE_OF_CONDUCT.md)
-- [Governance](GOVERNANCE.md)
+**Guides**
+
+- [Broker workflows](packages/aethyme/docs/guides/broker-workflows.md)
+- [Repository deployment](packages/aethyme/docs/guides/repository-deployment.md) and [upgrades](packages/aethyme/docs/guides/repository-upgrades.md)
+- [Review routing](packages/aethyme/docs/guides/review-routing.md)
+- [Sharing a machine between agents](packages/aethyme/docs/guides/host-resource-coordination.md)
+- [Worktree cleanup](packages/aethyme/docs/guides/worktree-cleanup.md)
+- [Reaching environments](packages/aethyme/docs/guides/environments-proxy.md)
+- [MCP servers](packages/aethyme/docs/guides/mcp-servers.md)
+- [Graph refresh](packages/aethyme/docs/guides/graph-refresh.md) (experimental)
+
+**Reference**
+
+- [CLI reference](packages/aethyme/docs/reference/cli.md)
+- [JSON contracts](docs/json-contracts.md) and [event contract](docs/events-contract.md)
+- [Changelog](CHANGELOG.md) and [upgrading](UPGRADING.md)
+
+## Help, security and license
+
+- Questions and bugs: [open an issue](https://github.com/schiste/Aethyme/issues), after a look at [SUPPORT.md](SUPPORT.md).
+- Vulnerabilities: follow the [security policy](SECURITY.md); do not post exploit details in public.
+- Contributions: [CONTRIBUTING.md](CONTRIBUTING.md), [code of conduct](CODE_OF_CONDUCT.md), [governance](GOVERNANCE.md).
 
 Aethyme is licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE)
-for attribution information.
+for attribution.
 
 <!-- AETHYME:BEGIN skill-learning -->
 

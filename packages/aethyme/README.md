@@ -1,6 +1,9 @@
 # Aethyme Core
 
-Last Updated: 2026-08-23
+Last Updated: 2026-12-28
+
+New here? Start with the [top-level README](../../README.md). This page is for
+contributors to the package.
 
 Aethyme Core is the deterministic repository tooling product in this repository.
 
@@ -151,7 +154,6 @@ This local path is the shortest route to proving:
 
 Runtime notes:
 
-- the Python layer now executes a built Rust binary rather than `cargo run` for every call
 - `aethyme deploy plan --repo <path> --diff` plus digest-confirmed `deploy execute` is the atomic public first-enrollment path; it plans from the exact remote default tree, preserves pre-enrollment refs, uses isolated broker submission and ship, verifies publication, and synchronizes local main only by a clean fast-forward
 - `aethyme deploy --repo <path>` remains the offline/manual repository-enrollment preparation path; it composes broker scaffold, gate drafting, agent-policy deployment, verification, and certification without publishing
 - graph support is opt-in through canonical `deploy --with-graph`; ordinary and local-only deployment generate no graph artifacts, and every clone materializes its ignored query store explicitly
