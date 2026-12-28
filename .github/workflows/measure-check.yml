@@ -10,38 +10,41 @@ env:
   CARGO_NET_RETRY: "10"
   CARGO_INCREMENTAL: "0"
 jobs:
-  bisect:
+  shard:
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: v0.8.295, ref: 2a0f1f11d14525ab129d73857cbccf10df1176c7 }
-          - { name: after-2826, ref: e44fc71a7d }
-          - { name: after-2813, ref: 5c549b9ae6 }
-          - { name: after-2818, ref: bb7b019134 }
-          - { name: after-2831, ref: 7cf34e7529 }
+          - { name: before-2818, ref: 5c549b9ae6, shim: "" }
+          - { name: with-2818, ref: bb7b019134, shim: "" }
+          - { name: with-2818-old-shim, ref: bb7b019134, shim: 5c549b9ae6 }
+          - { name: no-supervise, ref: a9f2cc376a, shim: "" }
+    env: { CARGO_PROFILE_DEV_DEBUG: "0", CARGO_PROFILE_TEST_DEBUG: "0", CARGO_INCREMENTAL: "0" }
+    defaults: { run: { working-directory: packages/aethyme/rust } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { fetch-depth: 0, persist-credentials: false }
-      - name: Check out the commit
-        run: git checkout -q "$REF" && git log --oneline -1
-        env: { REF: "${{ matrix.ref }}" }
-      - name: Build
-        working-directory: packages/aethyme/rust
-        env: { CARGO_INCREMENTAL: "0", CARGO_PROFILE_DEV_DEBUG: "0" }
+      - name: Check out the version
+        working-directory: .
+        env: { REF: "${{ matrix.ref }}", SHIM: "${{ matrix.shim }}" }
         run: |
-          git config --global user.name probe; git config --global user.email probe@example.invalid
-          cargo test --locked -p aethyme-broker --test it --no-run
-      - name: Time six tests alone, three times each
-        working-directory: packages/aethyme/rust
-        env: { CARGO_INCREMENTAL: "0", CARGO_PROFILE_DEV_DEBUG: "0" }
+          git checkout -q "$REF"
+          [ -z "$SHIM" ] || git checkout -q "$SHIM" -- packages/aethyme/rust/crates/aethyme-broker/src/bin/broker-cli-shim.rs
+          git log --oneline -1; git status --short
+      - uses: ./.github/actions/setup-rust-toolchain
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with: { tool: cargo-nextest@0.9.146 }
+      - run: ../scripts/test-like-ci.sh --archive "$RUNNER_TEMP/a.tar.zst"
+      - uses: ./.github/actions/setup-test-jujutsu
+      - name: Run shard 5 and watch the machine
         run: |
-          for t in session_freshen_cli::a_failed_fetch_warns_and_the_push_proceeds_unfreshened session_freshen_cli::a_dirty_worktree_skips_freshening_with_a_notice_and_still_pushes merge_e2e::repo_without_gates_is_a_pure_conflict_manager preparation_cli::a_step_that_leaves_no_usable_output_is_never_recorded_as_ready review_cli::review_cli_requires_submission_revalidates_evidence_and_unlocks_once merge_e2e::queued_submit::an_idle_pool_never_registers_a_ticket_and_one_waiter_needs_no_peer; do
-            for n in 1 2 3; do
-              r="$(cargo test --locked -q -p aethyme-broker --test it -- --exact "$t" 2>&1 | grep -E '^test result' || true)"
-              echo "TIMED $t $n $r"
-            done
-          done
+          echo "SIZE $(stat -c '%s %n' target/debug/broker-cli-shim)"
+          ( while sleep 5; do
+              echo "WATCH $(date +%T) load $(cut -d' ' -f1-4 /proc/loadavg) $(grep -E '^cpu ' /proc/stat) memfree $(awk '/MemAvailable/{print $2}' /proc/meminfo)"
+              ps -eo etimes,time,args --sort=-etimes | grep -E 'broker-cli-shim|/it-' | grep -vE 'grep' | awk '{e=$1; $1=""; $2=""; sub(/.*\/broker-cli-shim/,"shim"); sub(/.*\/it-[0-9a-f]+/,"it"); print (e>20?"old ":"new ") substr($0,1,60)}' | sed -E 's#/[^ ]+#P#g; s/[0-9]+/N/g' | sort | uniq -c | sort -rn | head -8 | sed 's/^/PROC /'
+            done ) > "$RUNNER_TEMP/watch.txt" 2>&1 &
+          ../scripts/test-like-ci.sh --from-archive "$RUNNER_TEMP/a.tar.zst" --partition "plan:5/10" || true
+          cat "$RUNNER_TEMP/watch.txt"
