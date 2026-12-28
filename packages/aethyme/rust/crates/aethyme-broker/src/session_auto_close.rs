@@ -7282,4 +7282,59 @@ mod lane_tests {
         let (outcome, _) = close(&mut broker);
         assert_eq!(outcome, crate::broker::AbandonedSessionCloseOutcome::Closed);
     }
+
+    /// A gate still running keeps a session whose gone holder had no task
+    /// lease, in the abandonment window and in the landed lane; a record left
+    /// by a gate whose processes are gone does not.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_running_gate_keeps_a_session_of_a_legacy_gone_holder() {
+        use crate::broker::AbandonedSessionCloseOutcome as Outcome;
+        use crate::broker::AbandonmentKeepReason as Reason;
+        use std::os::unix::process::CommandExt as _;
+        let lanes: [(&str, bool, CloseLane); 2] = [
+            ("abandoned", false, close_abandoned_directly),
+            ("landed", true, close_landed_directly),
+        ];
+        for (lane, merge, close) in lanes {
+            let (_owner, _storage, mut broker) = fixture("");
+            let (session, worktree) = session(&mut broker, lane, merge);
+            quiet(&mut broker, &session, 80);
+            let run_dir = crate::gates::running_dir(broker.main_root());
+            std::fs::create_dir_all(&run_dir).unwrap();
+            let pidfile = run_dir.join(format!("{}-fixture.pid", session.id));
+            // SAFETY: getpgrp only reads this process's group id.
+            let live = unsafe { libc::getpgrp() };
+            std::fs::write(&pidfile, format!("{live} fixture-tree\n")).unwrap();
+
+            let mut table = gone_holder_table(&broker, &session);
+            let outcome = close(&mut broker, &session, &mut table);
+
+            assert_eq!(
+                (outcome, table.keep_reason()),
+                (Outcome::OperationActive, Some(Reason::GateRunning)),
+                "{lane}: a running gate keeps the session"
+            );
+            assert!(is_open(&broker, session.id), "{lane}");
+            assert!(worktree.is_dir(), "{lane}");
+
+            // The gate died and left its record.
+            let mut gate = Command::new("true").process_group(0).spawn().unwrap();
+            let gone = i32::try_from(gate.id()).unwrap();
+            gate.wait().unwrap();
+            assert!(crate::gates::gate_process_group_absent(gone));
+            std::fs::write(&pidfile, format!("{gone} fixture-tree\n")).unwrap();
+
+            let mut table = gone_holder_table(&broker, &session);
+            let outcome = close(&mut broker, &session, &mut table);
+
+            assert_eq!(
+                outcome,
+                Outcome::Closed,
+                "{lane}: a dead gate keeps nothing: {:?}",
+                table.keep_reason()
+            );
+            assert!(pidfile.exists(), "{lane}: the close removes no gate record");
+        }
+    }
 }

@@ -1,6 +1,6 @@
 # Area notes: automatic session close
 
-Last Updated: 2026-12-24
+Last Updated: 2026-12-28
 
 ## Closing a session without finish
 
@@ -17,7 +17,8 @@ Area: `session_auto_close.rs` and the close lanes in `broker/leases.rs`.
   sessions with a task binding or a moved-on holder. There a running gate, an
   unresolved operation or unreadable evidence keeps the session, and so does a
   submission in flight except when a task binding is the only reason for the
-  check. Writes whose owner is proven gone and receipts from an earlier boot or
+  check. Every other session is asked for running gates only, so a recorded
+  gate whose processes are proved gone never keeps it. Writes whose owner is proven gone and receipts from an earlier boot or
   quiet for at least 24 h are ignored; the landed lanes may skip lost outcomes.
 - A landed proof that runs out of time keeps its session; its budget doubles
   on each consecutive timeout.

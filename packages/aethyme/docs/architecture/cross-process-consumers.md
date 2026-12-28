@@ -7511,7 +7511,9 @@ reported under the early code and is not offered to the landed lane in that
 pass, which would have kept it too. An early keep counts as deferred in the
 retirement summary, as the same keep did later in the full judgement: a held
 claim under the deferred reason `LeaseLivenessUnavailable`, running work
-under `OperationActive`. Where the full judgement could have ended first as not
+under `OperationActive`. Since 2026-12-28 the full judgement also asks for a
+running gate (`gate_running`, `gates_unknown`, span `session_close_gates`) when
+the holder is gone or unbound without a task lease; the early look does not. Where the full judgement could have ended first as not
 due (`recent_activity`, `work_class_not_due`), which is not deferred, the
 pass now reports deferred work: the retirement request stays armed, the
 retirement issue reads as actionable, and the checkout-cleanup generation is
