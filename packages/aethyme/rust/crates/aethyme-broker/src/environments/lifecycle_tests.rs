@@ -1091,6 +1091,47 @@ fn a_live_operation_fences_destroy_resume_until_its_lock_is_released() {
     assert!(!host.markers.join("db.provisioned").exists());
 }
 
+/// An `up` or a wake killed half-way leaves `starting` or `waking` behind.
+/// While its operation lock is held destroy is refused; once it is gone the
+/// environment is destroyed like any other, releasing what it held.
+#[test]
+fn a_dead_start_or_wake_can_be_destroyed_but_a_live_one_cannot() {
+    let host = Host::new();
+    let (repo, head) = repository(&host.markers, STACK);
+    let text = std::fs::read_to_string(repo.path().join(".aethyme/environments.toml")).unwrap();
+    let snapshot = snapshot(&text, "backend", repo.path(), Some(head));
+    let mut lifecycle = host.lifecycle();
+    for phase in ["starting", "waking"] {
+        let id = lifecycle
+            .up(&snapshot, repo.path(), Some(repo.path()), None, &options())
+            .unwrap()
+            .env_id;
+        rusqlite::Connection::open(&host.store)
+            .unwrap()
+            .execute(
+                "UPDATE environments SET phase = ?1 WHERE env_id = ?2",
+                [phase, id.as_str()],
+            )
+            .unwrap();
+        let operation =
+            crate::file_lock::try_acquire_environment_operation_lock(&host.root, &id).unwrap();
+        let error = lifecycle.down(&id, None).unwrap_err().to_string();
+        assert!(error.contains("lifecycle operation in progress"), "{error}");
+        assert_eq!(
+            lifecycle.store.get(&id).unwrap().unwrap().phase.as_str(),
+            phase
+        );
+        drop(operation);
+        assert_eq!(
+            lifecycle.down(&id, None).unwrap().phase,
+            EnvironmentPhase::Destroyed,
+            "{phase}"
+        );
+        assert_eq!(host.active_leases(&id), 0, "{phase}");
+        assert!(!host.markers.join("db.provisioned").exists(), "{phase}");
+    }
+}
+
 #[test]
 fn destroy_refuses_a_replacement_repository_at_the_recorded_worktree_path() {
     let host = Host::new();

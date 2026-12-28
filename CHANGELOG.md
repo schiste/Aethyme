@@ -4,17 +4,22 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
-## [Unreleased]
+## [0.8.295] - 2026-12-28
+
+Review and pull request commands no longer act on answers GitHub did not give, and a release can be tested on macOS before it is tagged.
 
 ### Fixed
 
-- **`broker advanced review run` no longer decides on answers GitHub did not give.** An unread fork status makes the review wait, an unread author gets the reviews a new contributor gets, and an incomplete file list no longer clears a path rule. File lists are read past 100 files. A renamed file counts under both its paths, locally too. A waiver is written only if the head did not move while the change was read.
-- **`broker push --pr` never takes a fork's pull request on the same branch name for the session's own.** When GitHub does not say where a pull request comes from, the command fails without opening another; run it again.
-- Commands printed by `broker start` work when a path or a task contains spaces, quotes or `$`.
+- **`broker advanced review run` no longer decides on answers GitHub did not give.** (#2801) An unread fork status makes the review wait, an unread author gets the reviews a new contributor gets, and an incomplete file list no longer clears a path rule. File lists are read past 100 files. A renamed file counts under both its paths, locally too. A waiver is written only if the head did not move while the change was read.
+- **`broker push --pr` never takes a fork's pull request on the same branch name for the session's own.** (#2801) When GitHub does not say where a pull request comes from, the command fails without opening another; run it again.
+- Commands printed by `broker start` work when a path or a task contains spaces, quotes or `$`. (#2801)
 
 ### Internal
 
-- The macOS tests can run on the release branch before the tag. A tag takes a green run on its own commit instead of testing again, so a failing test no longer costs a version number.
+- **The macOS tests can run on the release branch before the tag.** (#2805) A tag takes a green run on its own commit instead of testing again, so a failing test no longer costs a version number.
+- A test report that fails to upload no longer fails a test job whose tests passed. (#2803) It stopped the first release run of 0.8.293.
+- More tests for refusals, partial failures and safety checks in the broker. (#2799, #2802, #2804)
+- An MCP hub test no longer fails on a slow Mac. (#2808) It stopped 0.8.294, which was tagged but never published.
 
 ## [0.8.293] - 2026-12-27
 

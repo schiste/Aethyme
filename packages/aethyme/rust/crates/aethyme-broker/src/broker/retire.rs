@@ -4042,6 +4042,34 @@ mod tests {
             0
         );
 
+        // A run that judged nothing is not repeated until work is signalled
+        // after it started, or the idle recheck passes.
+        let empty = super::lane::RetirementLaneReport {
+            end_reason: "backlog_done",
+            slices: 1,
+            elapsed_ms: 500,
+            ..Default::default()
+        };
+        let at = 10_000_000;
+        let rested = super::lane::next_lane_record(&record, &empty, at);
+        assert!(rested.nothing_new(at - 501, at + 1));
+        assert!(!rested.nothing_new(at - 500, at + 1), "signalled meanwhile");
+        assert!(!rested.nothing_new(0, at + super::RETIRE_IDLE_RECHECK_MS));
+        assert!(!rested.nothing_new(0, at - 1), "the clock went back");
+        for left in [
+            super::lane::RetirementLaneReport {
+                examined: 1,
+                ..empty.clone()
+            },
+            super::lane::RetirementLaneReport {
+                end_reason: "cap",
+                ..empty.clone()
+            },
+        ] {
+            let record = super::lane::next_lane_record(&record, &left, at);
+            assert!(!record.nothing_new(0, at + 1), "{left:#?}");
+        }
+
         let (_owner, _storage, mut broker) = fixture();
         let host = tempfile::tempdir().unwrap();
         let lane = broker.run_checkout_retirement_lane_process(host.path(), calm_host);

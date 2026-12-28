@@ -139,6 +139,7 @@ pub(super) fn output_within_observed(
 
     let mut open_readers: usize = 2;
     let mut exited = None;
+    let mut waiting = crate::bounded_output::ExitWait::default();
     let status = loop {
         if deadline.expired() {
             discard_output_capture(&stdout_capture);
@@ -208,7 +209,7 @@ pub(super) fn output_within_observed(
                 remaining.min(ADMISSION_POLL_INTERVAL)
             });
         if open_readers == 0 {
-            std::thread::sleep(poll);
+            waiting.pause(poll);
             continue;
         }
         match reader_done_rx.recv_timeout(poll) {

@@ -156,10 +156,17 @@ mod tests {
             false
         ));
         assert!(!pass_acted(Some(&start), &fingerprint(5), None, false));
-        // Removals, a taken slot, a deferred deletion, a pressure yield.
+        // So did not one that only took the deletion slot.
+        let looked = summary_with(|s| s.host_slot_acquisitions = 1);
+        assert!(!pass_acted(
+            Some(&start),
+            &fingerprint(5),
+            Some(&looked),
+            false
+        ));
+        // Removals, a deferred deletion, a pressure yield.
         for summary in [
             summary_with(|s| s.entries_removed = 1),
-            summary_with(|s| s.host_slot_acquisitions = 1),
             summary_with(|s| s.host_slot_busy = 1),
             summary_with(|s| s.pressure_yields = 1),
         ] {
