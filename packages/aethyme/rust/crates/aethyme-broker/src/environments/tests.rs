@@ -861,3 +861,461 @@ rank = 2
         matches!(super::operate::choose_profile(&file, &inference, &higher), Err(failure) if failure.code == "reason_required")
     );
 }
+
+/// `code@field` of every diagnostic, sorted.
+fn reported(found: &[Diagnostic]) -> Vec<String> {
+    let mut all: Vec<String> = found
+        .iter()
+        .map(|d| {
+            assert!(!d.message.is_empty() && !d.fix.is_empty(), "{d:?}");
+            format!("{}@{}", d.code, d.field.as_deref().unwrap_or("-"))
+        })
+        .collect();
+    all.sort();
+    all
+}
+
+fn each_at(code: &str, fields: &[&str]) -> Vec<String> {
+    fields.iter().map(|f| format!("{code}@{f}")).collect()
+}
+
+fn owned(expected: &[&str]) -> Vec<String> {
+    expected.iter().map(|e| (*e).to_string()).collect()
+}
+
+/// A profile `p` of one unit holding component `a` with `settings`.
+fn with_component(settings: &str) -> String {
+    format!(
+        "schema = 1\n[pools.envs]\nlimit = 2\n[[profiles]]\nname = \"p\"\nunits = 1\ncomponents = [{{ name = \"a\", {settings} }}]\n"
+    )
+}
+
+#[track_caller]
+fn assert_reports(toml: &str, mut expected: Vec<String>) {
+    expected.sort();
+    assert_eq!(reported(&diagnostics(toml)), expected, "{toml}");
+}
+
+#[test]
+fn each_runtime_refuses_the_fields_it_does_not_use_and_requires_its_own() {
+    let unused = "field_not_supported";
+    assert_reports(
+        &with_component(
+            "runtime = \"process\", file = \"f\", services = [\"s\"], image = \"i\", args = [\"x\"], container_port = 80, engine = \"docker\", serve_dir = \"dist\", spa_fallback = true",
+        ),
+        [
+            each_at(
+                unused,
+                &[
+                    "spa_fallback",
+                    "file",
+                    "services",
+                    "image",
+                    "args",
+                    "container_port",
+                    "engine",
+                    "serve_dir",
+                ],
+            ),
+            owned(&["missing_field@start"]),
+        ]
+        .concat(),
+    );
+    assert_reports(
+        &with_component(
+            "runtime = \"compose\", start = \"x\", stop = \"x\", image = \"i\", args = [\"x\"], container_port = 80, serve_dir = \"dist\", engine = \"container\"",
+        ),
+        [
+            each_at(
+                unused,
+                &[
+                    "start",
+                    "stop",
+                    "image",
+                    "args",
+                    "container_port",
+                    "serve_dir",
+                ],
+            ),
+            owned(&["missing_field@file", "engine_without_compose@engine"]),
+        ]
+        .concat(),
+    );
+    assert_reports(
+        &with_component(
+            "runtime = \"container\", start = \"x\", stop = \"x\", file = \"f\", services = [\"s\"], serve_dir = \"dist\", container_port = 80",
+        ),
+        [
+            each_at(
+                unused,
+                &[
+                    "start",
+                    "stop",
+                    "file",
+                    "services",
+                    "serve_dir",
+                    "container_port",
+                ],
+            ),
+            owned(&["missing_field@image"]),
+        ]
+        .concat(),
+    );
+    assert_reports(
+        &with_component("runtime = \"container\", image = \"i\", listen = true"),
+        owned(&["missing_field@container_port"]),
+    );
+    assert_reports(
+        &with_component(
+            "runtime = \"static\", start = \"x\", stop = \"x\", file = \"f\", services = [\"s\"], image = \"i\", args = [\"x\"], container_port = 80, engine = \"docker\", health = { command = \"true\" }, activity_probe = \"x\", listen = true",
+        ),
+        [
+            each_at(
+                unused,
+                &[
+                    "start",
+                    "stop",
+                    "file",
+                    "services",
+                    "image",
+                    "args",
+                    "container_port",
+                    "engine",
+                    "health",
+                    "activity_probe",
+                    "listen",
+                ],
+            ),
+            owned(&["missing_field@serve_dir"]),
+        ]
+        .concat(),
+    );
+    assert_reports(
+        &with_component("runtime = \"hooks\""),
+        owned(&["missing_field@provision"]),
+    );
+    assert_reports(
+        &with_component("runtime = \"hooks\", provision = \"x\""),
+        owned(&["missing_destroy@destroy"]),
+    );
+    assert_reports(
+        &with_component(
+            "runtime = \"hooks\", destroy = \"x\", start = \"x\", stop = \"x\", file = \"f\", services = [\"s\"], image = \"i\", args = [\"x\"], container_port = 80, engine = \"docker\", serve_dir = \"dist\", listen = true, route = true",
+        ),
+        [
+            each_at(
+                unused,
+                &[
+                    "start",
+                    "stop",
+                    "file",
+                    "services",
+                    "image",
+                    "args",
+                    "container_port",
+                    "engine",
+                    "serve_dir",
+                    "listen",
+                    "route",
+                ],
+            ),
+            owned(&["route_without_health@health"]),
+        ]
+        .concat(),
+    );
+}
+
+#[test]
+fn component_settings_that_depend_on_each_other_are_checked_together() {
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "template = \"x\"",
+            &[
+                "missing_template_destroy@template_destroy",
+                "missing_template_inputs@template_inputs",
+            ],
+        ),
+        (
+            "template_destroy = \"x\"",
+            &["field_not_supported@template_destroy"],
+        ),
+        (
+            "template_inputs = [\"db/**\"]",
+            &["field_not_supported@template_inputs"],
+        ),
+        ("template_keep = 2", &["field_not_supported@template_keep"]),
+        (
+            "template = \"x\", template_destroy = \"x\", template_inputs = [\"db/**\"], template_keep = 0",
+            &["invalid_template_keep@template_keep"],
+        ),
+        (
+            "cache_inputs = [\"src/**\"]",
+            &["field_not_supported@cache_inputs"],
+        ),
+        (
+            "build_output = \"dist\"",
+            &["field_not_supported@build_output"],
+        ),
+        (
+            "build = \"x\", build_output = \"../out\"",
+            &["invalid_path@build_output"],
+        ),
+        (
+            "build = \"x\", cache_inputs = [\"[\"]",
+            &["invalid_glob@cache_inputs"],
+        ),
+        (
+            "optional = true, enabled_by = [\"[\"]",
+            &["invalid_glob@enabled_by"],
+        ),
+        (
+            "hook_timeout_seconds = 0",
+            &["invalid_hook_timeout@hook_timeout_seconds"],
+        ),
+        (
+            "listen = true, entry_path = \"a b\"",
+            &["invalid_path@entry_path"],
+        ),
+        (
+            "env = { \"1X\" = \"v\" }, pass_env = [\"a-b\"]",
+            &["invalid_env_name@env.1X", "invalid_env_name@pass_env"],
+        ),
+        (
+            "env = { AETHYME_X = \"v\" }",
+            &["reserved_env_name@env.AETHYME_X"],
+        ),
+        (
+            "listen = true, health = { tcp = true, http = \"/\" }",
+            &["invalid_health@health"],
+        ),
+        ("health = { tcp = true }", &["health_without_port@health"]),
+        (
+            "listen = true, health = { http = \"ready\", timeout_seconds = 0, interval_ms = 10 }",
+            &[
+                "invalid_health@health.http",
+                "invalid_health@health.timeout_seconds",
+                "invalid_health@health.interval_ms",
+            ],
+        ),
+    ];
+    for (settings, expected) in cases {
+        assert_reports(
+            &with_component(&format!("runtime = \"process\", start = \"x\", {settings}")),
+            owned(expected),
+        );
+    }
+}
+
+#[test]
+fn profiles_report_pools_names_ports_and_dependencies() {
+    let units = |pools: &str, profile: &str| {
+        format!("schema = 1\n{pools}\n[[profiles]]\nname = \"p\"\n{profile}\n")
+    };
+    assert_reports(
+        &units("", "units = 1\nidle_seconds = 5"),
+        owned(&["idle_too_short@idle_seconds", "missing_pool@pool"]),
+    );
+    assert_reports(
+        &units("[pools.a]\nlimit = 1\n[pools.b]\nlimit = 1", "units = 1"),
+        owned(&["missing_pool@pool"]),
+    );
+    for count in ["units = 1", "units = 0"] {
+        assert_reports(
+            &units("[pools.a]\nlimit = 1", &format!("{count}\npool = \"zz\"")),
+            owned(&["unknown_pool@pool"]),
+        );
+    }
+
+    let components = |list: &str| units("", &format!("units = 0\ncomponents = [{list}]"));
+    let process = |name: &str, rest: &str| {
+        let rest = if rest.is_empty() {
+            String::new()
+        } else {
+            format!(", {rest}")
+        };
+        format!("{{ name = \"{name}\", runtime = \"process\", start = \"x\"{rest} }}")
+    };
+    assert_reports(
+        &components(&process("A", "")),
+        owned(&["invalid_name@name"]),
+    );
+    assert_reports(
+        &components(&[process("a", ""), process("a", "")].join(",")),
+        owned(&["duplicate_component@name"]),
+    );
+    assert_reports(
+        &components(&[process("a-b", ""), process("a_b", "")].join(",")),
+        owned(&["component_env_collision@name"]),
+    );
+    assert_reports(
+        &components(&process("a", "ports = [\"X\"]")),
+        owned(&["invalid_name@ports"]),
+    );
+    assert_reports(
+        &components(&[process("a", "ports = [\"b\"]"), process("a_b", "")].join(",")),
+        owned(&["port_env_collision@ports"]),
+    );
+    assert_reports(
+        &format!(
+            "schema = 1\n[ports]\nstart = 40000\nend = 40000\n[[profiles]]\nname = \"p\"\ncomponents = [{}]\n",
+            process("a", "listen = true, ports = [\"admin\"]")
+        ),
+        owned(&["port_range_too_small@ports"]),
+    );
+    let found = reported(&diagnostics(&components(&process(
+        "a",
+        "depends_on = [\"a\"]",
+    ))));
+    assert!(
+        found.contains(&"depends_on_self@depends_on".to_string()),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn file_wide_settings_pools_rules_and_shared_entries_are_checked() {
+    let cases: &[(&str, &str, &[&str])] = &[
+        (
+            "route_domain = \"Bad_Domain\"\nmax_pin_seconds = 59\n[ports]\nstart = 2\nend = 1",
+            "",
+            &[
+                "invalid_port_range@ports",
+                "invalid_route_domain@route_domain",
+                "invalid_keep_awake_cap@max_pin_seconds",
+            ],
+        ),
+        (
+            "default_profile = \"zz\"\n[pools.P]\nlimit = 0\n[pools.q]",
+            "",
+            &[
+                "unknown_profile@default_profile",
+                "invalid_name@pools.P",
+                "invalid_pool_limit@pools.P.limit",
+                "missing_pool_limit@pools.q.limit",
+            ],
+        ),
+        (
+            "",
+            "[[profiles]]\nname = \"p\"\n[[profiles]]\nname = \"Q\"\n",
+            &["duplicate_profile@name", "invalid_name@name"],
+        ),
+        (
+            "",
+            "[[rules]]\nname = \"R\"\nmin_profile = \"zz\"\npaths = []\n[[rules]]\nname = \"g\"\nmin_profile = \"p\"\npaths = [\"[\"]\nexclude = [\"[\"]\n",
+            &[
+                "invalid_rule_name@rules.R",
+                "unknown_profile@rules.R.min_profile",
+                "empty_rule@rules.R.paths",
+                "invalid_glob@rules.g.paths",
+                "invalid_glob@rules.g.exclude",
+            ],
+        ),
+        (
+            "",
+            "[[shared]]\nname = \"S\"\nprofile = \"zz\"\nref = \" \"\nredeploy_on = \"inputs\"\n[[shared]]\nname = \"t\"\nprofile = \"p\"\nref = \"main\"\ninputs = [\"[\"]\n",
+            &[
+                "invalid_shared_name@shared.S",
+                "unknown_profile@shared.S.profile",
+                "invalid_ref@shared.S.ref",
+                "missing_inputs@shared.S.inputs",
+                "invalid_glob@shared.t.inputs",
+            ],
+        ),
+        (
+            "[budgets.seconds]\n\"up.p\" = 0\n[budgets.memory_mib]\np = 0\nzz = 5",
+            "",
+            &[
+                "invalid_budget@budgets.seconds",
+                "invalid_budget@budgets.memory_mib",
+                "unknown_profile@budgets.memory_mib",
+            ],
+        ),
+    ];
+    for (top, rest, expected) in cases {
+        assert_reports(
+            &format!("schema = 1\n{top}\n[[profiles]]\nname = \"p\"\n{rest}"),
+            owned(expected),
+        );
+    }
+    assert_reports("schema = 1\n", owned(&["no_profiles@profiles"]));
+
+    let zero: HostEnvironmentsFile =
+        parse_loaded(PathBuf::from("h"), "h", "[pools.envs]\nlimit = 0\n")
+            .value
+            .unwrap();
+    let found = validate(
+        &parse("schema = 1\n[pools.envs]\nscope = \"host\"\n[[profiles]]\nname = \"p\"\n"),
+        &zero,
+        "env.toml",
+        "host.toml",
+    );
+    assert_eq!(reported(&found), ["invalid_pool_limit@pools.envs"]);
+    assert_eq!(
+        found[0].message,
+        "host pool \"envs\" has limit 0 in host.toml"
+    );
+}
+
+#[test]
+fn prebuild_entries_name_a_buildable_component_and_sane_conditions() {
+    let file = |component: &str, entries: &str| {
+        format!(
+            "schema = 1\n[[profiles]]\nname = \"p\"\ncomponents = [{{ name = \"a\", runtime = \"process\", start = \"x\"{component} }}]\n{entries}"
+        )
+    };
+    let entry = |name: &str, rest: &str| {
+        format!("[[prebuild]]\nname = \"{name}\"\nprofile = \"p\"\ncomponent = \"a\"\n{rest}\n")
+    };
+    for (artifact, named) in [
+        ("", "template or build"),
+        ("artifact = \"template\"", "template"),
+        ("artifact = \"build\"", "build"),
+    ] {
+        let found = diagnostics(&file("", &entry("one", artifact)));
+        assert_eq!(
+            reported(&found),
+            ["prebuild_without_artifact@prebuild.one.component"]
+        );
+        assert_eq!(
+            found[0].message,
+            format!(
+                "prebuild \"one\": component \"a\" declares nothing to prebuild (artifact {named})"
+            )
+        );
+    }
+
+    let cached = ", build = \"x\", cache_inputs = [\"src/**\"]";
+    assert_reports(&file(cached, &entry("one", "")), Vec::new());
+    assert_reports(
+        &file(
+            cached,
+            &[entry("one", ""), entry("one", ""), entry("Bad Name", "")].concat(),
+        ),
+        owned(&[
+            "duplicate_prebuild@prebuild.name",
+            "invalid_prebuild@prebuild.name",
+        ]),
+    );
+    assert_reports(
+        &file(
+            cached,
+            &entry(
+                "one",
+                "ref = \" \"\nwhen = [\"sometimes\"]\nmax_memory_pct = 101\nkeep = 0\ntimeout_seconds = 0",
+            ),
+        ),
+        ["ref", "when", "max_memory_pct", "keep", "timeout_seconds"]
+            .map(|field| format!("invalid_prebuild@prebuild.one.{field}"))
+            .to_vec(),
+    );
+    assert_reports(
+        &file(
+            cached,
+            "[[prebuild]]\nname = \"one\"\nprofile = \"zz\"\ncomponent = \"a\"\n[[prebuild]]\nname = \"two\"\nprofile = \"p\"\ncomponent = \"zz\"\n",
+        ),
+        owned(&[
+            "unknown_profile@prebuild.one.profile",
+            "unknown_component@prebuild.two.component",
+        ]),
+    );
+}

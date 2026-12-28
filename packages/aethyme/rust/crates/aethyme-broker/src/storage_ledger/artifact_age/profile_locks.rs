@@ -66,6 +66,13 @@ fn access_ms(metadata: &fs::Metadata) -> u64 {
 /// on every invocation but this worker never reads.
 fn last_use_ms(target: &Path, profiles: &[PathBuf]) -> u64 {
     let mut newest = 0_u64;
+    let mut newest_unit = 0_u64;
+    let epoch_ms = |time: SystemTime| {
+        time.duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            })
+    };
     let mut modified = |path: &Path| {
         if let Ok(metadata) = fs::symlink_metadata(path) {
             newest = newest.max(super::super::mtime_ms(&metadata));
@@ -77,7 +84,13 @@ fn last_use_ms(target: &Path, profiles: &[PathBuf]) -> u64 {
         for name in [".fingerprint", "deps", "build", "incremental"] {
             modified(&profile.join(name));
         }
+        if let Ok(Some(written)) =
+            crate::cargo_target_prune::last_unit_write(profile, &mut || false)
+        {
+            newest_unit = newest_unit.max(epoch_ms(written));
+        }
     }
+    newest = newest.max(newest_unit);
     let mut files = vec![target.join(".rustc_info.json")];
     files.extend(profiles.iter().map(|profile| profile.join(".cargo-lock")));
     for file in files {

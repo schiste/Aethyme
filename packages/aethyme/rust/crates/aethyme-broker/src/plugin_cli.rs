@@ -29,9 +29,11 @@ use std::process::{Command, Stdio};
 mod command;
 mod discovery;
 mod flags;
+mod listing;
 mod plan;
 mod probe;
 mod report;
+mod step_run;
 mod surface;
 mod versions;
 
@@ -43,12 +45,16 @@ use discovery::surface_status;
 use flags::flag_value;
 use flags::has_flag;
 use flags::selected_surfaces;
+use listing::LISTING_LIMIT;
+use listing::read_listing;
 pub use plan::plan_install;
 pub use plan::plan_remove;
 use probe::probe_hook;
 use report::floor_verdict;
 use report::print_status;
 use report::status_json;
+use step_run::STEP_LIMIT;
+use step_run::run_step;
 pub use versions::compare_versions;
 pub use versions::parse_version;
 
@@ -103,6 +109,9 @@ pub struct SurfaceStatus {
     pub cli_present: bool,
     pub plugin_version: Option<String>,
     pub enabled: Option<bool>,
+    /// Why the program's plugins could not be read; the plugin may then be
+    /// installed or not.
+    pub problem: Option<String>,
 }
 
 /// The CLI the shim will actually reach, which is a different question
@@ -278,6 +287,68 @@ mod tests {
         assert_eq!(floor_verdict(&cli(None, Some(true)), true), None);
         let verdict = floor_verdict(&cli(None, Some(false)), true).expect("a warning");
         assert!(verdict.contains("the `aethyme` on PATH"), "{verdict}");
+    }
+
+    /// A program that never answers is stopped at the limit, and the state
+    /// is reported as unknown rather than as "not installed".
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_never_answers_leaves_the_state_unknown() {
+        let started = std::time::Instant::now();
+        let problem = read_listing(
+            Command::new("/bin/sh").args(["-c", "sleep 20 & wait"]),
+            "codex plugin list",
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(problem, "`codex plugin list` did not answer within 1 s");
+        let status = SurfaceStatus {
+            surface: Surface::Codex,
+            cli_present: true,
+            plugin_version: None,
+            enabled: None,
+            problem: Some(problem),
+        };
+        let detail = status.detail();
+        assert!(detail.contains("could not check"), "{detail}");
+        assert!(!detail.contains("not installed"), "{detail}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_listing_is_read_and_a_failed_one_is_named() {
+        let read = |script: &str| {
+            read_listing(
+                Command::new("/bin/sh").args(["-c", script]),
+                "claude plugin list",
+                std::time::Duration::from_secs(30),
+            )
+        };
+        assert_eq!(read("echo '[]'"), Ok(serde_json::json!([])));
+        assert!(read("exit 2").unwrap_err().contains("failed"));
+        assert!(read("echo hello").unwrap_err().contains("no readable list"));
+    }
+
+    /// A step that hangs is stopped and is an error; one that merely fails
+    /// is left to the plan's tolerance.
+    #[cfg(unix)]
+    #[test]
+    fn a_step_that_never_finishes_is_stopped() {
+        let started = std::time::Instant::now();
+        let limit = std::time::Duration::from_secs(1);
+        let error = run_step(
+            Command::new("/bin/sleep").arg("20"),
+            "codex plugin add",
+            limit,
+        )
+        .unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(error.contains("did not finish within 1 s"), "{error}");
+        let limit = std::time::Duration::from_secs(30);
+        let run = |script: &str| run_step(Command::new("/bin/sh").args(["-c", script]), "x", limit);
+        assert_eq!(run("exit 0"), Ok(true));
+        assert_eq!(run("exit 3"), Ok(false));
     }
 
     #[test]

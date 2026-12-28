@@ -46,9 +46,6 @@ fn merge_drain_reports(parts: Vec<TrashDrainReport>, threads: u32) -> TrashDrain
             merged.need = part.need;
             merged.final_pace = part.final_pace;
             merged.configured_ceiling = part.configured_ceiling;
-            merged.initial_unlinks_per_second = part
-                .initial_unlinks_per_second
-                .map(|rate| rate.saturating_mul(threads));
         }
         merged.entries_removed += part.entries_removed;
         merged.entries_interrupted += part.entries_interrupted;
@@ -105,8 +102,8 @@ pub(crate) fn trash_volumes_available(dirs: &[PathBuf]) -> Option<u64> {
 }
 
 /// Drain `rows` with `threads` deleter threads, each over its own part
-/// ([`partition_rows`]) with a pacer from `pacer` (give each its share of
-/// the rate, [`DrainPacer::with_share`]). One open-file observation is
+/// ([`partition_rows`]) with a pacer from `pacer`, whose rate the threads
+/// still deleting share ([`RateShare`]). One open-file observation is
 /// taken for all of them (`process_use`, or a fresh one); each thread
 /// records into this thread's telemetry. A thread that panics leaves its
 /// part's rows as they were. `rows` is updated as [`drain_trash_paced`]
@@ -135,13 +132,21 @@ pub(crate) fn drain_trash_parallel(
     let known = rows.clone();
     let parts = partition_rows(rows, threads as usize);
     let recorder = crate::phase_telemetry::active();
+    let pacers = RateShare::split(parts.len())
+        .into_iter()
+        .map(|share| (pacer(), share))
+        .collect::<Vec<_>>();
+    let initial_unlinks_per_second = pacers
+        .first()
+        .and_then(|(pacer, _)| pacer.unlinks_per_second());
     let results = std::thread::scope(|scope| {
         let handles = parts
             .into_iter()
+            .zip(pacers)
             .enumerate()
-            .map(|(index, mut part)| {
+            .map(|(index, (mut part, (pacer, share)))| {
                 let original = part.clone();
-                let mut pacer = pacer();
+                let mut pacer = pacer.with_share(share);
                 let known = &known;
                 let process_use = &process_use;
                 let recorder = recorder.clone();
@@ -184,6 +189,7 @@ pub(crate) fn drain_trash_parallel(
     merged_rows.retain(|_, entries| !entries.is_empty());
     *rows = merged_rows;
     let mut report = merge_drain_reports(reports, threads);
+    report.initial_unlinks_per_second = initial_unlinks_per_second;
     report.bytes = available_before
         .zip(available())
         .map_or(0, |(before, after)| after.saturating_sub(before));

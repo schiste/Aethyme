@@ -1,0 +1,96 @@
+name: Build the macOS tests on Linux
+description: >-
+  Compile the workspace suite for x86_64 macOS on a Linux runner, into a
+  nextest archive a Mac runs. The Intel Mac runners took 33 to 35 minutes for
+  this compile; Linux took 4m19s without any cache (2026-12-28).
+inputs:
+  archive:
+    description: The archive file to write.
+    required: true
+  save-dependencies:
+    description: Whether to save the dependency cache (only a run on main should).
+    default: "false"
+outputs:
+  incremental-hit:
+    description: "'true' when today's kept compile results were restored."
+    value: ${{ steps.incr_restore.outputs.cache-hit }}
+  incremental-key:
+    description: The cache key for the kept compile results.
+    value: ${{ steps.incr.outputs.key }}
+  incremental-path:
+    description: The directory of the kept compile results.
+    value: packages/aethyme/rust/target/x86_64-apple-darwin/debug/incremental
+runs:
+  using: composite
+  steps:
+    # Tests hold absolute paths of the build (`env!("CARGO_MANIFEST_DIR")`), so
+    # it runs under the path the Mac runners check out to.
+    - name: Use the Mac's checkout path
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo mkdir -p /Users/runner/work
+        sudo mount --bind /home/runner/work /Users/runner/work
+        echo "MAC_WORKSPACE=/Users${GITHUB_WORKSPACE#/home}" >> "$GITHUB_ENV"
+
+    - name: Set up Rust
+      uses: ./.github/actions/setup-rust-toolchain
+
+    - name: Add the macOS target and its linker
+      shell: bash
+      run: |
+        set -euo pipefail
+        rustup target add x86_64-apple-darwin
+        python3 -m venv "$RUNNER_TEMP/apple-cross"
+        "$RUNNER_TEMP/apple-cross/bin/pip" install --quiet --require-hashes --only-binary :all: --no-deps \
+          -r .github/actions/build-macos-tests/requirements.txt
+        echo "$RUNNER_TEMP/apple-cross/bin" >> "$GITHUB_PATH"
+
+    - name: Cache Rust build
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      with:
+        workspaces: packages/aethyme/rust
+        shared-key: rust-tests-macos
+        save-if: ${{ inputs.save-dependencies }}
+
+    - name: Install cargo-nextest
+      uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+      with:
+        tool: cargo-nextest@0.9.146
+
+    - name: Name the incremental cache generation
+      id: incr
+      shell: bash
+      env:
+        PREFIX: test-incremental-macos-${{ hashFiles('rust-toolchain.toml', '.github/scripts/rustc-version-free-metadata.sh') }}
+      run: |
+        echo "prefix=$PREFIX" >> "$GITHUB_OUTPUT"
+        echo "key=$PREFIX-$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+    - name: Restore the kept compile results
+      id: incr_restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: packages/aethyme/rust/target/x86_64-apple-darwin/debug/incremental
+        key: ${{ steps.incr.outputs.key }}
+        restore-keys: |
+          ${{ steps.incr.outputs.prefix }}-
+
+    # Set on this step only: rust-cache keys on CARGO_* variables present when
+    # it restores.
+    - name: Build the test archive
+      shell: bash
+      env:
+        ARCHIVE: ${{ inputs.archive }}
+        CARGO_BUILD_TARGET: x86_64-apple-darwin
+        CARGO_PROFILE_DEV_DEBUG: "0"
+        CARGO_PROFILE_TEST_DEBUG: "0"
+        CARGO_INCREMENTAL: "1"
+      run: |
+        set -euo pipefail
+        action="$MAC_WORKSPACE/.github/actions/build-macos-tests"
+        export CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER="$action/cc.sh"
+        export CC_x86_64_apple_darwin="$action/cc.sh" AR_x86_64_apple_darwin="$action/ar.sh"
+        export RUSTC_WORKSPACE_WRAPPER="$MAC_WORKSPACE/.github/scripts/rustc-version-free-metadata.sh"
+        cd "$MAC_WORKSPACE/packages/aethyme/rust"
+        ../scripts/test-like-ci.sh --archive "$ARCHIVE" --with-examples

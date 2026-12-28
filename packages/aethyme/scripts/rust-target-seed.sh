@@ -79,7 +79,7 @@ case "$verb" in
         fi
         ;;
     publish)
-        [ -d "$rust/target/debug/deps" ] || exit 0
+        [ -d "$rust/target/debug/build" ] || exit 0
         [ -e "$seed" ] && exit 0
         tmp="$store/.incoming-$key-$$"
         mkdir -p "$store" || { note "cannot create $store"; exit 0; }

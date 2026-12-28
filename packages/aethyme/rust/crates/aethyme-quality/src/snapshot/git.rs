@@ -59,7 +59,7 @@ pub(super) fn linguist_generated_paths(
     // `-z` output is `<path> NUL <attribute> NUL <value> NUL` per path.
     let fields: Vec<&[u8]> = output.stdout.split(|byte| *byte == 0).collect();
     let mut generated = HashSet::new();
-    for record in fields.chunks_exact(3) {
+    for record in fields.as_chunks::<3>().0 {
         if matches!(record[2], b"set" | b"true") {
             generated.insert(bytes_to_path(record[0])?);
         }

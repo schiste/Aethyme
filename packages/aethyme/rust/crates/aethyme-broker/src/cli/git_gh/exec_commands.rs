@@ -307,6 +307,11 @@ pub(in super::super) fn run_commit(parsed: Parsed) -> Result<(), UsageError> {
         }
     }
     if !report.ok {
+        if report.commit_command_failed_alone() {
+            super::super::telemetry::mark_wrapped_command_failure(
+                report.execution.exit_code.is_none(),
+            );
+        }
         return Err(UsageError::Message(if !report.post_commit_audit_complete {
             format!(
                 "broker commit ran, but its complete post-commit ownership audit is unknown; inspect the worktree and execution receipt {} before retrying",

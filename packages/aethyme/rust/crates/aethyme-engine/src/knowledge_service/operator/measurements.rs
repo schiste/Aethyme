@@ -110,12 +110,13 @@ pub(super) fn aggregate(rows: &[Value]) -> Value {
             expected += m;
         }
     }
-    let mean = (samples > 0).then(|| elapsed as f64 / samples as f64);
-    let coverage = (expected > 0).then(|| observed as f64 / expected as f64);
+    let mean = (samples > 0).then_some(elapsed as f64 / samples as f64);
+    let coverage = (expected > 0).then_some(observed as f64 / expected as f64);
     // All valid durations stay in the denominator, even without a partition.
     let attributed = partition_ms - totals.get("unknown").copied().unwrap_or_default();
     let unknown = elapsed - attributed;
-    let wall = (elapsed > 0 && attribution_samples > 0).then(|| attributed as f64 / elapsed as f64);
+    let wall =
+        (elapsed > 0 && attribution_samples > 0).then_some(attributed as f64 / elapsed as f64);
     if samples == 0 {
         reasons.insert("no_samples");
     }
@@ -139,7 +140,7 @@ pub(super) fn aggregate(rows: &[Value]) -> Value {
         "wall_time_coverage":wall,"attributed_ms":(attribution_samples>0).then_some(attributed),
         "unknown_ms":(samples>0).then_some(unknown),"reasons":reasons,
         "engine_status":if engine_samples>0 {"observed"}else{"no_engine_samples"},
-        "engine_samples":engine_samples,"engine_mean_ms":(engine_samples>0).then(|| engine_ms as f64/engine_samples as f64),
+        "engine_samples":engine_samples,"engine_mean_ms":(engine_samples>0).then_some(engine_ms as f64/engine_samples as f64),
         "attribution_samples":attribution_samples,"context_delivery":super::delivery::summary(rows),
         "exclusive_wall_ms":(attribution_samples > 0).then_some(totals)})
 }

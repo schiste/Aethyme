@@ -22,7 +22,9 @@
 //! profiles' `.cargo-lock` files (Cargo's own build lock, `flock`), and it
 //! counts as used at the newest of: the modification times of the target,
 //! its profiles and their `.fingerprint`, `deps`, `build` and `incremental`
-//! directories (any compile renames new files into them), and the access and
+//! directories (any compile renames new files into them; since Cargo 1.100
+//! only into the unit's own directory, so the newest unit's `fingerprint`
+//! counts too), and the access and
 //! modification times of `.rustc_info.json` (Cargo reads it on every
 //! invocation) and of each `.cargo-lock`. Directory access times are never
 //! read: this step lists those directories itself. One unused for the max
@@ -67,6 +69,8 @@ mod git_checks;
 mod leftover_removal;
 mod leftover_verdict;
 mod marker_checks;
+#[cfg(test)]
+mod per_unit_tests;
 mod profile_locks;
 mod report_types;
 mod step;

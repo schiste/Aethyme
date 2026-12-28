@@ -6,7 +6,8 @@ use super::*;
 /// grandchildren. A cargo target's own mtime moves only when a top-level
 /// directory appears; `debug/`, `debug/.fingerprint` and `debug/deps` move on
 /// every build. Deeper than that is a full walk, which sizing already pays for
-/// but routine ranking must not.
+/// but routine ranking must not. Since Cargo 1.100 a build moves only the
+/// directories of the units it compiles, so those are asked as well.
 pub(super) fn last_used_at_ms(path: &Path) -> Option<i64> {
     last_used_at_ms_until(path, &mut || false).ok().flatten()
 }
@@ -79,6 +80,12 @@ pub(super) fn last_used_at_ms_until(
                     frontier.push((child, depth + 1));
                 }
             }
+        }
+    }
+    for profile in crate::cargo_target_prune::profiles(path) {
+        if let Some(written) = crate::cargo_target_prune::last_unit_write(&profile, expired)? {
+            let written = written.duration_since(UNIX_EPOCH).map_err(|_| ())?;
+            latest = latest.max(i64::try_from(written.as_millis()).map_err(|_| ())?);
         }
     }
     Ok(Some(latest))

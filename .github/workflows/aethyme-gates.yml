@@ -317,10 +317,10 @@ jobs:
           dir="$GATE_CACHE_DIR/debug"
           [ -d "$dir" ] || exit 0
           rm -rf "$dir/incremental" "$dir/examples" "$GATE_CACHE_DIR/cargo-timings"
-          rm -rf "$dir"/deps/aethyme* "$dir"/deps/libaethyme* "$dir"/.fingerprint/aethyme* "$dir"/build/aethyme*
+          # One directory per package, holding all it compiled to.
+          rm -rf "$dir"/build/aethyme*
           # Test and binary executables (no extension) are workspace outputs.
           find "$dir" -maxdepth 1 -type f -perm -u+x -delete
-          find "$dir/deps" -maxdepth 1 -type f -perm -u+x ! -name '*.so' ! -name '*.dylib' ! -name '*.rlib' ! -name '*.rmeta' ! -name '*.d' -delete
           du -sh "$GATE_CACHE_DIR"
 
   # ── The cargo-test gate ─────────────────────────────────────────────────
@@ -408,7 +408,7 @@ jobs:
           set -euo pipefail
           archive="$RUNNER_TEMP/rust-tests.tar.zst"
           bytes=$(stat -c %s "$archive")
-          binaries=$(tar --zstd -tf "$archive" | grep -c '^target/debug/deps/')
+          binaries=$(tar --zstd -tf "$archive" | grep -cE '^target/debug/build/[^/]+/[^/]+/out/[^/]+-[0-9a-f]{16}$')
           mkdir -p "$RUNNER_TEMP/rust-tests-build"
           printf '{"archive_bytes": %s, "test_binaries": %s}\n' "$bytes" "$binaries" \
             > "$RUNNER_TEMP/rust-tests-build/build.json"

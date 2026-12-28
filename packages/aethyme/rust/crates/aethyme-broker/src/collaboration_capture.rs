@@ -1362,7 +1362,7 @@ mod tests {
         );
         let mut store = open(Path::new(host));
         let stdout = std::io::stdout();
-        for n in 1.. {
+        for n in 1..=u32::MAX {
             let id = format!("op-{n}");
             let receipt = acknowledged(
                 capture(&mut store, &request(Path::new(repo), &id, &base, &result)).unwrap(),

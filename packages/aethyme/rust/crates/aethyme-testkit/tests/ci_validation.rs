@@ -1041,34 +1041,40 @@ fn macos_nightly_runs_the_whole_workspace_suite() {
     assert!(job.contains(&"        run: cargo build --locked --workspace --bins"));
 }
 
-/// A release's macOS build restores `rust-tests-macos`, which only main saves,
-/// and no main run builds it. The nightly warms it with the same toolchain,
-/// cache block, environment and archive command.
+/// The macOS suite is compiled on Linux by one action. A release restores what
+/// only a run on main saves, so the cache warm-up uses the same action.
 #[test]
-fn macos_nightly_warms_the_release_test_cache() {
-    let nightly = workflow("macos-nightly.yml");
-    let release = workflow("macos-tests.yml");
-    let warm = block(&nightly, "  macos-release-test-cache:").join("\n");
-    let build = block(&release, "  macos-tests-build:").join("\n");
-    // The cache key names the architecture, so both must use one runner.
-    assert!(warm.contains("runs-on: macos-26-intel") && build.contains("runs-on: macos-26-intel"));
-    for shared in [
-        "workspaces: packages/aethyme/rust",
-        "shared-key: rust-tests-macos",
-        "CARGO_PROFILE_DEV_DEBUG: \"0\"",
-        "CARGO_PROFILE_TEST_DEBUG: \"0\"",
-        "run: ../scripts/test-like-ci.sh --archive \"$RUNNER_TEMP/rust-tests.tar.zst\"",
-        "uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
-        // The cache is named after every installed toolchain: only the pinned one may stay.
-        "uses: ./.github/actions/pinned-rust-only",
+fn macos_tests_compile_on_linux_with_a_warmed_cache() {
+    let action = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(5)
+            .unwrap()
+            .join(".github/actions/build-macos-tests/action.yml"),
+    )
+    .unwrap();
+    for part in [
+        "mount --bind /home/runner/work /Users/runner/work",
+        "CARGO_BUILD_TARGET: x86_64-apple-darwin",
+        "CARGO_INCREMENTAL: \"1\"",
+        "rustc-version-free-metadata.sh\"",
+        "--require-hashes --only-binary :all:",
+        "../scripts/test-like-ci.sh --archive \"$ARCHIVE\" --with-examples",
     ] {
-        assert!(warm.contains(shared), "nightly warm job lacks {shared}");
-        assert!(build.contains(shared), "release build lacks {shared}");
+        assert!(action.contains(part), "the action lacks {part}");
     }
-    let examples = block(&release, "  macos-tests-examples-doctests:").join("\n");
-    assert!(examples.contains("uses: ./.github/actions/pinned-rust-only"));
-    assert!(warm.contains("save-if: true"));
-    assert!(!warm.contains("needs:"));
+    let warm = workflow("release-cache-warm.yml");
+    let warm = block(&warm, "  warm-macos-tests:").join("\n");
+    let release = workflow("macos-tests.yml");
+    let build = block(&release, "  macos-tests-build:").join("\n");
+    for job in [&warm, &build] {
+        assert!(job.contains("runs-on: ubuntu-latest"));
+        assert!(job.contains("uses: ./.github/actions/build-macos-tests"));
+        // Build scripts embed the commit, so both see the whole history.
+        assert!(job.contains("fetch-depth: 0"));
+    }
+    assert!(warm.contains("save-dependencies: \"true\""));
+    assert!(!build.contains("save-dependencies"));
 }
 
 /// The fast gates, the suite and the builds all start with the run, so
@@ -1274,6 +1280,8 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
     assert!(fast.contains("cargo fmt --all -- --check"));
     assert!(fast.contains("cargo clippy --locked --workspace --all-targets -- -D warnings"));
     let suite = block(&release, "  suite:").join("\n");
+    // The limit includes the time the suite's jobs wait for a runner.
+    assert!(suite.contains("    timeout-minutes: 180"));
     assert!(suite.contains("gh workflow run oss-ci.yml"));
     assert!(suite.contains("gh run cancel \"$run_id\""));
     // The run it waits for and cancels must be on the tagged commit.
@@ -1406,19 +1414,32 @@ fn macos_tests_run_the_workspace_suite_per_release() {
 
     // A lost shard report fails no shard (it stopped v0.8.293 after every test
     // had passed). The tests and the uploads the shards need still do.
-    for (text, build, shard) in [
-        (&macos, "  macos-tests-build:", "  macos-tests-shard:"),
-        (&oss, "  rust-tests-build:", "  rust-tests-shard:"),
+    let report = &["Upload the shard report"][..];
+    let install = &["Install cargo-nextest"][..];
+    for (text, build, build_tolerant, shard, shard_tolerant) in [
+        (
+            &macos,
+            "  macos-tests-build:",
+            &[][..],
+            "  macos-tests-shard:",
+            &["Install cargo-nextest", "Upload the shard report"][..],
+        ),
+        (
+            &oss,
+            "  rust-tests-build:",
+            install,
+            "  rust-tests-shard:",
+            report,
+        ),
         (
             &workflow("aethyme-gates.yml"),
             "  cargo-test-build:",
+            install,
             "  cargo-test-shard:",
+            report,
         ),
     ] {
-        for (job, tolerant) in [
-            (shard, &["Upload the shard report"][..]),
-            (build, &["Install cargo-nextest"][..]),
-        ] {
+        for (job, tolerant) in [(shard, shard_tolerant), (build, build_tolerant)] {
             let job_block = block(text, job).join("\n");
             let found: Vec<&str> = job_block
                 .split("      - name: ")
@@ -1430,64 +1451,33 @@ fn macos_tests_run_the_workspace_suite_per_release() {
         }
     }
 
-    for job in [
-        "  macos-tests-build:",
-        "  macos-tests-shard:",
-        "  macos-tests-examples-doctests:",
-    ] {
-        assert!(
-            block(&macos, job).contains(&"    runs-on: macos-26-intel"),
-            "{job}"
-        );
-    }
-
-    // The build: the archive command of the Linux build job, and a cache key
-    // of its own that this job saves from main.
     let build = block(&macos, "  macos-tests-build:");
-    let oss_archive: Vec<String> = run_lines(&oss, "  rust-tests-build:")
-        .into_iter()
-        .filter(|line| line.contains("--archive"))
-        .collect();
-    assert_eq!(oss_archive.len(), 1);
-    assert!(
-        run_lines(&macos, "  macos-tests-build:").contains(&oss_archive[0]),
-        "{}",
-        oss_archive[0]
-    );
-    assert!(build.contains(&"          shared-key: rust-tests-macos"));
-    assert!(build.contains(&"          save-if: ${{ github.ref == 'refs/heads/main' }}"));
 
-    // The shards: the Linux shard command, divided into four partitions, each
-    // of which the matrix names.
+    // The shards: the Linux shard command, divided into five parts, each of
+    // which the matrix names, on as many Macs as an account gets at once.
     let shard = block(&macos, "  macos-tests-shard:");
     assert!(shard.contains(&"      fail-fast: false"));
-    assert!(shard.contains(&"        shard: [1, 2, 3, 4]"));
+    assert!(shard.contains(&"    runs-on: macos-26-intel"));
+    assert!(shard.contains(&"        shard: [1, 2, 3, 4, 5]"));
+    assert!(shard.contains(&"          ln -s x86_64-apple-darwin/debug target/debug"));
     let oss_shard: Vec<String> = run_lines(&oss, "  rust-tests-shard:")
         .into_iter()
         .filter(|line| line.contains("--from-archive"))
         .collect();
     assert_eq!(oss_shard.len(), 1);
-    // Only OSS CI has a ten-shard plan; macOS splits the same command by hash.
     let command = oss_shard[0].replace(
         "plan:${{ matrix.shard }}/10\"",
-        "hash:${{ matrix.shard }}/4\"",
+        "plan:${{ matrix.shard }}/5\"",
     );
     assert!(
         run_lines(&macos, "  macos-tests-shard:").contains(&command),
         "{command}"
     );
 
-    let examples = run_lines(&macos, "  macos-tests-examples-doctests:");
-    assert!(examples.contains(&"run: cargo test --locked --workspace --examples".to_owned()));
-    assert!(examples.contains(&"run: cargo test --locked --workspace --doc".to_owned()));
-    let examples_job = block(&macos, "  macos-tests-examples-doctests:");
-    assert!(examples_job.contains(&"          shared-key: rust-tests-macos"));
-    assert!(examples_job.contains(&"          save-if: false"));
-
     let verdict = block(&macos, "  macos-tests:");
-    assert!(verdict.contains(
-        &"    needs: [macos-tests-earlier, macos-tests-build, macos-tests-shard, macos-tests-examples-doctests]"
-    ));
+    assert!(
+        verdict.contains(&"    needs: [macos-tests-earlier, macos-tests-build, macos-tests-shard]")
+    );
 
     // A tag takes the verdict of a run on the same commit from before it. Only
     // a tag looks for one, and only an answer skips the jobs that test.
@@ -1499,11 +1489,9 @@ fn macos_tests_run_the_workspace_suite_per_release() {
         )
     );
     let reused = "    if: ${{ needs.macos-tests-earlier.outputs.run == '' }}";
-    assert!(build.contains(&reused) && examples_job.contains(&reused));
+    assert!(build.contains(&reused));
     assert!(oss.contains("bash .github/scripts/test-find-macos-tests.sh"));
-    assert!(verdict.contains(
-        &"          [[ \"$BUILD\" == success && \"$SHARDS\" == success && \"$EXAMPLES\" == success ]]"
-    ));
+    assert!(verdict.contains(&"          [[ \"$BUILD\" == success && \"$SHARDS\" == success ]]"));
 }
 
 #[test]
@@ -1739,15 +1727,15 @@ fn changed_workflows_have_read_only_permissions() {
 
 #[test]
 fn only_the_cache_saving_jobs_prune_superseded_cache_entries() {
-    // Two jobs may write to Actions: one only to delete cache entries of the
-    // key it saves on main, one only to start the rerun workflow.
+    // Four jobs may write to Actions: three only to delete superseded cache
+    // entries of main, one only to start the rerun workflow.
     assert!(!workflow("oss-ci.yml").contains("actions: write"));
     let warm = workflow("release-cache-warm.yml");
     assert_eq!(
         warm.lines()
             .filter(|line| line.trim() == "actions: write")
             .count(),
-        2
+        4
     );
     let rerun = block(&warm, "  rerun-unstarted:");
     assert!(rerun.contains(&"      actions: write"));
@@ -1763,6 +1751,12 @@ fn only_the_cache_saving_jobs_prune_superseded_cache_entries() {
     // The result of a job without a runner is not one to rely on.
     assert!(rerun.iter().any(|line| line.trim()
         == "if: ${{ always() && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 }}"));
+    let caches = block(&warm, "  prune-dependency-caches:").join("\n");
+    assert!(caches.contains("github.ref == 'refs/heads/main'"));
+    assert!(caches.contains(
+        "needs: [warm-release-linux, warm-release-platform, warm-fast-gates, warm-tests, warm-macos-tests]"
+    ));
+    assert!(caches.contains("run: bash .github/scripts/prune-older-rust-caches.sh"));
     let job = block(&warm, "  warm-tests:");
     assert!(job.contains(&"      actions: write"));
     let at = |step: &str| {
@@ -1784,6 +1778,23 @@ fn only_the_cache_saving_jobs_prune_superseded_cache_entries() {
         body.iter()
             .any(|l| l.contains("prune-superseded-caches.sh"))
     );
+}
+
+/// The test build's kept compile results fit any version and lockfile: every
+/// job that saves or restores them compiles through the wrapper, under one key.
+#[test]
+fn kept_compile_results_survive_a_version_bump() {
+    let key = "test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', '.github/scripts/rustc-version-free-metadata.sh') }}-";
+    let wrapper = "RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/.github/scripts/rustc-version-free-metadata.sh";
+    for file in ["oss-ci.yml", "release-cache-warm.yml"] {
+        let text = workflow(file);
+        for line in text.lines().filter(|l| l.contains("test-incremental-${{")) {
+            assert!(line.contains(key), "{file}: {line}");
+        }
+        let incremental = text.matches("CARGO_INCREMENTAL: \"1\"").count();
+        assert_eq!(incremental, 1, "{file}");
+        assert_eq!(text.matches(wrapper).count(), incremental, "{file}");
+    }
 }
 
 #[test]
@@ -2041,7 +2052,7 @@ fn ci_and_local_runs_share_one_test_command() {
     // CI splits --full across jobs: one archive build, then partitions of it
     // extracted over the same tree, so baked binary paths stay valid.
     assert!(script.contains(
-        "cargo nextest archive --locked --workspace --archive-file \"$archive_out\" --timings"
+        "cargo nextest archive --locked --workspace \"${targets[@]+\"${targets[@]}\"}\" --archive-file \"$archive_out\" --timings"
     ));
     assert!(script.contains(
         "--archive-file \"$archive_in\" --extract-to \"$rust\" --extract-overwrite --workspace-remap \"$rust\" --profile ci --no-tests fail"
@@ -2698,7 +2709,7 @@ fn oss_ci_installs_the_pinned_toolchain_not_stable() {
 /// Caches are warmed after a release, never on a schedule: platform builds run
 /// only when a release is cut, and a tag's own caches are invisible to the
 /// next release, so the release dispatches the warm-up on main. A push to main
-/// runs one Linux job, and only when the incremental cache's key changes.
+/// runs two Linux jobs, and only when the lockfile or toolchain changes.
 #[test]
 fn release_caches_are_warmed_after_a_release_not_on_a_schedule() {
     let warm = workflow("release-cache-warm.yml");
@@ -2729,9 +2740,12 @@ fn release_caches_are_warmed_after_a_release_not_on_a_schedule() {
         warm.lines()
             .filter(|line| line.starts_with("  warm-") && line.ends_with(':'))
             .count(),
-        4,
+        5,
         "a new warm-up job must say whether a push runs it"
     );
+    // `warm-tests` and `warm-macos-tests` run on a push too, both on Linux.
+    let macos = block(&warm, "  warm-macos-tests:");
+    assert!(macos.contains(&"    runs-on: ubuntu-latest"));
     let tests = block(&warm, "  warm-tests:");
     assert!(tests.contains(&"    runs-on: ubuntu-latest"));
     assert!(tests.contains(&"        if: github.event_name == 'workflow_dispatch'"));

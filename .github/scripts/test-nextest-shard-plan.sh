@@ -46,10 +46,11 @@ owners = check(text, 3, [*seconds, "brand_new", "new::module", "slow::added", "s
 assert owners["slow::added"] == owners["slow::a"], "a module stays together"
 assert owners["brand_new"] == owners["new::module"] == owners["slow_x::a"] == 3, "unknown tests go last"
 
-committed = plan.PLAN.read_text()
-listed = [line.split()[1] for line in committed.splitlines()[2:]]
-names = [g[:-2] + "::t" if g.endswith("::") else g.lstrip("=") for g in listed]
-check(committed, 10, names + ["brand_new", "new::module"])
+for plan_file, shards in ((plan.MACOS_PLAN, 5), (plan.PLAN, 10)):
+    committed = plan_file.read_text()
+    listed = [line.split()[1] for line in committed.splitlines()[2:]]
+    names = [g[:-2] + "::t" if g.endswith("::") else g.lstrip("=") for g in listed]
+    check(committed, shards, names + ["brand_new", "new::module"])
 
 for bad in ("1/12", "0/10", "11/10"):
     try:

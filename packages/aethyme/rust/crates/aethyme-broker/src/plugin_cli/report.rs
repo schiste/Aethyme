@@ -2,6 +2,21 @@
 
 use super::*;
 
+impl SurfaceStatus {
+    /// The surface's line in `aethyme plugin status`.
+    pub(super) fn detail(&self) -> String {
+        match (self.cli_present, &self.problem, &self.plugin_version) {
+            (false, ..) => format!("{} not installed on this machine", self.surface.binary()),
+            (true, Some(problem), _) => format!("could not check the plugin: {problem}"),
+            (true, None, None) => "plugin not installed".to_string(),
+            (true, None, Some(version)) => match self.enabled {
+                Some(false) => format!("plugin {version} installed, DISABLED"),
+                _ => format!("plugin {version} installed"),
+            },
+        }
+    }
+}
+
 /// Render the skew warning, or `None` when there is nothing to warn
 /// about. Separated from printing so the wording is testable.
 ///
@@ -59,15 +74,11 @@ pub(super) fn print_status(cli: &ResolvedCli, statuses: &[SurfaceStatus]) -> u8 
     );
     println!();
     for status in statuses {
-        let detail = match (&status.cli_present, &status.plugin_version) {
-            (false, _) => format!("{} not installed on this machine", status.surface.binary()),
-            (true, None) => "plugin not installed".to_string(),
-            (true, Some(version)) => match status.enabled {
-                Some(false) => format!("plugin {version} installed, DISABLED"),
-                _ => format!("plugin {version} installed"),
-            },
-        };
-        println!("{:<12} {detail}", format!("{}:", status.surface.label()));
+        println!(
+            "{:<12} {}",
+            format!("{}:", status.surface.label()),
+            status.detail()
+        );
     }
 
     let installed_anywhere = statuses.iter().any(SurfaceStatus::installed);
@@ -114,6 +125,7 @@ pub(super) fn status_json(cli: &ResolvedCli, statuses: &[SurfaceStatus]) -> serd
                 "cli_present": status.cli_present,
                 "plugin_version": status.plugin_version,
                 "enabled": status.enabled,
+                "problem": status.problem,
             }))
             .collect::<Vec<_>>(),
     })

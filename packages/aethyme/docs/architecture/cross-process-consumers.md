@@ -845,6 +845,8 @@ registered repositories, and empty leftover worktree roots (see the CLI
 reference). Spans `storage_artifact_age` (the step),
 `storage_artifact_age_discover` (finding targets in one root or checkout),
 `storage_artifact_age_target` (judging one target),
+`cargo_target_last_unit_write` (reading when Cargo last compiled a unit of one
+profile, also under a gate cache's ranking),
 `storage_artifact_age_remove` (renaming one aside and deleting it),
 `storage_artifact_age_prune` (pruning one target in use) and
 `storage_artifact_age_leftover_roots`; counters
@@ -5861,6 +5863,24 @@ Introduced 2026-11-17. This corrects the guarantee stated in the previous sectio
 - The streamed early-stop check reads each listing byte once. The merged cleanliness listing also runs with `core.untrackedCache=false`.
 
 Covered by `bounded_output.rs`, `auto_cleanup.rs` and `session_auto_close.rs` tests.
+
+### `aethyme plugin` stops an agent program that does not answer
+
+Introduced 2026-12-28.
+
+- `aethyme plugin status --json` adds `problem` to each entry of `surfaces`: null, or why the program's plugins could not be read. `plugin_version` is then null and the plugin may be installed or not; it used to read as not installed.
+- `<program> plugin list --json` is stopped with its process group after 10 s (counter `plugin_listing_timed_out`). One step of `plugin install` or `plugin remove` is stopped after 300 s (counter `plugin_step_timed_out`), which ends the command with exit code 1.
+
+Covered by `plugin_cli.rs` tests.
+
+### Trash deleter threads share one rate; failed commits name their cause
+
+Introduced 2026-12-28.
+
+- The deleter threads of a catch-up slice share the pace's rate among those still deleting. Each used to hold a fixed third, so a slice with one entry left ran at a third of the rate. The total never exceeds the pace. `checkout_trash_drain.initial_unlinks_per_second` is now the whole drain's rate (2000, not 1998, for `steady`), and a share taken over from a finished thread is not counted in `pace_changes`.
+- `broker commit` records `outcome_reason: "wrapped_command_failed"` (or `wrapped_command_signalled`) when `git commit` itself failed, a commit hook's refusal included, and Aethyme's own checks passed. It was `failed_unclassified`. Exit code and output are unchanged; `broker metrics` counts these under `wrapped_command_failures`, not `failures`.
+
+Covered by `checkout_trash.rs` and `broker/leases.rs` tests.
 
 ### Child output is read when it arrives
 

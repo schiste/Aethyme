@@ -3061,7 +3061,7 @@ mod tests {
             .execute_batch("CREATE TABLE probe (n INTEGER PRIMARY KEY, pad BLOB NOT NULL) STRICT")
             .unwrap();
         let stdout = std::io::stdout();
-        for n in 1_i64.. {
+        for n in 1..=i64::MAX {
             connection
                 .execute(
                     "INSERT INTO probe (n, pad) VALUES (?1, zeroblob(4096))",

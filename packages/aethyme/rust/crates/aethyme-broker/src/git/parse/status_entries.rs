@@ -74,9 +74,9 @@ pub(in super::super) fn only_unstaged_tracked_deletions(
     entries: &[([u8; 2], String)],
     safe_ignored: impl Fn(&str) -> bool,
 ) -> bool {
-    let has_deletion = entries.iter().any(|(xy, _)| *xy == [b' ', b'D']);
+    let has_deletion = entries.iter().any(|(xy, _)| *xy == *b" D");
     has_deletion
         && entries
             .iter()
-            .all(|(xy, path)| *xy == [b' ', b'D'] || (*xy == [b'!', b'!'] && safe_ignored(path)))
+            .all(|(xy, path)| *xy == *b" D" || (*xy == *b"!!" && safe_ignored(path)))
 }

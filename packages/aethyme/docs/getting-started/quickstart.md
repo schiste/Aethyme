@@ -1,6 +1,6 @@
 # Aethyme Quick Start
 
-Last Updated: 2026-09-26
+Last Updated: 2026-12-28
 
 This page takes a fresh machine to a first Explore answer, a first broker
 round trip, and (optionally) the graph-backed commands. Every command below was
@@ -27,8 +27,10 @@ aethyme --version
 aethyme-engine-cli --version
 ```
 
-Both commands must print the same version. No interpreter, virtualenv, pip
-step, or background updater is involved.
+Both commands must print the same version. No interpreter, virtualenv or pip
+step is involved. Copies installed by the script below update themselves in the
+background; `AETHYME_AUTO_UPDATE=off` disables that. See
+[Installing Aethyme](installation.md) for signatures, Windows and source builds.
 
 The installer always checks the archive against the release manifest's
 SHA-256. When `cosign` is on `PATH` it also verifies the manifest's Sigstore
