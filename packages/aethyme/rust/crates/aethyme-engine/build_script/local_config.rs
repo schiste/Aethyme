@@ -39,7 +39,7 @@ pub(super) fn local_git_config_state(manifest_dir: &Path) -> Option<(bool, bool)
 
     let mut worktree_config = false;
     let mut sparse_checkout = false;
-    for pair in fields.chunks_exact(2) {
+    for pair in fields.as_chunks::<2>().0 {
         let origin = std::str::from_utf8(pair[0]).ok()?;
         if !origin.starts_with("file:") {
             return None;

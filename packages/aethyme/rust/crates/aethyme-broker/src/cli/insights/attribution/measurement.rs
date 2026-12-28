@@ -141,7 +141,7 @@ impl Measurement {
         }
         let total = report.attributed.turns + report.unallocated.turns;
         report.unallocated_share =
-            (total > 0).then(|| report.unallocated.turns as f64 / total as f64);
+            (total > 0).then_some(report.unallocated.turns as f64 / total as f64);
         report
     }
 }

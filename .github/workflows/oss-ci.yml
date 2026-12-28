@@ -398,7 +398,7 @@ jobs:
           set -euo pipefail
           archive="$RUNNER_TEMP/rust-tests.tar.zst"
           bytes=$(stat -c %s "$archive")
-          binaries=$(tar --zstd -tf "$archive" | grep -c '^target/debug/deps/')
+          binaries=$(tar --zstd -tf "$archive" | grep -cE '^target/debug/build/[^/]+/[^/]+/out/[^/]+-[0-9a-f]{16}$')
           mkdir -p "$RUNNER_TEMP/rust-tests-build"
           printf '{"archive_bytes": %s, "test_binaries": %s}\n' "$bytes" "$binaries" \
             > "$RUNNER_TEMP/rust-tests-build/build.json"
@@ -828,7 +828,7 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       # Held at 17aeb3c8: bb119f76 runs cargo in its container, which honours
-      # rust-toolchain.toml and fails because 1.96.0 is not installed there.
+      # rust-toolchain.toml and fails because the pinned Rust is not installed there.
       - name: Check dependency advisories, licenses and sources
         uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2
         with:

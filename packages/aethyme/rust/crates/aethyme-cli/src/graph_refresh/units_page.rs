@@ -144,7 +144,7 @@ fn decode_unit_cursor(encoded: &str) -> Result<UnitCursor, String> {
         return Err("unit cursor is malformed".into());
     }
     let mut bytes = Vec::with_capacity(encoded.len() / 2);
-    for pair in encoded.as_bytes().chunks_exact(2) {
+    for pair in encoded.as_bytes().as_chunks::<2>().0 {
         let text = std::str::from_utf8(pair).map_err(|_| "unit cursor is not hexadecimal")?;
         let byte = u8::from_str_radix(text, 16).map_err(|_| "unit cursor is not hexadecimal")?;
         bytes.push(byte);

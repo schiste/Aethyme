@@ -48,10 +48,8 @@ impl PatchGenerator {
     ) -> Option<usize> {
         let mut file_path = file_path.to_path_buf();
         if file_path.is_absolute() {
-            match relative_to(&file_path, &self.repo_path) {
-                Some(rel) => file_path = rel,
-                None => return None, // Python: logs "File outside repo".
-            }
+            // Python: logs "File outside repo".
+            file_path = relative_to(&file_path, &self.repo_path)?;
         }
 
         if original_content == new_content {

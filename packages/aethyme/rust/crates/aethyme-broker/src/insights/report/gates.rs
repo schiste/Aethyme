@@ -61,7 +61,7 @@ fn gate_summary<'a>(observations: impl IntoIterator<Item = &'a GateObservation>)
         cached: 0,
         cache_misses: 0,
         cache_hit_rate: None,
-        pass_rate: (runs > 0).then(|| passed as f64 / runs as f64),
+        pass_rate: (runs > 0).then_some(passed as f64 / runs as f64),
         execute_ms: DurationSummary::from_values(execute),
         wait_ms: DurationSummary::from_values(wait),
         first_output_ms: DurationSummary::from_values(first_output),

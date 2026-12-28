@@ -354,9 +354,11 @@ fn run_probe_using(
     );
     let identity = identities[0].to_owned();
     let diagnostics = format!("{stdout}\n{stderr}");
+    // The line that runs the script ends with its path; the one that compiles
+    // it names it too, with more arguments after.
     let build_script_ran = stderr
         .lines()
-        .any(|line| line.contains("Running") && line.contains("build-script-build"));
+        .any(|line| line.contains("Running") && line.ends_with("/build_script_build`"));
     ProbeRun {
         identity,
         build_script_ran,
@@ -424,7 +426,10 @@ fn assert_git_pointer_older_than_probe_output(
     let output_time = fs::read_dir(&build_dir)
         .expect("read probe build outputs")
         .filter_map(Result::ok)
-        .map(|entry| entry.path().join("output"))
+        .filter_map(|package| fs::read_dir(package.path()).ok())
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|unit| unit.path().join("run/stdout"))
         .find(|output| fs::read_to_string(output).is_ok_and(|contents| contents.contains(&needle)))
         .and_then(|output| fs::metadata(output).ok()?.modified().ok())
         .expect("find source-identity build-script output time");

@@ -124,7 +124,7 @@ jobs:
           set -euo pipefail
           archive="$RUNNER_TEMP/rust-tests.tar.zst"
           bytes=$(stat -c %s "$archive")
-          binaries=$(tar --zstd -tf "$archive" | grep -c '^target/x86_64-apple-darwin/debug/deps/')
+          binaries=$(tar --zstd -tf "$archive" | grep -cE '^target/x86_64-apple-darwin/debug/build/[^/]+/[^/]+/out/[^/]+-[0-9a-f]{16}$')
           mkdir -p "$RUNNER_TEMP/rust-tests-build"
           printf '{"archive_bytes": %s, "test_binaries": %s}\n' "$bytes" "$binaries" \
             > "$RUNNER_TEMP/rust-tests-build/build.json"
