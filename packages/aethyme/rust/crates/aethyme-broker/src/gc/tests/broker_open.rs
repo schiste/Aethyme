@@ -47,10 +47,7 @@ fn normal_open_still_resumes_confirmed_gc_journals_and_runs_startup_maintenance(
 fn an_open_broker_keeps_recovery_pending_when_explicit_cache_parent_disappears() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
-    git(&root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(&root, &["add", "README.md"]);
-    git(&root, &["commit", "-qm", "fixture"]);
+    commit_fixture(&root);
     std::fs::create_dir_all(root.join(".aethyme")).unwrap();
     std::fs::write(
         root.join(".aethyme/broker.toml"),
@@ -130,10 +127,7 @@ fn an_open_broker_keeps_recovery_pending_when_explicit_cache_parent_disappears()
 fn fresh_open_refuses_a_missing_explicit_cache_root_without_recreating_it() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
-    git(&root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(&root, &["add", "README.md"]);
-    git(&root, &["commit", "-qm", "fixture"]);
+    commit_fixture(&root);
     std::fs::create_dir_all(root.join(".aethyme")).unwrap();
 
     let storage = crate::test_storage::TestStorage::new();

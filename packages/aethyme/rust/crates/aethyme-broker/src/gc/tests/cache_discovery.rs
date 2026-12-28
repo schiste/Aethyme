@@ -10,10 +10,7 @@ use super::*;
 fn pool_directories_git_cannot_read_are_judged_without_a_probe() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    git(root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(root, &["add", "README.md"]);
-    git(root, &["commit", "-qm", "fixture"]);
+    commit_fixture(root);
     let storage = crate::test_storage::TestStorage::new();
     let mut broker = storage.open(root).unwrap();
     let session = broker.start_worktree("ownership fixture", None).unwrap();

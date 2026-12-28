@@ -5,10 +5,7 @@ use super::*;
 fn lap_loop_fixture() -> (tempfile::TempDir, crate::test_storage::TestStorage) {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    git(root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(root, &["add", "README.md"]);
-    git(root, &["commit", "-qm", "fixture"]);
+    commit_fixture(root);
     std::fs::create_dir_all(root.join(".aethyme")).unwrap();
     (tmp, crate::test_storage::TestStorage::new())
 }
@@ -327,10 +324,7 @@ fn sweep_pass_that_examines_every_session_but_stays_incomplete_reports_it() {
 fn worker_laps_again_for_a_request_that_arrived_during_its_lap() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    git(root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(root, &["add", "README.md"]);
-    git(root, &["commit", "-qm", "fixture"]);
+    commit_fixture(root);
     std::fs::create_dir_all(root.join(".aethyme")).unwrap();
     let storage = crate::test_storage::TestStorage::new();
     let mut broker = storage.open(root).unwrap();

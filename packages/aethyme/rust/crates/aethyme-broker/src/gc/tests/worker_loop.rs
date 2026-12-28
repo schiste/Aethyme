@@ -6,10 +6,7 @@ use super::*;
 fn incomplete_worker_keeps_request_and_a_new_pressure_request_retries_it() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    git(root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(root, &["add", "README.md"]);
-    git(root, &["commit", "-qm", "fixture"]);
+    commit_fixture(root);
     std::fs::create_dir_all(root.join(".aethyme")).unwrap();
     let storage = crate::test_storage::TestStorage::new();
     let mut broker = storage.open(root).unwrap();
@@ -101,10 +98,7 @@ fn incomplete_worker_keeps_request_and_a_new_pressure_request_retries_it() {
 fn cache_lane_error_still_dispatches_due_checkout_cleanup() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    git(root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(root, &["add", "README.md"]);
-    git(root, &["commit", "-qm", "fixture"]);
+    commit_fixture(root);
     std::fs::create_dir_all(root.join(".aethyme")).unwrap();
     let storage = crate::test_storage::TestStorage::new();
     let mut broker = storage.open(root).unwrap();
@@ -156,10 +150,7 @@ fn cache_lane_error_still_dispatches_due_checkout_cleanup() {
 fn positive_partial_worker_progress_is_capped_and_later_retry_completes() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    git(root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(root, &["add", "README.md"]);
-    git(root, &["commit", "-qm", "fixture"]);
+    commit_fixture(root);
     std::fs::create_dir_all(root.join(".aethyme")).unwrap();
     let storage = crate::test_storage::TestStorage::new();
     let mut broker = storage.open(root).unwrap();
@@ -260,10 +251,7 @@ fn positive_partial_worker_progress_is_capped_and_later_retry_completes() {
 fn worker_wall_clock_limit_keeps_request_pending_after_positive_progress() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    git(root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(root, &["add", "README.md"]);
-    git(root, &["commit", "-qm", "fixture"]);
+    commit_fixture(root);
     std::fs::create_dir_all(root.join(".aethyme")).unwrap();
     let storage = crate::test_storage::TestStorage::new();
     let mut broker = storage.open(root).unwrap();

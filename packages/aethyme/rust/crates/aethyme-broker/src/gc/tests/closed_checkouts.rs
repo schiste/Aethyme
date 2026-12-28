@@ -7,10 +7,7 @@ fn artifact_sweep_preserves_shared_consumers_with_or_without_a_bound_worktree_ro
     for bound in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        git(&root, &["init", "-q", "-b", "main"]);
-        std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-        git(&root, &["add", "README.md"]);
-        git(&root, &["commit", "-qm", "fixture"]);
+        commit_fixture(&root);
         let storage = crate::test_storage::TestStorage::new();
         let mut broker = storage.open(&root).unwrap();
         if bound {

@@ -184,10 +184,7 @@ fn waiting_for_the_gc_lock_announces_the_waiter() {
 fn explicit_sweep_reports_incomplete_until_gc_lock_is_released() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path();
-    git(root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(root, &["add", "README.md"]);
-    git(root, &["commit", "-qm", "fixture"]);
+    commit_fixture(root);
     let storage = crate::test_storage::TestStorage::new();
     let mut broker = storage.open(root).unwrap();
     broker

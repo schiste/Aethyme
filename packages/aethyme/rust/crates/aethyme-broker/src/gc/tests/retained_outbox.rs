@@ -7,10 +7,7 @@ use super::*;
 fn retained_checkout_outbox_reconciliation_preserves_cooldown() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path();
-    git(root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(root, &["add", "README.md"]);
-    git(root, &["commit", "-qm", "fixture"]);
+    commit_fixture(root);
     let storage = crate::test_storage::TestStorage::new();
     let mut broker = storage.open(root).unwrap();
     let stale = broker
@@ -155,10 +152,7 @@ fn worker_admission_records_its_cleanup_outbox_step() {
 fn broker_open_keeps_published_rotation_debt_pending_when_sweep_is_disabled() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
-    git(&root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(&root, &["add", "README.md"]);
-    git(&root, &["commit", "-qm", "fixture"]);
+    commit_fixture(&root);
     std::fs::create_dir_all(root.join(".aethyme")).unwrap();
     std::fs::write(
         root.join(".aethyme/broker.toml"),

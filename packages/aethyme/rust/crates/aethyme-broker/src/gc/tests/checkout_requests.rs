@@ -6,10 +6,7 @@ use super::*;
 fn whole_checkout_requests_require_an_inline_or_drain_deferral() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    git(root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(root, &["add", "README.md"]);
-    git(root, &["commit", "-qm", "fixture"]);
+    commit_fixture(root);
     std::fs::create_dir_all(root.join(".aethyme")).unwrap();
     std::fs::write(
         root.join(".aethyme/broker.toml"),
@@ -171,10 +168,7 @@ fn whole_checkout_requests_require_an_inline_or_drain_deferral() {
 fn checkout_worker_discovery_progress_survives_zero_removal_passes() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path();
-    git(root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(root, &["add", "README.md"]);
-    git(root, &["commit", "-qm", "fixture"]);
+    commit_fixture(root);
     let storage = crate::test_storage::TestStorage::new();
     let mut broker = storage.open(root).unwrap();
     let connection = rusqlite::Connection::open(broker.store().db_path()).unwrap();
@@ -286,10 +280,7 @@ fn checkout_worker_discovery_progress_survives_zero_removal_passes() {
 fn a_close_that_finds_the_gc_lock_held_leaves_its_request_for_the_holder() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path();
-    git(root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(root, &["add", "README.md"]);
-    git(root, &["commit", "-qm", "fixture"]);
+    commit_fixture(root);
     let storage = crate::test_storage::TestStorage::new();
     let mut broker = storage.open(root).unwrap();
     let connection = rusqlite::Connection::open(broker.store().db_path()).unwrap();
@@ -370,10 +361,7 @@ fn a_close_that_finds_the_gc_lock_held_leaves_its_request_for_the_holder() {
 fn stale_checkout_generation_cannot_run_or_complete_a_newer_request() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    git(root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(root, &["add", "README.md"]);
-    git(root, &["commit", "-qm", "fixture"]);
+    commit_fixture(root);
     std::fs::create_dir_all(root.join(".aethyme")).unwrap();
     let storage = crate::test_storage::TestStorage::new();
     let mut broker = storage.open(root).unwrap();
@@ -424,10 +412,7 @@ fn stale_checkout_generation_cannot_run_or_complete_a_newer_request() {
 fn checkout_cleanup_timeout_keeps_request_and_cursor_durable() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    git(root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(root, &["add", "README.md"]);
-    git(root, &["commit", "-qm", "fixture"]);
+    commit_fixture(root);
     std::fs::create_dir_all(root.join(".aethyme")).unwrap();
     let storage = crate::test_storage::TestStorage::new();
     let mut broker = storage.open(root).unwrap();

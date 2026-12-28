@@ -48,10 +48,7 @@ fn bounded_file_open_refuses_a_fifo_without_waiting_for_a_writer() {
 fn an_expired_retention_deadline_marks_unknown_without_partial_candidates() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
-    git(&root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(&root, &["add", "README.md"]);
-    git(&root, &["commit", "-qm", "fixture"]);
+    commit_fixture(&root);
     std::fs::create_dir_all(root.join(".aethyme")).unwrap();
 
     let storage = crate::test_storage::TestStorage::new();
@@ -83,10 +80,7 @@ fn an_expired_retention_deadline_marks_unknown_without_partial_candidates() {
 fn expired_measured_gc_plan_has_no_apply_digest() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
-    git(&root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(&root, &["add", "README.md"]);
-    git(&root, &["commit", "-qm", "fixture"]);
+    commit_fixture(&root);
     std::fs::create_dir_all(root.join(".aethyme")).unwrap();
 
     let storage = crate::test_storage::TestStorage::new();
@@ -202,10 +196,7 @@ fn bounded_artifact_discovery_defers_when_git_ignore_check_fails() {
 fn oversized_size_cache_is_deferred_without_overwriting_it() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
-    git(&root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(&root, &["add", "README.md"]);
-    git(&root, &["commit", "-qm", "fixture"]);
+    commit_fixture(&root);
     let runtime = root.join(".aethyme");
     std::fs::create_dir_all(&runtime).unwrap();
     let cache_path = runtime.join("worktree-sizes.json");

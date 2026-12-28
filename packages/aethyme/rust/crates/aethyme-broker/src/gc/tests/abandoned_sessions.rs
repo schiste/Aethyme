@@ -11,10 +11,7 @@ use super::*;
 fn a_worker_refused_the_process_listing_closes_nothing_and_stops() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path();
-    git(root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(root, &["add", "README.md"]);
-    git(root, &["commit", "-qm", "fixture"]);
+    commit_fixture(root);
     std::fs::create_dir_all(root.join(".aethyme")).unwrap();
     std::fs::write(
         root.join(".aethyme/broker.toml"),
@@ -86,10 +83,7 @@ fn a_worker_refused_the_process_listing_closes_nothing_and_stops() {
 fn zero_artifact_budget_queues_retirement_even_when_gc_lock_is_busy() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path();
-    git(root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(root, &["add", "README.md"]);
-    git(root, &["commit", "-qm", "fixture"]);
+    commit_fixture(root);
     std::fs::create_dir_all(root.join(".aethyme")).unwrap();
     std::fs::write(
         root.join(".aethyme/broker.toml"),
@@ -155,10 +149,7 @@ fn zero_artifact_budget_queues_retirement_even_when_gc_lock_is_busy() {
 fn session_retirement_yields_to_a_waiting_foreground_command() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path();
-    git(root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(root, &["add", "README.md"]);
-    git(root, &["commit", "-qm", "fixture"]);
+    commit_fixture(root);
     std::fs::create_dir_all(root.join(".aethyme")).unwrap();
     std::fs::write(
         root.join(".aethyme/broker.toml"),
@@ -228,10 +219,7 @@ fn queued_retirement_fixture(
 ) {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().to_path_buf();
-    git(&root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(&root, &["add", "README.md"]);
-    git(&root, &["commit", "-qm", "fixture"]);
+    commit_fixture(&root);
     std::fs::create_dir_all(root.join(".aethyme")).unwrap();
     std::fs::write(
         root.join(".aethyme/broker.toml"),
@@ -400,10 +388,7 @@ fn a_held_gc_lock_defers_retirement_for_one_minute() {
 fn stale_session_retirement_completion_cannot_ack_a_newer_cas_generation() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path();
-    git(root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(root, &["add", "README.md"]);
-    git(root, &["commit", "-qm", "fixture"]);
+    commit_fixture(root);
     std::fs::create_dir_all(root.join(".aethyme")).unwrap();
     let storage = crate::test_storage::TestStorage::new();
     let mut broker = storage.open(root).unwrap();

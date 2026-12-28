@@ -20,7 +20,8 @@ pub(super) use removal_hook::{
 #[cfg(unix)]
 use support::age_open_session_for_retirement;
 use support::{
-    dir, git, pacing_fixture_broker, repository_with_pending_gc_journal, test_worker_retry_pending,
+    commit_fixture, dir, git, pacing_fixture_broker, repository_with_pending_gc_journal,
+    test_worker_retry_pending,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use support::{registered_orphan_fixture, set_cohort_resolution_error};

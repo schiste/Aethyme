@@ -321,10 +321,7 @@ fn compact_pass_removes_two_checkouts_with_fresh_cohorts_and_valid_archives() {
 fn foreground_sweep_reaches_worker_admission_for_compact_only_backlog() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path();
-    git(root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(root, &["add", "README.md"]);
-    git(root, &["commit", "-qm", "fixture"]);
+    commit_fixture(root);
     let config = root.join(crate::retention::BROKER_CONFIG_RELPATH);
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
     std::fs::write(&config, "[retention]\ncompact_closed_worktrees = true\n").unwrap();
@@ -354,10 +351,7 @@ fn foreground_sweep_reaches_worker_admission_for_compact_only_backlog() {
 fn compact_stock_backfill_is_queued_on_opt_in_and_resumes_its_generation() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path();
-    git(root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(root, &["add", "README.md"]);
-    git(root, &["commit", "-qm", "fixture"]);
+    commit_fixture(root);
     let config = root.join(crate::retention::BROKER_CONFIG_RELPATH);
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
     std::fs::write(&config, "[retention]\ncompact_closed_worktrees = false\n").unwrap();

@@ -7,10 +7,7 @@ fn artifact_sweep_state_is_shared_by_linked_worktrees_but_isolated_by_storage_co
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().join("repository");
     std::fs::create_dir_all(&root).unwrap();
-    git(&root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(&root, &["add", "README.md"]);
-    git(&root, &["commit", "-qm", "fixture"]);
+    commit_fixture(&root);
     std::fs::create_dir_all(root.join(".aethyme")).unwrap();
     std::fs::write(
         root.join(".aethyme/broker.toml"),
@@ -196,10 +193,7 @@ fn artifact_sweep_state_is_shared_by_linked_worktrees_but_isolated_by_storage_co
 fn legacy_artifact_sweep_state_is_reported_without_rewriting_raw_values() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path();
-    git(root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(root, &["add", "README.md"]);
-    git(root, &["commit", "-qm", "fixture"]);
+    commit_fixture(root);
     std::fs::create_dir_all(root.join(".aethyme")).unwrap();
     std::fs::write(
         root.join(".aethyme/broker.toml"),

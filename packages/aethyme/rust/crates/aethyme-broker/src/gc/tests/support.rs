@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// Make `root` a repository with one commit.
+pub(super) fn commit_fixture(root: &Path) {
+    git(root, &["init", "-q", "-b", "main"]);
+    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
+    git(root, &["add", "README.md"]);
+    git(root, &["commit", "-qm", "fixture"]);
+}
+
 pub(super) fn pacing_fixture_broker(root: &Path) -> (crate::test_storage::TestStorage, Broker) {
     git(root, &["init", "-q", "-b", "main"]);
     std::fs::write(root.join("README.md"), "fixture\n").unwrap();
@@ -87,10 +95,7 @@ pub(super) fn repository_with_pending_gc_journal() -> (
 ) {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().canonicalize().unwrap();
-    git(&root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(&root, &["add", "README.md"]);
-    git(&root, &["commit", "-qm", "fixture"]);
+    commit_fixture(&root);
     std::fs::create_dir_all(root.join(".aethyme")).unwrap();
     std::fs::write(
         root.join(".aethyme/broker.toml"),

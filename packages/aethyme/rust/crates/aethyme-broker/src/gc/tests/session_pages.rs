@@ -64,10 +64,7 @@ fn session_history_pages_resume_wrap_and_scope_without_duplicates() {
 fn session_history_expired_sweep_retains_off_page_recovery_authority() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    git(root, &["init", "-q", "-b", "main"]);
-    std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    git(root, &["add", "README.md"]);
-    git(root, &["commit", "-qm", "fixture"]);
+    commit_fixture(root);
     std::fs::create_dir_all(root.join(".aethyme")).unwrap();
     std::fs::write(
         root.join(".aethyme/broker.toml"),
