@@ -79,6 +79,8 @@ mod hub_tests;
 #[cfg(test)]
 mod managed_tests;
 #[cfg(test)]
+mod safety_tests;
+#[cfg(test)]
 mod tests;
 
 /// Directory under the host state directory that holds everything MCP.
