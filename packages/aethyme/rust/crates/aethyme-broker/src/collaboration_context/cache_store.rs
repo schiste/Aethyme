@@ -216,4 +216,4 @@ pub(super) enum Read {
 
 /// One candidate read in detail: ID, changed paths, provenance and its
 /// brief's record and archive digest.
-type Detail = (String, Vec<Vec<u8>>, Provenance, Option<(String, String)>);
+pub(super) type Detail = (String, Vec<Vec<u8>>, Provenance, Option<(String, String)>);
