@@ -3,7 +3,8 @@
 
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::PermissionsExt;
-use std::process::Child;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command};
 use std::time::Duration;
 
 use aethyme_testkit::mcp_http::{FAKE_SERVER_ENV, TOKEN_ENV, TOKEN_FILE_FLAG_ENV};
@@ -25,12 +26,29 @@ impl Drop for Door {
     }
 }
 
+/// Blocks SIGTERM before the child starts. The front door blocks it on its own
+/// thread and every thread it makes later, which covers the whole real binary;
+/// here libtest's main thread exists first and would take the signal.
+fn block_sigterm(command: &mut Command) {
+    // SAFETY: the closure only makes async-signal-safe calls on a local set.
+    unsafe {
+        command.pre_exec(|| {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            match libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) {
+                0 => Ok(()),
+                code => Err(std::io::Error::from_raw_os_error(code)),
+            }
+        });
+    }
+}
+
 fn serve(host: &Host) -> Door {
     let port = crate::mcp::http::free_port().unwrap();
-    let mut child = host
-        .command(&["front-door", "serve", "--port", &port.to_string()])
-        .spawn()
-        .unwrap();
+    let mut command = host.command(&["front-door", "serve", "--port", &port.to_string()]);
+    block_sigterm(&mut command);
+    let mut child = command.spawn().unwrap();
     let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
     let ready = format!("listening on 127.0.0.1:{port}");
     loop {
