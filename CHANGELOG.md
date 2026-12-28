@@ -4,6 +4,33 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.296] - 2026-12-28
+
+Background cleanup stops repeating work it knows is empty or failing, and Aethyme is built with Rust 1.101.
+
+### Changed
+
+- **Background cleanup no longer retries failing work every few minutes.** (#2815) A checkout that cannot be moved to the trash is left for two hours, and a failed compaction waits longer each time, up to a day.
+- **Background cleanup finishes its passes faster on repositories with a long session history.** (#2819) It also no longer starts work it knows is empty.
+- Background cleanup reads Git's answers as they arrive. (#2821) On a Mockup checkout, a long listing that took two seconds took a few hundredths of one.
+- **The trash cleanup deletes a single large checkout up to three times faster.** (#2831) Its file rate was split into three fixed parts even when only one deletion was left; the limit itself is unchanged.
+- A commit that Git or a hook refuses is no longer counted as an Aethyme failure in `broker metrics`. (#2831)
+- **`broker submit prepare --json` prints exactly one JSON document on stdout.** (#2812) The output of the steps goes to stderr and stays in the step log.
+
+### Fixed
+
+- **Cleanup understands the build folders of Cargo 1.100 and later.** (#2829) A Rust build folder in daily use could be judged unused and removed, which cost a full rebuild, and old versions inside one were never cleared.
+- `broker finish --abandon --reason` closes a session whose last submission was conflicted, rejected or deferred. (#2812) A submission still in flight still refuses.
+- The automatic close also checks for running gates when the session's holder is gone or was never recorded. (#2812)
+- An environment left half-started can be destroyed. (#2815)
+
+### Internal
+
+- Aethyme is built and tested with Rust 1.101.0. (#2827)
+- **The macOS tests are compiled on Linux.** (#2820) That took 5 minutes instead of 33 to 35 on an Intel Mac. CI also keeps its compile results across a version bump.
+- A release waits up to three hours for its Linux tests, time in the queue included. (#2820) At 45 minutes it cancelled a suite that was nearly done.
+- Large broker commands are split into smaller functions, with tests of their output. (#2810, #2811)
+
 ## [0.8.295] - 2026-12-28
 
 Review and pull request commands no longer act on answers GitHub did not give, and a release can be tested on macOS before it is tagged.
