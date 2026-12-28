@@ -4,6 +4,7 @@ mod abandon;
 mod broker_worktree_checks;
 mod cleanup_wake;
 mod close;
+mod delivery_retry;
 mod entry;
 mod finish_cleanup_removal;
 mod handoff_lookup;

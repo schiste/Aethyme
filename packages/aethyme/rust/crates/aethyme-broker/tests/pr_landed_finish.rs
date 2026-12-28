@@ -112,6 +112,33 @@ fn a_squash_merged_pull_request_finishes_the_session() {
     );
 }
 
+/// The pull request merged after the last fetch: `finish` fetches the default
+/// branch itself instead of refusing work that already landed.
+#[test]
+fn a_merge_newer_than_the_last_fetch_finishes_the_session() {
+    for style in [MergeStyle::Squash, MergeStyle::MergeCommit] {
+        let (fixture, mut broker) = fixture();
+        let before = git(fixture.path(), &["rev-parse", "origin/main"]);
+        let (session, _) = landed_session(&mut broker, style);
+        let merged = git(fixture.path(), &["rev-parse", "origin/main"]);
+        assert_ne!(before, merged);
+        git(
+            fixture.path(),
+            &["update-ref", "refs/remotes/origin/main", &before],
+        );
+
+        let report = broker.finish_with_options(session, keep()).unwrap();
+
+        assert_eq!(report.status, FinishStatus::Closed, "{report:#?}");
+        assert!(report.delivery.published, "{report:#?}");
+        assert_eq!(
+            git(fixture.path(), &["rev-parse", "origin/main"]),
+            merged,
+            "the fetch moved the tracking ref"
+        );
+    }
+}
+
 /// A merge commit already finished by ancestry; it must keep doing so, and
 /// its verified entry becomes terminal too.
 #[test]

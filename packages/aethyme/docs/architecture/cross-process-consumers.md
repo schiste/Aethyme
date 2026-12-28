@@ -9310,3 +9310,19 @@ Measured on Mockup (19,500 cleaned sessions, 42 open) over 11.5 hours of 0.8.293
   `last_started_ms` is new in the lane record).
 - A pass that only took the host's deletion slot no longer counts as having
   acted, so the next soft-triggered pass waits the idle window.
+
+## Finish asks a fetched default branch, and two recoveries (2026-12-28)
+
+- `broker finish` fetches the default branch once and asks again when the
+  session's work reads as undelivered, or when its landing search cannot be
+  decided (`representation cannot be decided: ... candidate/path queries`), on
+  a copy that no broker command fetched in the last 60 seconds. A pull request
+  merged after the last fetch used to be refused. Phase span:
+  `finish_delivery_refresh`. A failed fetch adds a line to the report's
+  existing `warnings`; `--abandon` fetches only for an undecided search.
+- `aethyme storage janitor service install` replaces a recorded installation
+  whose unit file is gone and whose label launchd reports as not loaded. Its
+  JSON gains `replaced_lost_installation` (bool). Every service command
+  refused that state before.
+- A supervised command whose helper exits just before the broker's keep-alive
+  ping now reports its real result. It used to end as an unconfirmed outcome.

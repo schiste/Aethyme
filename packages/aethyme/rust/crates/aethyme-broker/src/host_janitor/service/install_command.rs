@@ -10,6 +10,7 @@ pub(super) fn install(confirmation: &str) -> io::Result<Value> {
              (`aethyme storage janitor service plan`)",
         ));
     }
+    let replaced_lost_installation = forget_lost_installation(&plan.home, plan.uid, label_state)?;
     if let Some((installed, _)) = load(&plan.home, plan.uid)?
         && installed.digest != plan.digest
     {
@@ -24,6 +25,7 @@ pub(super) fn install(confirmation: &str) -> io::Result<Value> {
         "action": "install",
         "installed": plan_view(&plan),
         "created": created,
+        "replaced_lost_installation": replaced_lost_installation,
         "scheduler_state": "not_loaded",
         "legacy_service": legacy,
         "next_action": format!("aethyme storage janitor service activate --confirm {}", plan.digest),
