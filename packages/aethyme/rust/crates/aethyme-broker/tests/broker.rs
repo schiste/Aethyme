@@ -1695,9 +1695,25 @@ fn a_squash_merged_session_can_be_recorded_and_finished() {
         "the squash must not be a descendant of the session, or the test proves nothing"
     );
 
+    // Offline: `finish` fetches the default branch before it refuses, and would
+    // find the squash by itself. Recording it by hand is for when it cannot.
+    let gone = external_root.path().join("no-such-remote");
+    sh(
+        tmp.path(),
+        &["remote", "set-url", "origin", gone.to_str().unwrap()],
+    );
+
     let blocked = broker.finish(session.id).unwrap();
     assert_eq!(blocked.status, FinishStatus::Blocked);
     assert_eq!(blocked.unsubmitted_commits, 2);
+    assert!(
+        blocked
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("used the last fetched copy")),
+        "{:#?}",
+        blocked.warnings
+    );
 
     let scan = broker.scan_session_representation(session.id).unwrap();
     let landing = scan.search.landing().expect("the squash carries the work");
