@@ -116,8 +116,23 @@ fn an_entry_that_validation_or_the_callers_arguments_spoil_never_starts() {
     let script = marker_server(&host, "server");
     host.services(&format!(
         "[[servers]]\nname = \"relative\"\nargv = [{script:?}]\ncwd = \"not/absolute\"\n\n\
-         [[servers]]\nname = \"plain\"\nargv = [{script:?}]\n"
+         [[servers]]\nname = \"plain\"\nargv = [{script:?}]\n\n\
+         [[servers]]\nname = \"required\"\nargv = [\"npx\", \"-y\", \"dev-package\"]\n\
+         require_argv = [\"dev-package\"]\nmanaged = true\nmatch_packages = [\"dev-package\"]\n"
     ));
+    // The caller's version replaces the package the owner requires by name.
+    refused(
+        &host,
+        &[
+            "connect",
+            "required",
+            "--caller-package",
+            "dev-package@1.0.0",
+        ],
+        3,
+        "argv must contain \"dev-package\"",
+        "missing_required_argument",
+    );
     refused(
         &host,
         &["connect", "relative"],
