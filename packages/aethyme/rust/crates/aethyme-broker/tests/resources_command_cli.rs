@@ -521,10 +521,7 @@ fn reap_previews_and_then_reclaims_a_dead_holder() {
             text(&kept["reason"]),
         )
     );
-    assert_eq!(
-        value(host.reap(&["--json"]))["report"]["dead_holders_seen"],
-        0
-    );
+    assert_eq!(value(host.reap(&["--json"]))["dead_holders_seen"], 0);
 }
 
 #[test]
