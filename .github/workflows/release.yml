@@ -19,7 +19,7 @@ name: Release binaries
 #                           the first one that release-macos-build.yml
 #                           finishes on an Apple Silicon or an Intel runner
 #   build / build-windows   the Linux and Windows archives
-#   macos-tests             the workspace suite on macOS (macos-tests.yml),
+#   macos-tests             Mac-specific tests on macOS (macos-tests.yml),
 #                           once the gates, the suite and the darwin build
 #                           passed, or its verdict from before the tag on this
 #                           commit; nothing is published before it passes
@@ -530,7 +530,8 @@ jobs:
           path: packages/aethyme/rust/aethyme-${{ env.RELEASE_TAG }}-x86_64-pc-windows-msvc.zip
           if-no-files-found: error
 
-  # The macOS workspace suite for the tag, after the release build instead of
+  # The tests of Mac-specific code for the tag (the whole suite runs in the
+  # background, macos-suite.yml), after the release build instead of
   # beside it: started by its own tag push, its eight macOS jobs held the
   # runners and a release build queued 27 minutes behind them (v0.8.185). It
   # uses no release archive; it waits for the darwin build only so that it

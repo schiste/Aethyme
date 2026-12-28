@@ -1,0 +1,32 @@
+name: macOS suite
+
+# The whole workspace suite on macOS, in the background: every night on main,
+# and on request (the release script dispatches it on main after a release).
+#
+# A release does not wait for it (since 2026-12-28): macos-tests.yml runs the
+# tests of Mac-specific code on the tagged commit, about 38 of the suite's 590
+# machine-minutes. A red suite here blocks every later release until a run on
+# main passes (check-macos-suite.sh), so what the short gate cannot see is
+# fixed before the next version and not after it.
+#
+# Same build, machines and shards as the release's tests: this calls the same
+# workflow. Not on merges to main: each merge would hold the account's five
+# Macs for half an hour, and releases need them.
+
+on:
+  schedule:
+    - cron: "17 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  whole-suite:
+    name: Whole macOS suite
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/macos-tests.yml
+    with:
+      coverage: whole
