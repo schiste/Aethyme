@@ -36,6 +36,7 @@ impl Broker {
             host_operation_db_path: None,
             worktree_root_override: None,
             agent_supervisor_executable: None,
+            preparation_stdout: crate::preparation::step_output::Forward::Stdout,
             collaboration_state_override: None,
             landing_deadline: std::cell::Cell::new(None),
             landing_verdicts: std::cell::RefCell::default(),

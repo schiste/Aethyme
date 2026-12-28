@@ -25,14 +25,16 @@ pub(crate) struct CaptureEnds {
     pub(crate) stderr: std::process::Stdio,
 }
 
+/// The broker stream a step's stream is forwarded to.
 #[derive(Clone, Copy)]
-pub(super) enum Forward {
+pub(crate) enum Forward {
     Stdout,
     Stderr,
 }
 
-/// Open both pipes and start forwarding them.
-pub(crate) fn start() -> std::io::Result<(Capture, CaptureEnds)> {
+/// Open both pipes and start forwarding them, the step's stdout to
+/// `stdout_to` and its stderr to stderr.
+pub(crate) fn start(stdout_to: Forward) -> std::io::Result<(Capture, CaptureEnds)> {
     let (stdout_reader, stdout_writer) = std::io::pipe()?;
     let (stderr_reader, stderr_writer) = std::io::pipe()?;
     let stdout = Arc::new(Mutex::new(Tail::new(TAIL_BYTES)));
@@ -40,7 +42,7 @@ pub(crate) fn start() -> std::io::Result<(Capture, CaptureEnds)> {
     let (sender, drained) = mpsc::channel();
     let mut readers = 0;
     for (reader, tail, forward) in [
-        (stdout_reader, Arc::clone(&stdout), Forward::Stdout),
+        (stdout_reader, Arc::clone(&stdout), stdout_to),
         (stderr_reader, Arc::clone(&stderr), Forward::Stderr),
     ] {
         let sender = sender.clone();

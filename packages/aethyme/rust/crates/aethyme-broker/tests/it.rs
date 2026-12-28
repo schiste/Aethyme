@@ -67,12 +67,16 @@ mod composer_fixtures;
 mod config_formats;
 #[path = "console_cli.rs"]
 mod console_cli;
+#[path = "console_command_cli.rs"]
+mod console_command_cli;
 #[path = "context_selection_vectors.rs"]
 mod context_selection_vectors;
 #[path = "contract_v1.rs"]
 mod contract_v1;
 #[path = "coordination_signals_e2e.rs"]
 mod coordination_signals_e2e;
+#[path = "deliveries_command_cli.rs"]
+mod deliveries_command_cli;
 #[path = "doctor_debris.rs"]
 mod doctor_debris;
 #[path = "e1_browser.rs"]

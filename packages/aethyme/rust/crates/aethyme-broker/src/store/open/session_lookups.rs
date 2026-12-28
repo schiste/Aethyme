@@ -84,7 +84,9 @@ impl BrokerStore {
         limit: usize,
     ) -> Result<Vec<Session>, BrokerError> {
         let mut stmt = self.conn.prepare(&format!(
-            "{SESSION_SELECT} WHERE origin = 'spawned' AND cleanup_state = 'cleaned'
+            // `+`: walk by id. The cleanup-state index would read and sort
+            // every cleaned session again for each page.
+            "{SESSION_SELECT} WHERE origin = 'spawned' AND +cleanup_state = 'cleaned'
                AND id > ?1 ORDER BY id LIMIT ?2"
         ))?;
         let rows = stmt.query_map(

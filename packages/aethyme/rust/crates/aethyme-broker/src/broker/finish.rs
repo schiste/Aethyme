@@ -168,3 +168,100 @@ mod checkout_cleanup_grace_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod abandon_under_submission_tests {
+    use super::*;
+
+    fn git(repo: &std::path::Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// A resubmission plans for minutes before it replaces the rejected
+    /// entry. An abandon in that time would close the session under it, so
+    /// the running submit itself refuses, and nothing is recorded.
+    #[test]
+    fn abandon_refuses_while_a_submit_that_has_no_entry_yet_is_running() {
+        let owner = tempfile::tempdir().unwrap();
+        let root = owner.path().join("repository");
+        std::fs::create_dir_all(root.join(".aethyme")).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join(".gitignore"), "/.aethyme/\n").unwrap();
+        git(&root, &["add", ".gitignore"]);
+        git(&root, &["commit", "-qm", "fixture"]);
+        aethyme_testkit::ensure_origin(&root);
+        let storage = crate::test_storage::TestStorage::new();
+        let mut broker = storage.open(&root).unwrap();
+        let session = broker.start_worktree("resubmitting", None).unwrap();
+        let worktree = PathBuf::from(&session.worktree_path);
+        std::fs::write(worktree.join("work.txt"), "work\n").unwrap();
+        git(&worktree, &["add", "work.txt"]);
+        git(&worktree, &["commit", "-qm", "work"]);
+        let head = GitRepo::discover(&worktree).unwrap().head_commit().unwrap();
+        let base = GitRepo::discover(&root).unwrap().head_commit().unwrap();
+        let entry = broker.store().submit(session.id, &head, &base).unwrap();
+        broker
+            .store()
+            .set_merge_status(entry.id, MergeStatus::Rejected, None, None)
+            .unwrap();
+        let keep = FinishOptions {
+            keep_worktree: true,
+        };
+        let abandoned = |broker: &mut Broker| {
+            broker
+                .store()
+                .events_after(0, i64::MAX)
+                .unwrap()
+                .iter()
+                .filter(|event| event.kind == crate::events::BROKER_SESSION_ABANDONED_UNPUSHED)
+                .count()
+        };
+        let submit = crate::file_lock::ExclusiveFileLock::for_submission(
+            &broker.main_root_path(),
+            session.id,
+        )
+        .unwrap();
+
+        let refused = broker
+            .finish_abandoning_unpushed(session.id, keep, "not needed")
+            .unwrap();
+
+        assert_eq!(refused.status, FinishStatus::Blocked, "{refused:#?}");
+        assert!(
+            refused.warnings.contains(
+                &"a submission is running for this session, and --abandon does not close under \
+                  it; wait for it to end, then abandon"
+                    .to_string()
+            ),
+            "{refused:#?}"
+        );
+        assert_eq!(
+            refused.next_commands,
+            [
+                "aethyme broker advanced queue".to_string(),
+                format!(
+                    "aethyme broker finish --session {} --abandon --reason \"<why>\"",
+                    session.id
+                ),
+            ]
+        );
+        assert_eq!(abandoned(&mut broker), 0);
+
+        // Control: the submit ended, and its entry is still the rejected one.
+        drop(submit);
+        let closed = broker
+            .finish_abandoning_unpushed(session.id, keep, "not needed")
+            .unwrap();
+        assert_eq!(closed.status, FinishStatus::Closed, "{closed:#?}");
+        assert_eq!(abandoned(&mut broker), 1);
+    }
+}

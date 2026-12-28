@@ -898,8 +898,8 @@ impl Broker {
         // A versioned task binding can outlive its broker parent: inspect the
         // native child protocols while holding both the per-session operation
         // claim and repository lifecycle claim. Unknown inventories never
-        // authorize closure. Legacy gone/unbound sessions keep their existing
-        // behavior and avoid a system-wide lsof scan.
+        // authorize closure. Legacy gone/unbound sessions are asked only for
+        // running gates (below) and avoid a system-wide lsof scan.
         let mut _artifact_use_reclaimer = None;
         if task_lease_binding_present || merged_lane || no_work_lane || moved_on_to.is_some() {
             if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
@@ -1072,6 +1072,12 @@ impl Broker {
                     AbandonedSessionCloseOutcome::OperationEvidenceUnavailable,
                 ));
             }
+        } else if let Some((reason, outcome)) = self.running_gate_keep(session_id, deadline) {
+            // A holder bound without the task-lease protocol, or none: a gate
+            // still running works in this checkout whatever became of the
+            // holder. An unresolved operation does not keep such a session:
+            // a lost outcome would hold it for ever.
+            return Ok(keep_with(process_table, reason, outcome));
         }
         // A live task holder is excused only after this open-file check. The
         // merged-pull-request lane runs it for every holder, a legacy binding
