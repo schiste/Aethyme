@@ -1,7 +1,5 @@
 //! The checks this document did not run.
 
-use super::*;
-
 pub(super) fn deferred_checks(
     refresh: bool,
     foreign_deferred: bool,
