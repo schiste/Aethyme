@@ -49,3 +49,10 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 # No debug info for third-party crates; their frames still show symbol names.
 debug = false
+
+# Test builds hash whole programs: a Docker executor identifies itself by the
+# digest of its own executable, here the whole test program. Unoptimized,
+# one probe took 3.5 s on Linux and 49 s on an Intel Mac,
+# where a test of eight ran into the 300 s limit (2026-12-28).
+[profile.dev.package.sha2]
+opt-level = 3
