@@ -9261,3 +9261,22 @@ The cause on Mockup was an environment left in `starting` by an `up` that was
 killed: `down` told every caller to wait for an operation that no longer
 existed. `starting` and `waking` can now move to `destroying`. `down` takes the
 environment's operation lock first, so a live start or wake is still refused.
+
+### Background runs skip repeated empty work (2026-12-28)
+
+Measured on Mockup (19,500 cleaned sessions, 42 open) over 11.5 hours of 0.8.293:
+
+- The build-cache sweep resolved every open checkout's path again for each
+  cleaned session, so a 30 s pass spent about 25 s in the kernel and seldom
+  finished a lap. The paths are resolved once per pass; the removal still asks
+  again under the lifecycle claim.
+- The cleaned lap read and sorted every cleaned session for each page of 64,
+  and looked up each one's path before asking whether its folder exists. It
+  walks by id and asks for the folder first.
+- The worker started a retirement lane process on all 391 runs; 31 retired
+  anything. It is not started while the last one reached its end with nothing
+  to judge, no work was signalled since that run started, and 10 minutes have
+  not passed (counter `checkout_retirement_lane_nothing_new`;
+  `last_started_ms` is new in the lane record).
+- A pass that only took the host's deletion slot no longer counts as having
+  acted, so the next soft-triggered pass waits the idle window.

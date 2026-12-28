@@ -10,6 +10,7 @@ mod declined_verdict;
 mod exclusions;
 mod full_scan;
 mod ignored_roots;
+mod live_overlap;
 mod types;
 mod walk_entries;
 mod witness;
@@ -21,12 +22,13 @@ pub(super) use bounded_walk::collect_artifact_dirs_bounded_with_opaque_ignored_r
 pub(crate) use clock::{cutoff, utc_day_floor_ms};
 pub(super) use clock::{now_ms, sum_inode_estimates};
 pub(super) use declined_verdict::{declined_artifacts, recovery_archive_minimum_age_elapsed};
-pub(super) use exclusions::{
-    ArtifactExclusions, days_between, is_real_directory, overlaps_live_worktree,
-};
+pub(super) use exclusions::{ArtifactExclusions, days_between, is_real_directory};
 pub(super) use full_scan::collect_artifact_scan_until;
 pub(super) use ignored_roots::{
     collect_artifact_dirs_bounded, discover_ignored_directory_roots_bounded,
+};
+pub(super) use live_overlap::{
+    canonical_worktrees, overlaps_canonical_worktrees, overlaps_live_worktree,
 };
 use types::IgnoredDirectoryDiscovery;
 pub(super) use types::{ArtifactCandidates, ArtifactScan, BoundedArtifactDiscovery};
