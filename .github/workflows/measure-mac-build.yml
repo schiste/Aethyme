@@ -6,6 +6,8 @@ on:
     paths: [.github/workflows/measure-mac-build.yml]
 permissions:
   contents: read
+env:
+  CARGO_NET_RETRY: "10"
 jobs:
   tests-intel:
     runs-on: macos-26-intel
@@ -27,7 +29,11 @@ jobs:
         with:
           tool: cargo-nextest@0.9.146
       - name: Machine
-        run: sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+        run: |
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+          cargo fetch --locked || cargo fetch --locked
+          # Memory every 15 s, read back at the end of the job.
+          nohup bash -c 'while :; do echo "MEM $(date -u +%T) $(sysctl -n vm.swapusage) load $(sysctl -n vm.loadavg) $(ps -Ao rss,comm | awk "/rustc/{s+=\$1} END{printf \"rustc_gb %.1f\", s/1048576}")"; sleep 15; done' > "$RUNNER_TEMP/mem.log" 2>&1 &
       - name: Dependencies and broker tests, nothing cached
         run: CARGO_INCREMENTAL=1 cargo nextest run --locked -p aethyme-broker --lib --no-run --timings
       - name: Broker tests after a small change, compiler state kept
@@ -35,11 +41,19 @@ jobs:
           printf '\npub(crate) fn measured_change() -> u32 { 1 }\n' >> crates/aethyme-broker/src/clock.rs
           CARGO_INCREMENTAL=1 cargo nextest run --locked -p aethyme-broker --lib --no-run
           du -sh target/debug/incremental
+      - name: Broker tests, one compile with the parallel frontend
+        continue-on-error: true
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: CARGO_INCREMENTAL=0 cargo rustc --locked -p aethyme-broker --lib --profile test -- -Zthreads=4
       - name: Run the Mac-specific tests
         continue-on-error: true
         run: |
           export TMPDIR="$(cd "${TMPDIR:-/tmp}" && pwd -P)"
           CARGO_INCREMENTAL=1 cargo nextest run --locked -p aethyme-broker --lib --profile ci -E "test(/$(cat "$GITHUB_WORKSPACE/.github/measure/mac-filter.txt")/)"
+      - name: Memory
+        if: always()
+        run: cat "$RUNNER_TEMP/mem.log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
@@ -70,7 +84,11 @@ jobs:
         with:
           tool: cargo-nextest@0.9.146
       - name: Machine
-        run: sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+        run: |
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+          cargo fetch --locked || cargo fetch --locked
+          # Memory every 15 s, read back at the end of the job.
+          nohup bash -c 'while :; do echo "MEM $(date -u +%T) $(sysctl -n vm.swapusage) load $(sysctl -n vm.loadavg) $(ps -Ao rss,comm | awk "/rustc/{s+=\$1} END{printf \"rustc_gb %.1f\", s/1048576}")"; sleep 15; done' > "$RUNNER_TEMP/mem.log" 2>&1 &
       - name: Release build, nothing cached
         run: CARGO_INCREMENTAL=1 cargo build --release --locked -p aethyme-cli --bin aethyme -p aethyme-engine --bin aethyme-engine-cli --timings
       - name: Release build after a small change, compiler state kept
@@ -78,6 +96,9 @@ jobs:
           printf '\npub(crate) fn measured_change_two() -> u32 { 2 }\n' >> crates/aethyme-broker/src/clock.rs
           CARGO_INCREMENTAL=1 cargo build --release --locked -p aethyme-cli --bin aethyme -p aethyme-engine --bin aethyme-engine-cli
           du -sh target/release/incremental
+      - name: Memory
+        if: always()
+        run: cat "$RUNNER_TEMP/mem.log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
@@ -108,7 +129,11 @@ jobs:
         with:
           tool: cargo-nextest@0.9.146
       - name: Machine
-        run: sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+        run: |
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+          cargo fetch --locked || cargo fetch --locked
+          # Memory every 15 s, read back at the end of the job.
+          nohup bash -c 'while :; do echo "MEM $(date -u +%T) $(sysctl -n vm.swapusage) load $(sysctl -n vm.loadavg) $(ps -Ao rss,comm | awk "/rustc/{s+=\$1} END{printf \"rustc_gb %.1f\", s/1048576}")"; sleep 15; done' > "$RUNNER_TEMP/mem.log" 2>&1 &
       - name: Dependencies and broker tests, nothing cached
         run: CARGO_INCREMENTAL=1 cargo nextest run --locked -p aethyme-broker --lib --no-run --timings
       - name: Broker tests after a small change, compiler state kept
@@ -116,6 +141,11 @@ jobs:
           printf '\npub(crate) fn measured_change() -> u32 { 1 }\n' >> crates/aethyme-broker/src/clock.rs
           CARGO_INCREMENTAL=1 cargo nextest run --locked -p aethyme-broker --lib --no-run
           du -sh target/debug/incremental
+      - name: Broker tests, one compile with the parallel frontend
+        continue-on-error: true
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: CARGO_INCREMENTAL=0 cargo rustc --locked -p aethyme-broker --lib --profile test -- -Zthreads=4
       - name: Run the Mac-specific tests
         continue-on-error: true
         run: |
@@ -128,6 +158,9 @@ jobs:
           printf '\npub(crate) fn measured_change_two() -> u32 { 2 }\n' >> crates/aethyme-broker/src/clock.rs
           CARGO_INCREMENTAL=1 cargo build --release --locked -p aethyme-cli --bin aethyme -p aethyme-engine --bin aethyme-engine-cli
           du -sh target/release/incremental
+      - name: Memory
+        if: always()
+        run: cat "$RUNNER_TEMP/mem.log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
