@@ -1,0 +1,36 @@
+name: Check one commit quickly
+# Temporary: the affected broker tests and clippy.
+on:
+  push:
+    branches: [agent/background-release-candidates-and-macos]
+    paths: [.github/workflows/measure-check.yml]
+permissions:
+  contents: read
+env:
+  CARGO_NET_RETRY: "10"
+  CARGO_INCREMENTAL: "0"
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [tests, clippy]
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: 3c29353be042663ffb50aabdaf887a17c282fe11
+      - if: matrix.part == 'tests'
+        working-directory: packages/aethyme/rust
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo test --locked -p aethyme-broker --lib -- --test-threads 4 cargo_target_prune gate_cache_gc artifact_age storage_ledger managed_cache rebuilt_units pruned
+      - if: matrix.part == 'clippy'
+        working-directory: packages/aethyme/rust
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo clippy --locked -p aethyme-broker --all-targets -- -D warnings
