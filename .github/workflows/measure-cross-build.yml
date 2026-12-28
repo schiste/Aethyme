@@ -1,0 +1,109 @@
+name: Measure cross build
+# Temporary: compile the macOS test suite on Linux, run it on a Mac.
+on:
+  push:
+    branches: [agent/background-release-candidates-and-macos]
+    paths: [.github/workflows/measure-cross-build.yml, '.github/measure/apple-*', '.github/measure/apple-stubs/**']
+permissions:
+  contents: read
+concurrency:
+  group: measure-cross-build
+  cancel-in-progress: true
+env:
+  CARGO_NET_RETRY: "10"
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # Tests hold absolute paths of the build, so build under the Mac's path.
+      - name: Use the Mac's checkout path
+        run: |
+          sudo mkdir -p /Users/runner/work
+          sudo mount --bind /home/runner/work /Users/runner/work
+      - uses: ./.github/actions/setup-rust-toolchain
+      - name: Tools
+        run: |
+          rustup target add x86_64-apple-darwin
+          pip install --quiet --break-system-packages ziglang cargo-zigbuild
+          python3 -m ziglang version; cargo-zigbuild --version
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-nextest@0.9.146
+      - name: Link a small program against the stubs
+        working-directory: /Users/runner/work/Aethyme/Aethyme
+        run: |
+          cat > "$RUNNER_TEMP/probe.rs" <<'RS'
+          use std::ffi::c_void;
+          #[link(name = "CoreFoundation", kind = "framework")]
+          extern "C" { fn CFRunLoopGetCurrent() -> *mut c_void; }
+          #[link(name = "CoreServices", kind = "framework")]
+          extern "C" { fn FSEventsGetCurrentEventId() -> u64; }
+          fn main() { unsafe { println!("{:?} {}", CFRunLoopGetCurrent().is_null(), FSEventsGetCurrentEventId() > 0) } }
+          RS
+          rustc --target x86_64-apple-darwin -C linker="$PWD/.github/measure/apple-cc.sh" -o "$RUNNER_TEMP/probe" "$RUNNER_TEMP/probe.rs"
+          file "$RUNNER_TEMP/probe"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cross-probe
+          path: ${{ runner.temp }}/probe
+          retention-days: 2
+      - name: Compile the macOS suite
+        working-directory: /Users/runner/work/Aethyme/Aethyme/packages/aethyme/rust
+        env:
+          CARGO_BUILD_TARGET: x86_64-apple-darwin
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          m=/Users/runner/work/Aethyme/Aethyme/.github/measure
+          export CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER=$m/apple-cc.sh CC_x86_64_apple_darwin=$m/apple-cc.sh AR_x86_64_apple_darwin=$m/apple-ar.sh
+          ../scripts/test-like-ci.sh --archive "$RUNNER_TEMP/rust-tests.tar.zst"
+          ls -lh "$RUNNER_TEMP/rust-tests.tar.zst"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cross-timings
+          path: packages/aethyme/rust/target/cargo-timings/cargo-timing.html
+          if-no-files-found: warn
+          retention-days: 5
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cross-archive
+          path: ${{ runner.temp }}/rust-tests.tar.zst
+          compression-level: 0
+          retention-days: 2
+  run:
+    needs: build
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-nextest@0.9.146
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/cross
+      - name: Run the small program
+        run: chmod +x "$RUNNER_TEMP/cross/cross-probe/probe" && "$RUNNER_TEMP/cross/cross-probe/probe"
+      - name: Run the Mac-specific tests
+        working-directory: packages/aethyme/rust
+        run: |
+          # aethyme-testkit looks for the programs in target/debug.
+          mkdir -p target && ln -s x86_64-apple-darwin/debug target/debug
+          ../scripts/test-like-ci.sh --from-archive "$RUNNER_TEMP/cross/cross-archive/rust-tests.tar.zst" --selection "$(cat ../../../.github/measure/mac-filter.txt)"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cross-junit
+          path: packages/aethyme/rust/target/nextest/ci/junit.xml
+          retention-days: 5
