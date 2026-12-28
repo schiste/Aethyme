@@ -101,6 +101,8 @@ mod gate_cache_inventory;
 mod gate_trust_cli;
 #[path = "gates_cli.rs"]
 mod gates_cli;
+#[path = "gates_command_cli.rs"]
+mod gates_command_cli;
 #[path = "gc_sweep_cli.rs"]
 mod gc_sweep_cli;
 #[path = "gh_create_cli.rs"]
@@ -143,6 +145,8 @@ mod lease_release_finish_cli;
 mod lease_requests_cli;
 #[path = "leases_cli.rs"]
 mod leases_cli;
+#[path = "leases_command_cli.rs"]
+mod leases_command_cli;
 #[path = "leases_e2e.rs"]
 mod leases_e2e;
 #[path = "merge_chain_cli.rs"]
@@ -213,6 +217,8 @@ mod resolution_boundaries;
 mod resolution_fixtures;
 #[path = "resources_cli.rs"]
 mod resources_cli;
+#[path = "resources_command_cli.rs"]
+mod resources_command_cli;
 #[path = "review_boundaries_cli.rs"]
 mod review_boundaries_cli;
 #[path = "review_classification_cli.rs"]
