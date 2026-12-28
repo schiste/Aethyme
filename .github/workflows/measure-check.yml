@@ -10,28 +10,38 @@ env:
   CARGO_NET_RETRY: "10"
   CARGO_INCREMENTAL: "0"
 jobs:
-  check:
+  bisect:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        part: [clippy]
-    name: ${{ matrix.part }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
+        include:
+          - { name: v0.8.295, ref: 2a0f1f11d14525ab129d73857cbccf10df1176c7 }
+          - { name: after-2826, ref: e44fc71a7d }
+          - { name: after-2813, ref: 5c549b9ae6 }
+          - { name: after-2818, ref: bb7b019134 }
+          - { name: after-2831, ref: 7cf34e7529 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-          ref: 39baf5d6b86e645a8dfd39e782693dee220769e2
-      - if: matrix.part == 'tests'
+        with: { fetch-depth: 0, persist-credentials: false }
+      - name: Check out the commit
+        run: git checkout -q "$REF" && git log --oneline -1
+        env: { REF: "${{ matrix.ref }}" }
+      - name: Build
         working-directory: packages/aethyme/rust
+        env: { CARGO_INCREMENTAL: "0", CARGO_PROFILE_DEV_DEBUG: "0" }
         run: |
-          rustup show active-toolchain || rustup toolchain install
-          cargo test --locked -p aethyme-testkit --test it --test ci_validation -- --test-threads 4
-      - if: matrix.part == 'clippy'
+          git config --global user.name probe; git config --global user.email probe@example.invalid
+          cargo test --locked -p aethyme-broker --test it --no-run
+      - name: Time six tests alone, three times each
         working-directory: packages/aethyme/rust
+        env: { CARGO_INCREMENTAL: "0", CARGO_PROFILE_DEV_DEBUG: "0" }
         run: |
-          rustup show active-toolchain || rustup toolchain install
-          cargo fmt --all --check
-          cargo clippy --locked --workspace --all-targets -- -D warnings
+          for t in session_freshen_cli::a_failed_fetch_warns_and_the_push_proceeds_unfreshened session_freshen_cli::a_dirty_worktree_skips_freshening_with_a_notice_and_still_pushes merge_e2e::repo_without_gates_is_a_pure_conflict_manager preparation_cli::a_step_that_leaves_no_usable_output_is_never_recorded_as_ready review_cli::review_cli_requires_submission_revalidates_evidence_and_unlocks_once merge_e2e::queued_submit::an_idle_pool_never_registers_a_ticket_and_one_waiter_needs_no_peer; do
+            for n in 1 2 3; do
+              r="$(cargo test --locked -q -p aethyme-broker --test it -- --exact "$t" 2>&1 | grep -E '^test result' || true)"
+              echo "TIMED $t $n $r"
+            done
+          done
