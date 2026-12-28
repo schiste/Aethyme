@@ -68,6 +68,12 @@ impl ExitWait {
     }
 }
 
+#[cfg(all(unix, test))]
+thread_local! {
+    /// Waits on this thread that a pipe ended, rather than their time limit.
+    static ENDED_BY_A_PIPE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Wait on the pipes themselves; `false` when that is not possible and the
 /// caller has to sleep.
 #[cfg(unix)]
@@ -94,6 +100,10 @@ fn pipes_ready_within(open: &[Option<&dyn OutputPipe>], limit: Duration) -> bool
     if ready < 0 {
         return io::Error::last_os_error().kind() == io::ErrorKind::Interrupted;
     }
+    #[cfg(test)]
+    if ready > 0 {
+        ENDED_BY_A_PIPE.with(|count| count.set(count.get() + 1));
+    }
     // An invalid descriptor is reported at once, every time: sleep instead.
     descriptors
         .iter()
@@ -119,16 +129,11 @@ mod tests {
         command
     }
 
-    /// The quickest of a few runs, so a busy machine does not decide.
-    fn quickest(mut run: impl FnMut() -> usize) -> Duration {
-        (0..8)
-            .map(|_| {
-                let started = Instant::now();
-                assert_eq!(run(), OUTPUT_BYTES);
-                started.elapsed()
-            })
-            .min()
-            .unwrap()
+    /// Reads everything once; how many of its waits a pipe ended.
+    fn waits_ended_by_a_pipe(read: impl FnOnce() -> usize) -> usize {
+        let before = ENDED_BY_A_PIPE.with(std::cell::Cell::get);
+        assert_eq!(read(), OUTPUT_BYTES);
+        ENDED_BY_A_PIPE.with(std::cell::Cell::get) - before
     }
 
     fn stdout_len(output: LimitedOutput) -> usize {
@@ -138,19 +143,17 @@ mod tests {
         }
     }
 
-    /// Sleeping 10 ms whenever the pipe is empty takes 110 to 250 ms for
-    /// 8 MiB; waiting on the pipe takes 5 ms, or 20 ms at background
-    /// priority.
+    /// Every reader is woken by the pipe. Counted, not timed: a busy Intel Mac
+    /// took 81 to 156 ms for what an idle machine reads in 5 to 20 ms, as long
+    /// as sleeping 10 ms per empty pipe takes elsewhere.
     #[test]
     fn long_output_is_read_without_a_sleep_per_full_pipe() {
         let budget = Duration::from_secs(60);
         let limit = OUTPUT_BYTES + 1;
-        let with_sleeps = Duration::from_millis(60);
-        let grouped = quickest(|| {
+        let grouped = waits_ended_by_a_pipe(|| {
             stdout_len(output_limited_in_owned_group(&mut writes_much(), budget, limit).unwrap())
         });
-        assert!(grouped < with_sleeps, "owned group: {grouped:?}");
-        let streamed = quickest(|| {
+        let streamed = waits_ended_by_a_pipe(|| {
             let mut sink = Vec::new();
             stream_stdout_to_writer_limited_in_owned_group(
                 &mut writes_much(),
@@ -162,11 +165,13 @@ mod tests {
             .unwrap();
             sink.len()
         });
-        assert!(streamed < with_sleeps, "streamed: {streamed:?}");
-        let captured =
-            quickest(|| stdout_len(output_limited(&mut writes_much(), budget, limit).unwrap()));
-        assert!(captured < with_sleeps, "captured: {captured:?}");
-        eprintln!("8 MiB: owned group {grouped:?}, streamed {streamed:?}, captured {captured:?}");
+        let captured = waits_ended_by_a_pipe(|| {
+            stdout_len(output_limited(&mut writes_much(), budget, limit).unwrap())
+        });
+        assert!(
+            grouped > 0 && streamed > 0 && captured > 0,
+            "owned group {grouped}, streamed {streamed}, captured {captured}"
+        );
     }
 
     /// Data and end-of-file end the wait at once, and a silent pipe is
