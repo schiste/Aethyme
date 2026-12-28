@@ -34,8 +34,9 @@ fn validate(plan: &Plan, bytes: &[u8], home: &Path, uid: u32) -> io::Result<()> 
     Ok(())
 }
 
-/// The installed plan and its bytes; `None` when nothing is installed.
-pub fn load(home: &Path, uid: u32) -> io::Result<Option<(Plan, Vec<u8>)>> {
+/// The recorded plan and its bytes, whatever became of its unit file; `None`
+/// when nothing is recorded.
+pub(super) fn load_record(home: &Path, uid: u32) -> io::Result<Option<(Plan, Vec<u8>)>> {
     let directory = home.join(SERVICE_DIRECTORY);
     match std::fs::symlink_metadata(directory.join(PLAN_FILE)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -46,10 +47,23 @@ pub fn load(home: &Path, uid: u32) -> io::Result<Option<(Plan, Vec<u8>)>> {
         crate::pr_watch_service_install::lifecycle::checked_file(&directory.join(PLAN_FILE), uid)?;
     let plan: Plan = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
     validate(&plan, &bytes, home, uid)?;
+    Ok(Some((plan, bytes)))
+}
+
+/// The installed plan and its bytes; `None` when nothing is installed.
+pub fn load(home: &Path, uid: u32) -> io::Result<Option<(Plan, Vec<u8>)>> {
+    let Some((plan, bytes)) = load_record(home, uid)? else {
+        return Ok(None);
+    };
     match crate::pr_watch_service_install::existing(&plan.unit_path, uid)? {
         Some((unit, _)) if unit == plan.unit.as_bytes() => {}
         Some(_) => return Err(invalid("installed janitor service unit changed")),
-        None => return Err(invalid("installed janitor service unit is missing")),
+        None => {
+            return Err(invalid(
+                "installed janitor service unit is missing; \
+                 `aethyme storage janitor service plan` prints the command that reinstalls it",
+            ));
+        }
     }
     Ok(Some((plan, bytes)))
 }

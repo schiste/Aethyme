@@ -20,6 +20,7 @@ mod frames;
 mod helper;
 mod helper_control;
 mod mode;
+mod ping;
 mod poll;
 mod process_group;
 mod read_frames;
@@ -68,6 +69,10 @@ pub(crate) use mode::generic_exec_mode;
 #[cfg(test)]
 use mode::select_generic_exec_mode;
 pub(crate) use mode::select_guarded_exec_timeout;
+#[cfg(unix)]
+use ping::Ping;
+#[cfg(unix)]
+use ping::ping_helper;
 #[cfg(unix)]
 use poll::ControlPoll;
 #[cfg(unix)]
@@ -938,6 +943,39 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(200));
         drop(slow_writer);
         slow_drain.join().unwrap();
+    }
+
+    #[test]
+    fn a_ping_to_a_helper_that_just_exited_leaves_its_result_readable() {
+        use std::time::{Duration, Instant};
+
+        let (mut parent, mut helper) = std::os::unix::net::UnixStream::pair().unwrap();
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            ping_helper(&mut parent, deadline()).unwrap(),
+            Ping::Delivered
+        );
+        let _: ParentFrame = read_frame_until(&mut helper, deadline()).unwrap();
+
+        write_frame(&mut helper, &HelperFrame::Exited { code: Some(7) }).unwrap();
+        drop(helper);
+
+        assert_eq!(
+            ping_helper(&mut parent, deadline()).unwrap(),
+            Ping::PeerClosed
+        );
+        assert!(matches!(
+            read_frame_timeout(&mut parent, Duration::from_secs(5), None).unwrap(),
+            Some(HelperFrame::Exited { code: Some(7) })
+        ));
+        // Nothing follows it, so a caller that reads on stops here.
+        assert_eq!(
+            read_frame_timeout::<HelperFrame>(&mut parent, Duration::from_secs(5), None)
+                .map(|_| ())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
     }
 
     #[test]

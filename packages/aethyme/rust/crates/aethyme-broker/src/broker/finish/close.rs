@@ -181,7 +181,14 @@ impl Broker {
         report.latest_queue_entry_id = latest_for_session.map(|entry| entry.id);
         report.latest_queue_status = latest_for_session.map(|entry| entry.status);
         report.delivery = self.finish_delivery(latest_for_session);
-        let delivery = self.head_delivery(&session, &checkout, &head, &queue)?;
+        let (delivery, stale_default) = self.head_delivery_after_refresh(
+            &session,
+            &checkout,
+            &head,
+            &queue,
+            abandon_reason.is_some(),
+        )?;
+        report.warnings.extend(stale_default);
         if let Some(entry) = delivery.visible_entry {
             report.latest_queue_entry_id = Some(entry.id);
             report.latest_queue_status = Some(entry.status);

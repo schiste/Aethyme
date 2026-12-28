@@ -91,7 +91,7 @@ impl InlineExecSupervisor {
         }
 
         let command_deadline = command_timeout.map(|timeout| Instant::now() + timeout);
-        let mut next_ping = Instant::now() + Duration::from_secs(1);
+        let mut next_ping = Some(Instant::now() + Duration::from_secs(1));
         let mut command_started = false;
         loop {
             if command_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -126,27 +126,33 @@ impl InlineExecSupervisor {
                     if command_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                         return self.timed_out_result(command_started);
                     }
-                    if Instant::now() >= next_ping {
+                    if next_ping.is_some_and(|due| Instant::now() >= due) {
                         let ping_deadline = Instant::now() + Duration::from_secs(1);
                         let write_deadline = command_deadline
                             .map_or(ping_deadline, |deadline| deadline.min(ping_deadline));
-                        if let Err(error) = write_frame_until(
+                        next_ping = match ping_helper(
                             self.control.as_mut().expect("control stream is present"),
-                            &ParentFrameRef::Ping,
                             write_deadline,
                         ) {
-                            if command_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                                return self.timed_out_result(command_started);
+                            Ok(Ping::Delivered) => Some(Instant::now() + Duration::from_secs(1)),
+                            // Read on: the next read returns the helper's last
+                            // frame, or the end of the stream when it left none.
+                            Ok(Ping::PeerClosed) => None,
+                            Err(error) => {
+                                if command_deadline
+                                    .is_some_and(|deadline| Instant::now() >= deadline)
+                                {
+                                    return self.timed_out_result(command_started);
+                                }
+                                let cleanup = self.terminate_and_verify();
+                                return match cleanup {
+                                    Ok(()) => Err(InlineExecError::CommandOutcomeUnknown(format!(
+                                        "could not keep the execution control channel alive: {error}"
+                                    ))),
+                                    Err(reason) => Err(InlineExecError::CleanupUnknown(reason)),
+                                };
                             }
-                            let cleanup = self.terminate_and_verify();
-                            return match cleanup {
-                                Ok(()) => Err(InlineExecError::CommandOutcomeUnknown(format!(
-                                    "could not keep the execution control channel alive: {error}"
-                                ))),
-                                Err(reason) => Err(InlineExecError::CleanupUnknown(reason)),
-                            };
-                        }
-                        next_ping = Instant::now() + Duration::from_secs(1);
+                        };
                     }
                     continue;
                 }

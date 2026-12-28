@@ -30,6 +30,7 @@ mod install_command;
 mod launchctl;
 mod launchd_names;
 mod legacy;
+mod lost_unit;
 mod plan;
 mod plan_checks;
 mod refreshing;
@@ -62,9 +63,11 @@ use launchd_names::observation_name;
 use launchd_names::state_name;
 pub use legacy::legacy_service;
 pub use legacy::legacy_service_in;
+use lost_unit::forget_lost_installation;
 pub use plan::Plan;
 use plan::runtime_of;
 pub use plan_checks::load;
+use plan_checks::load_record;
 use refreshing::refresh;
 #[cfg(target_os = "macos")]
 pub use refreshing::refresh_for_update;
@@ -221,6 +224,40 @@ mod tests {
                 .to_string()
                 .contains("refusing to overwrite")
         );
+    }
+
+    #[test]
+    fn a_record_whose_unit_file_is_gone_can_be_installed_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = home(tmp.path());
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let pair = runtime(tmp.path());
+        let old = Plan::from_runtime(&home, uid, &pair).unwrap();
+        let forget = |state| forget_lost_installation(&home, uid, move |_, _| state);
+        assert!(!forget(LabelState::NotLoaded).unwrap(), "nothing recorded");
+        install_files(&old).unwrap();
+        assert!(!forget(LabelState::NotLoaded).unwrap(), "the unit is there");
+
+        // Someone moved ~/Library/LaunchAgents away, then updated.
+        std::fs::remove_dir_all(home.join("Library/LaunchAgents")).unwrap();
+        assert!(
+            load(&home, uid)
+                .unwrap_err()
+                .to_string()
+                .contains("janitor service plan")
+        );
+        for state in [LabelState::Loaded, LabelState::Unknown] {
+            assert!(!forget(state).unwrap(), "launchd may still run it");
+        }
+        assert!(load_record(&home, uid).unwrap().is_some());
+        assert!(forget(LabelState::NotLoaded).unwrap());
+
+        let mut updated = pair;
+        updated.engine_sha256 = "d".repeat(64);
+        let fresh = Plan::from_runtime(&home, uid, &updated).unwrap();
+        install_files(&fresh).unwrap();
+        assert_eq!(load(&home, uid).unwrap().unwrap().0, fresh);
     }
 
     #[test]
