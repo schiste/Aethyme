@@ -55,11 +55,12 @@ mod worker_process;
 
 use discovery::{
     AdmissionDue, ArtifactCandidates, ArtifactExclusions, ArtifactScan, BoundedArtifactDiscovery,
-    artifact_witness_for_with_extras, collect_artifact_dirs_bounded,
+    artifact_witness_for_with_extras, canonical_worktrees, collect_artifact_dirs_bounded,
     collect_artifact_dirs_bounded_with_opaque_ignored_roots, collect_artifact_dirs_with_extras,
     collect_artifact_scan, collect_artifact_scan_until, days_between, declined_artifacts,
-    discover_ignored_directory_roots_bounded, is_real_directory, now_ms, overlaps_live_worktree,
-    recovery_archive_disposition, sum_inode_estimates,
+    discover_ignored_directory_roots_bounded, is_real_directory, now_ms,
+    overlaps_canonical_worktrees, overlaps_live_worktree, recovery_archive_disposition,
+    sum_inode_estimates,
 };
 #[cfg(test)]
 use discovery::{
@@ -11264,7 +11265,14 @@ mod tests {
             &finished,
             std::slice::from_ref(&finished)
         ));
-        assert!(overlaps_live_worktree(&finished, &[nested_live]));
+        assert!(overlaps_live_worktree(&finished, &[nested_live.clone()]));
+        // Resolved once for many roots, a live path spelled through a link
+        // still shelters the folder it names.
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(tmp.path().join("worktrees"), &link).unwrap();
+        let live = canonical_worktrees(&[link.join("finished/nested")]);
+        assert!(overlaps_canonical_worktrees(&finished, &live));
+        assert!(!overlaps_canonical_worktrees(&sibling, &live));
         assert!(!overlaps_live_worktree(&finished, &[sibling]));
         // A session adopted at an enclosing checkout does not shelter the
         // separate checkouts beneath it.
