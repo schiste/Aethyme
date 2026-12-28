@@ -47,6 +47,9 @@ pub(in super::super) fn run_prepare(parsed: Parsed) -> Result<(), UsageError> {
                 .transpose()?
                 .unwrap_or(DEFAULT_PREPARE_SHARED_CACHE_WAIT);
             let mut broker = open_broker(parsed.read_only_snapshot)?;
+            if parsed.json {
+                broker.keep_stdout_for_preparation_report();
+            }
             let report = broker.prepare_session(session_id, parsed.offline, wait)?;
             telemetry::set_command_metric_details(report.metric_details());
             if parsed.json {

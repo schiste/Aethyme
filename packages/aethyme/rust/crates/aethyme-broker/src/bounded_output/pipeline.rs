@@ -57,6 +57,7 @@ pub(crate) fn pipeline_with_input_limited(
     let mut first_stderr_closed = false;
     let mut second_stdout_closed = false;
     let mut second_stderr_closed = false;
+    let mut waiting = ExitWait::default();
     let mut first_status = None;
     let mut second_status = None;
     loop {
@@ -131,7 +132,15 @@ pub(crate) fn pipeline_with_input_limited(
                 },
             });
         }
-        sleep_until_poll(deadline);
+        waiting.wait_for_output(
+            &[
+                (!first_stderr_closed).then_some(&first_stderr as &dyn OutputPipe),
+                (!second_stdout_closed).then_some(&second_stdout as &dyn OutputPipe),
+                (!second_stderr_closed).then_some(&second_stderr as &dyn OutputPipe),
+            ],
+            OUTPUT_WAIT,
+            deadline,
+        );
     }
 }
 

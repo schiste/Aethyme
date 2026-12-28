@@ -169,6 +169,11 @@ impl Broker {
         let head = checkout.head_commit()?;
         report.dirty_paths = checkout.dirty_paths()?;
 
+        // Claimed before the queue is read and held through the close: a
+        // submission records its row only after minutes of planning, so the
+        // rows alone cannot show that an abandon would close under one.
+        let (submit_running, _submission_claim) =
+            self.claim_submission_for_abandon(session_id, abandon_reason)?;
         let queue = self
             .store
             .latest_merge_queue_for_session_and_head(session_id, &head)?;
@@ -227,10 +232,15 @@ impl Broker {
             return Ok(report);
         }
 
+        if submit_running {
+            queue_blockers::running_submission_blocks_abandon(&mut report);
+            self.finalize_finish_report(&mut report);
+            return Ok(report);
+        }
         if let Some(entry) = delivery
             .latest_for_head
             .filter(|_| !delivery.head_is_delivered)
-            && queue_blockers::queue_blocks_finish(&mut report, entry)
+            && queue_blockers::queue_blocks_finish(&mut report, entry, abandon_reason.is_some())
         {
             self.finalize_finish_report(&mut report);
             return Ok(report);

@@ -49,6 +49,7 @@ pub(crate) fn stream_stdout_to_writer_limited_in_owned_group<W: Write>(
     let mut stderr = Vec::new();
     let mut stdout_closed = false;
     let mut stderr_closed = false;
+    let mut waiting = ExitWait::default();
     loop {
         if Instant::now() >= deadline {
             child.terminate_and_reap()?;
@@ -145,7 +146,14 @@ pub(crate) fn stream_stdout_to_writer_limited_in_owned_group<W: Write>(
                 stderr,
             });
         }
-        std::thread::sleep(Duration::from_millis(10));
+        waiting.wait_for_output(
+            &[
+                (!stdout_closed).then_some(&stdout_reader as &dyn OutputPipe),
+                (!stderr_closed).then_some(&stderr_reader as &dyn OutputPipe),
+            ],
+            OUTPUT_WAIT,
+            deadline,
+        );
     }
 }
 

@@ -428,6 +428,10 @@ impl Broker {
                     reason: "live_session",
                 }),
         );
+        // Resolved once: per session it cost a path resolution for every live
+        // checkout, most of a pass over a long history. The removal below asks
+        // again under the lifecycle claim.
+        let live_canonical = canonical_worktrees(&live_worktrees);
         let mut visited_any = false;
         let mut lap_exhausted = false;
         loop {
@@ -460,7 +464,7 @@ impl Broker {
             if days_between(now, closed_at) < policy.artifact_reclaim_days {
                 continue;
             }
-            let sheltered = overlaps_live_worktree(&root, &live_worktrees);
+            let sheltered = overlaps_canonical_worktrees(&root, &live_canonical);
             if sheltered {
                 blocked_interrupted_paths.push(BlockedInterruptedPath {
                     path: Some(root.to_string_lossy().into_owned()),

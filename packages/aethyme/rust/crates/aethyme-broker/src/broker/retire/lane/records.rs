@@ -74,6 +74,22 @@ pub(crate) struct RetirementLaneRecord {
     /// The last run that ran a slice.
     #[serde(default)]
     pub last_at_ms: i64,
+    /// When that run started: work signalled after it was not seen.
+    #[serde(default)]
+    pub last_started_ms: i64,
+}
+
+impl RetirementLaneRecord {
+    /// Whether another lane run would find what the last one found: it
+    /// reached the end with nothing to judge, no work was signalled since it
+    /// started, and [`RETIRE_IDLE_RECHECK_MS`] has not passed (a remembered
+    /// keep or an adopted checkout's age can run out without a signal).
+    pub(in super::super) fn nothing_new(&self, work_signal_ms: i64, now_ms: i64) -> bool {
+        self.last_end_reason == "backlog_done"
+            && self.last_examined == 0
+            && work_signal_ms < self.last_started_ms
+            && (0..RETIRE_IDLE_RECHECK_MS).contains(&now_ms.saturating_sub(self.last_at_ms))
+    }
 }
 
 /// The record after a lane run: a run that retired one resets the count;
@@ -96,5 +112,10 @@ pub(crate) fn next_lane_record(
         last_examined: lane.examined,
         last_end_reason: lane.end_reason.to_string(),
         last_at_ms: if ran { now_ms } else { previous.last_at_ms },
+        last_started_ms: if ran {
+            now_ms.saturating_sub(i64::try_from(lane.elapsed_ms).unwrap_or(i64::MAX))
+        } else {
+            previous.last_started_ms
+        },
     }
 }

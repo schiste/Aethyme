@@ -46,12 +46,14 @@ impl EnvironmentPhase {
             (previous, self),
             (Planned, Provisioning | Destroying | Destroyed)
                 | (Provisioning, Starting | Parked | Failed | Destroying)
-                | (Starting, Active | Stopping | Failed)
+                // An `up` or a wake that was killed leaves its phase behind.
+                // Destroy holds the operation lock, so it cannot meet a live one.
+                | (Starting, Active | Stopping | Failed | Destroying)
                 | (Active, Stopping | Destroying | Quarantined)
                 | (Stopping, Parked | Destroying | Quarantined)
                 | (Parked, Waking | Destroying)
                 // A failed wake rolls back to parked; it never stays half-up.
-                | (Waking, Active | Parked | Quarantined)
+                | (Waking, Active | Parked | Quarantined | Destroying)
                 | (Failed, Provisioning | Destroying)
                 | (Destroying, Destroyed | DestroyFailed)
                 | (DestroyFailed, Destroying)

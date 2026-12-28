@@ -70,6 +70,7 @@ use holder_identity::own_start;
 use holder_liveness::holder_process_matches;
 use holder_parsing::parse_holder;
 use holder_parsing::read_holder_bytes;
+pub(crate) use holder_reports::LongHeldWriteLock;
 pub(crate) use holder_reports::long_held_write_lock;
 use holder_reports::read_live_holder;
 #[cfg(test)]

@@ -83,6 +83,17 @@ impl Broker {
                 }
                 let previous_cursor = cursor;
                 cursor = session.id;
+                // Existence from one listing per pool directory (entry
+                // types, no call per row); a pool that cannot be listed is
+                // asked per folder.
+                let exists = match listing.exists(&session.worktree_path, deadline) {
+                    Some(exists) => exists,
+                    None => Path::new(&session.worktree_path).exists(),
+                };
+                if cleaned && !exists {
+                    // The usual cleaned session: nothing left on disk.
+                    continue;
+                }
                 // A row superseded at its path by the same row as last time:
                 // no filesystem call, no judgement (0.8.123 re-judged 105 of
                 // 112 every run). A new superseder, or none, judges again.
@@ -96,17 +107,6 @@ impl Broker {
                         "checkout_retirement_superseded_remembered",
                         std::time::Duration::ZERO,
                     );
-                    continue;
-                }
-                // Existence from one listing per pool directory (entry
-                // types, no call per row); a pool that cannot be listed is
-                // asked per folder.
-                let exists = match listing.exists(&session.worktree_path, deadline) {
-                    Some(exists) => exists,
-                    None => Path::new(&session.worktree_path).exists(),
-                };
-                if cleaned && !exists {
-                    // The usual cleaned session: nothing left on disk.
                     continue;
                 }
                 // A retired checkout's tombstone is no checkout: for a
