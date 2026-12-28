@@ -17,16 +17,6 @@ fn main() -> ExitCode {
         return ExitCode::from(code);
     }
     // `aethyme env ...`, which the router hands to the environments CLI.
-    // Any broker command may ask for the host's supervisor, which stays five
-    // minutes by default. A test has a host state of its own, so each one
-    // would leave a supervisor behind: only a test that sets how long it
-    // stays gets one.
-    if args.starts_with(&["env".into(), "supervise".into()])
-        && std::env::var_os(aethyme_broker::environments::supervisor::LINGER_ENV).is_none()
-    {
-        eprintln!("broker-cli-shim: no supervisor without a linger time");
-        return ExitCode::FAILURE;
-    }
     if args.first().map(String::as_str) == Some("env") {
         return ExitCode::from(aethyme_broker::environments::cli::run(&args[1..]));
     }

@@ -8,6 +8,19 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use std::{fs, io};
 
+/// [`ensure_running`] with this program, which must be an Aethyme one. Broker
+/// code also runs inside test programs: there `env supervise` ran every test
+/// with `env` or `supervise` in its name, beside the tests of the suite.
+pub fn ensure_running_self(root: &Path) -> io::Result<SupervisorStatus> {
+    if !aethyme_engine::build_identity::is_installed() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this program is not an Aethyme program and cannot supervise",
+        ));
+    }
+    ensure_running(root, &std::env::current_exe()?)
+}
+
 /// Start a supervisor unless one is running, and wait until it has
 /// published its record. Concurrent callers start exactly one.
 pub fn ensure_running(root: &Path, executable: &Path) -> io::Result<SupervisorStatus> {

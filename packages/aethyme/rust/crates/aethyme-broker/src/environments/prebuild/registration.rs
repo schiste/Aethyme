@@ -25,9 +25,7 @@ pub fn nudge_after_fetch(main_root: &Path) {
         eprintln!("warning: prebuild: could not record this repository's prebuilds: {error}");
         return;
     }
-    let started = std::env::current_exe()
-        .and_then(|exe| super::super::supervisor::ensure_running(&root, &exe));
-    if let Err(error) = started {
+    if let Err(error) = super::super::supervisor::ensure_running_self(&root) {
         eprintln!("warning: prebuild: the environment supervisor did not start: {error}");
     }
 }

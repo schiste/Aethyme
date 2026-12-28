@@ -38,6 +38,8 @@ mod run_loop;
 mod services;
 mod signals;
 mod spawn;
+#[cfg(test)]
+mod spawn_tests;
 mod status;
 
 use exit_reasons::describe_exit;
@@ -45,7 +47,7 @@ use records::{publish, record_exit, withdraw};
 use run_loop::now_ms;
 pub use run_loop::run;
 pub use signals::install_signal_handlers;
-pub use spawn::ensure_running;
+pub use spawn::{ensure_running, ensure_running_self};
 pub use status::status;
 
 pub const SUPERVISOR_LOCK: &str = "supervisor.lock";
