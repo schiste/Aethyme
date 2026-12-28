@@ -5864,6 +5864,15 @@ Introduced 2026-11-17. This corrects the guarantee stated in the previous sectio
 
 Covered by `bounded_output.rs`, `auto_cleanup.rs` and `session_auto_close.rs` tests.
 
+### `aethyme plugin` stops an agent program that does not answer
+
+Introduced 2026-12-28.
+
+- `aethyme plugin status --json` adds `problem` to each entry of `surfaces`: null, or why the program's plugins could not be read. `plugin_version` is then null and the plugin may be installed or not; it used to read as not installed.
+- `<program> plugin list --json` is stopped with its process group after 10 s (counter `plugin_listing_timed_out`). One step of `plugin install` or `plugin remove` is stopped after 300 s (counter `plugin_step_timed_out`), which ends the command with exit code 1.
+
+Covered by `plugin_cli.rs` tests.
+
 ### Trash deleter threads share one rate; failed commits name their cause
 
 Introduced 2026-12-28.

@@ -9,8 +9,8 @@ fn run_steps(steps: &[Step], dry_run: bool) -> Result<(), String> {
             continue;
         }
         println!("+ {}", step.rendered());
-        let status = Command::new(&step.argv[0]).args(&step.argv[1..]).status();
-        let ok = matches!(&status, Ok(status) if status.success());
+        let mut command = Command::new(&step.argv[0]);
+        let ok = run_step(command.args(&step.argv[1..]), &step.rendered(), STEP_LIMIT)?;
         if !ok && !step.tolerate_failure {
             return Err(format!("`{}` failed", step.rendered()));
         }

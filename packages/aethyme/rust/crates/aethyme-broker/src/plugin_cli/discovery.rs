@@ -58,19 +58,20 @@ pub(super) fn surface_status(surface: Surface) -> SurfaceStatus {
             cli_present: false,
             plugin_version: None,
             enabled: None,
+            problem: None,
         };
     };
-    let listing = Command::new(&binary)
-        .args(["plugin", "list", "--json"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok());
-    let found = listing.as_ref().and_then(find_plugin);
+    let listing = read_listing(
+        Command::new(&binary).args(["plugin", "list", "--json"]),
+        &format!("{} plugin list", surface.binary()),
+        LISTING_LIMIT,
+    );
+    let found = listing.as_ref().ok().and_then(find_plugin);
     SurfaceStatus {
         surface,
         cli_present: true,
         plugin_version: found.as_ref().and_then(|(version, _)| version.clone()),
         enabled: found.and_then(|(_, enabled)| enabled),
+        problem: listing.err(),
     }
 }
