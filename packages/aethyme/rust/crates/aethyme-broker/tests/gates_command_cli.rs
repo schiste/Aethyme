@@ -387,7 +387,7 @@ fn a_session_that_triggers_nothing_says_so() {
 }
 
 #[test]
-fn run_all_runs_every_gate_and_fails_when_one_does() {
+fn run_all_stops_at_the_first_gate_that_fails() {
     let root = repository(Some(MIXED));
     let failed = run(&root, &["run", "--all"]);
     assert_eq!(failed.status.code(), Some(1), "{}", stderr(&failed));
@@ -395,7 +395,8 @@ fn run_all_runs_every_gate_and_fails_when_one_does() {
         .into_iter()
         .map(|row| row.0)
         .collect();
-    assert_eq!(names, ["quick", "docs", "manual"]);
+    // Cheap-first, and a failure stops the gates after it.
+    assert_eq!(names, ["quick", "docs"]);
     assert!(stderr(&failed).contains("  broke\n"), "{}", stderr(&failed));
     assert!(stderr(&failed).ends_with("Error: one or more gates did not pass\n"));
 

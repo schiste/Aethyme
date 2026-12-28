@@ -42,6 +42,17 @@ impl Host {
             .unwrap()
     }
 
+    /// `resources reap` is spelled `gc reap`.
+    fn reap(&self, args: &[&str]) -> Output {
+        let mut full = vec!["gc", "reap"];
+        full.extend_from_slice(args);
+        common::broker_cli(CLI, &full)
+            .current_dir(self.temp.path())
+            .env("AETHYME_HOST_STATE_DIR", self.state())
+            .output()
+            .unwrap()
+    }
+
     fn request_file(&self, request: &HostResourceRequest) -> String {
         let path = self
             .temp
@@ -485,11 +496,11 @@ fn reap_previews_and_then_reclaims_a_dead_holder() {
         .acquire(&request("dead", Some(DEAD_PID), vec![workers(2)]))
         .unwrap();
 
-    let preview = value(host.run(&["reap", "--dry-run", "--json"]));
+    let preview = value(host.reap(&["--dry-run", "--json"]));
     let candidate = &preview["candidates"][0];
     let kept = &preview["not_reaped"][0];
     assert_eq!(
-        succeeded(host.run(&["reap", "--dry-run"])),
+        succeeded(host.reap(&["--dry-run"])),
         format!(
             "Dry run: 1 dead-holder lease(s); 2 capacity unit(s) could be reclaimed. No changes made.\n  lease {} generation {} pid {DEAD_PID} — 2 capacity unit(s), projected {}\n  lease {} retained — {}\nNamed resources remain quarantined. This preview stops no processes or containers.\n",
             text(&candidate["lease_id"]),
@@ -500,7 +511,7 @@ fn reap_previews_and_then_reclaims_a_dead_holder() {
         )
     );
     assert_eq!(
-        succeeded(host.run(&["reap"])),
+        succeeded(host.reap(&[])),
         format!(
             "Reaped 1 dead holder(s): 2 capacity unit(s) reclaimed, 1 lease(s) released, 0 lease(s) retained for cleanup.\n  lease {} generation {} pid {DEAD_PID} — reclaimed 2 capacity unit(s), {}\n  lease {} not reaped — {}\n",
             text(&candidate["lease_id"]),
@@ -511,7 +522,7 @@ fn reap_previews_and_then_reclaims_a_dead_holder() {
         )
     );
     assert_eq!(
-        value(host.run(&["reap", "--json"]))["report"]["dead_holders_seen"],
+        value(host.reap(&["--json"]))["report"]["dead_holders_seen"],
         0
     );
 }

@@ -37,6 +37,17 @@ impl Fixture {
         std::fs::write(root.path().join(".gitignore"), "/.aethyme/\n").unwrap();
         git(root.path(), &["add", "-A"]);
         git(root.path(), &["commit", "-qm", "init"]);
+        // The routing export names the repository by its remote; nothing
+        // contacts it.
+        git(
+            root.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/owner/repo.git",
+            ],
+        );
         let mut broker = common::open_fixture_repository_broker(&root).unwrap();
         let mut ids = Vec::new();
         for name in ["holder", "requester"] {
@@ -130,7 +141,7 @@ fn text(value: &Value) -> String {
 }
 
 #[test]
-fn missing_arguments_are_refused_in_order_before_the_broker_opens() {
+fn missing_arguments_are_refused_in_order() {
     let root = tempfile::tempdir().unwrap();
     let cases: &[(&[&str], &str)] = &[
         (&["claim"], "claim requires a path"),
@@ -143,19 +154,11 @@ fn missing_arguments_are_refused_in_order_before_the_broker_opens() {
             &["request-release", "a"],
             "request-release requires --session <id>",
         ),
-        (
-            &["request-release", "a", "--session", "1"],
-            "request-release requires --reason <why>",
-        ),
         (&["ack", "x"], "ack requires a positive request id"),
         (&["ack", "0"], "ack requires a positive request id"),
         (&["ack", "1"], "ack requires --session <holder>"),
         (&["decline"], "decline requires a positive request id"),
         (&["decline", "1"], "decline requires --session <holder>"),
-        (
-            &["decline", "1", "--session", "1"],
-            "decline requires --reason <why>",
-        ),
         (&["wait"], "wait requires a path"),
         (&["wait", "../x"], "wait requires --session <id>"),
         (
@@ -172,6 +175,21 @@ fn missing_arguments_are_refused_in_order_before_the_broker_opens() {
             .unwrap();
         refused(output, message);
     }
+}
+
+/// A write naming a session is guarded first, so these need a real one.
+#[test]
+fn a_missing_reason_is_refused_for_a_real_session() {
+    let fixture = Fixture::new();
+    let holder = fixture.holder.to_string();
+    refused(
+        fixture.run(&["request-release", "a", "--session", &holder]),
+        "request-release requires --reason <why>",
+    );
+    refused(
+        fixture.run(&["decline", "1", "--session", &holder]),
+        "decline requires --reason <why>",
+    );
 }
 
 #[test]
