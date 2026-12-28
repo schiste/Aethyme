@@ -217,8 +217,14 @@ fn a_lane_waits_out_a_holder_that_names_no_repository_and_then_drains() {
         broker.checkout_trash_catchup_lane_state(host),
         CatchupLaneState::OtherRepository
     );
+    // The lane notes that it waits after its first refused lap: only then is
+    // the lock let go.
+    let waits = host.join(TRASH_CATCHUP_WAITER_FILE);
     let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(1_500));
+        let give_up = Instant::now() + Duration::from_secs(20);
+        while !waits.exists() && Instant::now() < give_up {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         drop(probe);
     });
 
