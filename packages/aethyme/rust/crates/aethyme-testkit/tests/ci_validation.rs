@@ -1739,15 +1739,15 @@ fn changed_workflows_have_read_only_permissions() {
 
 #[test]
 fn only_the_cache_saving_jobs_prune_superseded_cache_entries() {
-    // Two jobs may write to Actions: one only to delete cache entries of the
-    // key it saves on main, one only to start the rerun workflow.
+    // Three jobs may write to Actions: two only to delete superseded cache
+    // entries of main, one only to start the rerun workflow.
     assert!(!workflow("oss-ci.yml").contains("actions: write"));
     let warm = workflow("release-cache-warm.yml");
     assert_eq!(
         warm.lines()
             .filter(|line| line.trim() == "actions: write")
             .count(),
-        2
+        3
     );
     let rerun = block(&warm, "  rerun-unstarted:");
     assert!(rerun.contains(&"      actions: write"));
@@ -1763,6 +1763,12 @@ fn only_the_cache_saving_jobs_prune_superseded_cache_entries() {
     // The result of a job without a runner is not one to rely on.
     assert!(rerun.iter().any(|line| line.trim()
         == "if: ${{ always() && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 }}"));
+    let caches = block(&warm, "  prune-dependency-caches:").join("\n");
+    assert!(caches.contains("github.ref == 'refs/heads/main'"));
+    assert!(caches.contains(
+        "needs: [warm-release-linux, warm-release-platform, warm-fast-gates, warm-tests]"
+    ));
+    assert!(caches.contains("run: bash .github/scripts/prune-older-rust-caches.sh"));
     let job = block(&warm, "  warm-tests:");
     assert!(job.contains(&"      actions: write"));
     let at = |step: &str| {
@@ -1784,6 +1790,23 @@ fn only_the_cache_saving_jobs_prune_superseded_cache_entries() {
         body.iter()
             .any(|l| l.contains("prune-superseded-caches.sh"))
     );
+}
+
+/// The test build's kept compile results fit any version and lockfile: every
+/// job that saves or restores them compiles through the wrapper, under one key.
+#[test]
+fn kept_compile_results_survive_a_version_bump() {
+    let key = "test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', '.github/scripts/rustc-version-free-metadata.sh') }}-";
+    let wrapper = "RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/.github/scripts/rustc-version-free-metadata.sh";
+    for file in ["oss-ci.yml", "release-cache-warm.yml"] {
+        let text = workflow(file);
+        for line in text.lines().filter(|l| l.contains("test-incremental-${{")) {
+            assert!(line.contains(key), "{file}: {line}");
+        }
+        let incremental = text.matches("CARGO_INCREMENTAL: \"1\"").count();
+        assert_eq!(incremental, 1, "{file}");
+        assert_eq!(text.matches(wrapper).count(), incremental, "{file}");
+    }
 }
 
 #[test]

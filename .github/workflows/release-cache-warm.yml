@@ -19,12 +19,10 @@ name: Release cache warm-up
 # is then saved under that branch's ref.
 #
 # A push to main that changes the lockfile or the toolchain runs one job only,
-# `warm-tests`, and saves only the test build's incremental state. That state's
-# key carries both files, and a release warm-up alone came too late: of 57 OSS
-# CI runs before this trigger, 54 found no entry for their lockfile, because the
-# entry was saved hours after the lockfile landed. A release branch and its tag
-# still build cold: their new version is not on main yet, and a version bump
-# renames every workspace crate's incremental directory.
+# `warm-tests`, and saves only the test build's incremental state, one entry a
+# day. That entry fits any lockfile and any version
+# (rustc-version-free-metadata.sh): a release branch used to compile every
+# workspace crate from scratch, because its new version renamed them all.
 on:
   push:
     branches: [main]
@@ -309,9 +307,9 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: packages/aethyme/rust/target/debug/incremental
-          key: test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.incr.outputs.day }}
+          key: test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', '.github/scripts/rustc-version-free-metadata.sh') }}-${{ steps.incr.outputs.day }}
           restore-keys: |
-            test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-
+            test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', '.github/scripts/rustc-version-free-metadata.sh') }}-
 
       - name: Build the test archive incrementally
         if: ${{ steps.incr_restore.outputs.cache-hit != 'true' }}
@@ -319,6 +317,7 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_PROFILE_TEST_DEBUG: "0"
           CARGO_INCREMENTAL: "1"
+          RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/.github/scripts/rustc-version-free-metadata.sh
         run: ../scripts/test-like-ci.sh --archive "$RUNNER_TEMP/rust-tests.tar.zst"
 
       - name: Save test-build incremental state
@@ -326,18 +325,18 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: packages/aethyme/rust/target/debug/incremental
-          key: test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.incr.outputs.day }}
+          key: test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', '.github/scripts/rustc-version-free-metadata.sh') }}-${{ steps.incr.outputs.day }}
 
-      # Restore keys carry the lockfile hash, so entries of an older hash are
-      # never restored again; they crowd the dependency caches out of the
-      # repository's cache limit. KEEP_PREVIOUS keeps the lock before this one,
-      # for branches not yet rebased. The script only ever warns.
+      # An older day's entry is never restored again, and crowds the dependency
+      # caches out of the repository's cache limit. KEEP_PREVIOUS keeps the
+      # newest entry of the previous toolchain (or key format), for branches not
+      # yet rebased. The script only ever warns.
       - name: Delete superseded test-build incremental entries
         if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.incr_restore.outcome == 'success' }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-          KEEP_KEY: test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'packages/aethyme/rust/Cargo.lock') }}-${{ steps.incr.outputs.day }}
+          KEEP_KEY: test-incremental-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', '.github/scripts/rustc-version-free-metadata.sh') }}-${{ steps.incr.outputs.day }}
           KEEP_PREVIOUS: "1"
         working-directory: ${{ github.workspace }}
         run: .github/scripts/prune-superseded-caches.sh "test-incremental-${RUNNER_OS}-" "$KEEP_KEY"
@@ -350,3 +349,25 @@ jobs:
           cargo build --locked --workspace --bins
           cargo nextest run --locked --workspace --no-run
           cargo test --locked --workspace --examples --no-run
+
+  # After every job that saves a dependency cache, so the newest entry of each
+  # family is the one just saved. The script only ever warns.
+  prune-dependency-caches:
+    name: Delete superseded dependency caches
+    needs: [warm-release-linux, warm-release-platform, warm-fast-gates, warm-tests]
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Keep the newest entry of each family
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/prune-older-rust-caches.sh
