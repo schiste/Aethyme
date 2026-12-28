@@ -80,7 +80,10 @@ Usage:
       the repository sets [delivery] push_session_branches, also refuses
       while HEAD has commits no remote holds; --abandon --reason closes
       anyway, over unpushed or undelivered work, and records a
-      broker.session.abandoned_unpushed event. Work the fetched default
+      broker.session.abandoned_unpushed event. A last submission that was
+      rejected, conflicted or deferred does not stop it; one still in flight
+      does: wait for it, or submit again when no submit is running any more,
+      then abandon. Work the fetched default
       branch already holds counts as delivered, whatever the pull request's
       merge style. If it
       is not safe, prints the next command; suggests cleanup only when

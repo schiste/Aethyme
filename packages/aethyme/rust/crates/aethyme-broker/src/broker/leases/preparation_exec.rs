@@ -3,6 +3,12 @@
 use super::*;
 
 impl Broker {
+    /// Forward the stdout of preparation steps to stderr, for a caller whose
+    /// own stdout must hold one JSON document.
+    pub(crate) fn keep_stdout_for_preparation_report(&mut self) {
+        self.preparation_stdout = crate::preparation::step_output::Forward::Stderr;
+    }
+
     /// The helper for one preparation step, with the step's stdout and
     /// stderr captured (forwarded as before, their tails kept) when the pipes
     /// could be opened.
@@ -21,26 +27,36 @@ impl Broker {
         .map_err(|error| crate::PreparationError::SupervisorUnavailable {
             reason: error.to_string(),
         })?;
-        let (capture, started) = match crate::preparation::step_output::start() {
-            Ok((capture, ends)) => (
-                Some(capture),
-                crate::inline_exec_supervisor::InlineExecSupervisor::start_capturing(
-                    &executable,
-                    ends.stdout,
-                    ends.stderr,
+        let (capture, started) =
+            match crate::preparation::step_output::start(self.preparation_stdout) {
+                Ok((capture, ends)) => (
+                    Some(capture),
+                    crate::inline_exec_supervisor::InlineExecSupervisor::start_capturing(
+                        &executable,
+                        ends.stdout,
+                        ends.stderr,
+                    ),
                 ),
-            ),
-            Err(_) => {
-                crate::phase_telemetry::add(
-                    "preparation_step_output_uncaptured",
-                    std::time::Duration::ZERO,
-                );
-                (
-                    None,
-                    crate::inline_exec_supervisor::InlineExecSupervisor::start(&executable),
-                )
-            }
-        };
+                Err(_) => {
+                    crate::phase_telemetry::add(
+                        "preparation_step_output_uncaptured",
+                        std::time::Duration::ZERO,
+                    );
+                    let started = match self.preparation_stdout {
+                        crate::preparation::step_output::Forward::Stdout => {
+                            crate::inline_exec_supervisor::InlineExecSupervisor::start(&executable)
+                        }
+                        crate::preparation::step_output::Forward::Stderr => {
+                            crate::inline_exec_supervisor::InlineExecSupervisor::start_capturing(
+                                &executable,
+                                std::io::stderr().into(),
+                                std::process::Stdio::inherit(),
+                            )
+                        }
+                    };
+                    (None, started)
+                }
+            };
         started.map(|supervisor| (supervisor, capture)).map_err(|error| {
             match error {
                 crate::inline_exec_supervisor::InlineExecError::CleanupUnknown(reason) => {

@@ -5862,6 +5862,12 @@ Introduced 2026-11-17. This corrects the guarantee stated in the previous sectio
 
 Covered by `bounded_output.rs`, `auto_cleanup.rs` and `session_auto_close.rs` tests.
 
+### Child output is read when it arrives
+
+Introduced 2026-12-28. Every bounded reader of a child's output waits on the pipes instead of sleeping a fixed time between reads. Durations of `subprocess_git`, `subprocess_other` and `git_child_by_operation` therefore drop for calls with long output, most of all in background-priority workers, where macOS stretches a 10 ms sleep to about 80 ms: the earlier figures counted those sleeps as child time and are not comparable. `child_exit_wait_slept` counts children that were still running 5 ms after closing their output, and so cost a timed sleep.
+
+Covered by `bounded_output/readiness.rs` tests.
+
 ### Closed checkouts are retired at close: archive if needed, rename, delete
 
 Introduced 2026-11-17. Changes consumers may see:
@@ -7511,7 +7517,9 @@ reported under the early code and is not offered to the landed lane in that
 pass, which would have kept it too. An early keep counts as deferred in the
 retirement summary, as the same keep did later in the full judgement: a held
 claim under the deferred reason `LeaseLivenessUnavailable`, running work
-under `OperationActive`. Where the full judgement could have ended first as not
+under `OperationActive`. Since 2026-12-28 the full judgement also asks for a
+running gate (`gate_running`, `gates_unknown`, span `session_close_gates`) when
+the holder is gone or unbound without a task lease; the early look does not. Where the full judgement could have ended first as not
 due (`recent_activity`, `work_class_not_due`), which is not deferred, the
 pass now reports deferred work: the retirement request stays armed, the
 retirement issue reads as actionable, and the checkout-cleanup generation is
@@ -7745,7 +7753,9 @@ uncertain outcome installed again from the start. The changes:
   kept. After each step the tails are written to one log of at most 64 KiB,
   `preparation-output.log` in the session's scratch directory (retired with
   the session), or `.aethyme/run/preparation/session-<id>.output.log` when
-  the session has none. A failed step's message names the log.
+  the session has none. A failed step's message names the log. Since
+  2026-12-28 `submit prepare --json` forwards a step's stdout to stderr, so its
+  stdout holds exactly one JSON document; without `--json` nothing changed.
   - Counter `preparation_step_output_uncaptured`: the pipes could not be
     opened and the step's streams were inherited as before.
   - Counter `preparation_step_output_drain_timed_out`: a stream stayed open
@@ -9261,3 +9271,22 @@ The cause on Mockup was an environment left in `starting` by an `up` that was
 killed: `down` told every caller to wait for an operation that no longer
 existed. `starting` and `waking` can now move to `destroying`. `down` takes the
 environment's operation lock first, so a live start or wake is still refused.
+
+### Background runs skip repeated empty work (2026-12-28)
+
+Measured on Mockup (19,500 cleaned sessions, 42 open) over 11.5 hours of 0.8.293:
+
+- The build-cache sweep resolved every open checkout's path again for each
+  cleaned session, so a 30 s pass spent about 25 s in the kernel and seldom
+  finished a lap. The paths are resolved once per pass; the removal still asks
+  again under the lifecycle claim.
+- The cleaned lap read and sorted every cleaned session for each page of 64,
+  and looked up each one's path before asking whether its folder exists. It
+  walks by id and asks for the folder first.
+- The worker started a retirement lane process on all 391 runs; 31 retired
+  anything. It is not started while the last one reached its end with nothing
+  to judge, no work was signalled since that run started, and 10 minutes have
+  not passed (counter `checkout_retirement_lane_nothing_new`;
+  `last_started_ms` is new in the lane record).
+- A pass that only took the host's deletion slot no longer counts as having
+  acted, so the next soft-triggered pass waits the idle window.

@@ -80,6 +80,33 @@ impl Broker {
         Ok((activity.newest_ms(), newest))
     }
 
+    /// The running-gate check of every lane: a gate still running for the
+    /// session keeps it, and so does evidence that cannot be read. A recorded
+    /// gate whose process group and leader are proved gone does not.
+    pub(super) fn running_gate_keep(
+        &self,
+        session_id: i64,
+        deadline: Option<std::time::Instant>,
+    ) -> Option<(AbandonmentKeepReason, AbandonedSessionCloseOutcome)> {
+        let _span = crate::phase_telemetry::span("session_close_gates");
+        match crate::gates::checked_running_session_gates_until(
+            self.main_root(),
+            session_id,
+            || deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline),
+            256,
+        ) {
+            None => Some((
+                AbandonmentKeepReason::GatesUnknown,
+                AbandonedSessionCloseOutcome::OperationEvidenceUnavailable,
+            )),
+            Some(gates) if !gates.is_empty() => Some((
+                AbandonmentKeepReason::GateRunning,
+                AbandonedSessionCloseOutcome::OperationActive,
+            )),
+            Some(_) => None,
+        }
+    }
+
     /// The running-work checks every lane asks first once it looks at
     /// operations: a running gate, an unresolved operation and, when
     /// `check_merge_queue`, a submission still in flight. Database and run
@@ -96,26 +123,8 @@ impl Broker {
         check_merge_queue: bool,
         landing_proved_later: bool,
     ) -> Option<(AbandonmentKeepReason, AbandonedSessionCloseOutcome)> {
-        let gates = {
-            let _span = crate::phase_telemetry::span("session_close_gates");
-            crate::gates::checked_running_session_gates_until(
-                self.main_root(),
-                session_id,
-                || deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline),
-                256,
-            )
-        };
-        let Some(gates) = gates else {
-            return Some((
-                AbandonmentKeepReason::GatesUnknown,
-                AbandonedSessionCloseOutcome::OperationEvidenceUnavailable,
-            ));
-        };
-        if !gates.is_empty() {
-            return Some((
-                AbandonmentKeepReason::GateRunning,
-                AbandonedSessionCloseOutcome::OperationActive,
-            ));
+        if let Some(kept) = self.running_gate_keep(session_id, deadline) {
+            return Some(kept);
         }
         let unresolved_operations = {
             let _span = crate::phase_telemetry::span("session_close_operations");
