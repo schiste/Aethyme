@@ -31,6 +31,7 @@ mod probe_unix;
 #[cfg(windows)]
 mod probe_windows;
 mod readers;
+mod readiness;
 mod stream;
 mod terminal;
 mod within;
@@ -38,7 +39,6 @@ mod write_probe;
 
 use bounds::checked_deadline;
 use bounds::checked_stream_limit;
-use bounds::sleep_until_poll;
 #[cfg(unix)]
 use capture::owned_group_capture;
 use capture_stdin::capture_with_stdin;
@@ -101,6 +101,8 @@ use probe_windows::set_probe_nonblocking;
 use readers::join_reader;
 use readers::spawn_reader;
 pub(crate) use readers::tail_lines;
+pub(crate) use readiness::ExitWait;
+use readiness::OutputPipe;
 #[cfg(unix)]
 pub(crate) use stream::stream_stdout_to_writer_limited_in_owned_group;
 #[cfg(not(unix))]
@@ -131,6 +133,10 @@ use write_probe::write_probe_stream;
 /// output pipes open. Pipe closure wakes the wait early, so this only bounds
 /// how late a child that exits without closing them is noticed.
 const POLL: Duration = Duration::from_millis(50);
+
+/// The same for the loops that read the pipes themselves: data and
+/// end-of-file wake them at once.
+const OUTPUT_WAIT: Duration = Duration::from_millis(10);
 
 #[cfg(test)]
 #[test]

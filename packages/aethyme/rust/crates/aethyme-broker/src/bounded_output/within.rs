@@ -70,6 +70,7 @@ fn output_within_grouped(
 
     let mut open_streams = 2_u8;
     let mut exited = None;
+    let mut waiting = ExitWait::default();
     let status = loop {
         if exited.is_none() {
             match poll_deadline_child(&mut child, owned_group, open_streams == 0) {
@@ -100,7 +101,7 @@ fn output_within_grouped(
         if open_streams == 0 {
             // Both pipes closed; exit follows almost at once. The channel is
             // disconnected by now, so it cannot be used to sleep on.
-            std::thread::sleep(remaining.min(Duration::from_millis(1)));
+            waiting.pause(remaining.min(Duration::from_millis(1)));
             continue;
         }
         match done_rx.recv_timeout(remaining.min(POLL)) {

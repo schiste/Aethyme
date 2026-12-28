@@ -5862,6 +5862,12 @@ Introduced 2026-11-17. This corrects the guarantee stated in the previous sectio
 
 Covered by `bounded_output.rs`, `auto_cleanup.rs` and `session_auto_close.rs` tests.
 
+### Child output is read when it arrives
+
+Introduced 2026-12-28. Every bounded reader of a child's output waits on the pipes instead of sleeping a fixed time between reads. Durations of `subprocess_git`, `subprocess_other` and `git_child_by_operation` therefore drop for calls with long output, most of all in background-priority workers, where macOS stretches a 10 ms sleep to about 80 ms: the earlier figures counted those sleeps as child time and are not comparable. `child_exit_wait_slept` counts children that were still running 5 ms after closing their output, and so cost a timed sleep.
+
+Covered by `bounded_output/readiness.rs` tests.
+
 ### Closed checkouts are retired at close: archive if needed, rename, delete
 
 Introduced 2026-11-17. Changes consumers may see:
