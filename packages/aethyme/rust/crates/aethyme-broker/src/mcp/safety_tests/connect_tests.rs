@@ -2,7 +2,7 @@
 //! never starts, and each failure before the `exec` is said, recorded and
 //! handed to the fallback.
 
-use super::child::{Host, Run, git, write, write_executable};
+use super::child_tests::{Host, Run, git, write, write_executable};
 
 /// A server that leaves a mark when anything starts it.
 fn marker_server(host: &Host, name: &str) -> String {

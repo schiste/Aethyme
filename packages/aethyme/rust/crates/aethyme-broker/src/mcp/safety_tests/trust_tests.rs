@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::process::Stdio;
 
-use super::child::{Host, Run, git, write};
+use super::child_tests::{Host, Run, git, write};
 
 const FILE: &str = ".aethyme/mcp.toml";
 const DECLARED: &str = "schema = 1

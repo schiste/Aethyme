@@ -1,7 +1,7 @@
 //! `mcp resolve` and `mcp status`: each refusal and why, what changed since
 //! the last look, and no secret value in anything printed or recorded.
 
-use super::child::{Host, Run, git, write, write_executable};
+use super::child_tests::{Host, Run, git, write, write_executable};
 
 const SECRETS: [&str; 2] = ["from-env-file-7f3a", "from-caller-9c1d"];
 

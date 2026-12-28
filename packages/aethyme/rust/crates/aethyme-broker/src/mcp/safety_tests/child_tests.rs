@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 const ARGS_ENV: &str = "AETHYME_TEST_MCP_CHILD_ARGS";
-const CHILD: &str = "mcp::safety_tests::child::mcp_child";
+const CHILD: &str = "mcp::safety_tests::child_tests::mcp_child";
 /// Everything before this line on the child's stdout is the test harness's.
 const START: &str = "@@mcp-child@@\n";
 

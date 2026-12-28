@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::child::{Host, Run, write, write_executable};
-use super::connect::unstartable_argv;
+use super::child_tests::{Host, Run, write, write_executable};
+use super::connect_tests::unstartable_argv;
 use crate::mcp::hub::HubPaths;
 
 /// Prints what reaches its stdin, so a test sees what the hub path consumed.

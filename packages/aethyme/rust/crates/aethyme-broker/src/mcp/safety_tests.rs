@@ -1,10 +1,10 @@
 //! What `aethyme mcp` refuses, how it recovers and what it never prints,
 //! command by command, each in a process and a host of its own.
 
-mod bypass;
-mod child;
-mod connect;
-mod hub;
-mod private_http;
-mod report;
-mod trust;
+mod bypass_tests;
+mod child_tests;
+mod connect_tests;
+mod hub_tests;
+mod private_http_tests;
+mod report_tests;
+mod trust_tests;

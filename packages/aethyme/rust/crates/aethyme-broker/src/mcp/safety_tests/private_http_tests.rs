@@ -9,8 +9,8 @@ use aethyme_testkit::mcp_http::{
     BIND_ENV, FAKE_SERVER_ENV, TOKEN_ENV, TOKEN_FILE_FLAG_ENV, UNAUTHENTICATED_STATUS_ENV,
 };
 
-use super::child::{Host, Run, write, write_executable};
-use super::connect::unstartable_argv;
+use super::child_tests::{Host, Run, write, write_executable};
+use super::connect_tests::unstartable_argv;
 
 const INITIALIZE: &str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n";
 
