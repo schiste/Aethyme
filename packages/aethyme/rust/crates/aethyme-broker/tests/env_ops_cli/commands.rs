@@ -1,5 +1,9 @@
 //! What the verbs do when nothing stands in their way.
 
+use std::io::Read;
+use std::process::Stdio;
+use std::time::Duration;
+
 use super::fixture::{CLI, COMPOSE, Fixture, STACK};
 
 #[test]
@@ -86,6 +90,33 @@ fn an_orphaned_environment_is_swept_and_its_neighbour_is_left() {
     assert_eq!(fixture.phase(&theirs), "destroyed");
 }
 
+/// Run a foreground supervisor. One that never finds its work done is stopped
+/// and reported, instead of hanging the test.
+fn supervise_until_it_leaves(fixture: &Fixture, orphan: &str) {
+    let mut command = fixture.command_in(&fixture.repo, &["env", "supervise"]);
+    command.stdout(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let (done, left) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        stdout.read_to_string(&mut text).unwrap();
+        done.send(()).unwrap();
+    });
+    let outcome = left.recv_timeout(Duration::from_secs(120));
+    if outcome.is_err() {
+        child.kill().unwrap();
+    }
+    let status = child.wait().unwrap();
+    reader.join().unwrap();
+    assert!(
+        outcome.is_ok(),
+        "the supervisor did not leave; the orphan is {}",
+        fixture.phase(orphan)
+    );
+    assert!(status.success(), "{status:?}");
+}
+
 #[test]
 fn the_supervisor_sweeps_an_orphan_and_leaves_once_nothing_is_live() {
     let fixture = Fixture::new(STACK);
@@ -96,8 +127,7 @@ fn the_supervisor_sweeps_an_orphan_and_leaves_once_nothing_is_live() {
     std::fs::remove_dir(fixture.state.join("environments/supervisor.log")).unwrap();
     fixture.forget_calls();
 
-    let supervised = fixture.run(&["env", "supervise"]);
-    assert!(supervised.status.success(), "{supervised:?}");
+    supervise_until_it_leaves(&fixture, &theirs);
     assert_eq!(fixture.phase(&theirs), "destroyed");
     assert_eq!(fixture.containers(), Vec::<String>::new());
     assert_eq!(fixture.ran(), "destroy-box\n");
