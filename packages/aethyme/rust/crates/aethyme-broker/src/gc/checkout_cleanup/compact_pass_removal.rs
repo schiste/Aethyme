@@ -126,11 +126,8 @@ impl Broker {
                 Ok(()) => Ok(()),
                 Err(error @ BrokerOpError::Store(_)) => Err(error),
                 Err(error) => {
-                    self.store().defer_checkout_cleanup_compactions(
-                        &[*session_id],
-                        now_ms().saturating_add(AUTO_COMPACT_CHECKOUT_RETRY_MS),
-                        now_ms(),
-                    )?;
+                    self.store()
+                        .back_off_failed_checkout_compactions(&[*session_id], now_ms())?;
                     self.write_artifact_sweep_worker_status(&format!(
                         "compact_checkout_candidate_failed session={session_id}: {error}"
                     ))
@@ -158,11 +155,8 @@ impl Broker {
             || !session.status.is_closed()
             || session.cleanup_state != crate::SessionCleanupState::Closed
         {
-            self.store().defer_checkout_cleanup_compactions(
-                &[session_id],
-                now_ms().saturating_add(AUTO_COMPACT_CHECKOUT_RETRY_MS),
-                now_ms(),
-            )?;
+            self.store()
+                .back_off_failed_checkout_compactions(&[session_id], now_ms())?;
             return self.write_artifact_sweep_worker_status("compact_checkout_candidate_changed");
         }
         let worktree = PathBuf::from(&session.worktree_path);
@@ -175,11 +169,8 @@ impl Broker {
                 cohort
             }
             crate::auto_cleanup::ClosedArtifactCheckoutCohortResolution::Unavailable(reason) => {
-                self.store().defer_checkout_cleanup_compactions(
-                    &[session_id],
-                    now_ms().saturating_add(AUTO_COMPACT_CHECKOUT_RETRY_MS),
-                    now_ms(),
-                )?;
+                self.store()
+                    .back_off_failed_checkout_compactions(&[session_id], now_ms())?;
                 return self.write_artifact_sweep_worker_status(&format!(
                     "compact_checkout_cohort_unavailable session={session_id} reason={}",
                     reason.code()
@@ -187,32 +178,23 @@ impl Broker {
             }
         };
         if cohort.owner_session_id() != session_id || cohort.owner_witness().is_none() {
-            self.store().defer_checkout_cleanup_compactions(
-                &[session_id],
-                now_ms().saturating_add(AUTO_COMPACT_CHECKOUT_RETRY_MS),
-                now_ms(),
-            )?;
+            self.store()
+                .back_off_failed_checkout_compactions(&[session_id], now_ms())?;
             return self.write_artifact_sweep_worker_status("compact_checkout_owner_unverified");
         }
         let cleanup_policy = match crate::AutoCleanupPolicy::load(self.main_root()) {
             Ok(policy) => policy,
             Err(reason) => {
-                self.store().defer_checkout_cleanup_compactions(
-                    &[session_id],
-                    now_ms().saturating_add(AUTO_COMPACT_CHECKOUT_RETRY_MS),
-                    now_ms(),
-                )?;
+                self.store()
+                    .back_off_failed_checkout_compactions(&[session_id], now_ms())?;
                 return self.write_artifact_sweep_worker_status(&format!(
                     "compact_checkout_cleanup_policy_unavailable: {reason}"
                 ));
             }
         };
         if !cleanup_policy.auto_remove || cleanup_policy.is_pinned(&worktree) {
-            self.store().defer_checkout_cleanup_compactions(
-                &[session_id],
-                now_ms().saturating_add(AUTO_COMPACT_CHECKOUT_RETRY_MS),
-                now_ms(),
-            )?;
+            self.store()
+                .back_off_failed_checkout_compactions(&[session_id], now_ms())?;
             return self.write_artifact_sweep_worker_status(if cleanup_policy.auto_remove {
                 "compact_checkout_pinned_by_cleanup_policy"
             } else {
@@ -238,11 +220,8 @@ impl Broker {
                 }
             }
             Some(_) | None => {
-                self.store().defer_checkout_cleanup_compactions(
-                    &cohort.session_ids(),
-                    now_ms().saturating_add(AUTO_COMPACT_CHECKOUT_RETRY_MS),
-                    now_ms(),
-                )?;
+                self.store()
+                    .back_off_failed_checkout_compactions(&cohort.session_ids(), now_ms())?;
                 self.write_artifact_sweep_worker_status(
                     "compact_checkout_deferred; request retained",
                 )?;

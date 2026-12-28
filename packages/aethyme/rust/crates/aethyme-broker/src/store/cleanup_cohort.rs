@@ -1046,6 +1046,29 @@ mod tests {
                 .unwrap(),
             Some(full_due)
         );
+
+        // Tried and failed: a quarter of the request's age, from ten
+        // minutes up to a day.
+        let (minute, day) = (60_000, 86_400_000);
+        for (age, wait) in [
+            (0, 10 * minute),
+            (40 * minute, 10 * minute),
+            (day, day / 4),
+            (58 * day, day),
+        ] {
+            let now = 1000 + age;
+            assert_eq!(
+                store
+                    .back_off_failed_checkout_compactions(&[id], now)
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                store.next_pending_checkout_compaction_at().unwrap(),
+                Some(now + wait),
+                "a request {age} ms old"
+            );
+        }
     }
 
     #[test]
