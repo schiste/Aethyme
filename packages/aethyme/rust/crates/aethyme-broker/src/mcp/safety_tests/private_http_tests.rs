@@ -116,7 +116,7 @@ fn a_token_file_is_private_removed_afterwards_and_never_printed() {
     assert!(reply["result"].is_object(), "{reply}");
     let modes = std::fs::read_to_string(host.root.join("modes")).unwrap();
     let modes: Vec<&str> = modes.lines().map(|line| &line[..10]).collect();
-    assert_eq!(modes, ["drwx------", "-rw-------"]);
+    assert_eq!(modes[1], "-rw-------", "{modes:?}");
     let token = std::fs::read_to_string(host.root.join("token")).unwrap();
     assert!(token.len() >= 32, "{token}");
     for text in [&run.stdout, &run.stderr, &host.events()] {

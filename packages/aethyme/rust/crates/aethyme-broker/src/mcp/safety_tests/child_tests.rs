@@ -7,10 +7,26 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use aethyme_engine::build_identity::BuildIdentity;
+use sha2::{Digest, Sha256};
+
 const ARGS_ENV: &str = "AETHYME_TEST_MCP_CHILD_ARGS";
 const CHILD: &str = "mcp::safety_tests::child_tests::mcp_child";
 /// Everything before this line on the child's stdout is the test harness's.
 const START: &str = "@@mcp-child@@\n";
+/// The build identity of a child. A test binary that installs none gets one
+/// per process, and the hub's socket name is derived from it.
+const BUILD: &str = "mcp-child-test";
+
+/// The hub socket a child looks for in `directory`.
+pub(super) fn hub_socket(directory: &Path) -> PathBuf {
+    let identity = BuildIdentity {
+        revision: BUILD.to_string(),
+        commit: BUILD.to_string(),
+    };
+    let tag = format!("{:x}", Sha256::digest(identity.to_string().as_bytes()));
+    directory.join(format!("h-{}.sock", &tag[..12]))
+}
 
 /// Not a test of its own: it does nothing unless [`Host`] started it.
 #[test]
@@ -21,6 +37,7 @@ fn mcp_child() {
     let args: Vec<String> = serde_json::from_str(args.to_str().unwrap()).unwrap();
     print!("\n{START}");
     std::io::stdout().flush().unwrap();
+    aethyme_engine::build_identity::install(BUILD, BUILD);
     let code = crate::mcp::cli::run(&args);
     std::io::stdout().flush().unwrap();
     std::process::exit(i32::from(code));

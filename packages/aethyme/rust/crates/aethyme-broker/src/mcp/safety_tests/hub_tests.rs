@@ -10,9 +10,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::child_tests::{Host, Run, write, write_executable};
+use super::child_tests::{Host, Run, hub_socket, write, write_executable};
 use super::connect_tests::unstartable_argv;
-use crate::mcp::hub::HubPaths;
 
 /// Prints what reaches its stdin, so a test sees what the hub path consumed.
 const ECHO: &str = "#!/bin/sh\necho private-server\n\
@@ -23,8 +22,8 @@ const PRIVATE: &str = "private-server\ngot {\"id\":1,\"method\":\"initialize\"}\
 fn listen(host: &Host) -> (UnixListener, std::path::PathBuf) {
     let directory = host.state.join("mcp/hub");
     std::fs::create_dir_all(&directory).unwrap();
-    let paths = HubPaths::new(&directory);
-    (UnixListener::bind(&paths.socket).unwrap(), directory)
+    let socket = hub_socket(&directory);
+    (UnixListener::bind(socket).unwrap(), directory)
 }
 
 fn line(reader: &mut BufReader<UnixStream>) -> String {
