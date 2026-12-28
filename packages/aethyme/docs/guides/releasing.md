@@ -106,6 +106,16 @@ the requested version change.
    run on exactly its own commit instead of testing again. Tagged earlier, it
    waits for a run still going, and tests itself when there is none or it
    failed.
+
+   These are the tests of Mac-specific code only
+   (`.github/scripts/macos-specific-tests.py --explain` lists the modules).
+   The whole suite runs on macOS in the background, `macos-suite.yml`: every
+   night, and dispatched on `main` after a release. **Its newest verdict on
+   `main` must be green before a release starts:**
+   `GITHUB_REPOSITORY=<owner/name> .github/scripts/check-macos-suite.sh`. The
+   tag run checks it again and publishes nothing while it is red. To clear it,
+   merge the fix, run `gh workflow run macos-suite.yml --ref main` and wait for
+   it to pass. A cancelled run is no verdict.
 6. Once the pre-tag gates passed, create and push the matching annotated tag on the **release branch head**
    (the commit with the generated files), through the coordinated Git lane.
    Do not wait for the merge and do not run the suite on the branch first:
@@ -124,7 +134,7 @@ the requested version change.
    | `Publish the macOS release` | **Phase one.** Needs the gates, the suite, provenance, the aarch64 darwin build and the macOS tests only (not the Linux or Windows builds). Re-verifies provenance, signs the aarch64 archive (per-asset cosign bundle), and creates the GitHub release as a draft and not as the latest release (`install.sh` and self-update read `releases/latest`, which needs the manifest and installer that only phase two attaches), uploads the aarch64 archive, its `.sigstore.json` bundle and `SHA256SUMS.macos`, checks the exact asset set, waits up to 45 minutes for proof that this archive runs on Apple Silicon (step 7), and only then publishes, as its last step. A run cancelled earlier leaves a draft that a rerun finishes. |
    | `Attach the remaining targets and the manifest` | **Phase two.** Needs every job above. Checks the published aarch64 bytes against the run artifacts, builds and signs the all-targets manifest (four tarballs; self-update reads it and accepts whatever targets it names), checks that every remaining target is there, attaches everything not already on the release, and makes the release the latest one. |
    | `Homebrew tap` | After every target is attached. |
-   | `macOS tests` | After the gates, the suite and the darwin build succeeded (so it never takes a runner from it, and never keeps the run open while a cancelled build waits for its rerun). A Linux job compiles it (`.github/actions/build-macos-tests`) and five free Intel Macs (`macos-26-intel`) run it, so it tests macOS on x86_64; the suite runs on Apple Silicon in the nightly. **A gate since 0.8.293:** nothing is published until it passes. A run from before the tag that passed on the tagged commit counts (step 5), and nothing is tested again. |
+   | `macOS tests` | After the gates, the suite and the darwin build succeeded (so it never takes a runner from it, and never keeps the run open while a cancelled build waits for its rerun). A Linux job compiles it (`.github/actions/build-macos-tests`) and five free Intel Macs (`macos-26-intel`) run it, so it tests macOS on x86_64; the suite runs on Apple Silicon in the nightly. It covers Mac-specific code; the whole suite is `macos-suite.yml`, in the background, and a red one stops this job. **A gate since 0.8.293:** nothing is published until it passes. A run from before the tag that passed on the tagged commit counts (step 5), and nothing is tested again. |
 
    Everything runs on free GitHub-hosted runners; never switch a job to a
    paid or larger runner. A failure after phase one leaves a published but not
@@ -200,13 +210,13 @@ the requested version change.
    Wait for the run, then verify the signed manifest, checksums, installer,
    and every supported archive.
 
-   The macOS workspace suite for the tag runs inside the same "Release
+   The macOS tests for the tag run inside the same "Release
    binaries" run, as the `macOS tests` job group that starts once the gates,
    the suite and the darwin build are done. Read its verdict from the job named `macOS tests / macOS
    tests`: `gh run list --workflow release.yml --branch vX.Y.Z --json
    databaseId`, then `gh run view <id> --json jobs`. It is a release gate:
    nothing is published, and the tap is not updated, until it passes. When it
-   did not pass before the tag (step 5), expect about 80 minutes between the
+   did not pass before the tag (step 5), expect about 20 minutes between the
    darwin build and publication.
    Do not rerun a macOS test job that failed on a runner: nextest already ran
    the failing test twice there. Fix the test on `main` and cut the next

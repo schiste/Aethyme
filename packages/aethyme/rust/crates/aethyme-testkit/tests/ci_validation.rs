@@ -1343,16 +1343,17 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
     }
 }
 
-/// Every release tag runs the workspace suite on macOS, with the commands of
-/// the Linux shards. It stays off pull requests and off merges to main (each
-/// merge queued a ~55 minute run nobody read). A release publishes nothing
-/// until it passed.
+/// Every release tag runs the tests of Mac-specific code on macOS, and nothing
+/// is published until they passed. The whole suite, with the commands of the
+/// Linux shards, runs in the background through the same workflow, and a tag
+/// stops while its newest verdict is red. Neither runs on pull requests or on
+/// merges to main (each merge queued a ~55 minute run nobody read).
 ///
 /// release.yml calls it after the release builds rather than both starting on
 /// the tag push: on v0.8.185 its eight macOS jobs held the runners and a macOS
 /// release build queued 27 minutes behind them.
 #[test]
-fn macos_tests_run_the_workspace_suite_per_release() {
+fn macos_tests_gate_releases_and_the_whole_suite_runs_in_the_background() {
     let run_lines = |text: &str, job: &str| -> Vec<String> {
         block(text, job)
             .iter()
@@ -1362,10 +1363,21 @@ fn macos_tests_run_the_workspace_suite_per_release() {
     };
     let macos = workflow("macos-tests.yml");
     let oss = workflow("oss-ci.yml");
+    let triggers = block(&macos, "on:");
+    assert_eq!(triggers.first(), Some(&"  workflow_call:"));
+    assert_eq!(triggers.last(), Some(&"  workflow_dispatch:"));
+    assert!(triggers.contains(&"        default: release"));
+    let suite = workflow("macos-suite.yml");
     assert_eq!(
-        block(&macos, "on:"),
-        ["  workflow_call:", "  workflow_dispatch:"]
+        block(&suite, "on:"),
+        [
+            "  schedule:",
+            "    - cron: \"17 1 * * *\"",
+            "  workflow_dispatch:"
+        ]
     );
+    assert!(suite.contains("    uses: ./.github/workflows/macos-tests.yml\n"));
+    assert!(suite.contains("      coverage: whole\n"));
     // The release calls it once the macOS build succeeded, never beside them nor
     // after one GitHub cancelled (its rerun waits for the run to end).
     let release = workflow("release.yml");
@@ -1409,7 +1421,9 @@ fn macos_tests_run_the_workspace_suite_per_release() {
         );
     }
     assert_eq!(block(&macos, "permissions:"), ["  contents: read"]);
-    assert!(macos.contains("  group: macos-tests-${{ github.ref }}\n  cancel-in-progress: true"));
+    assert!(macos.contains(
+        "  group: macos-tests-${{ inputs.coverage || 'release' }}-${{ github.ref }}\n  cancel-in-progress: true"
+    ));
     assert!(!macos.contains("github.event."));
 
     // A lost shard report fails no shard (it stopped v0.8.293 after every test
@@ -1474,6 +1488,25 @@ fn macos_tests_run_the_workspace_suite_per_release() {
         "{command}"
     );
 
+    // One of the two test steps runs, never both and never neither.
+    let shard_text = shard.join("\n");
+    assert!(
+        shard_text.contains(
+            "- name: Run workspace tests\n        if: ${{ inputs.coverage == 'whole' }}\n"
+        )
+    );
+    assert!(shard_text.contains(
+        "- name: Run the tests of Mac-specific code\n        if: ${{ inputs.coverage != 'whole' }}\n"
+    ));
+    assert!(
+        shard_text
+            .contains("selection=\"$(python3 ../../../.github/scripts/macos-specific-tests.py)\"")
+    );
+    assert!(
+        shard_text
+            .contains("--partition \"hash:${{ matrix.shard }}/5\" --selection \"$selection\"")
+    );
+
     let verdict = block(&macos, "  macos-tests:");
     assert!(
         verdict.contains(&"    needs: [macos-tests-earlier, macos-tests-build, macos-tests-shard]")
@@ -1491,6 +1524,16 @@ fn macos_tests_run_the_workspace_suite_per_release() {
     let reused = "    if: ${{ needs.macos-tests-earlier.outputs.run == '' }}";
     assert!(build.contains(&reused));
     assert!(oss.contains("bash .github/scripts/test-find-macos-tests.sh"));
+    // A tag is refused while the whole suite is red, before the lookup.
+    let position = |needle: &str| {
+        earlier
+            .iter()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("{needle}"))
+    };
+    assert!(position("check-macos-suite.sh") < position("find-macos-tests.sh"));
+    assert!(oss.contains("bash .github/scripts/test-check-macos-suite.sh"));
+    assert!(oss.contains("bash .github/scripts/test-macos-specific-tests.sh"));
     assert!(verdict.contains(&"          [[ \"$BUILD\" == success && \"$SHARDS\" == success ]]"));
 }
 
