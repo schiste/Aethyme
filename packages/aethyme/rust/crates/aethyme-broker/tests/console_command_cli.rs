@@ -321,16 +321,18 @@ fn status_without_consoles_prints_this_checkout_and_its_revision() {
     );
 }
 
+/// The lease, its marker and the pid it recorded.
+type SeededConsole = (
+    HostResourceGrant,
+    Option<(PathBuf, ConsoleRuntimeMarker)>,
+    Option<u32>,
+);
+
 /// One live canonical console with a marker, one dead unmarked one, and one
 /// whose checkout is gone.
 struct Running {
     repository: String,
-    /// The lease, its marker and the pid it recorded, per seeded console.
-    consoles: Vec<(
-        HostResourceGrant,
-        Option<(PathBuf, ConsoleRuntimeMarker)>,
-        Option<u32>,
-    )>,
+    consoles: Vec<SeededConsole>,
 }
 
 fn running(fixture: &Fixture) -> Running {
@@ -375,14 +377,7 @@ fn running(fixture: &Fixture) -> Running {
 }
 
 /// The seeded consoles in the order the inventory lists them.
-fn listed<'a>(
-    fixture: &Fixture,
-    seeded: &'a Running,
-) -> Vec<&'a (
-    HostResourceGrant,
-    Option<(PathBuf, ConsoleRuntimeMarker)>,
-    Option<u32>,
-)> {
+fn listed<'a>(fixture: &Fixture, seeded: &'a Running) -> Vec<&'a SeededConsole> {
     fixture
         .leases()
         .iter()
