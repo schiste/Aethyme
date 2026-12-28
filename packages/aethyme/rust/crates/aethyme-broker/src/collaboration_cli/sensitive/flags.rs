@@ -10,7 +10,7 @@ impl<'a> SensitiveFlags<'a> {
             return Err(Failure::usage("expected a finite set of flag/value pairs"));
         }
         let mut values = BTreeMap::new();
-        for pair in rest.chunks_exact(2) {
+        for pair in rest.as_chunks::<2>().0 {
             let (flag, value) = (pair[0], pair[1]);
             if !allowed.contains(&flag)
                 || value.trim().is_empty()

@@ -828,7 +828,7 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       # Held at 17aeb3c8: bb119f76 runs cargo in its container, which honours
-      # rust-toolchain.toml and fails because 1.96.0 is not installed there.
+      # rust-toolchain.toml and fails because the pinned Rust is not installed there.
       - name: Check dependency advisories, licenses and sources
         uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2
         with:

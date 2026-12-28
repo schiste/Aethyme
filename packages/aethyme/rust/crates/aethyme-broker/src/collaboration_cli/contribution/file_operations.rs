@@ -107,7 +107,7 @@ fn decode_path_hex(text: &str) -> Result<Vec<u8>, Failure> {
         ));
     }
     let mut decoded = Vec::with_capacity(text.len() / 2);
-    for pair in text.as_bytes().chunks_exact(2) {
+    for pair in text.as_bytes().as_chunks::<2>().0 {
         let high = lower_hex_nibble(pair[0]).ok_or_else(|| {
             invalid_file_operations("path_hex must contain only lowercase hexadecimal digits")
         })?;

@@ -76,7 +76,7 @@ pub(super) fn index_to_store(
                 if file_errors < 3 {
                     eprintln!(
                         "  file error: {} (area={:?}): {}",
-                        &file.path, &file.area_id, e
+                        file.path, file.area_id, e
                     );
                 }
                 file_errors += 1;

@@ -78,7 +78,7 @@ impl GitRepo {
             ],
         )?)?
         .into_iter()
-        .filter(|(xy, _path)| *xy != [b'?', b'?'])
+        .filter(|(xy, _path)| *xy != *b"??")
         .map(|(_xy, path)| path)
         .collect())
     }

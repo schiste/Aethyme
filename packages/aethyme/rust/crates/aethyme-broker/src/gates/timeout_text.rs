@@ -40,12 +40,8 @@ pub(super) fn should_bypass_timeout_text_test_failure_cache(
     failure_class: Option<GateFailureClass>,
     log_path: &Path,
 ) -> bool {
-    if !cache_enabled
-        || status != GateStatus::Fail
-        || failure_class != Some(GateFailureClass::TestFailure)
-        || !bounded_log::has_test_timeout_text(log_path)
-    {
-        return false;
-    }
-    true
+    cache_enabled
+        && status == GateStatus::Fail
+        && failure_class == Some(GateFailureClass::TestFailure)
+        && bounded_log::has_test_timeout_text(log_path)
 }

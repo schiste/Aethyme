@@ -38,7 +38,9 @@ pub(super) fn hex_bytes(value: &str) -> Result<Vec<u8>, VerificationError> {
     }
     value
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let n = |c: u8| match c {
                 b'0'..=b'9' => Some(c - b'0'),
