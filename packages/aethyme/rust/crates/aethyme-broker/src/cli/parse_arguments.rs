@@ -1004,3 +1004,6 @@ pub(super) fn parse(args: &[String]) -> Result<Parsed, UsageError> {
     }
     Ok(parsed)
 }
+
+#[cfg(test)]
+mod tests;
