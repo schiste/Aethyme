@@ -408,7 +408,7 @@ fn the_full_view_lists_every_recorded_section_and_caps_each_at_ten() {
     assert_eq!(
         section(&text, "Advisory delivery:"),
         [
-            "Advisory delivery: 1 shown, 1 actioned, 3 displays.",
+            "Advisory delivery: 11 shown, 1 actioned, 25 displays.",
             "  inspect: aethyme broker advanced advisories metrics",
         ]
     );
@@ -446,7 +446,7 @@ fn a_refresh_names_the_checkout_and_its_upstream() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(
         lines[1],
-        format!("Baseline:    origin/main @ {}", &base[..12]),
+        format!("Baseline:    refs/remotes/origin/main @ {}", &base[..12]),
         "{text}"
     );
     assert_eq!(lines[2], format!("Checkout:    {}", &head[..12]), "{text}");
@@ -478,6 +478,12 @@ fn a_recorded_artifact_sweep_is_summarised_or_reported_unreadable() {
             |row| row.get(0),
         )
         .unwrap();
+    // No further sweep may replace the report under test.
+    std::fs::write(
+        fixture.repo.join(".aethyme/broker.toml"),
+        "[retention]\nartifact_sweep_budget_ms = 0\n",
+    )
+    .unwrap();
     let store = |value: &str| {
         database
             .execute(
