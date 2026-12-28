@@ -1280,6 +1280,8 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
     assert!(fast.contains("cargo fmt --all -- --check"));
     assert!(fast.contains("cargo clippy --locked --workspace --all-targets -- -D warnings"));
     let suite = block(&release, "  suite:").join("\n");
+    // The limit includes the time the suite's jobs wait for a runner.
+    assert!(suite.contains("    timeout-minutes: 180"));
     assert!(suite.contains("gh workflow run oss-ci.yml"));
     assert!(suite.contains("gh run cancel \"$run_id\""));
     // The run it waits for and cancels must be on the tagged commit.
