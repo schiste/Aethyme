@@ -8,6 +8,9 @@ use crate::execution_verifier::ProducerPermit;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(all(test, unix))]
+#[path = "service_fake_docker_tests.rs"]
+mod fake_docker_tests;
 mod report;
 
 use report::finish;

@@ -19,6 +19,9 @@ mod authority;
 mod build_finish;
 mod docker;
 mod executor;
+#[cfg(all(test, unix))]
+#[path = "execution_supervisor/fake_docker_tests.rs"]
+pub(crate) mod fake_docker;
 mod observation;
 mod observation_detail;
 mod observe;

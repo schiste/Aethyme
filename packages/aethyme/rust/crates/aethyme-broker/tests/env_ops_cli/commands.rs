@@ -1,7 +1,6 @@
 //! What the verbs do when nothing stands in their way.
 
-use std::io::Read;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use super::fixture::{CLI, COMPOSE, Fixture, STACK};
@@ -91,29 +90,31 @@ fn an_orphaned_environment_is_swept_and_its_neighbour_is_left() {
 }
 
 /// Run a foreground supervisor. One that never finds its work done is stopped
-/// and reported, instead of hanging the test.
+/// and reported, instead of hanging the test. It sends its own output to the
+/// supervisor log, so only its exit tells when it has left.
 fn supervise_until_it_leaves(fixture: &Fixture, orphan: &str) {
     let mut command = fixture.command_in(&fixture.repo, &["env", "supervise"]);
-    command.stdout(Stdio::piped());
-    let mut child = command.spawn().unwrap();
-    let mut stdout = child.stdout.take().unwrap();
+    let mut child = command.stdout(Stdio::null()).spawn().unwrap();
+    let pid = child.id().to_string();
     let (done, left) = std::sync::mpsc::channel();
-    let reader = std::thread::spawn(move || {
-        let mut text = String::new();
-        stdout.read_to_string(&mut text).unwrap();
-        done.send(()).unwrap();
-    });
+    let waiter = std::thread::spawn(move || done.send(child.wait().unwrap()).unwrap());
     let outcome = left.recv_timeout(Duration::from_secs(120));
     if outcome.is_err() {
-        child.kill().unwrap();
+        assert!(
+            Command::new("kill")
+                .args(["-9", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
     }
-    let status = child.wait().unwrap();
-    reader.join().unwrap();
-    assert!(
-        outcome.is_ok(),
-        "the supervisor did not leave; the orphan is {}",
-        fixture.phase(orphan)
-    );
+    waiter.join().unwrap();
+    let status = outcome.unwrap_or_else(|_| {
+        panic!(
+            "the supervisor did not leave; the orphan is {}",
+            fixture.phase(orphan)
+        )
+    });
     assert!(status.success(), "{status:?}");
 }
 
