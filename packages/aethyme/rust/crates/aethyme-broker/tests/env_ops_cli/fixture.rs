@@ -289,7 +289,7 @@ impl Fixture {
                 !self
                     .calls()
                     .iter()
-                    .any(|call| call.contains(id.as_str()) && !call.starts_with("inspect")),
+                    .any(|call| call.contains(*id) && !call.starts_with("inspect")),
                 "a foreign container was named: {:?}",
                 self.calls()
             );
