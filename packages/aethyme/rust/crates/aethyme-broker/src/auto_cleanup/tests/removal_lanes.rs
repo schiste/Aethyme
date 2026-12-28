@@ -61,7 +61,7 @@ fn removal_keeps_its_share_when_retirement_exhausts_its_own() {
     let (_session, worktree) = closed_landed_checkout(&mut broker, "retirement exhausts its share");
     RETIREMENT_EXHAUSTS_ITS_SHARE.with(|flag| flag.set(true));
     let report =
-        broker.auto_remove_disposable_checkouts(Some(Instant::now() + Duration::from_secs(30)));
+        broker.auto_remove_disposable_checkouts(Some(Instant::now() + Duration::from_secs(10)));
     RETIREMENT_EXHAUSTS_ITS_SHARE.with(|flag| flag.set(false));
     let report = report.unwrap();
     assert!(
@@ -77,7 +77,7 @@ fn removal_keeps_its_share_when_retirement_exhausts_its_own() {
     let lanes = report.lanes.expect("a maintenance pass reports its lanes");
     assert!(!lanes.capacity_pressure, "{lanes:?}");
     assert!(
-        (14_000..=15_000).contains(&lanes.retirement_budget_ms),
+        (4_000..=5_000).contains(&lanes.retirement_budget_ms),
         "retirement gets half of the pass: {lanes:?}"
     );
     assert!(lanes.removal_budget_ms > 0, "{lanes:?}");
@@ -128,7 +128,7 @@ fn the_removal_lane_removes_the_artifact_use_layout_of_the_checkout_it_removed()
     // Retirement uses up its share, so the removal lane removes it.
     RETIREMENT_EXHAUSTS_ITS_SHARE.with(|flag| flag.set(true));
     let report =
-        broker.auto_remove_disposable_checkouts(Some(Instant::now() + Duration::from_secs(30)));
+        broker.auto_remove_disposable_checkouts(Some(Instant::now() + Duration::from_secs(10)));
     RETIREMENT_EXHAUSTS_ITS_SHARE.with(|flag| flag.set(false));
     let report = report.unwrap();
     assert_eq!(report.removed.len(), 1, "{report:#?}");

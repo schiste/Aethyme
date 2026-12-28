@@ -26,77 +26,47 @@ impl ArtifactUseReconcileFixture {
         }
     }
 
+    /// Admit one producer of this session, as a gate or build does before it
+    /// starts its process.
+    fn admit(
+        &self,
+        invocation_id: &str,
+    ) -> Box<crate::file_lock::artifact_use::ArtifactUseProducer> {
+        let admission = crate::file_lock::artifact_use::begin_artifact_use(
+            &self.primary_root,
+            &self.checkout_root,
+            self.session.id,
+            invocation_id,
+        )
+        .unwrap();
+        match admission {
+            crate::file_lock::artifact_use::ArtifactUseAdmission::Admitted(producer) => producer,
+            _ => panic!("artifact-use protocol should be available for this test"),
+        }
+    }
+
+    /// Leave a running marker for a live process that ends when its input
+    /// closes. `Child::wait` closes it first, so waiting ends the process at
+    /// once; until then it is alive however slow the test is.
     pub(super) fn start_running_marker(&self, invocation_id: &str) -> std::process::Child {
         use std::os::unix::process::CommandExt;
 
-        let admission = crate::file_lock::artifact_use::begin_artifact_use(
-            &self.primary_root,
-            &self.checkout_root,
-            self.session.id,
-            invocation_id,
-        )
-        .unwrap();
-        let crate::file_lock::artifact_use::ArtifactUseAdmission::Admitted(mut producer) =
-            admission
-        else {
-            panic!("artifact-use protocol should be available for this test");
-        };
-
-        let mut command = Command::new("sh");
-        command.args(["-c", "exec sleep 2"]);
-        command.process_group(0);
-        let child = command.spawn().unwrap();
+        let mut producer = self.admit(invocation_id);
+        let child = Command::new("sh")
+            .args(["-c", "read -r release_marker"])
+            .stdin(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
         let process_group = i32::try_from(child.id()).unwrap();
         producer
             .mark_process_started(&child, process_group)
             .unwrap();
-        drop(producer);
-        child
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(super) fn start_waiting_running_marker(&self, invocation_id: &str) -> std::process::Child {
-        use std::os::unix::process::CommandExt;
-
-        let admission = crate::file_lock::artifact_use::begin_artifact_use(
-            &self.primary_root,
-            &self.checkout_root,
-            self.session.id,
-            invocation_id,
-        )
-        .unwrap();
-        let crate::file_lock::artifact_use::ArtifactUseAdmission::Admitted(mut producer) =
-            admission
-        else {
-            panic!("artifact-use protocol should be available for this test");
-        };
-
-        let mut command = Command::new("sh");
-        command.args(["-c", "read -r release_marker"]);
-        command.stdin(std::process::Stdio::piped());
-        command.process_group(0);
-        let child = command.spawn().unwrap();
-        let process_group = i32::try_from(child.id()).unwrap();
-        producer
-            .mark_process_started(&child, process_group)
-            .unwrap();
-        drop(producer);
         child
     }
 
     pub(super) fn start_predispatch_marker(&self, invocation_id: &str) {
-        let admission = crate::file_lock::artifact_use::begin_artifact_use(
-            &self.primary_root,
-            &self.checkout_root,
-            self.session.id,
-            invocation_id,
-        )
-        .unwrap();
-        let crate::file_lock::artifact_use::ArtifactUseAdmission::Admitted(producer) = admission
-        else {
-            panic!("artifact-use protocol should be available for this test");
-        };
-        drop(producer);
+        drop(self.admit(invocation_id));
     }
 
     pub(super) fn close_and_bind(

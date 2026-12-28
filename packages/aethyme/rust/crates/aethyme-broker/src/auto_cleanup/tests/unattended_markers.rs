@@ -103,28 +103,35 @@ fn unattended_cleanup_reconciles_a_dead_producers_marker_and_removes_the_checkou
 }
 
 /// Markers the proof does not clear are never touched, and keep the
-/// checkout.
+/// checkout; `kept_counter` names the reason telemetry gives.
+fn assert_marker_kept(
+    (counters, markers, blocked_exists): (std::collections::BTreeMap<String, u64>, usize, bool),
+    kept_counter: Option<&str>,
+) {
+    assert_eq!((markers, blocked_exists), (1, true), "{counters:?}");
+    assert_eq!(counters.get("artifact_use_auto_reconcile_removed"), None);
+    if let Some(name) = kept_counter {
+        assert!(counters.get(name).is_some_and(|n| *n >= 1), "{counters:?}");
+    }
+}
+
+/// A live producer.
 #[test]
-fn unattended_cleanup_leaves_live_unproven_and_pre_dispatch_markers() {
-    // A live producer.
-    let (counters, markers, blocked_exists) = unattended_marker_case(|root, checkout, id| {
+fn unattended_cleanup_leaves_a_live_producers_marker() {
+    let case = unattended_marker_case(|root, checkout, id| {
         let (mut child, _) = plant_process_marker(root, checkout, id, "read x", false);
         Box::new(move || {
             drop(child.stdin.take());
             child.wait().unwrap();
         })
     });
-    assert_eq!((markers, blocked_exists), (1, true), "{counters:?}");
-    assert_eq!(counters.get("artifact_use_auto_reconcile_removed"), None);
-    assert!(
-        counters
-            .get("artifact_use_auto_reconcile_kept_live")
-            .is_some_and(|n| *n >= 1),
-        "{counters:?}"
-    );
+    assert_marker_kept(case, Some("artifact_use_auto_reconcile_kept_live"));
+}
 
-    // A pre-dispatch marker.
-    let (counters, markers, blocked_exists) = unattended_marker_case(|root, checkout, id| {
+/// A producer that was admitted and never started its process.
+#[test]
+fn unattended_cleanup_leaves_a_pre_dispatch_marker() {
+    let case = unattended_marker_case(|root, checkout, id| {
         let admission = crate::file_lock::artifact_use::begin_artifact_use(
             root,
             checkout,
@@ -135,11 +142,13 @@ fn unattended_cleanup_leaves_live_unproven_and_pre_dispatch_markers() {
         drop(admission);
         Box::new(|| {})
     });
-    assert_eq!((markers, blocked_exists), (1, true), "{counters:?}");
-    assert_eq!(counters.get("artifact_use_auto_reconcile_removed"), None);
+    assert_marker_kept(case, None);
+}
 
-    // A running marker without a process identity.
-    let (counters, markers, blocked_exists) = unattended_marker_case(|root, checkout, id| {
+/// A running marker that names no process.
+#[test]
+fn unattended_cleanup_leaves_a_running_marker_without_a_process_identity() {
+    let case = unattended_marker_case(|root, checkout, id| {
         let path = crate::file_lock::artifact_use::write_running_marker_for_test(
             root,
             checkout,
@@ -154,29 +163,18 @@ fn unattended_cleanup_leaves_live_unproven_and_pre_dispatch_markers() {
         std::fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
         Box::new(|| {})
     });
-    assert_eq!((markers, blocked_exists), (1, true), "{counters:?}");
-    assert_eq!(counters.get("artifact_use_auto_reconcile_removed"), None);
-    assert!(
-        counters
-            .get("artifact_use_auto_reconcile_kept_unproven")
-            .is_some_and(|n| *n >= 1),
-        "{counters:?}"
-    );
+    assert_marker_kept(case, Some("artifact_use_auto_reconcile_kept_unproven"));
+}
 
-    // A leader that exited while a descendant keeps its group alive.
-    let (counters, markers, blocked_exists) = unattended_marker_case(|root, checkout, id| {
+/// A leader that exited while a descendant keeps its group alive.
+#[test]
+fn unattended_cleanup_leaves_the_marker_of_a_group_whose_leader_exited() {
+    let case = unattended_marker_case(|root, checkout, id| {
         let (_, pgid) = plant_process_marker(root, checkout, id, "sleep 30 & read x", true);
         Box::new(move || {
             // SAFETY: SIGKILL to the test's own process group.
             unsafe { libc::kill(-pgid, libc::SIGKILL) };
         })
     });
-    assert_eq!((markers, blocked_exists), (1, true), "{counters:?}");
-    assert_eq!(counters.get("artifact_use_auto_reconcile_removed"), None);
-    assert!(
-        counters
-            .get("artifact_use_auto_reconcile_kept_unproven")
-            .is_some_and(|n| *n >= 1),
-        "{counters:?}"
-    );
+    assert_marker_kept(case, Some("artifact_use_auto_reconcile_kept_unproven"));
 }

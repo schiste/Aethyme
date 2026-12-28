@@ -40,7 +40,7 @@ fn explicit_artifact_use_v2_reconcile_uses_current_registry_and_requires_quiesce
 
     let mut fixture = ArtifactUseReconcileFixture::new();
     let invocation_id = "reconcile-v2-remounted-primary-fixture";
-    let mut child = fixture.start_waiting_running_marker(invocation_id);
+    let mut child = fixture.start_running_marker(invocation_id);
     let marker_path = fixture.marker_path(invocation_id);
     let bytes = std::fs::read(&marker_path).unwrap();
     let mut marker: crate::file_lock::artifact_use::ArtifactUseMarker =
