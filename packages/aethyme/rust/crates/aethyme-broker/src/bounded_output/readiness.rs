@@ -109,6 +109,8 @@ fn pipes_ready_within(_open: &[Option<&dyn OutputPipe>], _limit: Duration) -> bo
 mod tests {
     use super::*;
 
+    /// Slept through only if neither data nor end-of-file ends the wait.
+    const LONG: Duration = Duration::from_secs(5);
     const OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
     fn writes_much() -> Command {
@@ -136,17 +138,18 @@ mod tests {
         }
     }
 
-    /// 8 MiB is at least 128 full pipes. One 10 ms sleep per pipe is 1.28 s
-    /// before the child has said everything; waiting on the pipe is not.
+    /// Sleeping 10 ms whenever the pipe is empty takes 110 to 250 ms for
+    /// 8 MiB; waiting on the pipe takes 5 ms, or 20 ms at background
+    /// priority.
     #[test]
     fn long_output_is_read_without_a_sleep_per_full_pipe() {
         let budget = Duration::from_secs(60);
         let limit = OUTPUT_BYTES + 1;
-        let one_sleep_per_pipe = Duration::from_millis(1280);
+        let with_sleeps = Duration::from_millis(60);
         let grouped = quickest(|| {
             stdout_len(output_limited_in_owned_group(&mut writes_much(), budget, limit).unwrap())
         });
-        assert!(grouped < one_sleep_per_pipe / 2, "owned group: {grouped:?}");
+        assert!(grouped < with_sleeps, "owned group: {grouped:?}");
         let streamed = quickest(|| {
             let mut sink = Vec::new();
             stream_stdout_to_writer_limited_in_owned_group(
@@ -159,10 +162,10 @@ mod tests {
             .unwrap();
             sink.len()
         });
-        assert!(streamed < one_sleep_per_pipe / 2, "streamed: {streamed:?}");
+        assert!(streamed < with_sleeps, "streamed: {streamed:?}");
         let captured =
             quickest(|| stdout_len(output_limited(&mut writes_much(), budget, limit).unwrap()));
-        assert!(captured < one_sleep_per_pipe / 2, "captured: {captured:?}");
+        assert!(captured < with_sleeps, "captured: {captured:?}");
         eprintln!("8 MiB: owned group {grouped:?}, streamed {streamed:?}, captured {captured:?}");
     }
 
@@ -185,16 +188,17 @@ mod tests {
         waiting.wait_for_output(&[Some(&output)], Duration::from_millis(30), far);
         assert!(started.elapsed() >= Duration::from_millis(25), "silent");
 
+        let started = Instant::now();
         input.write_all(b"go\n").unwrap();
-        waiting.wait_for_output(&[Some(&output)], Duration::from_secs(600), far);
+        waiting.wait_for_output(&[Some(&output)], LONG, far);
         let mut data = [0_u8; 4];
         output.read_exact(&mut data).unwrap();
         assert_eq!(&data, b"data");
 
         drop(input);
-        waiting.wait_for_output(&[None, Some(&output)], Duration::from_secs(600), far);
+        waiting.wait_for_output(&[None, Some(&output)], LONG, far);
         assert_eq!(output.read(&mut data).unwrap(), 0);
-        assert!(started.elapsed() < Duration::from_secs(300));
+        assert!(started.elapsed() < LONG);
         child.wait().unwrap();
     }
 
