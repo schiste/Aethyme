@@ -8,7 +8,7 @@ use std::process::{Child, Command};
 use std::time::Duration;
 
 use aethyme_testkit::mcp_http::{FAKE_SERVER_ENV, TOKEN_ENV, TOKEN_FILE_FLAG_ENV};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::child_tests::{Host, Run, write, write_executable};
 use super::setup_tests::{refused, succeeded};
