@@ -91,6 +91,7 @@ pub use cache::retrieve_cached;
 use cache_keys::cache_key_of;
 use cache_keys::epoch_of;
 use cache_store::Answer;
+use cache_store::Detail;
 use cache_store::Hooks;
 use cache_store::Read;
 use cache_store::lookup;
@@ -2931,5 +2932,154 @@ mod tests {
             assert_eq!(served.served, Served::Fresh { stored: true }, "{tamper}");
             assert_eq!(served.record, expected.record);
         }
+    }
+
+    #[test]
+    fn the_first_failing_request_check_is_the_one_reported() {
+        let mut fixture = Fixture::new();
+        let mut code = |scope: Vec<Vec<u8>>, budget: Budget| {
+            retrieve(
+                &mut fixture.store,
+                &ContextQuery {
+                    scope,
+                    source: None,
+                    analysis: Vec::new(),
+                    budget,
+                },
+                &LocalProject,
+            )
+            .unwrap_err()
+            .code()
+        };
+        let zero = Budget {
+            max_items: 0,
+            ..Budget::default()
+        };
+        assert_eq!(code(Vec::new(), zero), "budget_out_of_range");
+        let invalid_and_many = vec![b"../x".to_vec(); MAX_SCOPE_PATHS + 1];
+        assert_eq!(
+            code(invalid_and_many, Budget::default()),
+            "request_too_large"
+        );
+    }
+
+    #[test]
+    fn a_posting_without_a_capture_receipt_is_a_gap_and_is_not_stored() {
+        let mut fixture = Fixture::new();
+        let lost = fixture.contribute(&[("src/search.rs", "v2\n")]);
+        let kept = fixture.contribute(&[("src/search.rs", "v3\n")]);
+        assert_eq!(fixture.retrieve(&["src/search.rs"]).contributions.len(), 2);
+        fixture
+            .store
+            .connection()
+            .execute_batch(&format!(
+                "PRAGMA foreign_keys = OFF;
+                 DELETE FROM capture_receipts WHERE lineage_record_id = '{}';
+                 PRAGMA foreign_keys = ON;",
+                lost.as_str()
+            ))
+            .unwrap();
+        let answer = cached(&mut fixture, &["src/search.rs"], &Reader::all("all"));
+        assert_eq!(answer.contributions, ids(&[kept]));
+        assert_eq!(answer.served, Served::Fresh { stored: false });
+        let value = canonical_json::parse(&answer.record).unwrap();
+        let Value::Array(gaps) = field(&value, "gaps") else {
+            panic!()
+        };
+        assert!(
+            gaps.contains(&text(&format!("contribution_unreadable:{}", lost.as_str()))),
+            "{gaps:?}"
+        );
+    }
+
+    #[test]
+    fn a_brief_lost_after_indexing_drops_its_contribution_and_is_not_stored() {
+        let mut fixture = Fixture::new();
+        let lost = fixture.contribute(&[("src/search.rs", "v2\n")]);
+        let kept = fixture.contribute(&[("src/search.rs", "v3\n")]);
+        attach_brief(&mut fixture.store, &lost, &brief("src", "why")).unwrap();
+        assert_eq!(fixture.retrieve(&["src/search.rs"]).contributions.len(), 2);
+        let sha: String = fixture
+            .store
+            .read_connection()
+            .query_row("SELECT brief_sha256 FROM contribution_briefs", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        std::fs::remove_file(
+            fixture
+                .store
+                .project_dir()
+                .join("objects/sha256")
+                .join(&sha[..2])
+                .join(&sha[2..]),
+        )
+        .unwrap();
+        let answer = cached(&mut fixture, &["src/search.rs"], &Reader::all("all"));
+        assert_eq!(answer.contributions, ids(&[kept]));
+        assert_eq!(answer.served, Served::Fresh { stored: false });
+        let value = canonical_json::parse(&answer.record).unwrap();
+        let Value::Array(gaps) = field(&value, "gaps") else {
+            panic!()
+        };
+        assert!(
+            gaps.contains(&text(&format!("contribution_unreadable:{}", lost.as_str()))),
+            "{gaps:?}"
+        );
+    }
+
+    #[test]
+    fn a_brief_over_the_token_budget_is_named_but_not_carried() {
+        let mut fixture = Fixture::new();
+        let change = fixture.contribute(&[("src/search.rs", "v2\n")]);
+        let record = attach_brief(&mut fixture.store, &change, &brief("src", "why")).unwrap();
+        let budget = Budget {
+            max_brief_tokens: 0,
+            ..Budget::default()
+        };
+        let context = fixture.retrieve_with(&["src/search.rs"], Vec::new(), budget, &LocalProject);
+        let value = decoded(&context);
+        let Value::Array(items) = field(&value, "items") else {
+            panic!()
+        };
+        assert_eq!(
+            field(&items[0], "brief_omitted"),
+            &object(vec![
+                ("record", text(record.as_str())),
+                ("reason", text("brief_tokens")),
+            ])
+        );
+        let Value::Object(item) = &items[0] else {
+            panic!()
+        };
+        assert!(item.get("brief").is_none());
+        assert_eq!(context.selection.brief_tokens, 0);
+        assert!(context.selection.truncated_by.contains("brief_tokens"));
+    }
+
+    /// An item dropped for bytes gives its brief's tokens back.
+    #[test]
+    fn a_dropped_item_takes_its_brief_tokens_with_it() {
+        let mut fixture = Fixture::new();
+        for body in ["v2\n", "v3\n"] {
+            let change = fixture.contribute(&[("src/search.rs", body)]);
+            attach_brief(&mut fixture.store, &change, &brief("src", "why")).unwrap();
+        }
+        let full = fixture.retrieve(&["src/search.rs"]);
+        assert_eq!(full.contributions.len(), 2);
+        let budget = Budget {
+            max_bytes: full.record.len() - 100,
+            ..Budget::default()
+        };
+        let cut = fixture.retrieve_with(&["src/search.rs"], Vec::new(), budget, &LocalProject);
+        assert_eq!(cut.contributions[..], full.contributions[..1]);
+        assert_eq!(cut.selection.brief_tokens * 2, full.selection.brief_tokens);
+        assert!(cut.selection.brief_tokens > 0);
+        let value = decoded(&cut);
+        assert_eq!(
+            field(field(&value, "limit_detail"), "brief_tokens"),
+            &integer(cut.selection.brief_tokens)
+        );
+        assert!(cut.selection.truncated_by.contains("bytes"));
     }
 }
