@@ -282,13 +282,17 @@ fn a_stale_request_is_named_by_a_dry_run_and_abandoned_by_a_real_one() {
     );
     let fixture = Fixture::new(&policy);
     fixture.run(&[]);
-    let before = fixture.ledger();
-    assert_eq!(before.len(), 1, "{before:?}");
-    assert_ne!(before[0].1, "abandoned");
+    assert_eq!(fixture.ledger().len(), 1);
+    // The `record` backend leaves a row that holds no slot; only a request
+    // still waiting on a reviewer can go stale.
     rusqlite::Connection::open(fixture.repo.path().join(".aethyme/broker.db"))
         .unwrap()
-        .execute("UPDATE review_requests SET updated_at = 1", [])
+        .execute(
+            "UPDATE review_requests SET state = 'requested', updated_at = 1",
+            [],
+        )
         .unwrap();
+    let before = fixture.ledger();
 
     let moved = [("FAKE_PR_HEAD", HEAD_B)];
     let dry = json(&fixture.review(&["--dry-run"], &moved));
@@ -297,10 +301,7 @@ fn a_stale_request_is_named_by_a_dry_run_and_abandoned_by_a_real_one() {
     assert_eq!(expired.len(), 1, "{dry}");
     assert_eq!(
         expired[0]["why"],
-        format!(
-            "no report in 1 minutes while {}; the router stopped waiting",
-            before[0].1
-        )
+        "no report in 1 minutes while requested; the router stopped waiting"
     );
     assert_eq!(fixture.ledger(), before, "a dry run wrote");
 
@@ -313,12 +314,13 @@ fn a_stale_request_is_named_by_a_dry_run_and_abandoned_by_a_real_one() {
     );
 }
 
-/// Without `--from-provider` the change, the head a waiver binds to and the
-/// base come from the checkout the command runs in.
-#[test]
-fn a_local_run_waives_and_records_at_the_checkouts_head_and_base() {
+/// A checkout of `acme/product` one docs commit ahead of `main`, and the
+/// arguments of a run that reads the change from it.
+fn local_change(extra_trigger: &str) -> (Fixture, String) {
     let policy = format!(
-        "{WAIVE_TRIVIAL}\n[[review.trigger.rule]]\nname = \"docs\"\nrequire = [\"security\"]\n\
+        "[review.trigger]\nenabled = true\n{extra_trigger}\n[[review.trigger.rule]]\n\
+         name = \"trivial-code\"\nwaive = [\"code\"]\nmax_tier = \"trivial\"\n\n\
+         [[review.trigger.rule]]\nname = \"docs\"\nrequire = [\"security\"]\n\
          paths = [\"docs/**\"]\n\n[review.routing]\nenabled = true\n\n\
          [review.routing.default_route]\nbackend = \"record\"\n"
     );
@@ -330,41 +332,89 @@ fn a_local_run_waives_and_records_at_the_checkouts_head_and_base() {
     git(repo, &["add", "docs"]);
     git(repo, &["commit", "-qm", "docs: words"]);
     let head = git(repo, &["rev-parse", "HEAD"]);
-    let args = [
-        "advanced",
-        "review",
-        "run",
-        "--session",
-        &fixture.session,
-        "--repo",
-        "acme/product",
-        "--pr",
-        "7",
-        "--base",
-        "main",
-        "--json",
-    ];
-    let report = json(&fixture.cli(&args, &[("FAKE_SNAPSHOT_FAIL", "1")]));
+    (fixture, head)
+}
+
+impl Fixture {
+    fn run_local(&self, env: &[(&str, &str)]) -> serde_json::Value {
+        let args = [
+            "advanced",
+            "review",
+            "run",
+            "--session",
+            &self.session,
+            "--repo",
+            "acme/product",
+            "--pr",
+            "7",
+            "--base",
+            "main",
+            "--json",
+        ];
+        json(&self.cli(&args, env))
+    }
+
+    fn security_base(&self) -> Option<String> {
+        rusqlite::Connection::open(self.repo.path().join(".aethyme/broker.db"))
+            .unwrap()
+            .query_row(
+                "SELECT base_commit FROM review_requests WHERE review_type = 'security'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+}
+
+/// Without `--from-provider` the change and the head a waiver binds to come
+/// from the checkout the command runs in.
+#[test]
+fn a_local_run_waives_and_records_at_the_checkouts_head() {
+    let (fixture, head) = local_change("");
+    let provider = [("FAKE_PR_HEAD", head.as_str())];
+    let report = fixture.run_local(&provider);
     assert_eq!(report["head"], head.as_str());
     assert_eq!(report["base"], "main");
     assert_eq!(report["performed"], true);
     let mut rows = fixture.ledger();
     rows.sort();
-    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows.len(), 2, "{report} {rows:?}");
     assert_eq!(rows[0], ("code".into(), "waived".into(), head.clone()));
     assert_eq!(rows[1].0, "security");
     assert_eq!(rows[1].2, head);
-    let bound: Option<String> = rusqlite::Connection::open(repo.join(".aethyme/broker.db"))
-        .unwrap()
-        .query_row(
-            "SELECT base_commit FROM review_requests WHERE review_type = 'security'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(bound.as_deref(), Some(fixture.base.as_str()));
+    assert_eq!(
+        fixture.security_base().as_deref(),
+        Some(fixture.base.as_str())
+    );
 
     // The waiver already written at this head is not written again.
-    json(&fixture.cli(&args, &[("FAKE_SNAPSHOT_FAIL", "1")]));
+    fixture.run_local(&provider);
     assert_eq!(fixture.ledger().len(), 2);
+}
+
+/// A provider that cannot say whether the pull request comes from a fork
+/// leaves nothing waived and nothing asked.
+#[test]
+fn a_local_run_without_a_provider_snapshot_records_nothing() {
+    let (fixture, head) = local_change("");
+    let report = fixture.run_local(&[("FAKE_SNAPSHOT_FAIL", "1")]);
+    assert_eq!(report["head"], head.as_str());
+    assert_eq!(fixture.ledger(), Vec::<Row>::new(), "{report}");
+}
+
+/// With forks included the review is asked for without a snapshot, and binds
+/// to the base the change was read against.
+#[test]
+fn a_local_run_without_a_snapshot_binds_the_request_to_the_local_base() {
+    let (fixture, head) = local_change("include_forks = true\n");
+    let report = fixture.run_local(&[("FAKE_SNAPSHOT_FAIL", "1")]);
+    let rows = fixture.ledger();
+    assert!(
+        rows.iter().any(|row| row.0 == "security" && row.2 == head),
+        "{report} {rows:?}"
+    );
+    assert_eq!(
+        fixture.security_base().as_deref(),
+        Some(fixture.base.as_str())
+    );
 }
