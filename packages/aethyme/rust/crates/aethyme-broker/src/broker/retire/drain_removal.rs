@@ -81,8 +81,7 @@ impl Broker {
         let threads = options.threads.max(1);
         let make_pacer = || {
             let pacer = crate::checkout_trash::DrainPacer::for_need(need, options.sample)
-                .with_ceiling(ceiling)
-                .with_share(threads);
+                .with_ceiling(ceiling);
             if options.yield_on_memory_critical {
                 pacer.yielding_on_memory_critical()
             } else {
