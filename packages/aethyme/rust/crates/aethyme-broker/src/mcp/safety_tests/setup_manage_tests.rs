@@ -109,6 +109,16 @@ fn a_host_file_that_cannot_be_edited_safely_is_never_rewritten() {
         );
         assert_eq!(read(&file), text.as_bytes());
     }
+
+    // An edit that parses but would not validate is not written either.
+    let (host, file) = host();
+    refused(
+        &host,
+        &["manage", "add", "dev", "--package", "Not A Package"],
+        3,
+        "the edit would be refused, so nothing was written",
+    );
+    assert_eq!(read(&file), HOST_FILE.as_bytes());
 }
 
 #[test]
