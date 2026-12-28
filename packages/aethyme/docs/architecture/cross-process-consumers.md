@@ -845,6 +845,8 @@ registered repositories, and empty leftover worktree roots (see the CLI
 reference). Spans `storage_artifact_age` (the step),
 `storage_artifact_age_discover` (finding targets in one root or checkout),
 `storage_artifact_age_target` (judging one target),
+`cargo_target_last_unit_write` (reading when Cargo last compiled a unit of one
+profile, also under a gate cache's ranking),
 `storage_artifact_age_remove` (renaming one aside and deleting it),
 `storage_artifact_age_prune` (pruning one target in use) and
 `storage_artifact_age_leftover_roots`; counters

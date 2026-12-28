@@ -32,6 +32,8 @@ use std::time::{Instant, UNIX_EPOCH};
 mod expiration_verdict;
 mod inspection;
 mod last_use;
+#[cfg(test)]
+mod last_use_tests;
 mod lease_checks;
 mod location;
 mod reclaim_removal;

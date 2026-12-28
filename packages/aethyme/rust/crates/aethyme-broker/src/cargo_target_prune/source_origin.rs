@@ -53,15 +53,23 @@ fn dep_info_origin(path: &Path) -> Option<SourceOrigin> {
 }
 
 /// The packages of `units` (one profile's) that are local: some unit's
-/// dep-info in `deps/` names local sources and none names an external one.
+/// dep-info names local sources and none names an external one.
 pub(super) fn local_packages(profile: &Path, units: &[Unit]) -> std::collections::BTreeSet<String> {
     let outputs = outputs_by_hash(&profile.join("deps"));
     let mut verdicts: BTreeMap<&str, bool> = BTreeMap::new();
     for unit in units {
-        let origin = outputs
-            .get(&unit.hash)
+        let own = match unit.layout {
+            UnitLayout::Shared => Vec::new(),
+            UnitLayout::PerUnit => unit_outputs(&profile.join("build").join(&unit.directory_name)),
+        };
+        let shared = match unit.layout {
+            UnitLayout::Shared => outputs.get(&unit.hash),
+            UnitLayout::PerUnit => None,
+        };
+        let origin = shared
             .into_iter()
             .flatten()
+            .chain(&own)
             .filter(|output| {
                 output
                     .path

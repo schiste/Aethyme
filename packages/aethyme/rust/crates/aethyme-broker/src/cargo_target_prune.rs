@@ -11,7 +11,9 @@
 //!
 //! A cargo unit is `.fingerprint/<package>-<hash>/` plus the `deps/` and
 //! `examples/` files and the `build/<package>-<hash>/` directory carrying the
-//! same hash. Units of one package with the same unit kinds (the hash files
+//! same hash; since Cargo 1.100 it is the one directory
+//! `build/<package>/<hash>/`, and both layouts are read ([`unit_layout`]).
+//! Units of one package with the same unit kinds (the hash files
 //! in the fingerprint directory: `lib-x`, `test-lib-x`, `bin-y`,
 //! `build-script-build-script-build`, `run-build-script-build-script-build`
 //! ...) are generations of each other. An older generation is a candidate
@@ -24,7 +26,8 @@
 //! until the requested number of bytes is staged or the deadline passes.
 //!
 //! Nothing is deleted here. Each pruned unit is renamed into one staging
-//! directory on the same volume, fingerprint first, so an interrupted prune
+//! directory on the same volume, fingerprint first (a unit in a directory of
+//! its own goes in one rename), so an interrupted prune
 //! leaves a unit cargo rebuilds, never one cargo trusts without its outputs.
 //! The caller hands the staging directory to a deferred deleter. The caller
 //! holds the cache's exclusive lease, so no build is using the tree.
@@ -36,7 +39,7 @@
 //! the Cargo targets it manages) limits candidates to local packages --
 //! workspace members and other path packages -- by the target's own records:
 //! a unit's dep-info file
-//! (`deps/<name>-<hash>.d`) lists the sources it was built from, and cargo
+//! (`<name>-<hash>.d`, beside its outputs) lists the sources it was built from, and cargo
 //! builds a registry or git dependency from its own source directories
 //! (`<cargo home>/registry/src/...`, `<cargo home>/git/checkouts/...`). A
 //! package is local only when some candidate unit's dep-info names sources
@@ -62,6 +65,9 @@ use std::time::{Duration, Instant, SystemTime};
 mod prune_removal;
 mod source_origin;
 mod superseded_verdict;
+mod unit_layout;
+#[cfg(test)]
+mod unit_layout_tests;
 mod unit_listing;
 mod worker_checks;
 
@@ -70,7 +76,10 @@ pub(crate) use prune_removal::{prune_superseded_units, prune_superseded_units_in
 use source_origin::{SourceOrigin, origin_of_dep_info};
 use source_origin::{local_packages, outputs_by_hash};
 use superseded_verdict::superseded_units;
-use unit_listing::{is_real_directory, profiles, unit_name};
+pub(crate) use unit_layout::last_unit_write;
+use unit_layout::{UnitLayout, unit_directories, unit_outputs};
+pub(crate) use unit_listing::profiles;
+use unit_listing::{is_real_directory, unit_name};
 pub(crate) use worker_checks::{ACCESS_TIME_WINDOW, worker_prunable};
 
 /// What one prune staged.
@@ -86,8 +95,8 @@ pub(crate) struct PruneOutcome {
     pub(crate) candidates: u64,
     /// The deadline passed before enough bytes were staged.
     pub(crate) deadline_stopped: bool,
-    /// The staged units as `<profile>/.fingerprint/<package>-<hash>`
-    /// relative to the target, to tell later whether cargo rebuilt one.
+    /// The staged units as `<profile>/.fingerprint/<package>-<hash>` or
+    /// `<profile>/build/<package>/<hash>` relative to the target, to tell later whether cargo rebuilt one.
     pub(crate) staged: Vec<String>,
     /// Superseded units left alone because their package is not local
     /// ([`UnitScope::Worker`] only; not counted in `candidates`).
@@ -120,6 +129,7 @@ pub(crate) struct WorkerRule {
 }
 
 struct Unit {
+    layout: UnitLayout,
     profile: PathBuf,
     package: String,
     profile_name: String,
