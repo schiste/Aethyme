@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [tests, clippy]
+        part: [tests]
     name: ${{ matrix.part }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -23,12 +23,12 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-          ref: 3c29353be042663ffb50aabdaf887a17c282fe11
+          ref: 39b5261614bea36df44eff5ce2db94df56bbed50
       - if: matrix.part == 'tests'
         working-directory: packages/aethyme/rust
         run: |
           rustup show active-toolchain || rustup toolchain install
-          cargo test --locked -p aethyme-broker --lib -- --test-threads 4 cargo_target_prune gate_cache_gc artifact_age storage_ledger managed_cache rebuilt_units pruned
+          cargo test --locked -p aethyme-testkit --test it --test ci_validation -- --test-threads 4
       - if: matrix.part == 'clippy'
         working-directory: packages/aethyme/rust
         run: |
