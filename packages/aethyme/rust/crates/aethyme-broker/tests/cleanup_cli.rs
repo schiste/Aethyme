@@ -62,6 +62,15 @@ fn bulk_cleanup_is_dry_run_by_default_and_apply_revalidates() {
     // and refused applies left it alone. This test is about explicit bulk
     // cleanup, so turn unattended checkout removal off explicitly.
     aethyme_testkit::disable_unattended_checkout_removal(tmp.path());
+    // The same sweep reclaims build output, which changes the plan's sizes and
+    // so its digest, but only while the host has memory to spare. Turn it off,
+    // so that the change that makes the first digest stale is this test's own.
+    let broker_config = tmp.path().join(".aethyme/broker.toml");
+    std::fs::write(
+        &broker_config,
+        "[retention]\nartifact_sweep_budget_ms = 0\n",
+    )
+    .unwrap();
 
     let mut broker = Broker::open(tmp.path()).unwrap();
     let session = broker.start_worktree("cleanup CLI fixture", None).unwrap();
@@ -129,10 +138,9 @@ fn bulk_cleanup_is_dry_run_by_default_and_apply_revalidates() {
     assert!(gc["blockers"].as_array().unwrap().iter().any(|blocker| {
         blocker["kind"] == "closed_worktree_grace" && blocker["id"].as_i64() == Some(session.id)
     }));
-    std::fs::create_dir_all(tmp.path().join(".aethyme")).unwrap();
     std::fs::write(
-        tmp.path().join(".aethyme/broker.toml"),
-        "[retention]\nclosed_worktree_grace_hours = 0\n",
+        &broker_config,
+        "[retention]\nartifact_sweep_budget_ms = 0\nclosed_worktree_grace_hours = 0\n",
     )
     .unwrap();
     let gc = run(tmp.path(), &["gc", "plan", "--json"]);
@@ -161,8 +169,9 @@ fn bulk_cleanup_is_dry_run_by_default_and_apply_revalidates() {
     assert!(!unconfirmed.status.success());
     assert!(worktree.exists());
 
-    // The retention configuration changed since the first plan. Its digest
-    // must no longer authorize cleanup, even if the checkout is still eligible.
+    // The checkout grew since the first plan. Its digest must no longer
+    // authorize cleanup, even if the checkout is still eligible.
+    std::fs::write(worktree.join("target/debug/cache.bin"), vec![3_u8; 4096]).unwrap();
     let stale = run(
         tmp.path(),
         &[
