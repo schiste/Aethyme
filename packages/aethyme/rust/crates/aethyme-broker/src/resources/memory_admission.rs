@@ -12,11 +12,13 @@ pub enum CapacityPressure {
 }
 
 /// Host memory pressure as capacity admission reads it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum MemoryAdmission {
     Normal,
     Warning,
     Critical,
+    /// Almost no memory is available: even an empty pool admits nothing.
+    Exhausted,
 }
 
 impl MemoryAdmission {
@@ -25,6 +27,7 @@ impl MemoryAdmission {
             Self::Normal => "normal",
             Self::Warning => "warning",
             Self::Critical => "critical",
+            Self::Exhausted => "exhausted",
         }
     }
 
@@ -41,14 +44,16 @@ impl MemoryAdmission {
 
 /// The units of a pressure-following pool that admission may fill at this
 /// pressure: the declared limit when normal, half of it (rounded up) at
-/// warning, one unit at critical. Never zero, and [`plan_allocations`] also
-/// admits any request into a pool nobody holds, so pressure slows work down
-/// to one holder at a time but cannot stop it.
+/// warning, one unit at critical. [`plan_allocations`] also admits any request
+/// into a pool nobody holds, so pressure slows work down to one holder at a
+/// time. Only exhausted memory admits nothing: a waiting request then starts
+/// as soon as some memory is back.
 pub(crate) fn pressure_adjusted_limit(limit: u32, memory: MemoryAdmission) -> u32 {
     match memory {
         MemoryAdmission::Normal => limit,
         MemoryAdmission::Warning => limit.div_ceil(2).max(1),
         MemoryAdmission::Critical => 1,
+        MemoryAdmission::Exhausted => 0,
     }
 }
 
@@ -77,5 +82,7 @@ pub(crate) fn memory_admission_for(request: &HostResourceRequest) -> MemoryAdmis
         return scripted;
     }
     use crate::gc::unattended_pacing::PressureSignal as _;
-    MemoryAdmission::from_sample(crate::gc::unattended_pacing::SystemPressure::new().sample())
+    MemoryAdmission::from_sample(crate::gc::unattended_pacing::SystemPressure::new().sample()).max(
+        MemoryAdmission::from_available(crate::memory_guard::available_pct()),
+    )
 }

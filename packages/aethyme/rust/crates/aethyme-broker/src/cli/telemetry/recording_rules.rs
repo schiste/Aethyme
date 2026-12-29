@@ -105,7 +105,7 @@ pub(in super::super) fn command_records_metric(args: &[String]) -> bool {
         Some("console") => args.get(1).map(String::as_str) == Some("run"),
         Some("resources") => !matches!(
             args.get(1).map(String::as_str),
-            Some("plan" | "explain" | "list")
+            Some("plan" | "explain" | "list" | "memory" | "__memory-guard")
         ),
         Some("events") => args.get(1).map(String::as_str) == Some("prune"),
         Some("gates") => match args.get(1).map(String::as_str) {

@@ -272,7 +272,12 @@ pub(in super::super) const FLAG_RULES: &[(&str, &[&str])] = &[
         &["--reclaim-mcp", "--idle-hours", "--apply"],
     ),
     ("resources acquire", &["--wait", "--grant-out"]),
-    ("resources run", &["--wait", "--cleanup-command", "--"]),
+    (
+        "resources run",
+        &["--units", "--label", "--wait", "--cleanup-command", "--"],
+    ),
+    ("resources memory", &[]),
+    ("resources __memory-guard", &[]),
     (
         "resources artifact-run",
         &["--session", "--wait", "--cleanup-command", "--"],

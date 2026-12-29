@@ -107,6 +107,7 @@ pub(super) const VALUE_FLAGS: &[&str] = &[
     "--duplicate-of",
     "--ttl",
     "--type",
+    "--units",
     "--upstream",
     "--verdict",
     "--wait",

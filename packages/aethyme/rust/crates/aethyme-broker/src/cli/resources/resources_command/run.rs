@@ -3,11 +3,18 @@
 use super::*;
 
 pub(super) fn resources_run(parsed: &Parsed, action: &str) -> Result<(), UsageError> {
-    let argument = parsed.positional.get(1).ok_or_else(|| {
+    let direct = action == "run" && parsed.units.is_some();
+    if direct && parsed.positional.len() > 1 {
+        return Err(UsageError::Message(
+            "resources run takes a request file or --units, not both".into(),
+        ));
+    }
+    let argument = parsed.positional.get(1).map(String::as_str);
+    let argument = argument.or(direct.then_some("")).ok_or_else(|| {
         UsageError::Message(if action == "artifact-run" {
             "resources artifact-run requires <path>".into()
         } else {
-            "resources run requires <request.json>".into()
+            "resources run requires <request.json> or --units <1-6>".into()
         })
     })?;
     if parsed.exec_command.is_empty() {
@@ -74,8 +81,52 @@ fn run_request(
             std::env::current_dir().map_err(|error| UsageError::Message(error.to_string()))?;
         crate::artifact_claim::request(&open_broker(true)?, &cwd, session, argument)
             .map_err(|error| UsageError::Message(error.to_string()))?
+    } else if let Some(units) = parsed.units {
+        slot_request(units, parsed.labels.first().map(String::as_str))?
     } else {
         read_resource_json(Path::new(argument))?
     };
     Ok(request)
+}
+
+/// The request `--units` stands for: a share of the pool every heavy command
+/// on this host uses, following memory pressure.
+fn slot_request(units: u32, label: Option<&str>) -> Result<crate::HostResourceRequest, UsageError> {
+    const LIMIT: u32 = 6;
+    if units > LIMIT {
+        return Err(UsageError::Message(format!(
+            "--units must be between 1 and {LIMIT}"
+        )));
+    }
+    let label: String = label
+        .unwrap_or("command")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(32)
+        .collect();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let id = format!("aethyme-slot-{label}-{}-{nanos}", std::process::id());
+    let cwd = std::env::current_dir().map_err(|error| UsageError::Message(error.to_string()))?;
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(cwd.as_os_str().as_encoded_bytes());
+    Ok(crate::HostResourceRequest {
+        schema_version: 1,
+        request_id: id.clone(),
+        repository: "host-slot".into(),
+        worktree_fingerprint: digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+        run_id: id,
+        ttl_seconds: 300,
+        holder_pid: Some(std::process::id()),
+        resources: vec![crate::HostResourceRequirement {
+            key: "host_build".into(),
+            resource: crate::HostResourceKind::Capacity {
+                pool: "aethyme-host-build".into(),
+                units,
+                limit: LIMIT,
+                pressure: Some(crate::resources::CapacityPressure::Memory),
+            },
+        }],
+    })
 }

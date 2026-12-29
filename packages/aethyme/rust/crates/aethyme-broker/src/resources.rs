@@ -24,6 +24,7 @@ mod allocation_rows;
 mod allocations;
 #[cfg(all(test, unix))]
 mod attribution_tests;
+mod available_memory;
 mod busy;
 pub(crate) mod cache_gc_fs;
 mod child_exit;
@@ -2365,6 +2366,36 @@ mod tests {
         )
         .unwrap();
         c.acquire(&pressure_capacity("two", 1, 6, memory)).unwrap();
+    }
+
+    #[test]
+    fn exhausted_memory_starts_nothing_until_some_is_back() {
+        let t = tempfile::tempdir().unwrap();
+        let mut c = HostResourceCoordinator::open(&t.path().join("h.db")).unwrap();
+        let request = pressure_capacity("one", 1, 6, Some(CapacityPressure::Memory));
+        let scripted = ScriptedMemory::set(MemoryAdmission::Exhausted);
+        let refused = c.acquire(&request);
+        let Err(HostResourceError::Conflict { code, .. }) = refused else {
+            panic!("expected contention, got {refused:?}");
+        };
+        // Waitable: `--wait` starts it once memory is back.
+        assert_eq!(code, "resource_contention");
+        drop(scripted);
+        let _scripted = ScriptedMemory::set(MemoryAdmission::Critical);
+        c.acquire(&request).unwrap();
+    }
+
+    #[test]
+    fn available_memory_sets_the_admission_level() {
+        for (available, level) in [
+            (None, MemoryAdmission::Normal),
+            (Some(30), MemoryAdmission::Normal),
+            (Some(29), MemoryAdmission::Warning),
+            (Some(19), MemoryAdmission::Critical),
+            (Some(4), MemoryAdmission::Exhausted),
+        ] {
+            assert_eq!(MemoryAdmission::from_available(available), level);
+        }
     }
 
     #[test]

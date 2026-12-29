@@ -7,7 +7,8 @@ use super::*;
 /// limit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct PressureSample {
-    /// Memory pressure at the hard-stop level: macOS critical (level 4),
+    /// Memory pressure at the hard-stop level: macOS critical (level 4) or
+    /// less than `memory_guard::STOP_BELOW_PCT` of memory available,
     /// Linux memory PSI at `PSI_MEMORY_SOME_AVG10_LIMIT`.
     pub(crate) memory_elevated: Option<bool>,
     /// Memory pressure at the throttle level: macOS warning (level 2), or a

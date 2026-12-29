@@ -147,9 +147,10 @@ The four generic resource kinds are:
 
 A fixed `limit` is the right number of concurrent heavy commands only while
 the host has memory to spare. Add `pressure = "memory"` to a `capacity`
-resource and admission follows the kernel's own reading (macOS
-`kern.memorystatus_vm_pressure_level`, Linux memory PSI) each time the bundle
-is planned:
+resource and admission follows memory each time the bundle is planned. It uses
+the worse of two readings: the kernel's own level (macOS
+`kern.memorystatus_vm_pressure_level`, Linux memory PSI) and the share of
+memory still available.
 
 ```toml
 [[gate.resources]]
@@ -161,22 +162,24 @@ limit = 4
 pressure = "memory"
 ```
 
-| Host memory pressure | Units the pool admits |
-|---|---|
-| normal | `limit` |
-| warning | half of `limit`, rounded up |
-| critical | 1 |
+| Host memory pressure | Memory available | Units the pool admits |
+|---|---|---|
+| normal | 30% or more | `limit` |
+| warning | below 30% | half of `limit`, rounded up |
+| critical | below 20% | 1 |
+| exhausted | below 5% | none |
 
-A request is always admitted into a pool that nobody holds, whatever its
-size, so pressure reduces heavy work to one holder at a time and never stops
-it. A request the pressure keeps out is reported as ordinary
+Until memory is exhausted, a request is always admitted into a pool that nobody
+holds, whatever its size, so pressure reduces heavy work to one holder at a
+time. With exhausted memory nothing starts, and a waiting request starts when
+some memory is back. A request the pressure keeps out is reported as ordinary
 `resource_contention` whose reason names the pressure level, so `--wait` and
 `resource_wait_seconds` retry it until a holder finishes or the pressure
 eases.
 
 The setting is read per request. The pool's declared `limit`, the stored
-lease and the `capacity_policy_mismatch` rule are unchanged, and holders
-already running are never interrupted. A request that omits `pressure` keeps
+lease and the `capacity_policy_mismatch` rule are unchanged, and admission
+never interrupts holders already running. A request that omits `pressure` keeps
 the declared limit even when other callers of the same pool follow pressure.
 On macOS a level that cannot be read counts as warning; on a platform with no
 memory signal the declared limit applies. In request JSON the field is
@@ -249,6 +252,63 @@ starts. Its default is `0`, preserving fail-fast behavior. A positive value
 retries only an unavailable bundle, reports bounded waiting progress, and
 returns the original `resource_contention` diagnosis at the deadline. Invalid
 requests, storage errors, and ownership failures are never retried.
+
+### Run One Command In A Slot
+
+`resources run --units` needs no request file. It takes a share of the pool
+that heavy commands on this host use (`aethyme-host-build`, 6 units), follows
+memory, and passes the command's exit status on:
+
+```sh
+aethyme broker advanced resources run --units 3 --wait 30m -- pytest -q
+```
+
+Use 2 units for one package, 3 for a build and 4 for a run that takes several
+gigabytes. Wrap shell syntax in `bash -c '...'`.
+
+### Protect The Host From Work Outside The Queue
+
+Slots only bind commands that ask for one. Two checks cover the rest, on the
+share of memory that is available:
+
+| Memory available | What happens |
+|---|---|
+| below 20% | Unattended cleanup stops deleting (macOS). An agent that starts a test or build is told to queue it. |
+| below 10% | The hook refuses to start a test or build and shows the queued command. If a second reading a second later agrees, the watcher pauses large agent-started processes. |
+| below 5% | The watcher pauses at once. No slot is given. |
+| 30% or more | Paused processes continue, one every few seconds, oldest first. |
+
+The hook recognises common test and build commands by name, also behind `nice`,
+`timeout` or `bash -c`. It cannot see inside a script with a neutral name.
+
+The watcher covers those scripts (macOS only). An agent's shell command starts
+it, one per host, and it ends after 15 minutes without one. It pauses a process
+only if all of these hold:
+
+- an agent started it, directly or through other processes
+- it uses at least 256 MiB
+- it is not an agent, an MCP server or its browser, Git, GitHub's CLI, SSH, a
+  terminal multiplexer or Aethyme itself
+
+It leaves the process that has run longest running, so work finishes and gives
+memory back. When that one ends, the next oldest continues. Only a process that
+alone holds more than half of the memory is paused even so, and it continues
+only when 30% is available. Pausing keeps a process's work and its memory; it
+stops the growth. Nothing is ever killed.
+
+A process that detached itself from its agent (`nohup` in a shell that ended,
+a daemon) is no longer recognised as the agent's.
+
+```sh
+aethyme broker advanced resources memory          # what is available and paused
+aethyme broker advanced resources memory resume   # continue all, hold off 10 minutes
+```
+
+Paused processes are recorded in `memory-guard.json` in the host state
+directory before they are signalled, so a new watcher finds them if the last
+one was killed. `memory-guard.jsonl` beside it lists what was paused and
+continued. `AETHYME_MEMORY_GUARD=off` turns the hook check off, and with it the
+start of the watcher.
 
 ## Prepare Dependencies For Isolated Worktrees
 

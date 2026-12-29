@@ -140,6 +140,7 @@ pub(super) fn empty_parsed() -> Parsed {
         apply: false,
         reclaim_mcp: false,
         idle_hours: None,
+        units: None,
         fetch: false,
         dry_run: false,
         detach: false,

@@ -352,6 +352,12 @@ fn counts_that_must_be_positive_refuse_zero() {
             "--idle-hours must be a positive whole number"
         );
     }
+    assert_eq!(parsed(&["--units", "4"]).units, Some(4));
+    assert_eq!(refusal(&["--units"]), "--units requires a value");
+    assert_eq!(
+        refusal(&["--units", "0"]),
+        "--units must be a positive whole number"
+    );
     assert_eq!(parsed(&["--pull-request", "9"]).pull_request, Some(9));
     assert_eq!(
         refusal(&["--pull-request"]),

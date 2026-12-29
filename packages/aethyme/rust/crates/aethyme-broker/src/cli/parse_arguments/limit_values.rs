@@ -61,6 +61,14 @@ pub(super) fn cleanup_limit(
                 UsageError::Message("--idle-hours must be a positive whole number".into()),
             )?);
         }
+        "--units" => {
+            let value = iter
+                .next()
+                .ok_or(UsageError::Message("--units requires a value".into()))?;
+            parsed.units = Some(value.parse().ok().filter(|units| *units > 0).ok_or(
+                UsageError::Message("--units must be a positive whole number".into()),
+            )?);
+        }
         "--kind" => {
             parsed.kind = Some(
                 iter.next()

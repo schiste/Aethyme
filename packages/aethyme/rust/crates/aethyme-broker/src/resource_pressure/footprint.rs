@@ -26,7 +26,7 @@ pub(super) fn physical_footprint(pid: i64) -> Option<u64> {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn physical_footprints(pids: impl Iterator<Item = i64>) -> Option<BTreeMap<i64, u64>> {
+pub(crate) fn physical_footprints(pids: impl Iterator<Item = i64>) -> Option<BTreeMap<i64, u64>> {
     Some(
         pids.filter_map(|pid| Some((pid, physical_footprint(pid)?)))
             .collect(),
@@ -34,6 +34,6 @@ pub(super) fn physical_footprints(pids: impl Iterator<Item = i64>) -> Option<BTr
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(super) fn physical_footprints(_pids: impl Iterator<Item = i64>) -> Option<BTreeMap<i64, u64>> {
+pub(crate) fn physical_footprints(_pids: impl Iterator<Item = i64>) -> Option<BTreeMap<i64, u64>> {
     None
 }

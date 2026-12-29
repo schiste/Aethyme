@@ -176,7 +176,7 @@ fn missing_or_conflicting_arguments_are_refused_in_order() {
     let cases: &[(&[&str], &str)] = &[
         (
             &[],
-            "resources requires plan, explain, pressure, acquire, run, artifact-run, renew, release, list, or reconcile",
+            "resources requires plan, explain, memory, pressure, acquire, run, artifact-run, renew, release, list, or reconcile",
         ),
         (
             &["pressure", "now", "--apply"],
@@ -199,7 +199,10 @@ fn missing_or_conflicting_arguments_are_refused_in_order() {
         (&["acquire"], "resources acquire requires <request.json>"),
         (&["renew"], "resources renew requires <grant.json>"),
         (&["release"], "resources release requires <grant.json>"),
-        (&["run"], "resources run requires <request.json>"),
+        (
+            &["run"],
+            "resources run requires <request.json> or --units <1-6>",
+        ),
         (&["artifact-run"], "resources artifact-run requires <path>"),
         (
             &["run", "absent.json"],
@@ -225,7 +228,7 @@ fn missing_or_conflicting_arguments_are_refused_in_order() {
         ),
         (
             &["destroy"],
-            "unknown resources action \"destroy\"; expected plan, explain, pressure, acquire, run, artifact-run, renew, release, list, reap, or reconcile",
+            "unknown resources action \"destroy\"; expected plan, explain, memory, pressure, acquire, run, artifact-run, renew, release, list, reap, or reconcile",
         ),
     ];
     for (args, message) in cases {
@@ -558,4 +561,32 @@ fn artifact_run_refusals_leave_the_host_registry_absent() {
         "artifact-run requires --session <id>",
     );
     assert!(!Path::new(&host.state().join("host-resources.db")).exists());
+}
+
+#[test]
+fn run_with_units_needs_no_request_file() {
+    let host = Host::new();
+    let output = host.run(&["run", "--units", "1", "--wait", "1m", "--", "true"]);
+    succeeded(output);
+    assert_eq!(value(host.run(&["list", "--json"])), json!([]), "released");
+    refused(
+        host.run(&["run", "--units", "7", "--", "true"]),
+        "--units must be between 1 and 6",
+    );
+    refused(
+        host.run(&["run", "request.json", "--units", "1", "--", "true"]),
+        "resources run takes a request file or --units, not both",
+    );
+}
+
+#[test]
+fn memory_reports_the_guard_and_resume_holds_it_off() {
+    let host = Host::new();
+    let before = value(host.run(&["memory", "--json"]));
+    assert_eq!(before["watching"], false);
+    assert_eq!(before["paused"], json!([]));
+    assert_eq!(before["hold_until_ms"], Value::Null);
+    let after = value(host.run(&["memory", "resume", "--json"]));
+    assert_eq!(after["resumed"], 0);
+    assert!(after["hold_until_ms"].is_i64());
 }

@@ -73,6 +73,7 @@ mod duplicate_work;
 pub mod exit_status;
 pub mod mcp_config_hygiene;
 mod mcp_processes;
+mod memory_guard;
 mod resource_pressure;
 mod root_generation;
 mod system_programs;
