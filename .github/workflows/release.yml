@@ -18,7 +18,9 @@ name: Release binaries
 #                           (0.8.288 was the last with an Intel Mac archive):
 #                           the first one that release-macos-build.yml
 #                           finishes on an Apple Silicon or an Intel runner
-#   build / build-windows   the Linux and Windows archives
+#   build / build-windows   the Linux and Windows archives: those built before
+#                           the tag on this commit (`builds_only` below), or
+#                           else built here
 #   macos-tests             Mac-specific tests on macOS (macos-tests.yml),
 #                           once the gates, the suite and the darwin build
 #                           passed, or its verdict from before the tag on this
@@ -49,6 +51,10 @@ name: Release binaries
 # derived from the `version` input, and no signing, release or tap job. Use it
 # to measure or to rehearse before pushing the tag:
 #   gh workflow run release.yml --ref <branch> -f version=<workspace version>
+# With `-f builds_only=true` it builds only the Linux and Windows archives. Done
+# on the release branch head before the tag, the tag run takes them instead of
+# building them again (take-early-archive.sh): v0.8.297 waited 13 minutes for one
+# Linux build after its tag.
 on:
   push:
     tags: ["v*"]
@@ -60,6 +66,11 @@ on:
           to build, without the leading v.
         required: true
         type: string
+      builds_only:
+        description: Build only the Linux and Windows archives, for a tag on this commit to take.
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   actions: read
@@ -76,6 +87,7 @@ jobs:
   # including the suite it dispatched (that job cancels its child run when it
   # is cancelled).
   fast-gates:
+    if: ${{ !inputs.builds_only }}
     uses: ./.github/workflows/release-fast-gates.yml
     with:
       tag: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', inputs.version) }}
@@ -209,6 +221,7 @@ jobs:
   # Gates (which no longer runs for a release).
   cosign-installer-smoke:
     name: Verify the release signing installer
+    if: ${{ !inputs.builds_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -239,6 +252,7 @@ jobs:
   # run's page, and a cancelled or failed job here takes it down with it.
   suite:
     name: Workspace suite
+    if: ${{ !inputs.builds_only }}
     runs-on: ubuntu-latest
     # The suite itself takes about 20 minutes. The rest is for its jobs to wait
     # for runners: with 45 minutes here, v0.8.295 cancelled a suite that had
@@ -413,6 +427,7 @@ jobs:
   # run's own artifact. Its timeout is that build's plus the wait for a runner.
   build-macos-aarch64:
     name: Build (aarch64-apple-darwin)
+    if: ${{ !inputs.builds_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -473,7 +488,36 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # The x86_64 glibc build also makes the helpers that render the manifest.
+      - name: Take the archive built before the tag
+        id: early
+        if: ${{ github.ref_type == 'tag' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          helpers=()
+          [ "$TARGET" != x86_64-unknown-linux-gnu ] || helpers=("release-helpers-$GITHUB_SHA")
+          bash .github/scripts/take-early-archive.sh "$RELEASE_TAG" "$TARGET" early "${helpers[@]}"
+
+      - name: Hand over the early archive
+        if: ${{ steps.early.outputs.taken == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: aethyme-${{ matrix.target }}
+          path: early/aethyme-*-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+      - name: Hand over the early release helpers
+        if: ${{ steps.early.outputs.taken == 'true' && matrix.target == 'x86_64-unknown-linux-gnu' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-helpers-${{ github.sha }}
+          path: early/release-helpers.tar.gz
+          if-no-files-found: error
+
       - name: Build, verify, package and upload the archive
+        if: ${{ steps.early.outputs.taken != 'true' }}
         uses: ./.github/actions/build-release-target
         with:
           target: ${{ matrix.target }}
@@ -493,7 +537,25 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Take the archive built before the tag
+        id: early
+        if: ${{ github.ref_type == 'tag' }}
+        shell: bash
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/take-early-archive.sh "$RELEASE_TAG" x86_64-pc-windows-msvc early
+
+      - name: Hand over the early archive
+        if: ${{ steps.early.outputs.taken == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: aethyme-x86_64-pc-windows-msvc
+          path: early/aethyme-*-x86_64-pc-windows-msvc.zip
+          if-no-files-found: error
+
       - name: Set up Rust
+        if: ${{ steps.early.outputs.taken != 'true' }}
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: stable
@@ -504,6 +566,7 @@ jobs:
       # per target and lockfile; a lockfile change is a prefix hit that
       # rebuilds only what changed.
       - name: Cache Rust build
+        if: ${{ steps.early.outputs.taken != 'true' }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: packages/aethyme/rust
@@ -511,9 +574,11 @@ jobs:
           save-if: false
 
       - name: Build release binaries
+        if: ${{ steps.early.outputs.taken != 'true' }}
         run: cargo build --release --locked --target x86_64-pc-windows-msvc -p aethyme-cli --bin aethyme -p aethyme-engine --bin aethyme-engine-cli -p aethyme-graph-indexer --bin aethyme-graph-index
 
       - name: Package and smoke installed zip
+        if: ${{ steps.early.outputs.taken != 'true' }}
         env:
           REF_NAME: ${{ env.RELEASE_TAG }}
         run: |
@@ -524,6 +589,7 @@ jobs:
           & "$env:GITHUB_WORKSPACE/scripts/windows-release-smoke.ps1" -RouterPath (Join-Path $smokeRoot "aethyme.exe") -EnginePath (Join-Path $smokeRoot "aethyme-engine-cli.exe") -IndexerPath (Join-Path (Join-Path $env:GITHUB_WORKSPACE "packages/aethyme/rust/target/x86_64-pc-windows-msvc/release") "aethyme-graph-index.exe")
 
       - name: Upload artifact
+        if: ${{ steps.early.outputs.taken != 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: aethyme-x86_64-pc-windows-msvc
