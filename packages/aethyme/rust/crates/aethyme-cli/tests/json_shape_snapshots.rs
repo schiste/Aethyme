@@ -591,7 +591,22 @@ fn other_broker_json_shapes_match_snapshots() {
         gates_run.as_array().is_some_and(|items| !items.is_empty()),
         "the fixture gate produces a JSON status row: {gates_run}"
     );
-    entries.push(("gates-run".to_string(), shape(&gates_run)));
+    // The digest is null when a tool does not report its version within two
+    // seconds, as on a busy Mac. Check it, then show its nullable type.
+    let mut gates_run_shape = json_shape(&gates_run);
+    let digest = &gates_run[0]["cache_provenance"]["execution_profile_digest"];
+    assert!(
+        digest.is_null() || digest.as_str().is_some_and(|d| d.starts_with("sha256:")),
+        "the execution profile digest is null or a SHA-256: {gates_run}"
+    );
+    gates_run_shape[0]["cache_provenance"]["execution_profile_digest"] = "string|null".into();
+    entries.push((
+        "gates-run".to_string(),
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&gates_run_shape).expect("serialize gates-run shape")
+        ),
+    ));
 
     let prepare = json_with_exit(
         &worktree,
