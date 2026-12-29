@@ -1378,6 +1378,10 @@ fn macos_tests_gate_releases_and_the_whole_suite_runs_in_the_background() {
     );
     assert!(suite.contains("    uses: ./.github/workflows/macos-tests.yml\n"));
     assert!(suite.contains("      coverage: whole\n"));
+    // A lost runner is no verdict on the code: its job is rerun, once per run.
+    let lost = block(&suite, "  rerun-lost:").join("\n");
+    assert!(lost.contains("needs.whole-suite.result == 'failure' && github.run_attempt == 1"));
+    assert!(lost.contains("gh workflow run rerun-unstarted-jobs.yml"));
     // The release calls it once the macOS build succeeded, never beside them nor
     // after one GitHub cancelled (its rerun waits for the run to end).
     let release = workflow("release.yml");

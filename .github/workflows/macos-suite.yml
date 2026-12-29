@@ -30,3 +30,21 @@ jobs:
     uses: ./.github/workflows/macos-tests.yml
     with:
       coverage: whole
+
+  # A lost or missing runner is no verdict on the code, but it blocks every
+  # release until someone reruns it. The dispatched workflow waits for this run
+  # to end; a rerun of a job must not start a second one.
+  rerun-lost:
+    name: Rerun jobs that lost their runner
+    needs: whole-suite
+    if: ${{ always() && needs.whole-suite.result == 'failure' && github.run_attempt == 1 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch the rerun
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+        run: gh workflow run rerun-unstarted-jobs.yml --repo "$GITHUB_REPOSITORY" --ref "$REF_NAME" -f run_id="$GITHUB_RUN_ID"

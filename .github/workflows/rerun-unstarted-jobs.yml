@@ -2,9 +2,11 @@ name: Rerun jobs without a runner
 
 # GitHub cancels a job that waited 15 minutes for a hosted runner. It did this
 # to the macOS jobs of the cache warm-up on 2026-12-23 and 2026-12-24, so those
-# caches stayed stale until someone noticed. This reruns such jobs, and only
-# those; see the script for the rule. release-cache-warm.yml dispatches it with
-# its own run id. Dispatch it by hand to do the same for any other run.
+# caches stayed stale until someone noticed. It also loses about one Intel Mac
+# in sixty partway through a job, which cost the first whole macOS suite its
+# verdict on 2026-12-28. This reruns such jobs, and only those; see the script
+# for the rule. release-cache-warm.yml and macos-suite.yml dispatch it with
+# their own run id. Dispatch it by hand to do the same for any other run.
 on:
   workflow_dispatch:
     inputs:

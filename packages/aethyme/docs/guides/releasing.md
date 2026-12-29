@@ -197,8 +197,10 @@ the requested version change.
    GitHub cancels a job that waited 15 minutes for a runner, which left the
    macOS caches stale twice in December 2026. The warm-up then dispatches the
    workflow `Rerun jobs without a runner`, which reruns such jobs, at most six
-   times, and leaves real failures alone. Dispatch it with a `run_id` for any
-   other run.
+   times, and leaves real failures alone. It also reruns a job whose runner
+   GitHub lost partway (no step failed and one never ended), at most twice.
+   `macos-suite.yml` dispatches it when the suite fails. Dispatch it with a
+   `run_id` for any other run.
 
    To rehearse or to measure without tagging or publishing, dispatch the same
    workflow on a branch:
