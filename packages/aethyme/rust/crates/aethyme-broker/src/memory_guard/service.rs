@@ -29,7 +29,10 @@ pub(super) fn ensure_running() {
     let Some(directory) = crate::host_state::default_host_state_dir().filter(|_| installed) else {
         return;
     };
-    let _ = std::fs::write(directory.join("memory-guard.seen"), b"");
+    // The watcher ends when this note is old, so a failed write is reported.
+    let noted = std::fs::create_dir_all(&directory)
+        .and_then(|()| std::fs::write(directory.join("memory-guard.seen"), b""));
+    crate::warn_unrecorded("note agent activity for the memory guard", noted);
     // The lock is free only while no watcher runs. Two hooks may both start
     // one; the second finds the lock taken and ends.
     if take_lock(&directory).is_none() {

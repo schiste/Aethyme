@@ -23,13 +23,14 @@ pub(super) fn record(
         "program": program,
         "footprint_mib": footprint_mib,
     });
-    let _ = std::fs::OpenOptions::new()
+    let written = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .append(!full)
         .truncate(full)
         .open(path)
         .and_then(|mut file| writeln!(file, "{line}"));
+    crate::warn_unrecorded("log what the memory guard did", written);
 }
 
 /// Tell the person at the Mac, without holding the watcher up.
