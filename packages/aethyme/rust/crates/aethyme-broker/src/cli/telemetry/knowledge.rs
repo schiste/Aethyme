@@ -7,7 +7,12 @@ use std::path::Path;
 use std::time::Instant;
 
 pub fn run_knowledge(args: &[String]) -> u8 {
-    if !aethyme_engine::phase_spans::coverage::enabled() {
+    // Measured wherever the repository turned knowledge on, unless the variable
+    // says otherwise. While only the variable counted, a repository that used
+    // the setting recorded nothing.
+    if !std::env::current_dir()
+        .is_ok_and(|root| knowledge_service::switch::on("AETHYME_KNOWLEDGE_M0", &root))
+    {
         return knowledge_service::run(args);
     }
     let started = Instant::now();

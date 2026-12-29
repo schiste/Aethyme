@@ -51,3 +51,32 @@ fn knowledge_log_records_one_redacted_row_per_response() {
     }
     assert!(!tmp.path().join(".aethyme/broker.db").exists());
 }
+
+/// The repository setting alone records the command: from 0.8.283 to 0.8.297
+/// only the variable did, and repositories that use the setting logged nothing.
+#[test]
+fn the_repository_setting_records_knowledge_commands() {
+    let tmp = fixture();
+    std::fs::write(
+        tmp.path().join(".aethyme/config.toml"),
+        "[knowledge]\nenabled = true\n",
+    )
+    .unwrap();
+    let brief = |variable: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_aethyme"));
+        command
+            .current_dir(tmp.path())
+            .args(["knowledge", "brief", "session start"])
+            .env_remove("AETHYME_KNOWLEDGE_K6")
+            .env_remove("AETHYME_KNOWLEDGE_M0")
+            .envs(variable.map(|value| ("AETHYME_KNOWLEDGE_M0", value)));
+        assert!(command.output().unwrap().status.success());
+    };
+    brief(Some("0"));
+    assert!(metric_rows(tmp.path()).is_empty());
+    brief(None);
+    let rows = metric_rows(tmp.path());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["command"], "knowledge.brief");
+    assert!(ran_span(&rows[0], "knowledge_service"));
+}
