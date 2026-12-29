@@ -4,6 +4,32 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.297] - 2026-12-29
+
+Aethyme keeps agents' tests and builds from using up a computer's memory, and preparing or finishing a session no longer fails on work that succeeded.
+
+### Added
+
+- **Aethyme acts before a computer runs out of memory.** (#2853) Slots that follow memory admit less work below 30% available, and one unit below 20%. An agent that starts a test or build is told to queue it below 20%, and refused below 10%. Nothing is admitted below 5%.
+- **On macOS, a watcher pauses large processes that agents started when less than 10% of memory is left.** (#2853) It continues them one at a time and kills nothing. Set `AETHYME_MEMORY_GUARD=off` to turn the watcher and the refusal off.
+- `aethyme broker advanced resources run --units <n> -- <command>` runs one command in a slot, and `resources memory [resume]` shows or continues what is paused. (#2853)
+
+### Changed
+
+- **Memory limits follow the share of memory that is available**, not the kernel's pressure level, which warns with half of it free. (#2853)
+- On macOS, unattended cleanup stops deleting below 20% available memory. (#2853)
+
+### Fixed
+
+- **`broker submit prepare` no longer fails when a step ends just as it is pinged.** (#2851) The broker stops pinging and reads the step's result.
+- **`broker finish` finds a merge newer than the last fetch.** (#2851) It fetches the default branch once before it refuses. Without a connection it uses the last fetched copy and says so.
+- **The background cleanup of the whole computer can be installed again after its login file was removed.** (#2851) `storage janitor service install --json` reports this as `replaced_lost_installation`.
+
+### Internal
+
+- **A release waits only for the tests of Mac-specific code.** (#2852) They took about 12 minutes with the build; the macOS tests of 0.8.296 took 109. The whole macOS suite runs in the background, and a failure there blocks the next release.
+- The macOS suite reruns a job whose machine GitHub lost. (#2854)
+
 ## [0.8.296] - 2026-12-28
 
 Background cleanup stops repeating work it knows is empty or failing, and Aethyme is built with Rust 1.101.
