@@ -4,6 +4,27 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.298] - 2026-12-29
+
+Pushing and background checks repeat less work, and knowledge commands show up in the metrics again.
+
+### Changed
+
+- **`broker push` downloads the diff of another pull request once per head commit.** (#2859) On a Mockup checkout each push spent about 4 seconds downloading the same three to five diffs again.
+- **The background check that runs every few minutes reuses the last answer about Git.** (#2859) Asking Git again took 112 ms of its median 195 ms. The cleanup it may start still asks for itself before it deletes anything.
+
+### Fixed
+
+- **Knowledge commands are recorded in `broker metrics` when the repository turns knowledge on in its settings.** (#2859) Since 0.8.283 only an environment variable did that. `AETHYME_KNOWLEDGE_M0=0` still turns the recording off.
+
+### Internal
+
+- **The slowest Linux release build takes 7 minutes instead of 10 to 13.** (#2859) It compiled the broker twice, because one feature was on only for tests.
+- The nightly coverage run is built without debug information and keeps fewer profile files; it had run out of disk every night since 25 December. (#2859) The whole suite on Apple Silicon runs weekly instead of nightly.
+- **Releases can be prepared before they are asked for**, and a release says why its Mac jobs wait. (#2856)
+- Two macOS tests no longer depend on timing or on the machine's settings. (#2857, #2858)
+- The repository's knowledge covers memory limits and release preparation, and nine outdated quotes are refreshed. (#2859)
+
 ## [0.8.297] - 2026-12-29
 
 Aethyme keeps agents' tests and builds from using up a computer's memory, and preparing or finishing a session no longer fails on work that succeeded.
