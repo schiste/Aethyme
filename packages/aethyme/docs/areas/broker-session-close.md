@@ -18,8 +18,9 @@ Area: `session_auto_close.rs` and the close lanes in `broker/leases.rs`.
   unresolved operation or unreadable evidence keeps the session, and so does a
   submission in flight except when a task binding is the only reason for the
   check. Every other session is asked for running gates only, so a recorded
-  gate whose processes are proved gone never keeps it. Writes whose owner is proven gone and receipts from an earlier boot or
-  quiet for at least 24 h are ignored; the landed lanes may skip lost outcomes.
+  gate whose processes are proved gone never keeps it. Writes whose owner is
+  proven gone and receipts from an earlier boot or quiet for at least 24 h are
+  ignored; the landed lanes may skip lost outcomes.
 - A landed proof that runs out of time keeps its session; its budget doubles
   on each consecutive timeout.
 - The close records why (`close_reason`, pull requests, head) and leaves a

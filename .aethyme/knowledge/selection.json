@@ -13,10 +13,10 @@
       "title": "Broker submit verifies changes and pull requests land them"
     },
     {
-      "first": 204,
+      "first": 162,
       "id": "document_broker-flow_Z7NYS0NN0H",
       "language": "en",
-      "last": 228,
+      "last": 203,
       "path": "README.md",
       "references": [
         "navigation",
@@ -48,10 +48,10 @@
       "title": "Interpreting deferred checks and uninspected sessions"
     },
     {
-      "first": 230,
+      "first": 125,
       "id": "document_navigation_2E9ZF340SR",
       "language": "en",
-      "last": 236,
+      "last": 135,
       "path": "README.md",
       "references": [],
       "slug": "navigation",
@@ -61,7 +61,7 @@
       "first": 1,
       "id": "document_product_VJVPMPHQVC",
       "language": "en",
-      "last": 23,
+      "last": 28,
       "path": "README.md",
       "references": [
         "architecture",
@@ -71,10 +71,10 @@
       "title": "Aethyme product goals and local-first coordination"
     },
     {
-      "first": 265,
+      "first": 267,
       "id": "document_architecture_DHQ23ASC32",
       "language": "en",
-      "last": 282,
+      "last": 280,
       "path": "README.md",
       "references": [
         "testing"
@@ -83,10 +83,10 @@
       "title": "Component responsibilities in the native Rust workspace"
     },
     {
-      "first": 156,
+      "first": 137,
       "id": "document_enrollment_H9RZHB4931",
       "language": "en",
-      "last": 176,
+      "last": 160,
       "path": "README.md",
       "references": [
         "runtime"
@@ -95,10 +95,10 @@
       "title": "Deploy and verify shared repository policy"
     },
     {
-      "first": 10,
+      "first": 8,
       "id": "document_testing_TVJ6T8B020",
       "language": "en",
-      "last": 36,
+      "last": 34,
       "path": "packages/aethyme/docs/guides/testing.md",
       "references": [],
       "slug": "testing",
@@ -142,10 +142,10 @@
       "title": "Verify local trial binaries and retain advisory capture evidence"
     },
     {
-      "first": 32,
+      "first": 52,
       "id": "document_lease-policy_D6G0F8WVBF",
       "language": "en",
-      "last": 39,
+      "last": 59,
       "path": "README.md",
       "references": [
         "broker-flow",
@@ -563,7 +563,7 @@
       "first": 7,
       "id": "document_area-session-close_MZVS08SM3Q",
       "language": "en",
-      "last": 31,
+      "last": 33,
       "path": "packages/aethyme/docs/areas/broker-session-close.md",
       "references": [],
       "slug": "area-session-close",
@@ -750,10 +750,10 @@
       "title": "Base of a new session branch"
     },
     {
-      "first": 296,
+      "first": 311,
       "id": "document_area-live-database_6VY5PB4P1C",
       "language": "en",
-      "last": 308,
+      "last": 323,
       "path": "packages/aethyme/docs/guides/testing.md",
       "references": [],
       "slug": "area-live-database",
@@ -1154,6 +1154,28 @@
       "references": [],
       "slug": "area-testkit-prebuilt",
       "title": "Testkit prebuilt binaries"
+    },
+    {
+      "first": 32,
+      "id": "document_area-memory-limits_AYA4GB9R22",
+      "kind": "document",
+      "language": "en",
+      "last": 61,
+      "path": "packages/aethyme/docs/areas/broker-resources.md",
+      "references": [],
+      "slug": "area-memory-limits",
+      "title": "Builds and tests while memory is short"
+    },
+    {
+      "first": 23,
+      "id": "document_area-release-candidate_K6C0NJP2QY",
+      "kind": "document",
+      "language": "en",
+      "last": 50,
+      "path": "packages/aethyme/docs/guides/releasing.md",
+      "references": [],
+      "slug": "area-release-candidate",
+      "title": "Prepare a release ahead of time and find why Macs wait"
     }
   ],
   "domain": "aethyme",

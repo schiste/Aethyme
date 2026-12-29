@@ -27,22 +27,26 @@ for free Macs. Do them in the background after a batch of merges, and stop
 before the tag: the pushed release branch is then a **candidate**, and releasing
 it is steps 6 to 10 only.
 
-- A candidate is ready when, on its head commit, the fast gates (on the version
-  bump), the suite, the macOS tests and the Linux, Windows and macOS builds have
-  all passed. The tag run takes each of them instead of repeating it.
+- A candidate is ready when the fast gates passed on the version bump, and the
+  suite, the macOS tests and the Linux, Windows and macOS builds passed on its
+  head commit. Start the suite with
+  `gh workflow run oss-ci.yml --ref <release branch>`. The tag run takes all of
+  them instead of repeating them, except the fast gates, which it runs again.
 - Never push to the branch after that. Its results count for exactly that commit.
-- `main` may move on. Release the candidate as it is and say what it leaves out
+- `main` may move on, but its whole macOS suite must still be green (step 5).
+  Release the candidate as it is and say what it leaves out
   (`git log --first-parent <base>..origin/main`), or prepare a new one. An entry
   added to `CHANGELOG.md` on `main` meanwhile conflicts with the release pull
   request; the release is not affected, the merge after it is.
+- Do not merge its pull request before the release.
 - Keep one candidate at a time, and give up an old one before the next: close its
   pull request and finish its session. Its version number was never tagged and
   can be used again.
 
 When Mac jobs wait, `.github/scripts/mac-queue.py <owner/repo> <run id>` says
 why. GitHub runs five macOS jobs of an account at once, over all its
-repositories. `restart` means that nothing is ahead of them, so cancelling and
-rerunning the run may help. `backlog` names the repositories that come first; a
+repositories. `restart` means that it found nothing ahead of them in the
+repositories it could read, so cancelling and rerunning the run may help. `backlog` names the repositories that come first; a
 rerun then only loses the place in the queue.
 
 ## Patch release checklist
@@ -150,9 +154,9 @@ rerun then only loses the place in the queue.
    it to pass. A cancelled run is no verdict.
 6. Once the pre-tag gates passed, create and push the matching annotated tag on the **release branch head**
    (the commit with the generated files), through the coordinated Git lane.
-   Do not wait for the merge and do not run the suite on the branch first:
-   the tag push starts `release.yml`, and that one run does everything in
-   parallel.
+   Do not wait for the merge. A suite run on the branch is optional: the tag
+   run takes one on its own commit, passed or still going. The tag push starts
+   `release.yml`, and that one run does everything else in parallel.
 
    | Job | What it does |
    | --- | --- |
