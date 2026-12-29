@@ -45,7 +45,10 @@ ra_ap_syntax = "=0.0.331"
 rayon = "1.10"
 redb = "4"
 regex = "1"
-rusqlite = { version = "0.32", features = ["bundled", "hooks"] }
+# "trace" is for one broker test. It is on for every build because a feature that
+# only tests turn on makes Cargo compile rusqlite, the engine and the broker a
+# second time next to the shipped binaries (5 of 12 release-build minutes).
+rusqlite = { version = "0.32", features = ["bundled", "hooks", "trace"] }
 ruff_python_ast = { package = "rustpython-ruff_python_ast", version = "0.15" }
 ruff_python_parser = { package = "rustpython-ruff_python_parser", version = "0.15" }
 ruff_text_size = { package = "rustpython-ruff_text_size", version = "0.15" }

@@ -21,7 +21,7 @@ name: macOS tests
 # Not on merges to main (since 2026-11-16): every merge queued a ~55 minute
 # macOS run, the queue backed up past an hour, and nothing read the verdict
 # before the next merge. Main runs Linux only; the other platforms run when a
-# release is cut. The nightly (macos-nightly.yml) still covers main daily.
+# release is cut. The whole suite (macos-suite.yml) covers main daily.
 #
 # Not on pull requests: the per-pull-request macOS job removed on 2026-10-06
 # waited 6-10 min for a runner and blocked every merge on it.
@@ -42,7 +42,7 @@ name: macOS tests
 # release builds: it covers macOS behaviour (files, processes, launchd,
 # symlinks), not Apple Silicon (arm64 code generation and memory ordering,
 # 16 KiB pages, and the kernel refusing a binary with an invalid signature).
-# The Apple Silicon suite is the nightly's (macos-nightly.yml), and a release
+# The Apple Silicon suite is weekly (macos-nightly.yml), and a release
 # runs its arm64 archive on a real Mac before publishing it.
 #
 # Shape: one Linux job compiles the suite for x86_64 macOS into a nextest
@@ -53,7 +53,7 @@ name: macOS tests
 # until 2026-12-29): each of the five spent about 2 minutes on setup for 3.5 on
 # tests, and one late machine held up v0.8.297 for over an hour. Three also leave
 # two Macs for the release builds that run beside them. The archive holds the examples' tests
-# too. Doctests run on macOS in the nightly only: here they held a Mac for 17
+# too. Doctests run on macOS in that weekly run only: here they held a Mac for 17
 # minutes and had no test to run. GitHub runs five macOS jobs of the account at
 # once, over all its repositories (mac-queue.py shows who holds them): add no
 # shard. `macos_tests_gate_releases_and_the_whole_suite_runs_in_the_background` in

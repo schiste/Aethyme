@@ -202,8 +202,9 @@ platform build; the attach job needs all of them. After the suite and the
 Darwin build it also runs the macOS tests, unless they already passed on the
 same commit before the tag, and publishes only once they pass.
 
-On a schedule, `macos-nightly.yml` runs the workspace suite, examples and
-doctests on macOS, warms the cache and measures coverage on Linux, and
+On a schedule, `macos-suite.yml` runs the workspace suite on macOS every night,
+`macos-nightly.yml` measures coverage on Linux every night and, on Sundays, runs
+the suite, examples and doctests on Apple Silicon, and
 `product-performance.yml` compares latency without gating anything. Aethyme
 Gates, OSS CI (lint, the product path, the broker performance controls and the
 whole suite), Windows smoke and the release-targets build otherwise run on
