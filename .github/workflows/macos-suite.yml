@@ -9,8 +9,8 @@ name: macOS suite
 # main passes (check-macos-suite.sh), so what the short gate cannot see is
 # fixed before the next version and not after it.
 #
-# Same build, machines and shards as the release's tests: this calls the same
-# workflow. Not on merges to main: each merge would hold the account's five
+# Same build and machines as the release's tests, in five shards instead of
+# three: this calls the same workflow. Not on merges to main: each merge would hold the account's five
 # Macs for half an hour, and releases need them.
 
 on:

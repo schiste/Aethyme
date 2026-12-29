@@ -1,6 +1,6 @@
 # Releasing Aethyme
 
-Last Updated: 2026-12-24
+Last Updated: 2026-12-29
 
 This is the maintainer contract for choosing and publishing Aethyme versions.
 
@@ -19,6 +19,31 @@ SemVer impact and publication authority are separate. If a change appears to
 require a minor or major increment but none was explicitly authorized, stop
 before versioning and report the compatibility concern. Do not silently widen
 the requested version change.
+
+## Prepare a version before it is asked for
+
+Steps 1 to 5 below take from 20 minutes to several hours, most of it waiting
+for free Macs. Do them in the background after a batch of merges, and stop
+before the tag: the pushed release branch is then a **candidate**, and releasing
+it is steps 6 to 10 only.
+
+- A candidate is ready when, on its head commit, the fast gates (on the version
+  bump), the suite, the macOS tests and the Linux, Windows and macOS builds have
+  all passed. The tag run takes each of them instead of repeating it.
+- Never push to the branch after that. Its results count for exactly that commit.
+- `main` may move on. Release the candidate as it is and say what it leaves out
+  (`git log --first-parent <base>..origin/main`), or prepare a new one. An entry
+  added to `CHANGELOG.md` on `main` meanwhile conflicts with the release pull
+  request; the release is not affected, the merge after it is.
+- Keep one candidate at a time, and give up an old one before the next: close its
+  pull request and finish its session. Its version number was never tagged and
+  can be used again.
+
+When Mac jobs wait, `.github/scripts/mac-queue.py <owner/repo> <run id>` says
+why. GitHub runs five macOS jobs of an account at once, over all its
+repositories. `restart` means that nothing is ahead of them, so cancelling and
+rerunning the run may help. `backlog` names the repositories that come first; a
+rerun then only loses the place in the queue.
 
 ## Patch release checklist
 
@@ -99,9 +124,16 @@ the requested version change.
    commit; without one, it starts the build itself. A build on any other commit
    is ignored, because the binaries embed their commit.
 
+   Build the Linux and Windows archives on it as well:
+   `gh workflow run release.yml --ref <release branch> -f version=<workspace version> -f builds_only=true`.
+   That dispatch builds nothing else and publishes nothing. The tag run takes its
+   archives when they are on exactly its own commit
+   (`.github/scripts/take-early-archive.sh`) and builds any that is missing.
+   Without this, v0.8.297 waited 13 minutes for one Linux build after its tag.
+
    Start the macOS tests on that same commit at the same time:
    `gh workflow run macos-tests.yml --ref <release branch>`. They are
-   compiled on Linux, run on five Macs and gate publication, so a failing test found here costs a branch
+   compiled on Linux, run on three Macs and gate publication, so a failing test found here costs a branch
    fix and not a version number. Tag once they pass: the tag run takes a green
    run on exactly its own commit instead of testing again. Tagged earlier, it
    waits for a run still going, and tests itself when there is none or it
@@ -129,12 +161,12 @@ the requested version change.
    | `Workspace suite` | Dispatches `oss-ci.yml` on the tag, checks that the run it found is on the tagged commit, and waits for it; cancels it if it is itself cancelled. |
    | `Tagged commit is reviewed source` | Provenance, below. |
    | `Build (aarch64-apple-darwin)` | The only darwin archive (`build-macos-aarch64`: its own job, so phase one can need it alone), uploaded as a run artifact. `release-macos-build.yml` builds it on a free Apple Silicon Mac (`macos-15`, fast but often not available) and a free Intel one (`macos-26-intel`, slow and unable to run it) at once; this job takes the first archive finished on the tagged commit and cancels the other build. The Intel build checks the architecture, the minimum macOS (11.0), the code signature, the embedded version and commit and the archive's contents, and its log says what was not run. There has been no archive for Intel Macs since 0.8.288. |
-   | `Build (<linux target>)`, `Build (x86_64-pc-windows-msvc)` | The Linux and Windows archives (`build`, `build-windows`). |
+   | `Build (<linux target>)`, `Build (x86_64-pc-windows-msvc)` | The Linux and Windows archives (`build`, `build-windows`): those of an earlier `builds_only` run on the tagged commit (step 5), or else built here. |
    | `Cancel the release run (<job> failed)` | One small canceller per gate, suite, provenance check and build, each needing only its job, so the first failure cancels the whole run at once. |
    | `Publish the macOS release` | **Phase one.** Needs the gates, the suite, provenance, the aarch64 darwin build and the macOS tests only (not the Linux or Windows builds). Re-verifies provenance, signs the aarch64 archive (per-asset cosign bundle), and creates the GitHub release as a draft and not as the latest release (`install.sh` and self-update read `releases/latest`, which needs the manifest and installer that only phase two attaches), uploads the aarch64 archive, its `.sigstore.json` bundle and `SHA256SUMS.macos`, checks the exact asset set, waits up to 45 minutes for proof that this archive runs on Apple Silicon (step 7), and only then publishes, as its last step. A run cancelled earlier leaves a draft that a rerun finishes. |
    | `Attach the remaining targets and the manifest` | **Phase two.** Needs every job above. Checks the published aarch64 bytes against the run artifacts, builds and signs the all-targets manifest (four tarballs; self-update reads it and accepts whatever targets it names), checks that every remaining target is there, attaches everything not already on the release, and makes the release the latest one. |
    | `Homebrew tap` | After every target is attached. |
-   | `macOS tests` | After the gates, the suite and the darwin build succeeded (so it never takes a runner from it, and never keeps the run open while a cancelled build waits for its rerun). A Linux job compiles it (`.github/actions/build-macos-tests`) and five free Intel Macs (`macos-26-intel`) run it, so it tests macOS on x86_64; the suite runs on Apple Silicon in the nightly. It covers Mac-specific code; the whole suite is `macos-suite.yml`, in the background, and a red one stops this job. **A gate since 0.8.293:** nothing is published until it passes. A run from before the tag that passed on the tagged commit counts (step 5), and nothing is tested again. |
+   | `macOS tests` | After the gates, the suite and the darwin build succeeded (so it never takes a runner from it, and never keeps the run open while a cancelled build waits for its rerun). A Linux job compiles it (`.github/actions/build-macos-tests`) and three free Intel Macs (`macos-26-intel`) run it, so it tests macOS on x86_64; the suite runs on Apple Silicon in the nightly. It covers Mac-specific code; the whole suite is `macos-suite.yml`, in the background, and a red one stops this job. **A gate since 0.8.293:** nothing is published until it passes. A run from before the tag that passed on the tagged commit counts (step 5), and nothing is tested again. |
 
    Everything runs on free GitHub-hosted runners; never switch a job to a
    paid or larger runner. A failure after phase one leaves a published but not

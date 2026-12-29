@@ -1182,6 +1182,30 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
     assert!(phase_one.contains("--name aethyme-aarch64-apple-darwin"));
     let linux_build = block(&release, "  build:").join("\n");
     assert!(!linux_build.contains("apple-darwin"));
+    // A tag takes the Linux and Windows archives a `builds_only` dispatch made
+    // on its commit, and builds what is missing. That dispatch does nothing else.
+    for (job, steps) in [("  build:", 1), ("  build-windows:", 5)] {
+        let body = block(&release, job).join("\n");
+        assert!(body.contains("take-early-archive.sh \"$RELEASE_TAG\""));
+        assert!(body.contains("id: early\n        if: ${{ github.ref_type == 'tag' }}"));
+        let built = "if: ${{ steps.early.outputs.taken != 'true' }}";
+        assert_eq!(body.matches(built).count(), steps, "{job}");
+        assert!(!body.contains("!inputs.builds_only"), "{job}");
+    }
+    for job in [
+        "  fast-gates:",
+        "  cosign-installer-smoke:",
+        "  suite:",
+        "  build-macos-aarch64:",
+    ] {
+        assert!(
+            block(&release, job).contains(&"    if: ${{ !inputs.builds_only }}"),
+            "{job}"
+        );
+    }
+    let oss = workflow("oss-ci.yml");
+    assert!(oss.contains("bash .github/scripts/test-take-early-archive.sh"));
+    assert!(oss.contains("bash .github/scripts/test-mac-queue.sh"));
     // Every heavy job has a timeout, and no job asks for a larger runner.
     for job in [
         "  build-macos-aarch64:",
@@ -1471,12 +1495,15 @@ fn macos_tests_gate_releases_and_the_whole_suite_runs_in_the_background() {
 
     let build = block(&macos, "  macos-tests-build:");
 
-    // The shards: the Linux shard command, divided into five parts, each of
-    // which the matrix names, on as many Macs as an account gets at once.
+    // The shards: the Linux shard command, divided into as many parts as the
+    // matrix names: five for the whole suite, all the Macs an account gets at
+    // once, and three for a release, which leaves two for its builds.
     let shard = block(&macos, "  macos-tests-shard:");
     assert!(shard.contains(&"      fail-fast: false"));
     assert!(shard.contains(&"    runs-on: macos-26-intel"));
-    assert!(shard.contains(&"        shard: [1, 2, 3, 4, 5]"));
+    assert!(shard.contains(
+        &"        shard: ${{ fromJSON(inputs.coverage == 'whole' && '[1, 2, 3, 4, 5]' || '[1, 2, 3]') }}"
+    ));
     assert!(shard.contains(&"          ln -s x86_64-apple-darwin/debug target/debug"));
     let oss_shard: Vec<String> = run_lines(&oss, "  rust-tests-shard:")
         .into_iter()
@@ -1508,7 +1535,7 @@ fn macos_tests_gate_releases_and_the_whole_suite_runs_in_the_background() {
     );
     assert!(
         shard_text
-            .contains("--partition \"hash:${{ matrix.shard }}/5\" --selection \"$selection\"")
+            .contains("--partition \"hash:${{ matrix.shard }}/3\" --selection \"$selection\"")
     );
 
     let verdict = block(&macos, "  macos-tests:");

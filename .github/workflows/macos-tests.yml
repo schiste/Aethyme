@@ -47,12 +47,16 @@ name: macOS tests
 #
 # Shape: one Linux job compiles the suite for x86_64 macOS into a nextest
 # archive (.github/actions/build-macos-tests; until 2026-12-28 an Intel Mac
-# compiled it, 33-35 minutes), five shard jobs each run one part of it,
-# balanced by measured duration (nextest-shard-plan-macos.txt), and
-# `macos-tests` gives the one verdict. The archive holds the examples' tests
+# compiled it, 33-35 minutes), shard jobs each run one part of it, and
+# `macos-tests` gives the one verdict. The whole suite has five shards, balanced
+# by measured duration (nextest-shard-plan-macos.txt). A release has three (five
+# until 2026-12-29): each of the five spent about 2 minutes on setup for 3.5 on
+# tests, and one late machine held up v0.8.297 for over an hour. Three also leave
+# two Macs for the release builds that run beside them. The archive holds the examples' tests
 # too. Doctests run on macOS in the nightly only: here they held a Mac for 17
 # minutes and had no test to run. GitHub runs five macOS jobs of the account at
-# once: add no shard. `macos_tests_gate_releases_and_the_whole_suite_runs_in_the_background` in
+# once, over all its repositories (mac-queue.py shows who holds them): add no
+# shard. `macos_tests_gate_releases_and_the_whole_suite_runs_in_the_background` in
 # aethyme-testkit's ci_validation.rs keeps the shard command equal to Linux's.
 #
 # The archive is read by cargo-nextest, which needs no zstd binary on the Mac.
@@ -168,12 +172,12 @@ jobs:
           retention-days: 14
 
   macos-tests-shard:
-    name: macOS tests (shard ${{ matrix.shard }}/5)
+    name: macOS tests (shard ${{ matrix.shard }}/${{ strategy.job-total }})
     needs: macos-tests-build
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: ${{ fromJSON(inputs.coverage == 'whole' && '[1, 2, 3, 4, 5]' || '[1, 2, 3]') }}
     runs-on: macos-26-intel
     defaults:
       run:
@@ -222,7 +226,7 @@ jobs:
         run: |
           set -euo pipefail
           selection="$(python3 ../../../.github/scripts/macos-specific-tests.py)"
-          ../scripts/test-like-ci.sh --from-archive "$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst" --partition "hash:${{ matrix.shard }}/5" --selection "$selection"
+          ../scripts/test-like-ci.sh --from-archive "$RUNNER_TEMP/rust-tests-archive/rust-tests.tar.zst" --partition "hash:${{ matrix.shard }}/3" --selection "$selection"
 
       - name: Run workspace tests
         if: ${{ inputs.coverage == 'whole' }}
