@@ -1001,6 +1001,50 @@ fn gh_diff_is_the_fallback_and_status_stays_offline() {
     );
 }
 
+/// The same pull request head is downloaded once, however many pushes compare
+/// with it; a new head is downloaded again.
+#[test]
+fn a_provider_diff_is_downloaded_once_per_head() {
+    let fixture = Fixture::new();
+    let other = fixture.publish_other("agent/other", &[(10, "theirs")], false);
+    fixture.open_prs(&[(12, "agent/other", &other, "OPEN")]);
+    fixture.pr_diff(
+        12,
+        "diff --git a/shared.txt b/shared.txt\n--- a/shared.txt\n+++ b/shared.txt\n@@ -10 +10 @@\n-line 10\n+theirs\n",
+    );
+    let (first, _) = fixture.session_editing(&[(11, "ours")]);
+    fixture.push(first);
+    assert_eq!(fixture.gh_log().matches("pr diff 12").count(), 1);
+
+    let (second, _) = fixture.session_editing(&[(11, "also ours")]);
+    let report = fixture.push(second);
+    assert_eq!(
+        fixture.gh_log().matches("pr diff 12").count(),
+        1,
+        "{}",
+        fixture.gh_log()
+    );
+    assert_eq!(report["pr_overlaps"][0]["pr"], 12, "{report}");
+    assert_eq!(
+        report["pr_overlaps"][0]["line_ranges"]["pull_request_basis"],
+        "provider_diff"
+    );
+
+    // Move the pull request, and make the next push list it again.
+    fixture.open_prs(&[(12, "agent/other", &"d".repeat(40), "OPEN")]);
+    fixture
+        .broker()
+        .store()
+        .meta_set(
+            "pr_overlap.open_prs",
+            r#"{"fetched_at_ms":0,"base":"","prs":[]}"#,
+        )
+        .unwrap();
+    let (third, _) = fixture.session_editing(&[(11, "ours again")]);
+    fixture.push(third);
+    assert_eq!(fixture.gh_log().matches("pr diff 12").count(), 2);
+}
+
 /// A long listing is cut to the open-PR limit, and a push fetches at most a
 /// bounded number of diffs through `gh`; the rest are unknown.
 #[test]

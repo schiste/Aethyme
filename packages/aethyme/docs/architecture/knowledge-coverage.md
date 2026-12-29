@@ -51,8 +51,10 @@ invalid and never prints input.
 
 ## Knowledge requests
 
-The Unix CLI measures registered, M0-enabled knowledge commands in the
-existing rotating command log of the Git common checkout. Enrollment checks
+The Unix CLI measures knowledge commands of a registered repository in the
+existing rotating command log of the Git common checkout, when the repository
+sets `[knowledge] enabled = true` or `AETHYME_KNOWLEDGE_M0` is `1`. Any other
+value of the variable turns it off. Enrollment checks
 the local identity marker without opening broker state. The knowledge service
 also reads this location from a linked worktree. No request chooses the log
 root. Unregistered clones, disabled measurement, launcher refusals before

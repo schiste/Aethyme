@@ -273,7 +273,7 @@ share of memory that is available:
 
 | Memory available | What happens |
 |---|---|
-| below 20% | Unattended cleanup stops deleting (macOS). An agent that starts a test or build is told to queue it. |
+| below 20% | Paced unattended cleanup stops deleting (macOS); the checkout trash deleter paces itself and goes on. An agent that starts a test or build is told to queue it. |
 | below 10% | The hook refuses to start a test or build and shows the queued command. If a second reading a second later agrees, the watcher pauses large agent-started processes. |
 | below 5% | The watcher pauses at once. No slot is given. |
 | 30% or more | Paused processes continue, one every few seconds, oldest first. |

@@ -367,7 +367,13 @@ fn restore_parked_checkout_for_command(
 /// while its file did not. Deletion primitives re-check on their own
 /// (`git::ensure_fresh_git_verdict`), so a command missing here is slower to
 /// refuse, never weaker.
+///
+/// `gc __check-due` is left out: it only decides whether to start a worker,
+/// which probes for itself, and it runs after almost every command.
 pub(super) fn command_can_discard_work(args: &[String]) -> bool {
+    if args.get(1).map(String::as_str) == Some(crate::gc::due_check::DUE_CHECK_ACTION) {
+        return false;
+    }
     matches!(
         args.first().map(String::as_str),
         Some("finish" | "close" | "cleanup" | "gc" | "reclaim" | "storage" | "worktrees")

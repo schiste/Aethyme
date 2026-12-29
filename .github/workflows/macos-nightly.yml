@@ -4,8 +4,12 @@ name: macOS nightly
 # runner, plus Linux coverage. The per-pull-request macOS job was removed on
 # 2026-10-06 (it spent 6-10 min waiting for a runner and ~10 min testing, and
 # blocked every merge on it). Every commit on main now also runs the suite on
-# macOS, sharded, in macos-tests.yml; this nightly remains the unsharded
-# `--full` run and the coverage report. Recovery plan P1.6.
+# macOS, sharded, in macos-tests.yml; this remains the unsharded `--full` run
+# and the coverage report. Recovery plan P1.6.
+#
+# The Apple Silicon run is weekly since 2026-12-29. It holds one of the
+# account's five Macs for up to 130 minutes, releases queue for the same five,
+# and macos-suite.yml already runs the whole suite on macOS every night.
 #
 # Until 2026-10-06 this ran `cargo test --workspace --examples`, which
 # narrows Cargo to example targets: the nightly ran three example binaries
@@ -14,18 +18,25 @@ name: macOS nightly
 
 on:
   schedule:
-    - cron: "17 3 * * *"
+    - cron: "17 3 * * 1-6"
+    - cron: "17 3 * * 0"
   workflow_dispatch:
+    inputs:
+      macos:
+        description: Also run the suite on Apple Silicon
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   # The one place the suite runs on Apple Silicon: macos-tests.yml uses Intel
-  # Macs because these are scarce. A night without a machine loses that day's
+  # Macs because these are scarce. A Sunday without a machine loses that week's
   # arm64 run and nothing else; no release waits for it.
   rust-tests-macos-full:
     name: Rust workspace tests (macOS)
+    if: ${{ github.event.schedule == '17 3 * * 0' || inputs.macos }}
     runs-on: macos-15
     defaults:
       run:
@@ -108,7 +119,15 @@ jobs:
         # set aside the ones llvm-profdata cannot read, naming them in the job
         # summary and uploading them, so one bad file costs its own counts and
         # not the whole report. The merge failure policy stays the default.
+        #
+        # Disk: every night from 2026-12-25 to 12-29 the runner filled up around
+        # test 9,350 of 11,919. Nothing here reads debug info, and the default
+        # profile name has a process id in it, so each test process left a file
+        # of its own. Without the id, processes of one binary merge into a pool
+        # of 16 files as they exit.
         env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
           LLVM_PROFDATA_FLAGS: "--num-threads=1"
         run: |
           mkdir -p coverage
@@ -117,8 +136,11 @@ jobs:
           # prebuilt flag each nextest process queues another Cargo build.
           coverage_environment="$(cargo llvm-cov show-env --sh)"
           eval "$coverage_environment"
+          export LLVM_PROFILE_FILE="${LLVM_PROFILE_FILE%/*}/rust-%16m.profraw"
           cargo llvm-cov clean --workspace
+          df -h . | sed 's/^/before the tests: /'
           ../scripts/test-like-ci.sh --full -- --retries 0
+          df -h . | sed 's/^/after the tests: /'
           profdata="$(find "$(rustc --print sysroot)/lib/rustlib" -name llvm-profdata -type f | head -n 1)"
           profile_dir="$(dirname "$LLVM_PROFILE_FILE")"
           mkdir -p coverage/unreadable-profiles

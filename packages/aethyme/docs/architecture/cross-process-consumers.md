@@ -2286,7 +2286,9 @@ once per Git binary (and environment) instead of once per process.
   `git_probe_cache_hit_rejected`,
   `git_probe_cache_miss_{absent,expired,key_mismatch,invalid,disabled,unkeyable}`,
   `git_probe_fresh_forced`, `git_probe_cache_write_failed`,
-  `git_probe_dirs_sweep` (timed) and `git_probe_dirs_removed`.
+  `git_probe_dirs_sweep` (timed) and `git_probe_dirs_removed`. Since
+  2026-12-29 `gc __check-due` uses the cached verdict: it deletes nothing, and
+  the worker it starts probes for itself.
 - **`ps`.** Spawned as `/bin/ps` on macOS; PATH order on Linux, where busybox
   and procps can both be installed and the broker parses procps columns.
 
@@ -5055,7 +5057,9 @@ inside the existing `push_session` phase and must not be added to that total.
 The JSON push report itself is unchanged. Inside `push_overlap`, the span
 `push_overlap_local_diff` times comparing an open pull request whose head
 commit is on this machine, and `push_overlap_provider_diff` times downloading
-the diff of one that is not (at most eight per push). Since 2026-12-22 a head
+the diff of one that is not (at most eight per push). Since 2026-12-29 that
+diff is kept for the pull request's head and base branch, and the counter
+`push_overlap_provider_hit` records a push that reused it. Since 2026-12-22 a head
 commit needs no remote-tracking ref to be compared locally. Since 2026-11-12 push metrics may
 also carry the span `default_branch_unmoved_check` (comparing the remote
 default branch the push read with the local tracking ref) and the counters
@@ -9231,8 +9235,9 @@ than its launch.
 `push_overlap_exact_hit`, `push_overlap_shared_hit` and
 `push_overlap_same_head` distinguish exact cache hits, reuse following a
 concurrent computation, and same-command reuse. Local PR range cache
-entries still require the captured base and head. Provider diffs stay
-outside this cache. Repository lock stripes under `.aethyme/run` bound
+entries still require the captured base and head. A provider diff is stored
+under the base `provider:<branch>`, so it never answers for a local
+comparison. Repository lock stripes under `.aethyme/run` bound
 file count. Waits are budgeted per push. Lock ownership never proves a hit.
 
 **Rollout.** The default retains legacy scheduling. The opt-in is the

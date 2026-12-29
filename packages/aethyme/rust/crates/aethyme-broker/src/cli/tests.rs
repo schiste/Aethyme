@@ -2657,7 +2657,12 @@ fn deleting_commands_require_a_fresh_git_probe() {
             "{deleting:?}"
         );
     }
-    for reading in [&["status"][..], &["hooks", "status"][..], &["push"][..]] {
+    for reading in [
+        &["status"][..],
+        &["hooks", "status"][..],
+        &["push"][..],
+        &["gc", "__check-due", "/repo"][..],
+    ] {
         assert!(
             !super::command_can_discard_work(&args(reading)),
             "{reading:?}"

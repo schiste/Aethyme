@@ -1025,15 +1025,17 @@ fn the_disk_step_removes_toolchains_only_below_its_threshold() {
     assert!(removed.starts_with("rm -rf "), "{removed}");
 }
 
-/// macOS is tested nightly, and that run must be the whole workspace: until
+/// Apple Silicon is tested weekly, and that run must be the whole workspace: until
 /// 2026-10-06 it was `cargo test --workspace --examples`, which runs example
 /// targets only.
 #[test]
-fn macos_nightly_runs_the_whole_workspace_suite() {
+fn macos_weekly_runs_the_whole_workspace_suite() {
     let nightly = workflow("macos-nightly.yml");
     let job = block(&nightly, "  rust-tests-macos-full:");
     // The only run of the suite on Apple Silicon: the release's macOS tests
     // run on Intel Macs.
+    // Weekly: it holds one of five Macs for two hours, and releases need them.
+    assert!(job.contains(&"    if: ${{ github.event.schedule == '17 3 * * 0' || inputs.macos }}"));
     assert!(job.contains(&"    runs-on: macos-15"));
     assert!(job.contains(&"        run: ../scripts/test-like-ci.sh --full"));
     assert!(job.contains(&"        run: cargo test --locked --workspace --examples"));
@@ -1575,8 +1577,14 @@ fn linux_nightly_publishes_workspace_coverage_without_a_threshold() {
         block(&nightly, "on:"),
         [
             "  schedule:",
-            "    - cron: \"17 3 * * *\"",
-            "  workflow_dispatch:"
+            "    - cron: \"17 3 * * 1-6\"",
+            "    - cron: \"17 3 * * 0\"",
+            "  workflow_dispatch:",
+            "    inputs:",
+            "      macos:",
+            "        description: Also run the suite on Apple Silicon",
+            "        type: boolean",
+            "        default: false",
         ]
     );
 
@@ -1590,6 +1598,8 @@ fn linux_nightly_publishes_workspace_coverage_without_a_threshold() {
     for command in [
         "cargo llvm-cov show-env --sh",
         "eval \"$coverage_environment\"",
+        // One profile per process filled the runner's disk.
+        "/rust-%16m.profraw\"",
         "cargo llvm-cov clean --workspace",
         "../scripts/test-like-ci.sh --full -- --retries 0",
         "cargo llvm-cov report --html --output-dir coverage/html",

@@ -31,6 +31,7 @@ mod cache;
 mod diff;
 mod listing;
 mod planned_paths;
+mod provider_ranges;
 mod push;
 mod reads;
 mod recorded;

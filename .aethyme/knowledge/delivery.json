@@ -550,6 +550,23 @@
         "packages/aethyme/rust/crates/aethyme-testkit/src/bins.rs",
         "packages/aethyme/rust/crates/aethyme-testkit/src/bins/"
       ]
+    },
+    "document_area-memory-limits_AYA4GB9R22": {
+      "paths": [
+        "packages/aethyme/rust/crates/aethyme-broker/src/memory_guard.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/memory_guard/",
+        "packages/aethyme/rust/crates/aethyme-broker/src/resources/memory_admission.rs",
+        "packages/aethyme/rust/crates/aethyme-broker/src/resources/available_memory.rs"
+      ]
+    },
+    "document_area-release-candidate_K6C0NJP2QY": {
+      "paths": [
+        ".github/workflows/release.yml",
+        ".github/workflows/macos-tests.yml",
+        ".github/workflows/macos-suite.yml",
+        ".github/workflows/release-macos-build.yml",
+        ".github/scripts/mac-queue.py"
+      ]
     }
   }
 }

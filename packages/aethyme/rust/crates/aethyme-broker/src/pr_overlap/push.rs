@@ -99,8 +99,10 @@ impl Broker {
             let ranges = match comparisons.local(self, &default, pr) {
                 Some(ranges) => Some(ranges),
                 None => {
-                    let mut fresh = None;
-                    if gh_budget > 0 {
+                    let mut fresh = self.cached_provider_ranges(pr, &default.branch);
+                    if fresh.is_some() {
+                        pull_request_basis = PrOverlapRangeBasis::ProviderDiff;
+                    } else if gh_budget > 0 {
                         gh_budget -= 1;
                         let _span = crate::phase_telemetry::span("push_overlap_provider_diff");
                         fresh = self
@@ -112,7 +114,8 @@ impl Broker {
                                 cwd,
                             )
                             .and_then(|diff| parse_unified_diff(&diff));
-                        if fresh.is_some() {
+                        if let Some(ranges) = &fresh {
+                            self.cache_provider_ranges(pr, &default.branch, ranges);
                             pull_request_basis = PrOverlapRangeBasis::ProviderDiff;
                         }
                     }
