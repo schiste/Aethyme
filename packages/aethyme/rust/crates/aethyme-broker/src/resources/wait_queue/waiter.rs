@@ -20,6 +20,8 @@ pub(in super::super) struct QueuedWaiter {
     pub deadline_at: i64,
     pub heartbeat_at: i64,
     pub times_skipped: u64,
+    /// Leases granted past it on something it reserves.
+    pub passed_by: BTreeSet<String>,
 }
 
 impl QueuedWaiter {

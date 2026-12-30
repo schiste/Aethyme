@@ -832,10 +832,13 @@ row in the host-resource store and is served in arrival order per resource:
   on a TCP port, the waiter keeps its place in line but reserves nothing.
 - A capacity request is granted only if its pool has room for what is
   allocated plus the units reserved by every earlier live waiter, plus its
-  own, measured against the smallest limit any of them declared. A later,
-  smaller request can pass an earlier one only when it cannot take a unit the
-  earlier one reserved, so a full-pool request is never starved by smaller
-  ones.
+  own, measured against the smallest limit any of them declared.
+- Units reserved for a waiter that cannot start yet do not sit idle. A later
+  request may use them when every earlier waiter still fits in the pool beside
+  it and beside everything that already passed that waiter. In a pool of 6, a
+  request for 2 can run past waiters for 4, but not past one for 5. Those that
+  pass a waiter always leave it room, so it is never starved. Nobody passes
+  while host memory is short.
 - An exclusive key is not granted to a request while an earlier live waiter
   has reserved it.
 - A request that does not wait (`--wait` absent or zero) is admitted as if it

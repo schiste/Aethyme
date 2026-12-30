@@ -78,11 +78,5 @@ pub(crate) fn memory_admission_for(request: &HostResourceRequest) -> MemoryAdmis
     if !follows_memory {
         return MemoryAdmission::Normal;
     }
-    if let Some(scripted) = MEMORY_ADMISSION_OVERRIDE.with(std::cell::Cell::get) {
-        return scripted;
-    }
-    use crate::gc::unattended_pacing::PressureSignal as _;
-    MemoryAdmission::from_sample(crate::gc::unattended_pacing::SystemPressure::new().sample()).max(
-        MemoryAdmission::from_available(crate::memory_guard::available_pct()),
-    )
+    host_memory_admission()
 }
