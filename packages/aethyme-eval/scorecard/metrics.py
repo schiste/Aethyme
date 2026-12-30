@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import math
 import statistics
+
+from aethyme_eval.stats import nearest_rank
 
 DEPTH = 25
 METRICS = ("hit1", "hit3", "hit8", "p3", "r8", "mrr", "ceil")
@@ -62,7 +63,7 @@ def aggregate(records: list[dict]) -> dict:
     if scored:
         walls = sorted(r["wall"] for r in scored)
         out["median_s"] = round(statistics.median(walls), 3)
-        out["p90_s"] = round(walls[math.ceil(0.9 * len(walls)) - 1], 3)
+        out["p90_s"] = round(nearest_rank(walls, 90), 3)
         for level in ("file", "lines"):
             out[level] = {m: round(statistics.mean(r[level][m] for r in scored), 3) for m in METRICS}
     return out

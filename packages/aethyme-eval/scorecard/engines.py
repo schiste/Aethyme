@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 import os
 import sys
@@ -10,8 +11,9 @@ from pathlib import Path
 from types import ModuleType
 
 
+@functools.cache
 def load_heldout() -> ModuleType:
-    """``heldout/run.py``, for run_explore, warm_up and the answer helpers."""
+    """``heldout/run.py``, for running Explore, the answer helpers and the bootstrap."""
     path = Path(__file__).resolve().parent.parent / "heldout" / "run.py"
     spec = importlib.util.spec_from_file_location("heldout_run", path)
     module = importlib.util.module_from_spec(spec)

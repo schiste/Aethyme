@@ -2,20 +2,12 @@
 
 from __future__ import annotations
 
-import random
 import statistics
 
+from .engines import load_heldout
 from .metrics import METRICS
 
-RESAMPLES = 4000
 QUALITY = tuple(m for m in METRICS if m != "ceil")
-
-
-def interval(diffs: list[float], seed: str) -> tuple[float, float]:
-    """95% percentile bootstrap interval of the mean paired difference."""
-    rng = random.Random(seed)
-    means = sorted(statistics.fmean(rng.choices(diffs, k=len(diffs))) for _ in range(RESAMPLES))
-    return means[int(0.025 * RESAMPLES)], means[int(0.975 * RESAMPLES) - 1]
 
 
 def pairs(old: list[dict], new: list[dict], old_label: str, new_label: str) -> dict:
@@ -34,7 +26,7 @@ def pairs(old: list[dict], new: list[dict], old_label: str, new_label: str) -> d
 
 def judge_metric(matched: list, level: str, metric: str, seed: str) -> dict:
     diffs = [new[level][metric] - old[level][metric] for old, new in matched]
-    low, high = interval(diffs, seed)
+    (low, high), _ = load_heldout().paired_bootstrap(diffs, seed)
     if not any(diffs):
         verdict = "same"
     elif high < -1e-9:
@@ -71,6 +63,6 @@ def compare(old: list[dict], new: list[dict], old_label: str, new_label: str) ->
         seconds = [n["wall"] - o["wall"] for o, n in matched]
         out[suite] = {
             "n": len(matched), "flag": flag, "rows": rows,
-            "seconds": [statistics.fmean(seconds), *interval(seconds, f"{suite}:seconds")],
+            "seconds": [statistics.fmean(seconds), *load_heldout().paired_bootstrap(seconds, f"{suite}:seconds")[0]],
         }
     return out

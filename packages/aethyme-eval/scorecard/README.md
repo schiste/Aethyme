@@ -4,6 +4,11 @@ One command that scores released Aethyme binaries on the same questions at the
 same commits, so releases can be compared. It is a local tool: several target
 repositories are private, so it does not run in GitHub CI.
 
+It measures search quality and time, unlike `aethyme-eval` (agent runs, token
+and cost regressions), and it reuses the runner from `../heldout` and the
+questions from `../devset`. The old eval UI was removed in `07ddf881ac` and is
+not used.
+
 ## Run it at each release
 
 From `packages/aethyme-eval` (Python 3.11 or later, standard library only):
@@ -63,8 +68,8 @@ A result is right for "file" when its path is an accepted answer, and for
 - **median s, p90 s:** wall time of one call, warm caches.
 - **large / rest:** repositories with more than 5,000 tracked files, and the others.
 
-Comparisons pair questions and bootstrap the mean difference (4,000 resamples,
-95% interval). `FELL` and `rose` mean the interval excludes zero; `noise` means
+Comparisons pair questions and bootstrap the mean difference (`paired_bootstrap`
+in `../heldout/run.py`, 95% interval). `FELL` and `rose` mean the interval excludes zero; `noise` means
 it does not; `NOTHING MOVED` means no question's score changed. About thirty
 metrics are tested per comparison, so one isolated flag can be chance.
 
