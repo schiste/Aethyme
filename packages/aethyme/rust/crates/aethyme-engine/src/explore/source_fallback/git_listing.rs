@@ -3,7 +3,7 @@
 use super::*;
 
 /// The files a developer would search, limited to `population`, without secrets or build output named in
-/// `.gitignore`. Hidden paths (`.env`, `.git/`) are always excluded.
+/// `.gitignore`. Hidden paths (`.env`, `.git/`) are excluded; see [`visible`].
 pub(super) fn git_listing(
     root: &Path,
     deadline: Instant,
@@ -94,10 +94,28 @@ pub(super) fn git_listing(
     GitListing::Listed(paths, incomplete_reason)
 }
 
+/// Conventional folders for a team's shared automation. Their scripts and
+/// pipelines are code a developer searches for.
+const SHARED_TOOLING_DIRS: [&str; 7] = [
+    ".github",
+    ".gitlab",
+    ".circleci",
+    ".buildkite",
+    ".devcontainer",
+    ".husky",
+    ".storybook",
+];
+
+/// Whether the search may read `path`: no component is hidden, except a
+/// shared tooling folder at the repository root.
 pub(super) fn visible(path: &str) -> bool {
     !path.is_empty()
-        && Path::new(path).components().all(|component| {
-            matches!(component, Component::Normal(name) if !name.to_string_lossy().starts_with('.'))
+        && Path::new(path).components().enumerate().all(|(depth, component)| {
+            matches!(component, Component::Normal(name) if {
+                let name = name.to_string_lossy();
+                !name.starts_with('.')
+                    || (depth == 0 && path.contains('/') && SHARED_TOOLING_DIRS.contains(&&*name))
+            })
         })
 }
 
@@ -112,13 +130,16 @@ pub(super) fn walk(root: &Path, dir: &Path, deadline: Instant, out: &mut Vec<Str
             return false;
         }
         let name = entry.file_name();
-        if name.to_string_lossy().starts_with('.') {
-            continue;
-        }
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
         let path = entry.path();
+        let shared_tooling = dir == root
+            && file_type.is_dir()
+            && SHARED_TOOLING_DIRS.contains(&&*name.to_string_lossy());
+        if name.to_string_lossy().starts_with('.') && !shared_tooling {
+            continue;
+        }
         if file_type.is_dir() {
             if !walk(root, &path, deadline, out) {
                 return false;
