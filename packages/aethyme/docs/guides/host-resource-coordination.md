@@ -310,6 +310,52 @@ one was killed. `memory-guard.jsonl` beside it lists what was paused and
 continued. `AETHYME_MEMORY_GUARD=off` turns the hook check off, and with it the
 start of the watcher.
 
+### See What Commands Cost
+
+On macOS the watcher also measures each shell command agents run: the memory
+of all its processes together, their processor time and how long it took. No
+script has to be changed for it.
+
+```sh
+aethyme broker advanced resources costs              # this repository, last 7 days
+aethyme broker advanced resources costs named --json # commands whose name contains "named"
+```
+
+The report lists commands by highest memory use and suggests what could make
+them cheaper. After a command that used 1 GB of memory or 5 minutes of processor
+time, the agent that ran it gets the same numbers as a note, compared with
+earlier runs. It hears about the same command again only after two hours, or
+when it uses half as much again.
+
+The numbers are readings every one to three seconds, so a short peak can be
+missed and a command that ends within a few seconds may not appear. When one
+shell command runs several steps, its record is named after the step that used
+the most memory. Records stay on this computer and hold program and script
+names, never arguments or inline code. `AETHYME_MEMORY_GUARD=off` also stops
+the measuring, because it stops the watcher from being started.
+
+### Compare A Script Before And After A Change
+
+```sh
+aethyme broker advanced resources measure --label import -- python3 import.py
+# change the script, then run the same line again
+aethyme broker advanced resources measure --label import --json   # all runs
+```
+
+The command's output and exit status pass through, and the report goes to
+stderr. It compares with the last run of that label that succeeded in this
+repository. A script can name its phases, each measured on its own, by adding
+lines to a file:
+
+```sh
+[ -z "$AETHYME_MEASURE_MARKS" ] || echo "load data" >> "$AETHYME_MEASURE_MARKS"
+```
+
+Phases are accurate to about a quarter of a second. Memory is read on macOS
+only. `measure` takes no slot: put heavy work in the queue around it, as in
+`resources run --units 3 --wait 30m -- aethyme broker advanced resources
+measure --label import -- python3 import.py`.
+
 ## Prepare Dependencies For Isolated Worktrees
 
 A worktree is a bare checkout. It has no `node_modules/`, no `.venv/`, and no

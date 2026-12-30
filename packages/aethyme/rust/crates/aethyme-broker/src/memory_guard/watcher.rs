@@ -29,6 +29,7 @@ pub(crate) fn watch() {
     };
     let mut policy = Policy::new(host_memory_mib);
     let mut notified_ms = 0;
+    let mut costs = crate::command_costs::Recorder::default();
     loop {
         let Some(available) = thresholds::available_pct() else {
             return;
@@ -48,6 +49,7 @@ pub(crate) fn watch() {
             });
             apply(&directory, &mut state, action, available, &mut notified_ms);
         }
+        costs.tick(&directory, host_memory_mib);
         let calm = available >= 40 && state.paused.is_empty();
         std::thread::sleep(Duration::from_secs(if calm { 3 } else { 1 }));
     }
