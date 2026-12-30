@@ -4,6 +4,38 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.299] - 2026-12-30
+
+Explore shows agents the files its search ranked best, knowledge briefs are faster, and Aethyme measures what agents' commands cost.
+
+### Added
+
+- **An Explore brief lists the files ranked below the printed ones, up to rank 25.** (#2874) The JSON has them in `more_files`.
+- **An Explore search points at up to two passages of documentation.** (#2875) They are marked as possibly out of date. The JSON has them in `documents`.
+- **On macOS, Aethyme measures the shell commands agents run and leaves the agent a note after an expensive one.** (#2871, #2876) `aethyme broker advanced resources costs` reports them by command. Records hold program and script names, never arguments, and stay on the computer.
+- **`aethyme broker advanced resources measure --label <name> -- <command>` reports time, processor time and peak memory**, compared with the last successful run. (#2872) Memory is read on macOS only.
+
+### Changed
+
+- **An Explore brief prints the files the search ranked best.** (#2873) It used to sort them again by a cruder rule. With #2874, a brief shows a right file for 85% of 165 test questions instead of 24%, and for 79% of 80 questions kept apart for the final check instead of 28%.
+- **`aethyme knowledge brief` no longer starts Git.** (#2866) The median went from 201 to 77 ms on a busy Mac, with the same answer.
+- **Document search also reports the second-best section of a document.** (#2867) This search is off by default. The gain on the test questions was not confirmed on the questions kept apart.
+- **`broker finish` moves large caches aside instead of deleting them while you wait.** (#2868)
+- **Small jobs can use idle build slots while larger jobs wait**, as long as every waiting job still has room. (#2870)
+- **On macOS, agents' commands above 1 GB that run outside the queue count against the shared build slots**, so fewer queued jobs start beside them. (#2877) No command is refused or stopped.
+
+### Fixed
+
+- **`aethyme update` keeps the pull request watch service working**, and deliveries of a closed session are retired. (#2869)
+- **Waking, restarting and destroying an environment that runs a single container works on the existing container.** (#2862)
+- **`finish close --abandon` is refused while a submission or gate of the session runs.** (#2863)
+- **`finish cleanup resolve` reports its result and the archive path when only its event could not be recorded.** (#2864)
+
+### Internal
+
+- The search scorecard also scores the text of Explore briefs, has 60 questions on large repositories, and logs the ideas that did not help. (#2865)
+- An approved knowledge rule about gates matches its source again. (#2861)
+
 ## [0.8.298] - 2026-12-29
 
 Pushing and background checks repeat less work, and knowledge commands show up in the metrics again.
