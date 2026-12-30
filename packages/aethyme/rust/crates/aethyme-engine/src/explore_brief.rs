@@ -25,7 +25,9 @@ use serde_json::Value;
 
 use crate::verify_targets_cli::{VerifiedTarget, verify_top_targets};
 
+mod also_ranked;
 mod header;
+use also_ranked::also_ranked;
 use header::{header, lane_line};
 
 /// Spans printed after the summary.
@@ -101,7 +103,16 @@ pub fn render(repo: &Path, answer: &Value) -> String {
         out.push(String::new());
         out.extend(span_block(target));
     }
-    if omitted > 0 {
+    let printed = targets
+        .iter()
+        .map(|target| target.path.as_str())
+        .collect::<Vec<_>>();
+    let others = also_ranked(answer, &printed);
+    if !others.is_empty() {
+        out.push(String::new());
+        out.push("Also ranked, best first:".to_string());
+        out.extend(others);
+    } else if omitted > 0 {
         out.push(String::new());
         out.push(format!(
             "{omitted} more ranked target(s) not shown; `--format answer-json` lists them all."

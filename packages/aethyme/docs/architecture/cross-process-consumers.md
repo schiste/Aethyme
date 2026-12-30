@@ -9352,3 +9352,15 @@ Measured on Mockup (19,500 cleaned sessions, 42 open) over 11.5 hours of 0.8.293
   pool admits nothing. The code stays `resource_contention`.
 - On macOS, unattended deletion pauses below 20% of memory available, counted
   as `memory_pause_ms` like critical pressure before.
+
+## Explore names more of the files it ranked (2026-12-30)
+
+- `explore --format answer-json` gains the optional `more_files[]`: the paths
+  the graph-free source search ranked 9th to 25th, best first, without a span.
+  Absent when there are none. `navigation_hints[]` is unchanged.
+- `--format brief` ends with `Also ranked, best first:` and one path per line
+  for every ranked file it did not print, with the span of those that have a
+  hint. That replaces the line that only counted them.
+- On 165 development questions the two printed files of 0.8.298 include a right
+  one for 24%; the list brings that to 86% for about 1 KB per call. On
+  repositories with more than 5,000 files: 20% and 72%.
