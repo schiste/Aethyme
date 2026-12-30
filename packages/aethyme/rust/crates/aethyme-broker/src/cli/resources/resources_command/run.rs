@@ -122,7 +122,7 @@ fn slot_request(units: u32, label: Option<&str>) -> Result<crate::HostResourceRe
         resources: vec![crate::HostResourceRequirement {
             key: "host_build".into(),
             resource: crate::HostResourceKind::Capacity {
-                pool: "aethyme-host-build".into(),
+                pool: crate::resources::HOST_BUILD_POOL.into(),
                 units,
                 limit: LIMIT,
                 pressure: Some(crate::resources::CapacityPressure::Memory),

@@ -107,7 +107,7 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60 * 60);
 
 /// The host-wide build pool and its declared limit (see
 /// `scripts/with-host-capacity.sh`; every caller must declare the same limit).
-const BUILD_POOL: &str = "aethyme-host-build";
+const BUILD_POOL: &str = crate::resources::HOST_BUILD_POOL;
 
 const BUILD_POOL_LIMIT: u32 = 6;
 

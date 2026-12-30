@@ -13,6 +13,8 @@ pub(super) fn may_pass(
 ) -> bool {
     let pool = demand.value.as_str();
     let requested = demand.units.unwrap_or(0);
+    // Work outside the queue may stay, so a waiter needs room beside it too.
+    let limit = limit.saturating_sub(unqueued_units(pool).into());
     let fits = |units: u64| units.saturating_add(requested) <= limit;
     fits(allocated_units(occupied, pool))
         && earlier.iter().all(|waiter| {

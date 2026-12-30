@@ -364,6 +364,26 @@ mod tests {
     }
 
     #[test]
+    fn a_waiter_keeps_its_room_beside_work_outside_the_queue() {
+        with_memory(MemoryAdmission::Normal, || {
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    UNQUEUED_OVERRIDE.with(|cell| cell.set(None));
+                }
+            }
+            let _reset = Reset;
+            let temp = tempfile::tempdir().unwrap();
+            let mut c = HostResourceCoordinator::open(&temp.path().join("h.db")).unwrap();
+            c.acquire(&six("holder", 3)).unwrap();
+            contended(&mut c, &six("big", 4));
+            UNQUEUED_OVERRIDE.with(|cell| cell.set(Some(1)));
+            contended(&mut c, &six("two", 2));
+            granted(&mut c, &six("one", 1));
+        });
+    }
+
+    #[test]
     fn nobody_passes_a_waiter_while_memory_is_short() {
         with_memory(MemoryAdmission::Warning, || {
             let temp = tempfile::tempdir().unwrap();
