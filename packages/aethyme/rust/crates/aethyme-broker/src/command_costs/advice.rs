@@ -3,6 +3,21 @@
 use super::CommandCost;
 use super::words::{median, memory, time};
 
+/// Programs whose memory depends on the code they build, not on how a script
+/// uses them.
+const COMPILERS: &[&str] = &[
+    "rustc",
+    "clang",
+    "clang++",
+    "cc1",
+    "cc1plus",
+    "ld",
+    "lld",
+    "swift-frontend",
+    "node tsc",
+    "tsc",
+];
+
 /// Suggestions for `cost`, most useful first. `earlier` holds runs of the same
 /// command in the same repository, oldest first.
 pub(super) fn suggestions(
@@ -20,7 +35,13 @@ pub(super) fn suggestions(
         ));
     }
     if cost.peak_mib >= 1024 {
-        if cost.largest_mib * 10 >= cost.peak_mib * 7 {
+        if COMPILERS.contains(&cost.largest.as_str()) {
+            found.push(format!(
+                "A compiler ({}) uses the most: build only the part you changed, or run fewer \
+                 build jobs at once.",
+                cost.largest
+            ));
+        } else if cost.largest_mib * 10 >= cost.peak_mib * 7 {
             found.push(format!(
                 "One process ({}) holds most of the memory: work through the data in parts \
                  instead of keeping all of it.",
@@ -33,9 +54,14 @@ pub(super) fn suggestions(
             ));
         }
     }
-    if cost.peak_mib * 8 >= host_mib && !cost.queued {
-        // The shared pool has 6 units for the whole computer.
-        let units = (cost.peak_mib * 6).div_ceil(host_mib).clamp(2, 6);
+    // The shared pool has 6 units for the whole computer.
+    let units = (cost.peak_mib * 6).div_ceil(host_mib).clamp(2, 6);
+    if cost.queued && units > 2 {
+        found.push(format!(
+            "Its memory is worth {units} of the 6 slots of the shared queue: ask for that many \
+             (--units {units}), or other work starts beside it that does not fit."
+        ));
+    } else if cost.peak_mib * 8 >= host_mib && !cost.queued {
         found.push(format!(
             "Run it in the shared queue: aethyme broker advanced resources run --units {units} \
              --wait 30m -- <command>"
