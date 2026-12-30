@@ -1001,3 +1001,48 @@ fn a_named_file_is_found_without_listing_everything() {
         ["Guide.md", "new.txt"]
     );
 }
+
+#[test]
+fn files_ranked_below_the_hints_are_listed_by_path() {
+    let repo = fixture();
+    let all = inspect_with(repo.path(), "retry delay", &options());
+    let one = inspect_with(
+        repo.path(),
+        "retry delay",
+        &SourceSearchOptions {
+            max_hits: 1,
+            ..options()
+        },
+    );
+    assert!(all.hints.len() > 1 && all.more_files.is_empty());
+    assert_eq!(targets(&one), targets(&all)[..1]);
+    assert_eq!(one.more_files, targets(&all)[1..]);
+}
+
+#[test]
+fn documentation_below_the_hints_is_reported_with_its_lines() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    write(root, "src/retry.py", "def retry_delay():\n    return 1\n");
+    write(
+        root,
+        "docs/retry.md",
+        "# Limits\n\nThe retry delay doubles.\n",
+    );
+    write(root, "docs/other.md", "# Other\n\nA delay.\n");
+    write(root, "docs/third.md", "# Third\n\nNo delay.\n");
+    let search = |max_hits| {
+        let options = SourceSearchOptions {
+            max_hits,
+            ..options()
+        };
+        inspect_with(root, "retry delay", &options).documents
+    };
+    let found = search(1);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(found[0].path, "docs/retry.md");
+    assert_eq!((found[0].line, found[0].end_line), (3, 3));
+    // A document that is a hint already is not repeated.
+    assert!(search(8).is_empty());
+}

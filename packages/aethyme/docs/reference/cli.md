@@ -4606,8 +4606,8 @@ for "where is X" questions. It folds `explore` + `explore-summary` +
 `verify-targets` into one command: it prints the compact projection (trust
 policy, `safe_to_use_as_answer`, status, readiness, up to 3 subsystem lanes and
 2 verification steps) followed by the top 2 verified source spans, each capped
-at 80 lines. Its first line always says the result is a navigation aid, not an
-answer, and must be verified. The brief is text for an agent; `answer-json`
+at 80 lines, and the paths of up to 23 more ranked files. Its first line always
+says the result is a navigation aid, not an answer, and must be verified. The brief is text for an agent; `answer-json`
 stays the default format and the machine surface that `explore-summary`,
 `verify-targets`, and the eval runner read. `--format brief` implies
 `--show-observability` and, when neither `--depth` nor `--detail` is given,
@@ -4631,6 +4631,8 @@ call, bounded deterministic symbol search, source-text ranking, source
 call-site expansion, filename fallback, and compact `task-expand` output into:
 - `answer[]`: ranked graph/symbol/source-backed candidate files, symbols, areas, call-site files, and next-step targets
 - `navigation_hints[]`: low-confidence investigation hints, including filename-only fallback candidates and suggested searches
+- `more_files[]`: paths the graph-free source search ranked 9th to 25th, best first; absent when there are none
+- `documents[]`: at most two documentation passages (`path`, `line`, `end_line`) that ranked below the hints; absent when there are none
 - `excluded[]`: out-of-scope areas or candidates
 - `ambiguous[]`: low-confidence or missing-anchor cases
 - `subsystems[]`: ranked subsystem lanes for ambiguous Surface/Flow tasks, including role, confidence, concrete `token_subsystems`, top verification targets, paths, signals, and missing-coverage warnings; broad auth/token requests use this to separate ingress/proxy, backend validation, and provider/OIDC/audit-style token systems before trusting a flat file ranking

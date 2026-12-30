@@ -255,3 +255,21 @@ fn heavy_commands_without_a_slot_count_against_the_pool() {
     assert_eq!(count(&[heavy, other], &[31]), 1);
     assert_eq!(count(&[seen(50, 40_000, 0, "e")], &[]), 6);
 }
+
+#[test]
+fn a_script_in_a_folder_with_a_space_keeps_its_name() {
+    let folder = "/Volumes/T7/Application Support/Aethyme";
+    let name = |command: String| label(&command);
+    let script = name(format!("/usr/bin/python3 {folder}/work.py --all"));
+    assert_eq!(script.as_deref(), Some("python work.py"));
+    let program = name(format!("{folder}/target/debug/tool run"));
+    assert_eq!(program.as_deref(), Some("tool"));
+    assert_eq!(name("(python3)".into()), None);
+}
+
+#[test]
+fn short_times_keep_a_decimal() {
+    assert_eq!(words::time(178), "0.2 s");
+    assert_eq!(words::time(9_400), "9.4 s");
+    assert_eq!(words::time(45_000), "45 s");
+}

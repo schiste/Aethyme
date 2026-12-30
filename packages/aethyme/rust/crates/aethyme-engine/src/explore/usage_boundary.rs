@@ -284,6 +284,8 @@ fn build_usage_boundary_response(
         },
         answer: answers,
         navigation_hints: Vec::new(),
+        more_files: Vec::new(),
+        documents: Vec::new(),
         excluded,
         ambiguous,
         subsystems: Vec::new(),

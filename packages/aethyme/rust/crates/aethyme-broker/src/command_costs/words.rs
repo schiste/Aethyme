@@ -9,8 +9,11 @@ pub(crate) fn memory(mib: u64) -> String {
     }
 }
 
-/// `45 s` or `12 min`.
+/// `1.8 s`, `45 s` or `12 min`.
 pub(crate) fn time(ms: u64) -> String {
+    if ms < 10_000 {
+        return format!("{:.1} s", ms as f64 / 1000.0);
+    }
     let seconds = ms.div_ceil(1000);
     if seconds < 120 {
         format!("{seconds} s")

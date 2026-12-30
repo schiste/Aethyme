@@ -7,6 +7,13 @@ const MANAGERS: &[&str] = &["pnpm", "npm", "yarn", "bun", "npx", "cargo", "go", 
 /// or `pnpm db:scratch`. `None` for a process that only starts another.
 /// Anything else on the line is left out: it can hold paths or secrets.
 pub(super) fn label(command: &str) -> Option<String> {
+    // macOS shows an ended process that nobody has waited for as `(name)`.
+    if command.starts_with('(') {
+        return None;
+    }
+    // The process table does not quote, and many paths on a Mac lead through
+    // this folder.
+    let command = command.replace("/Application Support/", "/Application-Support/");
     let mut words = command.split_whitespace();
     let name = base(words.next()?).trim_start_matches('-');
     let words: Vec<&str> = words.collect();

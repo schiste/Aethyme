@@ -83,7 +83,8 @@ pub use graph_free::{
 pub use graph_path::explore_with_intent;
 pub use params::{DISCLOSURE_LEVELS, Detail, DisclosureLevel, ExploreParams, Intent, IntentSource};
 pub use source_fallback::{
-    DEFAULT_SOURCE_SEARCH_BUDGET, DEFAULT_SOURCE_SEARCH_HITS, SourceSearchOptions, SymbolCache,
+    DEFAULT_SOURCE_SEARCH_BUDGET, DEFAULT_SOURCE_SEARCH_HITS, DocumentPassage, SourceSearchOptions,
+    SymbolCache,
 };
 pub use usage_boundary::{UsageBoundaryParams, explore_usage_boundary};
 
@@ -108,6 +109,14 @@ pub struct ExploreResponse {
     pub request: ExploreRequest,
     pub answer: Vec<AnswerItem>,
     pub navigation_hints: Vec<AnswerItem>,
+    /// Paths ranked below the hints by the graph-free source search, best
+    /// first: names to open or rule out, without a span or a reason.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub more_files: Vec<String>,
+    /// Documentation the graph-free source search ranked below the hints:
+    /// at most two passages, never evidence of what the code does.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub documents: Vec<DocumentPassage>,
     pub excluded: Vec<serde_json::Value>,
     pub ambiguous: Vec<serde_json::Value>,
     pub subsystems: Vec<ExploreSubsystem>,
