@@ -137,14 +137,15 @@ Semantic gate selection follows that same split. Path triggers in
 `.aethyme/gates.toml` remain the enforced selection surface for session submit
 and `broker advanced gates run`. A gate marked `explicit_only = true` is never
 selected by path; it runs when named, or under a command that runs every gate:
-`broker advanced gates run --all`, the train or the gate doctor's probe. In this
-repository that is every gate except `local-preflight`. Caller-edge or
-impact-frontier data may only appear as advisory guidance on which gates to run. The `broker advanced gates semantic --session <id>`
-command is the intentionally separate read surface: it walks a deterministic,
-strictly bounded incoming `Calls` frontier and reports explainable
-changed-file → caller-file → suggested-gate chains. Missing, stale, corrupted,
-empty, or truncated graph results remain successful advisory reports and do
-not affect `broker advanced gates run` or submit-time merged-tree gates.
+`broker advanced gates run --all`, the train or the gate doctor's probe. In
+this repository that is every gate except `local-preflight`. Caller-edge or
+impact-frontier data may only appear as advisory guidance on which gates to
+run. The `broker advanced gates semantic --session <id>` command is the
+intentionally separate read surface: it walks a deterministic, strictly bounded
+incoming `Calls` frontier and reports explainable changed-file → caller-file →
+suggested-gate chains. Missing, stale, corrupted, empty, or truncated graph
+results remain successful advisory reports and do not affect `broker advanced
+gates run` or submit-time merged-tree gates.
 
 GitHub workflows start independently of broker submission; see
 [where CI runs](../packages/aethyme/docs/guides/testing.md#where-ci-runs).
