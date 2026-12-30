@@ -9352,3 +9352,23 @@ Measured on Mockup (19,500 cleaned sessions, 42 open) over 11.5 hours of 0.8.293
   pool admits nothing. The code stays `resource_contention`.
 - On macOS, unattended deletion pauses below 20% of memory available, counted
   as `memory_pause_ms` like critical pressure before.
+
+## Finish moves large caches instead of unlinking them (2026-12-30)
+
+Measured on Mockup (0.8.290 to 0.8.298, 353 finishes that kept the checkout):
+216 spent the whole 5 s sweep budget in `finish_kept_worktree_artifact_reclaim`,
+unlinking `node_modules` file by file under the lifecycle claim. In 72 of them
+the next step then renamed what was left into the trash in milliseconds.
+
+- A closed-session pass now unlinks for at most 250 ms in total, then renames
+  what remains of each proved cache into the pool's trash. The host deleter
+  unlinks it later, paced and outside the broker's locks. The proofs before the
+  removal are unchanged. A checkout outside a broker pool, or a refused rename,
+  is unlinked within the removal budget as before.
+- New span `artifact_sweep_closed_session_move` (one per directory moved or
+  refused) and counter `artifact_sweep_closed_session_move_refused`.
+- `artifact_bytes_reclaimed` in the finish report counts the bytes unlinked
+  during `finish` only. The bytes of a moved cache are counted by the deleter,
+  as for a stripped directory.
+- The unlinking itself is moved, not avoided: compare the system time of
+  `finish` rows and of the deleter's rows together.
