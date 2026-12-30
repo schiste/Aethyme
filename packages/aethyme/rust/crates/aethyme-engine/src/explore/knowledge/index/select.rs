@@ -123,45 +123,41 @@ pub(super) fn project_hit(
     q: &str,
 ) {
     let before = c.facts.len();
-    let other = hit.related;
-    let path = hit.path;
-    let historical = hit.historical;
+    let (path, historical, related) = (hit.path, hit.historical, hit.related);
     hydrate(c, scan, hit, text);
+    let Some((first, last, false)) = related else {
+        return;
+    };
     if c.facts.len() != before + 1 {
         return;
     }
-    let item = &c.facts[before].item;
-    if item.text.len() > 140 || item.title.eq_ignore_ascii_case(q) {
+    let runner_up = Hit {
+        path,
+        digest: Vec::new(),
+        first,
+        last,
+        historical,
+        duplicate: false,
+        related: None,
+    };
+    hydrate(c, scan, runner_up, text);
+    if c.facts.len() != before + 2 {
+        c.facts.truncate(before + 1);
         return;
     }
-    if let Some((first, last, false)) = other {
-        // A heading with no substantive text can displace an actionable
-        // passage in the same file. Keep exact titles and literal matches.
+    // A heading with no substantive text can displace an actionable passage in
+    // the same file. Keep exact titles and literal matches.
+    let item = &c.facts[before].item;
+    if item.text.len() <= 140 && !item.title.eq_ignore_ascii_case(q) {
         let words = lexical::terms(q);
         let a = lexical::score(item, q, &words, scan);
-        if a >= 40 {
-            return;
-        }
-        hydrate(
-            c,
-            scan,
-            Hit {
-                path,
-                digest: Vec::new(),
-                first,
-                last,
-                historical,
-                duplicate: false,
-                related: None,
-            },
-            text,
-        );
-        if c.facts.len() == before + 2
-            && lexical::score(&c.facts[before + 1].item, q, &words, scan) > a
-        {
+        if a < 40 && lexical::score(&c.facts[before + 1].item, q, &words, scan) > a {
             c.facts.swap(before, before + 1);
         }
-        c.facts.truncate(before + 1);
+    }
+    if let Some(second) = c.facts.pop() {
+        c.seconds
+            .insert(path.into(), second::Section::new(&second.item));
     }
 }
 

@@ -433,3 +433,33 @@ fn native_history_and_parsing_stay_within_their_bounds() {
     );
     assert_eq!(huge["observability"]["commits"], 0);
 }
+
+/// A document is cited once in the first places; the section that answers is
+/// often its other one.
+#[test]
+fn a_search_names_the_next_best_section_of_a_cited_document() {
+    if !isolated(
+        &name("a_search_names_the_next_best_section_of_a_cited_document"),
+        ALL,
+    ) {
+        return;
+    }
+    let page = "# Pump\n\nThe pump filter is a pump filter: clean the pump filter, then seat the pump filter again and check the pump filter housing for wear before the pump runs.\n\n## Storage\n\nKeep the box dry.\n\n## Warranty\n\nThe filter of the pump is covered for two years.\n";
+    let (_dir, root) = repo(&[
+        ("docs/pump.md", page),
+        ("docs/lamp.md", "# Lamp\n\nA pump has no filter lamp.\n"),
+    ]);
+    let search = run(&root, "pump filter", "search", 5, true).unwrap();
+    let row = |path: &str| {
+        let rows = search["citations"].as_array().unwrap();
+        rows.iter().find(|row| row["path"] == path).unwrap().clone()
+    };
+    let pump = row("docs/pump.md");
+    let spans = [
+        pump["start_line"].as_u64().unwrap(),
+        pump["also"]["start_line"].as_u64().unwrap(),
+    ];
+    assert!(spans.contains(&1) && spans.contains(&9), "{search}");
+    // One section is all this page has.
+    assert!(row("docs/lamp.md").get("also").is_none(), "{search}");
+}
