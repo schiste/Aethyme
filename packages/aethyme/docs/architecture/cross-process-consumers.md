@@ -9081,6 +9081,16 @@ process: it moves from a `rev_parse` child to the `symbolic_ref` and
 `head_commit` keys of `git_read`. The span `knowledge_branch_identity` and the
 variable `AETHYME_KNOWLEDGE_WARM_SCOPE`, which tried that, are gone.
 
+### Knowledge commands read which checkout they are in (2026-12-30)
+
+`aethyme knowledge` now answers `rev-parse --show-toplevel` and
+`--git-common-dir` from the checkout's own files, as the prompt hook does. A
+brief asked each of them four times: for the `[knowledge]` setting, for the
+metrics log, and for the reader. Below the root Git still answers, once per
+process; `knowledge mcp` does not remember answers. No field is new. Expected
+effect: `git_checkout_identity` appears on `knowledge.*` rows and `rev_parse`
+leaves their `git_child_by_subcommand`.
+
 ### The trash deleter no longer finds itself using an entry (2026-12-22)
 
 A single-threaded trash drain opened an entry and then listed the host's open
