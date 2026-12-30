@@ -40,6 +40,8 @@ mod closed_checkout_fixture;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod closed_checkouts;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod closed_session_move;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod cohort_index;
 mod compact_lane;
 mod detached_worker;
