@@ -36,7 +36,10 @@ def run_search(engine: Engine, mode: str, repo: Path, question: str) -> tuple:
     payload, wall, error = call([*command, "--knowledge", "search", "--max-answer-items", "5"], env)
     if not error and "citations" not in payload:
         error = "unsupported"
-    items = [(c["path"], [[c["start_line"], c["end_line"]]]) for c in payload.get("citations") or []]
+    items = [
+        (c["path"], [[s["start_line"], s["end_line"]] for s in (c, c.get("also")) if s])
+        for c in payload.get("citations") or []
+    ]
     index = (payload.get("observability") or {}).get("document_index") or {}
     return items, wall, error, index
 

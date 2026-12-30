@@ -1,5 +1,5 @@
 {
- "source": "devset/results/2026-09-24-main-a520b0ca.json (repo_heads)",
+ "source": "devset/results/2026-09-24-main-a520b0ca.json (repo_heads); django and kubernetes from devset-v3",
  "aliases": {
   "website": [
    "website",
@@ -18,6 +18,8 @@
   "aerie": "23c570afa1371f461599a18238397b17f85a4a8e",
   "blybot": "a240318488eab3e5c7836d34c24fcb93ce283ac3",
   "citogenesis": "ce67dd45c1274486a78fa58c4b9f45544b3aecc9",
+  "django": "9e7cc2b628fe8fd3895986af9b7fc9525034c1b0",
+  "kubernetes": "f28b4c9efbca5c5c0af716d9f2d5702667ee8a45",
   "map-generator": "d23051cf42bdbd7ab36c5c2445a9495e28f1c623",
   "safeskills": "b58a1c3a3f8cb00718bc62e8776f84e68401a041",
   "toolhub-evolved": "bf1a2adcead8cb8b2314bc14788ea2d945a9ebe9",
