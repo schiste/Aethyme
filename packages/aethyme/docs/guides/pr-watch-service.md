@@ -1,6 +1,6 @@
 # PR-watch service planning
 
-Last Updated: 2026-10-25
+Last Updated: 2026-12-30
 
 The built-in service foundation is an explicit read-only macOS launchd plan:
 
@@ -105,7 +105,30 @@ seconds. A recent record can still describe a failed tick. An attempted delivery
 never proves notification; delivery_proven remains false. Status does not poll
 providers or probe user sockets, and never creates service files.
 
-Removal/update remains manual and separately reviewed: stop the exact installed
+`broker_state` says whether the binary the service names still exists. A service
+whose binary is `missing` fails every pass although launchd reports it loaded.
+
+## After an Aethyme update (macOS)
+
+The unit names one exact versioned binary, and an update removes older versions.
+`aethyme update` therefore rebinds each installed service of its installation to
+the version it selected, before that removal, and also repairs one whose version
+is already gone. It verifies the installed manifest and unit as the controls
+above do, builds a new plan with the same repository, interval and Python path,
+and asks launchd whether the service is loaded:
+
+- loaded: unload, replace the files, load again. A pass running at that moment
+  is stopped; a delivery it had claimed becomes due again when the claim expires.
+- not loaded: replace the files only. An update never starts a stopped service.
+- unknown: change nothing.
+
+Each file is replaced by an atomic rename. If one fails, the previous files go
+back and the previous service is loaded again. A service that could not be moved
+keeps its old version on disk and is reported as a warning. When launchd does not
+confirm the reload, the report gives the exact `activate` command. The plan
+digest changes with every rebind: take the new one from `service status`.
+
+Removal remains manual and separately reviewed: stop the exact installed
 service before changing retained files or removing immutable runtime versions.
 The final synthetic red-check-to-session-task scheduler qualification and runtime
 rollout for #887 are still pending. Existing manual monitoring remains separate.

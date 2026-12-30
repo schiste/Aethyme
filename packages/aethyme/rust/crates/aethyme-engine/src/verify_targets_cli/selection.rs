@@ -76,10 +76,15 @@ pub(super) fn collect_candidates(explore: &serde_json::Value) -> Vec<CandidateTa
 
 pub(super) fn select_candidates(
     explore: &serde_json::Value,
-    candidates: Vec<CandidateTarget>,
+    mut candidates: Vec<CandidateTarget>,
     max_targets: usize,
 ) -> Vec<CandidateTarget> {
-    if candidates.len() <= max_targets {
+    // The source search ranks its files by the request's words already.
+    // Counting the same words in each file's one-line reason only undoes that
+    // order; the score below is for the mixed kinds of a graph answer.
+    let ranked_by_search = |candidate: &CandidateTarget| candidate.kind == "source_file";
+    if candidates.len() <= max_targets || candidates.iter().all(ranked_by_search) {
+        candidates.truncate(max_targets);
         return candidates;
     }
 
@@ -105,4 +110,29 @@ pub(super) fn select_candidates(
         }
     }
     selected
+}
+
+#[cfg(test)]
+#[test]
+fn files_ranked_by_the_source_search_keep_their_order() {
+    let answer = |kind: &str| {
+        serde_json::json!({
+            "request": {"raw": "retry delay backoff"},
+            "navigation_hints": [
+                {"kind": kind, "path": "src/a.rs", "reason": "best file"},
+                {"kind": kind, "path": "src/b.rs", "reason": "second file"},
+                {"kind": kind, "path": "src/c.rs", "reason": "retry delay backoff"},
+            ],
+        })
+    };
+    let selected = |kind| {
+        let answer = answer(kind);
+        select_candidates(&answer, collect_candidates(&answer), 2)
+            .into_iter()
+            .map(|candidate| candidate.path)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(selected("source_file"), ["src/a.rs", "src/b.rs"]);
+    // Other kinds are still chosen by how useful they look.
+    assert_eq!(selected("surface_path"), ["src/c.rs", "src/a.rs"]);
 }

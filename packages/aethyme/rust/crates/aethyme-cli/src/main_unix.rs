@@ -196,7 +196,19 @@ fn main_with_args(args: &[String]) -> ExitCode {
             print_version();
             ExitCode::SUCCESS
         }
-        "knowledge" => ExitCode::from(aethyme_broker::cli::run_knowledge(&args[1..])),
+        "knowledge" => {
+            // The repository switch, the metrics log and the reader each ask
+            // which checkout this is. No knowledge command removes a checkout
+            // or closes a session, so its own files may answer, as in a hook.
+            aethyme_broker::CHECKOUT_IDENTITY_FROM_FILES
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            // Below the root Git still answers: once per process, except in
+            // the server, which outlives the state it would remember.
+            if args.get(1).map(String::as_str) != Some("mcp") {
+                aethyme_broker::enable_repository_identity_memory();
+            }
+            ExitCode::from(aethyme_broker::cli::run_knowledge(&args[1..]))
+        }
         "explore" => measured_engine_command(&args, || run_explore(&args[1..])),
         "verify-targets" => run_verify_targets(&args[1..]),
         // Reader sibling of verify-targets over the SAME saved

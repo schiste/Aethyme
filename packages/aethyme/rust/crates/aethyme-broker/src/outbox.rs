@@ -7,9 +7,12 @@
 use crate::{DeliveryCompletion, DeliveryStatus};
 
 mod claim_state;
+mod retirement;
 
 pub(crate) use claim_state::claim_is_current;
 pub(crate) use claim_state::completion_state;
+pub(crate) use retirement::OWNER_SESSION_CLOSED;
+pub(crate) use retirement::retire_closed_session_deliveries;
 
 /// How many times one delivery may be attempted before a retry dead-letters it.
 ///

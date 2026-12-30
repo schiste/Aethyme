@@ -89,7 +89,7 @@ pub(super) fn control_with(
     Ok(
         json!({"schema":"aethyme.pr-watch-service-control/v1", "action":action,
         "plan_digest":plan.digest,"generation":generation,"scheduler_state":scheduler,
-        "operation_result":result,"last_pass":health(&plan.directory,plan.uid,generation,plan.interval_seconds,u64::try_from(now).unwrap_or(u64::MAX)),
+        "operation_result":result,"broker_state":if plan.broker.exists() {"present"} else {"missing"},"last_pass":health(&plan.directory,plan.uid,generation,plan.interval_seconds,u64::try_from(now).unwrap_or(u64::MAX)),
         "provider_polled_by_control":false,"delivery_proven":false}),
     )
 }
