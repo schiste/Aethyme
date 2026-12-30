@@ -5,12 +5,14 @@ from __future__ import annotations
 from .metrics import aggregate
 
 SCOPES = {"all": None, "large": True, "rest": False}
-COLUMNS = ("hit1", "hit3", "hit8", "p3", "ceil", "r8", "mrr", "all8", "all3")
+COLUMNS = ("hit1", "hit3", "hit8", "hit25", "p3", "ceil", "r8", "mrr", "all8", "all3")
 # What a default install runs: knowledge is off unless a repository turns it on, and
 # the document scan and tracked index need their own variables even then (README.md).
 INSTALL = {
     "code": "default",
+    "code-text": "default",
     "doc-explore": "default",
+    "doc-text": "default",
     "doc-scan": "optional",
     "doc-tracked": "optional",
     "brief": "optional",
@@ -34,22 +36,22 @@ def summarize(records: list[dict]) -> list[dict]:
 
 def tables(summary: list[dict]) -> list[str]:
     head = (
-        "| suite | install | repos | engine | n | hit@1 | hit@3 | hit@8 | P@3 | P@3 max"
+        "| suite | install | repos | engine | n | hit@1 | hit@3 | hit@8 | hit@25 | P@3 | P@3 max"
         " | R@8 | MRR | all@8 | all@3 (brief) | median s | p90 s |"
     )
     out = []
     for level, title in (("file", "Right file"), ("lines", "Right lines")):
-        out += [f"## {title}", "", head, "|" + " --- |" * 16]
+        out += [f"## {title}", "", head, "|" + " --- |" * 17]
         for row in summary:
             cells = [row["suite"], INSTALL[row["suite"]], row["scope"], row["label"], str(row["n"])]
             if level in row:
-                never = ("hit8", "r8") if row["suite"] == "brief" else ()
+                never = ("hit8", "hit25", "r8") if row["suite"] == "brief" else ()
                 for metric in COLUMNS:
                     value = None if metric in never else row[level].get(metric)
                     cells.append("n/a" if value is None else f"{value:.3f}")
                 cells += [f"{row['median_s']:.2f}", f"{row['p90_s']:.2f}"]
             else:
-                cells += ["unsupported" if row["unsupported"] else "-"] + [""] * 10
+                cells += ["unsupported" if row["unsupported"] else "-"] + [""] * 11
             out.append("| " + " | ".join(cells) + " |")
         out.append("")
     notes = [

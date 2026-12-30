@@ -21,6 +21,8 @@ def explore(engine: Engine, repo: Path, question: str) -> tuple:
 def ask(engine: Engine, suite: str, repo: Path, clone: Path, question: str) -> tuple:
     if suite in ("code", "doc-explore"):
         return explore(engine, repo, question)
+    if suite in ("code-text", "doc-text"):
+        return search.run_text(engine, repo, question)
     if suite == "brief":
         return search.run_brief(engine, clone, question)
     return search.run_search(engine, suite, repo, question)[:3]
@@ -28,7 +30,7 @@ def ask(engine: Engine, suite: str, repo: Path, clone: Path, question: str) -> t
 
 def run_question(job: dict, suite: str, number: int, question: dict) -> list[dict]:
     """One record per engine. The starting engine rotates so drift hits all alike."""
-    if suite == "code":
+    if suite.startswith("code"):
         truth = HELDOUT.answer_ranges(question["answers"], False)
         # No primary marker means primary (heldout ``answer_is_primary``).
         primary = HELDOUT.answer_ranges(question["answers"], True)
@@ -69,7 +71,7 @@ def run_repo(job: dict) -> list[dict]:
             search.warm_index(engine, job["repo"])
     records = []
     for suite in job["suites"]:
-        questions = job["code"] if suite == "code" else job["documents"]
+        questions = job["code"] if suite.startswith("code") else job["documents"]
         for number, question in enumerate(questions):
             records += run_question(job, suite, number, question)
         print(f"{job['name']}: {suite} done ({len(questions)} questions)", flush=True)

@@ -8,7 +8,7 @@ from aethyme_eval.stats import nearest_rank
 
 DEPTH = 25
 # ``all3`` is ``all8`` for briefs, which return at most three citations.
-METRICS = ("hit1", "hit3", "hit8", "p3", "r8", "mrr", "ceil", "all8", "all3")
+METRICS = ("hit1", "hit3", "hit8", "hit25", "p3", "r8", "mrr", "ceil", "all8", "all3")
 
 
 def overlaps(spans: list, ranges: list) -> bool:
@@ -22,6 +22,7 @@ def scores(flags: list[bool], found: list[int], relevant: int, possible: int) ->
         "hit1": int(0 < rank <= 1),
         "hit3": int(0 < rank <= 3),
         "hit8": int(0 < rank <= 8),
+        "hit25": int(rank > 0),
         "p3": sum(flags[:3]) / 3,
         "r8": sum(found[:8]) / relevant,
         "mrr": 1 / rank if rank else 0.0,

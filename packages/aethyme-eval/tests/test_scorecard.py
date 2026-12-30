@@ -10,7 +10,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scorecard import compare, metrics, pins  # noqa: E402
+from scorecard import compare, metrics, pins, search  # noqa: E402
 
 
 def test_judge_scores_files_and_lines() -> None:
@@ -76,3 +76,30 @@ def test_verify_refuses_a_clone_with_missing_files(tmp_path: Path) -> None:
 
     with pytest.raises(SystemExit, match="1 tracked files are missing"):
         pins.verify(tmp_path, head)
+
+
+def test_text_output_lists_every_file_an_agent_sees() -> None:
+    text = """Explore - a navigation aid
+Subsystems:
+  1. Source locations to verify [navigation_only]
+
+── 1. src/a.rs:3-9 (verified_span; matched: x)
+3  fn a() {}
+  indented source
+
+── 2. src/b.rs (unresolved: missing)
+
+Documentation (may be out of date):
+  docs/a b.md:4-6
+
+Also ranked, best first:
+  src/c.rs:7
+  src/d.rs
+"""
+    assert search.parse_text(text) == [
+        ("src/a.rs", [[3, 9]]),
+        ("src/b.rs", []),
+        ("docs/a b.md", [[4, 6]]),
+        ("src/c.rs", [[7, 7]]),
+        ("src/d.rs", []),
+    ]

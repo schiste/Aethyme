@@ -67,7 +67,7 @@ def compare(old: list[dict], new: list[dict], old_label: str, new_label: str) ->
             for level in ("file", "lines")
             for metric in QUALITY
             if all(metric in old_r[level] and metric in new_r[level] for old_r, new_r in matched)
-            and not (suite == "brief" and metric in ("hit8", "r8"))
+            and not (suite == "brief" and metric in ("hit8", "hit25", "r8"))
         ]
         fell = [f"{r['level']} {r['metric']}" for r in rows if r["verdict"] == "FELL"]
         reasons = [found[suite, label] for found, label in broken if (suite, label) in found]

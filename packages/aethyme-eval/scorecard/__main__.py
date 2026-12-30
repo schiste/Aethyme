@@ -16,7 +16,7 @@ from .engines import parse_engine
 from .runner import run_repo
 
 PACKAGE = Path(__file__).resolve().parent.parent
-SUITES = ("code", "doc-explore", "doc-scan", "doc-tracked", "brief")
+SUITES = ("code", "code-text", "doc-explore", "doc-text", "doc-scan", "doc-tracked", "brief")
 LARGE_FILES = 5000
 
 
@@ -67,7 +67,7 @@ def prepare_jobs(args: argparse.Namespace) -> tuple[list[dict], dict]:
         digest = hashlib.sha256(raw).hexdigest()[:12]
     else:
         print("No --doc-questions file: document search and brief suites are skipped.", file=sys.stderr)
-    suites = [s for s in SUITES if (args.suite is None or s in args.suite) and (s == "code" or documents)]
+    suites = [s for s in SUITES if (args.suite is None or s in args.suite) and (s.startswith("code") or documents)]
     names = sorted({q["repo"] for q in code + documents})
     if unknown := set(args.repo) - set(names):
         raise SystemExit(f"unknown --repo: {', '.join(sorted(unknown))}")

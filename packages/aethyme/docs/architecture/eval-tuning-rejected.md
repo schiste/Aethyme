@@ -170,6 +170,8 @@ first or the first three places.
 | Credit a section with its parent headings | At most one more question of 54. |
 | Prefer another section instead of showing a second | -2 to +2 points on the document index, interval across zero. |
 | Order the 512 sampled documents by README and docs first | Covers 38 instead of 36 of 54 questions, no change in right lines. |
+| Better line selection in a file: real end lines, no in-file Rust tests, no comment lines | Alone and combined on 165 questions: at most +1.8 points at right lines, interval from 0. |
+| Skip reading files whose text cannot hold a request word | Same answers, but only 20% of files skipped and 10% to 20% less time on three of the four largest repositories, none on the fourth. 40% to 80% of their files do hold a word of the question, so a perfect filter would gain little more. |
 
 **What to do instead.** Files that share few words with the question are not
 found by reweighting the same words. Showing a second section of a document

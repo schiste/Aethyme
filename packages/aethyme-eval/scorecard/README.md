@@ -53,13 +53,14 @@ local paths.
 | --- | --- | --- |
 | `code` | `../devset` | `explore`, scored as `../heldout/run.py` does |
 | `doc-explore` | private document set | the same `explore` |
+| `code-text`, `doc-text` | the same two sets | `explore --format brief`: only what its text shows |
 | `doc-scan` | private document set | `explore --knowledge search`, no index |
 | `doc-tracked` | private document set | the same with the tracked index |
 | `brief` | private document set | `knowledge brief` over a mechanical catalogue |
 
 ### Default or optional
 
-`code` and `doc-explore` are **default**: plain `explore`. The other suites are
+`code`, `doc-explore` and their `-text` forms are **default**: plain `explore`. The other suites are
 **optional**. Knowledge reading is off unless a repository sets
 `[knowledge] enabled` (`aethyme-broker/src/knowledge_switch.rs`), and even then
 `explore --knowledge search` scans documents only with
@@ -77,7 +78,7 @@ A release without `--knowledge search` or `knowledge brief` is reported as
 A result is right for "file" when its path is an accepted answer, and for
 "lines" when a line range it returned also overlaps an accepted range.
 
-- **hit@1, hit@3, hit@8:** share of questions with a right result that high.
+- **hit@1, hit@3, hit@8, hit@25:** share of questions with a right result that high.
 - **P@3:** right results among the first three, divided by 3.
 - **P@3 max:** the best P@3 possible. A question with one answer file cannot
   exceed 0.333, so read P@3 against this column.
