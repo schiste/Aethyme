@@ -103,11 +103,21 @@ pub(super) fn render_execution(report: &UpdateExecutionReport, json: bool) -> Re
         for outcome in &report.gc_service_refresh {
             let uuid = outcome["repository_uuid"].as_str().unwrap_or("unknown");
             let result = outcome["outcome"].as_str().unwrap_or("unknown");
+            // Only the GC services report without naming themselves.
+            let name = match outcome["service"].as_str() {
+                Some(service) => service.to_string(),
+                None => format!("GC service {uuid}"),
+            };
             match outcome["error"].as_str() {
-                Some(error) => println!("  Warning: GC service {uuid}: {result}: {error}"),
-                None => println!("  GC service {uuid}: {result}"),
+                Some(error) => println!("  Warning: {name}: {result}: {error}"),
+                None => println!("  {name}: {result}"),
             }
-            if let Some(bundle) = outcome["kept_bundle"].as_str() {
+            if let Some(next) = outcome["next_action"].as_str() {
+                println!("  Next for {name}: {next}");
+            }
+            if let Some(bundle) = outcome["kept_bundle"].as_str()
+                && outcome["service"].is_null()
+            {
                 println!(
                     "  Kept runtime bundle {bundle} for GC service {uuid} ({result}): launchd may still run it; the next update or `aethyme broker gc service refresh` releases it"
                 );
