@@ -179,7 +179,7 @@ impl HostResourceCoordinator {
         }
         let lease = load_lease(&tx, "lease_id", &lease_id)?
             .ok_or_else(|| HostResourceError::LeaseNotFound(lease_id.clone()))?;
-        wait_queue::record_skips(&tx, &ahead, &demands)?;
+        wait_queue::record_skips(&tx, &ahead, &demands, &lease_id)?;
         if own.is_some() {
             wait_queue::delete_waiter(&tx, &request.request_id, None)?;
         }

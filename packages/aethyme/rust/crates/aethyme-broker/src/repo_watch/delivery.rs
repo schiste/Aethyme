@@ -14,6 +14,11 @@ impl Broker {
     ) -> Result<Option<RepositoryDeliveryEnvelope>, BrokerOpError> {
         let conn = self.store().connection_mut();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::outbox::retire_closed_session_deliveries(
+            &tx,
+            crate::outbox::OutboxTable::Repository,
+            now_ms,
+        )?;
         let row_id: Option<i64> = tx
             .query_row(
                 &format!(

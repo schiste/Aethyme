@@ -189,7 +189,9 @@ aethyme broker advanced deliveries list --adapter my-adapter --all --json
 
 Paused and stopped watches are not polled. Stopped and completed watches are
 terminal. A closed owner session causes an active watch to pause on its next
-explicit poll rather than delivering into an abandoned worktree.
+explicit poll rather than delivering into an abandoned worktree. What the watch
+had already queued is retired too: those deliveries become `failed` with
+`owner_session_closed` on that poll or on the next claim, and are never sent.
 
 To uninstall automation, disable and remove the host timer/service first, then
 stop its watches. There is no Aethyme background process to uninstall. Broker

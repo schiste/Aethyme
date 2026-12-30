@@ -69,11 +69,21 @@ impl Broker {
         };
         let owner_closed = self.store().session(watch.session_id)?.status.is_closed();
         if owner_closed {
-            self.store().connection().execute(
-                "UPDATE repository_watches SET status = 'paused', last_error_code = 'owner_session_closed', updated_at = ?2 WHERE id = ?1",
-                params![watch.id, now_ms],
+            let tx = self
+                .store()
+                .connection_mut()
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE repository_watches SET status = 'paused', last_error_code = ?3, updated_at = ?2 WHERE id = ?1",
+                params![watch.id, now_ms, crate::outbox::OWNER_SESSION_CLOSED],
             )?;
-            result.error_code = Some("owner_session_closed".into());
+            crate::outbox::retire_closed_session_deliveries(
+                &tx,
+                crate::outbox::OutboxTable::Repository,
+                now_ms,
+            )?;
+            tx.commit()?;
+            result.error_code = Some(crate::outbox::OWNER_SESSION_CLOSED.into());
             return Ok(result);
         }
         let next = now_ms + watch.poll_interval_seconds as i64 * 1_000;
