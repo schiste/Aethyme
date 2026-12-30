@@ -277,9 +277,15 @@ The CLI-only `--format brief` projection for knowledge search and
 search-batch returns a version 1 JSON object with operation, revision,
 advisory_only, safe_to_use_as_answer, ci_narrowing, cache, requested,
 completed, columns and results. Each result includes incomplete,
-timed_out and spans ordered as path, start_line, end_line, title and
-status. Null ranges or timings indicate unavailable information.
+timed_out and spans ordered as path, start_line, end_line, title, status
+and also. Null ranges or timings indicate unavailable information.
 The default response and public reader are unchanged.
+
+A citation of a native document in a `search` may carry `also`
+(`start_line`, `end_line`, `title`): the next best section of that document,
+never overlapping the cited one. It does not count towards the limit, and its
+text is not repeated. In the brief projection it is `[start_line, end_line]`
+or null. It is absent when no other section matches the request.
 
 ## Automatic knowledge delivery counts
 

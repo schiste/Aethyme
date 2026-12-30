@@ -233,6 +233,12 @@ pub(super) fn observed(
         if f.item.fields.contains_key("gap") {
             row["status"] = json!("disputed");
         }
+        if op == "search"
+            && f.origin == "native"
+            && let Some(second) = second::of(c, index, &q, &native_terms)
+        {
+            row["also"] = json!(second);
+        }
         row["basis"] = json!(basis);
         row["excerpt"] = json!(
             (if (c.scan.indexed && f.origin == "native")
