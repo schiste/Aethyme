@@ -4,6 +4,24 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.301] - 2026-12-30
+
+Explore finds code by the names an agent guesses, and a small built-in model orders the results by meaning.
+
+### Added
+
+- **`aethyme explore --words "<likely names>"`**: names you guess the code uses, searched beside the question. (#2887) Questions often describe code in words the code does not contain. On 121 questions in 14 repositories, the two files a brief prints include the right one for 86% with guessed names, against 50% in 0.8.300. The generated guidance and the skill ask agents for 4 to 8 names, and a brief without them suggests a second search.
+
+### Changed
+
+- **Explore orders the files it finds with a small embedding model built into the binaries.** (#2887) It needs no index, download or network, and adds about 0.02 s. Without guessed names, the two printed files include the right one for 58% instead of 50%. Both binaries grow by 4.5 MB. The model is derived from `minishlab/blink-code-16M-int8` (MIT).
+- `navigation_hints[]` in answer-json is no longer sorted by `evidence.score`: its order merges several rankings. (#2887)
+
+### Internal
+
+- Pull request tests run in eight parts instead of six: 8.8 instead of 11.5 minutes on one run each. (#2887)
+- The log of search ideas that did not help records commit messages, one-line file descriptions and naming unmatched words. (#2887)
+
 ## [0.8.300] - 2026-12-30
 
 Explore finds CI pipelines and shared scripts, and the import map of main stays fresh without the pull request watch service.
