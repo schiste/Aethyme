@@ -1,7 +1,8 @@
 //! Bounded, read-only content search when no trustworthy graph is available.
 //!
 //! The repository's files (tracked plus untracked-but-not-ignored, as Git
-//! reports them) are searched in full for the request's meaningful terms and
+//! reports them, hidden paths left out except shared tooling folders such as
+//! `.github/`) are searched in full for the request's meaningful terms and
 //! ranked by BM25F (see [`bm25f`]) over the file name, directory names,
 //! definition names from the on-demand symbol index, code lines and comment
 //! lines, scaled by a generic path role (source over tests, docs, vendored

@@ -24,6 +24,23 @@ written with them carry `"origin": "devset-v1"`, and the 62 added on
 the 42 added on 2026-12-30 on large repositories carry `"origin":
 "devset-v3"` (both below).
 
+## Shared tooling questions
+
+`tooling-questions.jsonl` holds 24 more questions over ten of these
+repositories, written on 2026-12-30. Their answers are in folders such as
+`.github/`, `.husky/` and `.storybook/`. None of the 165 questions has an
+answer there, so for months nothing showed that Explore could not see those
+folders. The file is separate so that results on the 165 stay comparable:
+
+```bash
+python3 -m scorecard run --questions devset/tooling-questions.jsonl --suite code --suite code-text ...
+```
+
+| Brief answer, 24 questions | 0.8.299 | With shared folders read | And pipelines ranked as code |
+| --- | --- | --- | --- |
+| Right file first | 4% | 17% | 54% |
+| Right file listed | 17% | 54% | 92% |
+
 ## Composition
 
 | Repo | Language | Tracked files | Questions |

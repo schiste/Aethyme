@@ -111,6 +111,15 @@ const CODE_EXTENSIONS: &[&str] = &[
     "clj", "ml", "fs", "r", "pl", "pm", "groovy", "gradle", "astro", "asm", "s", "zig", "jl",
     "elm", "nim", "ps1", "fish", "hx", "glsl", "hlsl", "metal", "wgsl",
 ];
+/// Folders whose YAML files are pipelines: steps and conditions that run, so
+/// code rather than settings. Issue forms and bot settings sit elsewhere.
+const PIPELINE_DIRS: &[&str] = &[
+    ".github/workflows/",
+    ".github/actions/",
+    ".gitlab/ci/",
+    ".circleci/",
+    ".buildkite/",
+];
 const LOCK_FILES: &[&str] = &[
     "package-lock.json",
     "yarn.lock",
@@ -166,7 +175,10 @@ pub(super) fn classify(path: &str) -> Classified {
         PathRole::Docs
     } else if has_dir(EXAMPLE_DIRS) {
         PathRole::Example
-    } else if is_code {
+    } else if is_code
+        || (matches!(extension, "yml" | "yaml")
+            && PIPELINE_DIRS.iter().any(|dir| lower.starts_with(dir)))
+    {
         PathRole::Source
     } else if CONFIG_EXTENSIONS.contains(&extension) {
         PathRole::Config
@@ -203,6 +215,11 @@ mod tests {
         assert_eq!(classify("docs/design/cache.md").role, PathRole::Docs);
         assert_eq!(classify("README.md").role, PathRole::Docs);
         assert_eq!(classify("config/settings.yaml").role, PathRole::Config);
+        // A pipeline runs; the settings of a bot beside it do not.
+        for pipeline in [".github/workflows/ci.yml", ".circleci/config.yml"] {
+            assert_eq!(classify(pipeline).role, PathRole::Source);
+        }
+        assert_eq!(classify(".github/dependabot.yml").role, PathRole::Config);
         assert_eq!(classify("src/latest.py").role, PathRole::Source);
         assert_eq!(classify("src/CacheTest.java").role, PathRole::Test);
         assert!(classify("legacy/cache.py").retired);

@@ -941,6 +941,36 @@ fn the_listing_leaves_out_hidden_paths_and_flags_sparse_files() {
 }
 
 #[test]
+fn shared_tooling_folders_are_searched_and_other_hidden_paths_are_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let soon = || Instant::now() + Duration::from_secs(60);
+    for path in [
+        ".github/scripts/prune.sh",
+        ".github/.env",
+        ".github/.cache/x.sh",
+        ".claude/skills/x.md",
+        ".husky",
+        "sub/.github/y.sh",
+        "src/a.rs",
+    ] {
+        write(repo, path, "x\n");
+    }
+    let expected = [".github/scripts/prune.sh", "src/a.rs"];
+    let mut walked = Vec::new();
+    assert!(walk(repo, repo, soon(), &mut walked));
+    walked.sort();
+    assert_eq!(walked, expected);
+
+    git(repo, &["init", "-q"]);
+    git(repo, &["add", "-A"]);
+    let GitListing::Listed(listed, None) = git_listing(repo, soon(), None, Population::All) else {
+        panic!("not listed")
+    };
+    assert_eq!(listed, expected);
+}
+
+#[test]
 fn the_walk_skips_hidden_entries_and_stops_at_the_deadline() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
