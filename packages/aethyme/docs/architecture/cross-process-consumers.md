@@ -9473,3 +9473,18 @@ stops showing the retired rows; no schema or envelope changed.
 - The `resource_contention` reason of such a request can add "commands outside
   the queue use the memory of N unit(s)". No code, field or stored lease
   changes, and an older `aethyme` ignores the file.
+
+## Rehearsal of a queue rule
+
+- New host state file `heavy-commands.json`, written by the memory watcher when
+  a recorded command ends: rows of `repository`, `command`, `recent_mib` (last
+  five peaks) and `last_heavy_ms`. A row leaves after seven days without a run
+  of 1 GB. Reader: the hook before a shell command.
+- New host state log `queue-rehearsal.jsonl`, written by that hook when the
+  command is on the list and not already going through `resources run`:
+  `at_ms`, `repository`, `command`, `usually`. It never changes the hook's
+  answer. The older half of the log goes at 4 MiB. Phase span
+  `hook_queue_rehearsal`: the list was not empty, so the command was read.
+- `resources costs --json` adds `queue_rehearsal`: null before the first note,
+  else `ever` and `usually`, each with `heavy`, `light`, `missed`,
+  `already_queued` and `pending`.

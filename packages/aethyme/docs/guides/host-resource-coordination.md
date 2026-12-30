@@ -347,6 +347,17 @@ the most memory. Records stay on this computer and hold program and script
 names, never arguments or inline code. `AETHYME_MEMORY_GUARD=off` also stops
 the measuring, because it stops the watcher from being started.
 
+#### Rehearsal Of A Queue Rule
+
+Aethyme does not send commands to the queue by itself. To learn whether it
+could, it notes which commands it would have sent because they used 1 GB or more
+in this repository within the last week. Nothing is refused and the agent hears
+nothing. `resources costs` compares the notes with what the commands then used:
+how many were rightly chosen, chosen for nothing, or missed. It tries two rules:
+one recent heavy run is enough, or at least half of the last five recorded runs
+were heavy. Short, small runs are not recorded, so the second rule can
+overestimate how often a command is heavy.
+
 ### Compare A Script Before And After A Change
 
 ```sh
