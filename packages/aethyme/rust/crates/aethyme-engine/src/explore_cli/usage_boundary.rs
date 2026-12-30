@@ -67,7 +67,7 @@ pub(super) fn run_usage_boundary(
             };
             print_graph_unavailable(
                 probe,
-                request,
+                (request, ""),
                 ("usage_boundary_query", "explicit"),
                 (status, reason),
                 detail,

@@ -269,6 +269,7 @@ fn strong_fallback_envelope_reports_the_rule_but_stays_navigation_only() {
         "test",
         "missing",
         "fixture".into(),
+        "",
     );
     // Promotion is off (GRAPH_FREE_ANSWER_PROMOTION): the rule's verdict is
     // measured, not acted on.
@@ -618,6 +619,16 @@ fn hit_count_is_configurable_and_ranking_is_deterministic() {
     );
     assert_eq!(full.hints.len(), 40);
     assert!(!full.truncated);
+    // The order depends on how many files are described, the same number up
+    // to the length of the printed list.
+    let full = inspect_with(
+        root,
+        "cache",
+        &SourceSearchOptions {
+            max_hits: LISTED_FILES,
+            ..options()
+        },
+    );
     assert_eq!(
         serde_json::to_value(&three.hints).unwrap(),
         serde_json::to_value(&full.hints[..3]).unwrap()
@@ -1075,4 +1086,34 @@ fn documentation_below_the_hints_is_reported_with_its_lines() {
     assert_eq!((found[0].line, found[0].end_line), (3, 3));
     // A document that is a hint already is not repeated.
     assert!(search(8).is_empty());
+}
+
+#[test]
+fn guessed_words_find_a_file_the_question_does_not_describe() {
+    let repo = fixture();
+    write(
+        repo.path(),
+        "src/net/pacing.py",
+        "class TokenBucket:\n    def acquire(self):\n        self.tokens -= 1\n",
+    );
+    let question = "Where do we wait before we contact the server a second time?";
+    let plain = inspect_with(repo.path(), question, &options());
+    assert!(!targets(&plain).contains(&"src/net/pacing.py"));
+    let guessed = SourceSearchOptions {
+        words: "TokenBucket acquire compute_retry_delay".into(),
+        ..options()
+    };
+    let result = inspect_with(repo.path(), question, &guessed);
+    let found = targets(&result);
+    for path in ["src/net/pacing.py", "src/net/backoff.py"] {
+        assert!(found[..4].contains(&path), "{found:?}");
+    }
+    // A merged ranking names no file twice and is never answer-safe.
+    let mut all = found.clone();
+    all.extend(result.more_files.iter().map(String::as_str));
+    assert_eq!(all.iter().collect::<HashSet<_>>().len(), all.len());
+    assert!(!result.answer_safety.safe);
+    // Words alone are a search too.
+    let only = inspect_with(repo.path(), "", &guessed);
+    assert!(targets(&only)[..2].contains(&"src/net/pacing.py"));
 }

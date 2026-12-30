@@ -92,9 +92,9 @@ fn ready_pull_requests_run_scoped_read_only_regressions() {
         "needs: [scope, rust]",
         "needs.scope.outputs.rust == 'true'",
         "fail-fast: false",
-        "shard: [1, 2, 3, 4, 5, 6]",
+        "shard: [1, 2, 3, 4, 5, 6, 7, 8]",
         "test-like-ci.sh --from-archive",
-        r#"--partition "hash:${{ matrix.shard }}/6""#,
+        r#"--partition "hash:${{ matrix.shard }}/8""#,
         r#"--selection "$selection""#,
     ] {
         assert!(tests.contains(required), "missing {required}");

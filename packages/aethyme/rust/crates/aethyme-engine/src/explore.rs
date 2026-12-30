@@ -59,6 +59,7 @@ mod filename_match;
 mod graph_free;
 mod graph_path;
 pub mod knowledge;
+mod model;
 mod observability;
 mod params;
 mod path_role;

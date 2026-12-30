@@ -7,3 +7,5 @@ packages/aethyme-eval/benchmarks/*/results/** linguist-generated
 
 # Embedded with include_str!, which keeps the bytes of the checkout.
 packages/aethyme/rust/crates/aethyme-enhance/src/agents/broker_reference.md text eol=lf
+packages/aethyme/rust/crates/aethyme-engine/src/explore/model/vocabulary.txt text eol=lf linguist-generated
+packages/aethyme/rust/crates/aethyme-engine/src/explore/model/vectors.bin binary

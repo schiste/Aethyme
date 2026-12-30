@@ -17,7 +17,7 @@ mod usage_boundary;
 
 use std::path::PathBuf;
 
-use flags::{has_flag, has_flag_value, read_option};
+use flags::{has_flag, has_flag_value, read_option, read_options};
 use output::{emit, print_graph_unavailable};
 use usage_boundary::run_usage_boundary;
 
@@ -208,11 +208,12 @@ pub fn run(args: &[String]) -> ExploreCliOutcome {
         return ExploreCliOutcome::BadUsage(format!("--repo path is not a directory: {repo_str}"));
     }
 
+    let words = read_options(args, "--words").join(" ");
     let probe = Probe::start(&repo);
     if !has_flag(args, "--use-graph") {
         return print_graph_unavailable(
             probe,
-            &request,
+            (&request, &words),
             (intent.as_str(), intent_source.as_str()),
             (TEXT_SEARCH_STATUS, TEXT_SEARCH_REASON.to_string()),
             detail_enum,
@@ -228,7 +229,7 @@ pub fn run(args: &[String]) -> ExploreCliOutcome {
         Ok(response) => emit(probe, format, &request, &response),
         Err(explore::ExploreError::GraphUnavailable { status, reason }) => print_graph_unavailable(
             probe,
-            &request,
+            (&request, &words),
             (intent.as_str(), intent_source.as_str()),
             (status, reason),
             detail_enum,

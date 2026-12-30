@@ -445,6 +445,7 @@ fn the_graph_free_envelope_keeps_only_what_the_profile_asks_for() {
             "auto",
             "missing",
             "no store".into(),
+            "",
         );
         serde_json::to_value(project_graph_free_output(response, detail, show)).unwrap()
     };

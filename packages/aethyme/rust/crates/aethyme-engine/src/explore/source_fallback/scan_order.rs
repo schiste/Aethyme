@@ -10,39 +10,34 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rayon::prelude::*;
 
 use super::super::path_role;
-use super::super::query_terms::{QueryTerms, may_contain, split_identifier, token_matches};
+use super::super::query_terms::{Term, may_contain, split_identifier, token_matches};
 use super::role_wants::RoleWants;
 
 /// Listing positions, most promising path first. A path's promise is the
 /// ranking weight of its role, multiplied by one plus the number of request
 /// terms its file name matches. Ties keep listing order.
-fn by_promise(paths: &[String], query: &QueryTerms, wants: RoleWants) -> Vec<usize> {
+fn by_promise(paths: &[String], terms: &[Term], wants: RoleWants) -> Vec<usize> {
     let mut order = paths
         .par_iter()
         .enumerate()
-        .map(|(position, path)| (promise(path, query, wants), position))
+        .map(|(position, path)| (promise(path, terms, wants), position))
         .collect::<Vec<_>>();
     order.par_sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     order.into_iter().map(|(_, position)| position).collect()
 }
 
-fn promise(path: &str, query: &QueryTerms, wants: RoleWants) -> f64 {
+fn promise(path: &str, terms: &[Term], wants: RoleWants) -> f64 {
     let classified = path_role::classify(path);
     let weight = wants.weight(classified.role, classified.retired);
     let file_name = path.rsplit('/').next().unwrap_or(path);
     let stem = file_name.split('.').next().unwrap_or(file_name);
     let lower = stem.to_ascii_lowercase();
     // Most names hold no term, so the substring check spares splitting them.
-    if !query
-        .terms
-        .iter()
-        .any(|term| may_contain(&lower, &term.stem))
-    {
+    if !terms.iter().any(|term| may_contain(&lower, &term.stem)) {
         return weight;
     }
     let parts = split_identifier(stem);
-    let named = query
-        .terms
+    let named = terms
         .iter()
         .filter(|term| parts.iter().any(|part| token_matches(part, &term.stem)))
         .count();
@@ -54,13 +49,13 @@ fn promise(path: &str, query: &QueryTerms, wants: RoleWants) -> f64 {
 /// the ordered list between workers would start most of them far down it.
 pub(super) fn scan_all<T: Send>(
     paths: &[String],
-    query: &QueryTerms,
+    terms: &[Term],
     wants: RoleWants,
     scan: impl Fn(&str) -> T + Sync,
 ) -> Vec<T> {
     let order = {
         let _span = crate::phase_spans::span("explore_scan_order");
-        by_promise(paths, query, wants)
+        by_promise(paths, terms, wants)
     };
     let next = AtomicUsize::new(0);
     (0..order.len())
@@ -71,6 +66,7 @@ pub(super) fn scan_all<T: Send>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::query_terms::QueryTerms;
     use super::*;
 
     #[test]
@@ -84,7 +80,7 @@ mod tests {
         ]
         .map(String::from);
         let query = QueryTerms::parse("Where is the retry delay computed?");
-        let order = by_promise(&paths, &query, RoleWants::of(&query));
+        let order = by_promise(&paths, &query.terms, RoleWants::of(&query));
         let ordered = order.iter().map(|&at| paths[at].as_str());
         assert_eq!(
             ordered.collect::<Vec<_>>(),
@@ -107,7 +103,7 @@ mod tests {
         let query = QueryTerms::parse("Where is the retry delay computed?");
         // Every worker may hold one path when the budget of 100 runs out.
         let budget = AtomicUsize::new(0);
-        let read = scan_all(&paths, &query, RoleWants::of(&query), |path| {
+        let read = scan_all(&paths, &query.terms, RoleWants::of(&query), |path| {
             (budget.fetch_add(1, Ordering::SeqCst) < 100).then(|| path.to_string())
         });
         assert_eq!(read.len(), paths.len(), "every path is offered once");

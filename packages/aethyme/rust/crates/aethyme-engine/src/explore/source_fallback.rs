@@ -12,7 +12,7 @@
 //! The search is bounded by wall time, not by a file count, reads the most
 //! promising paths first (see [`scan_order`]) and reports whether it finished. Results are lexical navigation hints, never evidence
 //! of callers or impact closure.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -34,6 +34,7 @@ use role_wants::RoleWants;
 
 mod document;
 mod documents;
+mod fused;
 mod git_listing;
 mod inspect;
 mod line_kind;
@@ -43,10 +44,12 @@ mod path_match;
 mod report;
 mod safety;
 mod scan;
+mod source_text;
 mod windows;
 use document::{document, field_lengths};
 pub use documents::DocumentPassage;
 use documents::best_documents;
+use fused::fuse;
 use git_listing::{git_listing, visible, walk};
 pub(super) use inspect::inspect_with;
 use line_kind::{is_comment_line, is_definition_line, is_import_line, mask_weight};
@@ -54,6 +57,7 @@ use passages::best_passages;
 use path_match::{part_matches, path_parts};
 pub(super) use safety::answer_safety;
 use scan::scan_file;
+use source_text::{Source, read_source};
 use windows::{best_symbol, best_window};
 
 /// Files larger than this are treated as data, not source, and skipped.
@@ -107,6 +111,9 @@ pub struct SourceSearchOptions {
     /// Wall-time budget for listing, reading, parsing and ranking.
     pub budget: Duration,
     pub symbol_cache: SymbolCache,
+    /// Names the caller guesses the code uses (empty: none). They are searched
+    /// on their own and the two rankings are merged (see [`fuse`]).
+    pub words: String,
 }
 
 #[derive(Default)]
@@ -272,6 +279,7 @@ fn typed_line_references_preserve_range_and_singleton_shapes() {
     );
 }
 
+#[derive(Default)]
 struct Ranked {
     hints: Vec<AnswerItem>,
     more_files: Vec<String>,
@@ -279,7 +287,9 @@ struct Ranked {
     signals: Vec<HitSignal>,
 }
 
-fn rank(query: &QueryTerms, files: &[ScannedFile], max_hits: usize) -> Ranked {
+/// Rank `files`. The first `max_hits` are the hints; `described` of the ranked
+/// files, at least that many, get one built.
+fn rank(query: &QueryTerms, files: &[ScannedFile], max_hits: usize, described: usize) -> Ranked {
     // Field-length averages and idf come from every searched file, not
     // only the ones that match a term (the only ones ranked). Reuse these
     // lengths for matching documents instead of calculating them twice.
@@ -382,7 +392,7 @@ fn rank(query: &QueryTerms, files: &[ScannedFile], max_hits: usize) -> Ranked {
         .collect();
     let hints = scored
         .into_iter()
-        .take(max_hits)
+        .take(described)
         .map(|(score, file, matched, coverage, symbol)| {
             let window = best_window(&file.lines, idf);
             let mut line_refs = Vec::new();
