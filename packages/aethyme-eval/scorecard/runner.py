@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from . import search
+from . import search, text
 from .engines import Engine, load_heldout
 from .metrics import judge
 
@@ -22,7 +22,7 @@ def ask(engine: Engine, suite: str, repo: Path, clone: Path, question: str) -> t
     if suite in ("code", "doc-explore"):
         return explore(engine, repo, question)
     if suite in ("code-text", "doc-text"):
-        return search.run_text(engine, repo, question)
+        return text.run_text(engine, repo, question)
     if suite == "brief":
         return search.run_brief(engine, clone, question)
     return search.run_search(engine, suite, repo, question)[:3]

@@ -10,7 +10,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scorecard import compare, metrics, pins, search  # noqa: E402
+from scorecard import compare, metrics, pins  # noqa: E402
+from scorecard.text import parse_text  # noqa: E402
 
 
 def test_judge_scores_files_and_lines() -> None:
@@ -96,7 +97,7 @@ Also ranked, best first:
   src/c.rs:7
   src/d.rs
 """
-    assert search.parse_text(text) == [
+    assert parse_text(text) == [
         ("src/a.rs", [[3, 9]]),
         ("src/b.rs", []),
         ("docs/a b.md", [[4, 6]]),
