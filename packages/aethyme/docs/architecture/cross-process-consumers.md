@@ -9364,3 +9364,12 @@ Measured on Mockup (19,500 cleaned sessions, 42 open) over 11.5 hours of 0.8.293
 - On 165 development questions the two printed files of 0.8.298 include a right
   one for 24%; the list brings that to 86% for about 1 KB per call. On
   repositories with more than 5,000 files: 20% and 72%.
+
+## Explore points at documentation (2026-12-30)
+
+- `explore --format answer-json` gains the optional `documents[]`, at most two
+  of `{path, line, end_line}`: the best documentation the graph-free source
+  search ranked below its hints. It is separate from `navigation_hints[]`
+  because documentation can be out of date and shows no code. Absent when
+  there is none. It needs no knowledge setting.
+- `--format brief` prints them under `Documentation (may be out of date):`.

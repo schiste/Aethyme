@@ -18,6 +18,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
+use serde::Serialize;
 
 use super::path_role::{self, PathRole};
 use super::query_terms::{
@@ -31,6 +32,7 @@ use listing::Population;
 use role_wants::RoleWants;
 
 mod document;
+mod documents;
 mod git_listing;
 mod inspect;
 mod line_kind;
@@ -42,6 +44,8 @@ mod safety;
 mod scan;
 mod windows;
 use document::{document, field_lengths};
+pub use documents::DocumentPassage;
+use documents::documents;
 use git_listing::{git_listing, visible, walk};
 pub(super) use inspect::inspect_with;
 use line_kind::{is_comment_line, is_definition_line, is_import_line, mask_weight};
@@ -109,6 +113,8 @@ pub(super) struct SourceFallback {
     pub hints: Vec<AnswerItem>,
     /// Paths ranked after the hints, up to [`LISTED_FILES`] in all.
     pub more_files: Vec<String>,
+    /// Documentation that ranked below the hints.
+    pub documents: Vec<DocumentPassage>,
     pub subsystems: Vec<ExploreSubsystem>,
     /// Files whose full content was searched.
     pub scanned_files: usize,
@@ -265,11 +271,14 @@ fn typed_line_references_preserve_range_and_singleton_shapes() {
     );
 }
 
-fn rank(
-    query: &QueryTerms,
-    files: &[ScannedFile],
-    max_hits: usize,
-) -> (Vec<AnswerItem>, Vec<String>, Vec<HitSignal>) {
+struct Ranked {
+    hints: Vec<AnswerItem>,
+    more_files: Vec<String>,
+    documents: Vec<DocumentPassage>,
+    signals: Vec<HitSignal>,
+}
+
+fn rank(query: &QueryTerms, files: &[ScannedFile], max_hits: usize) -> Ranked {
     // Field-length averages and idf come from every searched file, not
     // only the ones that match a term (the only ones ranked). Reuse these
     // lengths for matching documents instead of calculating them twice.
@@ -362,13 +371,15 @@ fn rank(
                 .map(|symbol| split_identifier(&symbol.definition.name).concat()),
         })
         .collect();
+    let below = scored.iter().skip(max_hits);
+    let documents = documents(below.map(|(score, file, ..)| (*score, *file)), wants, idf);
     let more_files = scored
         .iter()
         .take(LISTED_FILES)
         .skip(max_hits)
         .map(|(_, file, ..)| file.path.clone())
         .collect();
-    let items = scored
+    let hints = scored
         .into_iter()
         .take(max_hits)
         .map(|(score, file, matched, coverage, symbol)| {
@@ -465,7 +476,12 @@ fn rank(
             }
         })
         .collect();
-    (items, more_files, signals)
+    Ranked {
+        hints,
+        more_files,
+        documents,
+        signals,
+    }
 }
 
 mod bm25f;

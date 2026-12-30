@@ -4632,6 +4632,7 @@ call-site expansion, filename fallback, and compact `task-expand` output into:
 - `answer[]`: ranked graph/symbol/source-backed candidate files, symbols, areas, call-site files, and next-step targets
 - `navigation_hints[]`: low-confidence investigation hints, including filename-only fallback candidates and suggested searches
 - `more_files[]`: paths the graph-free source search ranked 9th to 25th, best first; absent when there are none
+- `documents[]`: at most two documentation passages (`path`, `line`, `end_line`) that ranked below the hints; absent when there are none
 - `excluded[]`: out-of-scope areas or candidates
 - `ambiguous[]`: low-confidence or missing-anchor cases
 - `subsystems[]`: ranked subsystem lanes for ambiguous Surface/Flow tasks, including role, confidence, concrete `token_subsystems`, top verification targets, paths, signals, and missing-coverage warnings; broad auth/token requests use this to separate ingress/proxy, backend validation, and provider/OIDC/audit-style token systems before trusting a flat file ranking

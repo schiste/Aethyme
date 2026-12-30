@@ -27,11 +27,24 @@ pub(super) fn also_ranked(answer: &Value, printed: &[&str]) -> Vec<String> {
         .collect()
 }
 
-fn span(item: &Value) -> String {
-    let line = |key| {
-        item.pointer("/evidence/line_refs/0")
-            .and_then(|at| at.get(key)?.as_u64())
+/// The documentation passages: each path and the line that names it.
+pub(super) fn documents(answer: &Value) -> Vec<(&str, String)> {
+    let passages = answer.get("documents").and_then(Value::as_array);
+    let named = |at| {
+        let path = Value::get(at, "path")?.as_str()?;
+        Some((path, format!("  {path}{}", lines(at))))
     };
+    passages.into_iter().flatten().filter_map(named).collect()
+}
+
+fn span(item: &Value) -> String {
+    item.pointer("/evidence/line_refs/0")
+        .map(lines)
+        .unwrap_or_default()
+}
+
+fn lines(at: &Value) -> String {
+    let line = |key| at.get(key).and_then(Value::as_u64);
     match (line("line"), line("end_line")) {
         (Some(start), Some(end)) if end > start => format!(":{start}-{end}"),
         (Some(start), _) => format!(":{start}"),
@@ -59,5 +72,11 @@ mod tests {
             ["  b.rs:4-9", "  c.rs:7", "  d.rs"]
         );
         assert!(also_ranked(&serde_json::json!({}), &[]).is_empty());
+
+        let answer = serde_json::json!({
+            "documents": [{"path": "docs/a.md", "line": 3, "end_line": 8}],
+        });
+        let expected = ("docs/a.md", "  docs/a.md:3-8".to_string());
+        assert_eq!(documents(&answer), [expected]);
     }
 }
