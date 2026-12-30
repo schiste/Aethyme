@@ -1,6 +1,6 @@
 # Rejected eval-tuning changes
 
-Last Updated: 2026-05-09
+Last Updated: 2026-12-30
 
 ## Purpose
 
@@ -148,6 +148,32 @@ ceiling*. The fix path is: change the trust/ranking algorithm
 *globally*, validate it on both eval and production traffic, and
 ship if both improve. (We did this in 2026-04 with the dynamic
 trust escalation in `explore.rs:516-523`.)
+
+---
+
+## 2026-12-30 — Search changes that failed their measurement
+
+These were legitimate ideas, not overfitting. They are here so that nobody
+tests them again without a new reason. All were scored on the 123 public
+development questions (54 for documents), choosing any setting on the other
+repositories and scoring it on the one left out. The pass mark, fixed before
+the runs, was about 6 points with an interval above zero and no loss at the
+first or the first three places.
+
+| Idea | Result |
+| --- | --- |
+| Field weight tuning | No setting beat the current weights on held-out repositories. |
+| Reward files that hold more of the question's words | Lost at the first place and the first three at every strength. |
+| Reward files whose folder holds other good results | Small gain where chosen, 3.3 points lost at the first eight held out. |
+| Reward recently changed files | No gain. |
+| Add words learned from the first results (3 or 5 files, 5 or 10 words) | First place fell by 3 to 11 points at every setting; the first eight moved by at most 1. |
+| Credit a section with its parent headings | At most one more question of 54. |
+| Prefer another section instead of showing a second | -2 to +2 points on the document index, interval across zero. |
+| Order the 512 sampled documents by README and docs first | Covers 38 instead of 36 of 54 questions, no change in right lines. |
+
+**What to do instead.** Files that share few words with the question are not
+found by reweighting the same words. Showing a second section of a document
+already found did pass (+15 to +17 points); a random second section gained 2.4.
 
 ---
 
