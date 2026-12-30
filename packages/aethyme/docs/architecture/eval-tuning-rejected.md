@@ -172,10 +172,14 @@ first or the first three places.
 | Order the 512 sampled documents by README and docs first | Covers 38 instead of 36 of 54 questions, no change in right lines. |
 | Better line selection in a file: real end lines, no in-file Rust tests, no comment lines | Alone and combined on 165 questions: at most +1.8 points at right lines, interval from 0. |
 | Skip reading files whose text cannot hold a request word | Same answers, but only 20% of files skipped and 10% to 20% less time on three of the four largest repositories, none on the fourth. 40% to 80% of their files do hold a word of the question, so a perfect filter would gain little more. |
+| Move results up when the main import map links them to other results | 2026-12-30, 117 questions on the 13 repositories the map can read, offline over the first 25 results. Right file first falls from 36% to 32% at the lightest weight tried and to 14% at the heaviest; no weight improves any figure beyond noise. |
+| Insert files that import the first results | Same questions, five settings: nothing gained, right file in 25 down 1 to 3 points. The first three results are imported by the right file in 1 of the 12 questions that miss it. |
 
 **What to do instead.** Files that share few words with the question are not
 found by reweighting the same words. Showing a second section of a document
 already found did pass (+15 to +17 points); a random second section gained 2.4.
+The import map answers a different question, "what uses this file": read it
+with `aethyme graph related <path>` once a file is known.
 
 ---
 
