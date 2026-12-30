@@ -250,6 +250,16 @@
         "packages/aethyme/scripts/"
       ]
     },
+    "document_area-ci-triggers_RZ6158D2CR": {
+      "paths": [
+        ".github/workflows/pr-regression.yml",
+        ".github/workflows/oss-ci.yml",
+        ".github/workflows/aethyme-gates.yml",
+        ".github/workflows/macos-suite.yml",
+        ".github/scripts/pr-regression.py",
+        ".github/scripts/check-macos-suite.sh"
+      ]
+    },
     "document_area-proof-gate_RBFVSZ4WTB": {
       "paths": [
         "packages/aethyme/rust/crates/aethyme-broker/src/cli/proof_check.rs",
