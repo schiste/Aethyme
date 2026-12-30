@@ -296,6 +296,14 @@ Usage:
       and time taken, by command, with suggestions to make them cheaper. <text>
       keeps the commands whose name contains it; --days defaults to 7 (0 for
       all), --limit to 20, and --all includes other repositories.
+  aethyme broker resources measure [--label <name>] -- <command> [args...]
+      Run a command and report its time, processor time and memory next to the
+      last run with the same label, to compare a script before and after a
+      change. Its output and exit status pass through; the report goes to
+      stderr. A script that appends a name to the file $AETHYME_MEASURE_MARKS
+      starts a phase, measured on its own.
+  aethyme broker resources measure [--label <name>] [--limit <n>] [--json]
+      List this repository's measurements, newest last.
   aethyme broker resources memory [resume] [--json]
       Show how much memory is available and which agent-started processes the
       memory guard has paused. `resume` continues all of them now and keeps

@@ -334,6 +334,28 @@ the most memory. Records stay on this computer and hold program and script
 names, never arguments or inline code. `AETHYME_MEMORY_GUARD=off` also stops
 the measuring, because it stops the watcher from being started.
 
+### Compare A Script Before And After A Change
+
+```sh
+aethyme broker advanced resources measure --label import -- python3 import.py
+# change the script, then run the same line again
+aethyme broker advanced resources measure --label import --json   # all runs
+```
+
+The command's output and exit status pass through, and the report goes to
+stderr. It compares with the last run of that label that succeeded in this
+repository. A script can name its phases, each measured on its own, by adding
+lines to a file:
+
+```sh
+[ -z "$AETHYME_MEASURE_MARKS" ] || echo "load data" >> "$AETHYME_MEASURE_MARKS"
+```
+
+Phases are accurate to about a quarter of a second. Memory is read on macOS
+only. `measure` takes no slot: put heavy work in the queue around it, as in
+`resources run --units 3 --wait 30m -- aethyme broker advanced resources
+measure --label import -- python3 import.py`.
+
 ## Prepare Dependencies For Isolated Worktrees
 
 A worktree is a bare checkout. It has no `node_modules/`, no `.venv/`, and no

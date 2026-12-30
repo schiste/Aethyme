@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 mod binding;
 mod caller;
+mod descendants;
 mod foreign;
 mod holder_queries;
 mod kinfo_retries;
