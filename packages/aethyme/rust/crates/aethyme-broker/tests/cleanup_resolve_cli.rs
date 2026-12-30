@@ -458,6 +458,39 @@ fn a_stale_digest_is_refused_and_nothing_moves() {
     );
 }
 
+/// The checkout is archived and gone by the time the event is written, so a
+/// failed write is a warning beside the result, not a failure without it.
+#[test]
+fn a_finished_resolve_is_reported_when_its_event_cannot_be_written() {
+    let tmp = repo();
+    let (id, worktree) = dirty_closed_session(tmp.path());
+    let reviewed = plan(tmp.path(), &id);
+    rusqlite::Connection::open(aethyme_broker::broker_db_path(tmp.path()).unwrap())
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_archived BEFORE INSERT ON events
+             WHEN NEW.kind = 'broker.cleanup.archived'
+             BEGIN SELECT RAISE(FAIL, 'injected event failure'); END;",
+        )
+        .unwrap();
+
+    let applied = apply(tmp.path(), &id, reviewed["digest"].as_str().unwrap());
+
+    assert!(applied.status.success(), "{applied:?}");
+    let report = json(&applied);
+    assert_eq!(report["worktree_removed"], true, "{report}");
+    assert!(!worktree.exists());
+    let archive = PathBuf::from(report["archive"].as_str().unwrap());
+    assert!(archive.is_dir(), "{report}");
+    let stderr = String::from_utf8_lossy(&applied.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "warning: aethyme could not record the recovery archive of session {id}: "
+        )) && stderr.contains("injected event failure"),
+        "{stderr}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_permission_mode_change_after_review_invalidates_the_plan() {

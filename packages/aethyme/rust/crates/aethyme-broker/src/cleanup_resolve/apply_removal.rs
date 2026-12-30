@@ -568,11 +568,17 @@ impl Broker {
             "worktree_removed": worktree_removed,
         })
         .to_string();
-        self.store().append_event(
+        // The archive exists and the checkout may be gone: an error here would
+        // report that as a failure and withhold where the archive is.
+        let recorded = self.store().append_event(
             crate::events::BROKER_CLEANUP_ARCHIVED,
             Some(session_id),
             Some(&payload),
-        )?;
+        );
+        crate::warn_unrecorded(
+            &format!("record the recovery archive of session {session_id}"),
+            recorded,
+        );
         Ok(CleanupResolveOutcome {
             plan,
             archive,

@@ -2853,6 +2853,8 @@ Older archive schemas remain readable and verifiable.
 A successful command can still return `worktree_removed: false`; inspect
 `cleanup_error` and preserve the reported archive path. The event
 `broker.cleanup.archived` records archive creation, independently of removal.
+When that record cannot be written the command warns on stderr and still
+reports the archive and the removal.
 Clean sessions whose HEAD is ancestry-proven in a delivery target, live sessions
 and adopted sessions are refused by the public planner. Other clean sessions
 are reported as `unproven_provenance`: recovery does not distinguish pending
