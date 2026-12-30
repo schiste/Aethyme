@@ -312,7 +312,7 @@ fn a_refused_pin_leaves_the_environment_unpinned() {
 }
 
 /// Rewrite what the store says `component` started.
-fn record_identity(fixture: &Fixture, env_id: &str, component: &str, identity: &str) {
+pub(crate) fn record_identity(fixture: &Fixture, env_id: &str, component: &str, identity: &str) {
     let store = rusqlite::Connection::open(fixture.state.join("environments.db")).unwrap();
     let changed = store
         .execute(

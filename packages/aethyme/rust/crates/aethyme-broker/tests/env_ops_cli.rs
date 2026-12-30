@@ -9,6 +9,8 @@
 mod builds;
 #[path = "env_ops_cli/commands.rs"]
 mod commands;
+#[path = "env_ops_cli/containers.rs"]
+mod containers;
 #[path = "env_ops_cli/failures.rs"]
 mod failures;
 #[path = "env_ops_cli/fixture.rs"]

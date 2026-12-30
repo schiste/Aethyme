@@ -490,9 +490,22 @@ args = ["sleep", "300"]
     let driver = driver_for(ctx.component.runtime);
     let first = driver.start(&ctx).unwrap();
     assert_eq!(driver.observe(&ctx, &first), Observation::Alive);
+    let ComponentIdentity::Containers { ids, .. } = &first else {
+        panic!("{first:?}");
+    };
+    let engine_run = |args: &[&str]| engine.run(args, harness.worktree.path(), &BTreeMap::new());
+    engine_run(&["exec", &ids[0], "touch", "/kept"]).unwrap();
     driver.stop(&ctx, &first).unwrap();
-    driver.destroy(&ctx, Some(&first)).unwrap();
+
+    // A second start is the same container, with what it wrote.
+    let again = driver.start(&ctx).unwrap();
+    assert_eq!(again, first);
+    engine_run(&["exec", &ids[0], "ls", "/kept"]).unwrap();
+
+    // It is found and removed without a record of it.
+    driver.destroy(&ctx, None).unwrap();
     assert_eq!(driver.observe(&ctx, &first), Observation::Gone);
+    driver.destroy(&ctx, Some(&first)).unwrap();
 }
 
 #[test]

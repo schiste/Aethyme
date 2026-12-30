@@ -1,6 +1,6 @@
 # Area notes: environments
 
-Last Updated: 2026-12-24
+Last Updated: 2026-12-30
 
 ## Signalling processes
 
@@ -21,6 +21,24 @@ Proof: `environments/drivers_tests.rs` `an_unproven_identity_is_never_signalled`
 
 Detail: `environments/identity/observation.rs`,
 `environments/drivers/process.rs`.
+
+## Finding a component's container
+
+A container's name is no proof of ownership: start or remove a container found
+by name only when all three `aethyme.*` labels name this environment and
+component.
+
+Area: `aethyme-broker/src/environments/drivers/container.rs` and
+`drivers/container_lookup.rs`.
+
+- A stopped container keeps its name and data, so waking or restarting starts
+  it again instead of running a new one. It keeps the variables it was created
+  with; destroy the environment to pass new ones.
+- Destroy looks the container up even without a usable record. It asks no
+  engine when there is neither a record nor the env file `start` writes first.
+
+Proof: `tests/env_ops_cli/containers.rs`; on a real engine,
+`environments/drivers_tests.rs` `container_conformance_when_an_engine_is_enabled`.
 
 ## Shared environments
 
