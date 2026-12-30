@@ -6,6 +6,8 @@ use std::path::Path;
 
 /// What the watcher saw of agents' commands.
 pub(super) const COSTS: &str = "command-costs.jsonl";
+/// Commands that a rule would have sent to the queue.
+pub(super) const REHEARSAL: &str = "queue-rehearsal.jsonl";
 /// About 15,000 commands. The older half goes when it is reached.
 const LIMIT: usize = 4 * 1024 * 1024;
 

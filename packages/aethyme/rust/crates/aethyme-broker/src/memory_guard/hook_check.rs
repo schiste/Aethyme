@@ -17,6 +17,7 @@ pub(crate) fn before_command(event: &serde_json::Value) -> Option<Verdict> {
     }
     let command = event.get("tool_input")?.get("command")?.as_str()?;
     service::ensure_running();
+    crate::command_costs::rehearse(event, command);
     let verdict = verdict(command, thresholds::available_pct()?);
     match verdict {
         Some(Verdict::Refuse(_)) => {

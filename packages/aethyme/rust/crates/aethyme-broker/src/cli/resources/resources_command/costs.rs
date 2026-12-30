@@ -1,8 +1,8 @@
 //! `resources costs`: what agents' commands used.
 
 use super::*;
-use crate::command_costs::CommandSummary;
 use crate::command_costs::words::{memory, time};
+use crate::command_costs::{CommandSummary, Score};
 
 pub(super) fn resources_costs(parsed: &Parsed) -> Result<(), UsageError> {
     if parsed.positional.len() > 2 {
@@ -16,10 +16,16 @@ pub(super) fn resources_costs(parsed: &Parsed) -> Result<(), UsageError> {
     let total = rows.len();
     let limit = parsed.limit.and_then(|limit| usize::try_from(limit).ok());
     rows.truncate(limit.unwrap_or(20));
+    let rehearsal = crate::command_costs::queue_rehearsal(days, parsed.all);
     if parsed.json {
         out!(
             "{}",
-            serde_json::json!({ "days": days, "commands_total": total, "commands": rows })
+            serde_json::json!({
+                "days": days,
+                "commands_total": total,
+                "commands": rows,
+                "queue_rehearsal": rehearsal,
+            })
         );
         return Ok(());
     }
@@ -34,7 +40,24 @@ pub(super) fn resources_costs(parsed: &Parsed) -> Result<(), UsageError> {
     if total > rows.len() {
         out!("{} more: raise --limit", total - rows.len());
     }
+    if let Some(rehearsal) = rehearsal {
+        out!("Rehearsal of a queue rule. Nothing is refused; if commands were sent to the queue");
+        print_score("after one recent heavy run:", &rehearsal.ever);
+        print_score(
+            "when half of the recent runs were heavy:",
+            &rehearsal.usually,
+        );
+    }
     Ok(())
+}
+
+fn print_score(rule: &str, score: &Score) {
+    out!(
+        "  {rule} {} rightly, {} for nothing, {} heavy ones missed",
+        score.heavy,
+        score.light,
+        score.missed
+    );
 }
 
 fn print_row(row: &CommandSummary, everywhere: bool) {

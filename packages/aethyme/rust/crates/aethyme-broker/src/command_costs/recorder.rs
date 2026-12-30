@@ -1,7 +1,7 @@
 //! Following commands from reading to reading.
 
 use super::readings::{Reading, running_commands};
-use super::{CommandCost, feedback, log, place, unqueued};
+use super::{CommandCost, feedback, heavy, log, place, unqueued};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -41,6 +41,7 @@ impl Recorder {
                 "record a command's cost",
                 log::append(directory, log::COSTS, &cost),
             );
+            crate::warn_unrecorded("learn a heavy command", heavy::learn(directory, &cost));
             if let Some(note) = note {
                 let left = feedback::leave(directory, agent_pid, &note);
                 crate::warn_unrecorded("leave a note about a command's cost", left);

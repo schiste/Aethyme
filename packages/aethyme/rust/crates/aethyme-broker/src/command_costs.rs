@@ -7,6 +7,8 @@
 //! - [`Recorder`] turns readings of the process table into finished commands;
 //! - [`feedback`] hands an agent a note when one of its commands was expensive;
 //! - [`report`] summarises the records by command;
+//! - [`rehearse`] notes which commands a rule would send to the shared queue,
+//!   without refusing any, and [`queue_rehearsal`] says how often it was right;
 //! - [`measure`] runs one command and measures it closely, for a comparison
 //!   before and after a change.
 //!
@@ -16,6 +18,7 @@
 mod advice;
 mod children;
 mod feedback;
+mod heavy;
 mod label;
 mod log;
 mod measure;
@@ -23,6 +26,8 @@ mod measurements;
 mod place;
 mod readings;
 mod recorder;
+mod rehearsal;
+mod rehearsal_report;
 mod report;
 mod unqueued;
 pub(crate) mod words;
@@ -30,12 +35,16 @@ pub(crate) mod words;
 #[cfg(test)]
 mod measure_tests;
 #[cfg(test)]
+mod rehearsal_tests;
+#[cfg(test)]
 mod tests;
 
 pub(crate) use feedback::take_for_caller as take_feedback;
 pub(crate) use measure::measure;
 pub(crate) use measurements::{Measurement, Phase, history, keep};
 pub(crate) use recorder::Recorder;
+pub(crate) use rehearsal::rehearse;
+pub(crate) use rehearsal_report::{Score, queue_rehearsal};
 pub(crate) use report::{CommandSummary, report};
 
 /// One finished command.
