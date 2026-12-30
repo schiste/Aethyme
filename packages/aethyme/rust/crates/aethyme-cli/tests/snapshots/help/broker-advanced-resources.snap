@@ -15,6 +15,11 @@ exit: 0
       the MCP server trees of agents idle at least --idle-hours (exact PIDs
       re-verified just before each signal; never the agent). Dry run by
       default; an agent may need a restart to regain its servers.
+  aethyme broker advanced resources costs [<text>] [--days <n>] [--limit <n>] [--all] [--json]
+      Show what the shell commands agents ran here used: memory, processor time
+      and time taken, by command, with suggestions to make them cheaper. <text>
+      keeps the commands whose name contains it; --days defaults to 7 (0 for
+      all), --limit to 20, and --all includes other repositories.
   aethyme broker advanced resources memory [resume] [--json]
       Show how much memory is available and which agent-started processes the
       memory guard has paused. `resume` continues all of them now and keeps

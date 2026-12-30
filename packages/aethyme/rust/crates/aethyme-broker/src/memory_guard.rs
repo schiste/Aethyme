@@ -33,6 +33,7 @@ mod watcher;
 mod tests;
 
 pub(crate) use hook_check::{Verdict, before_command};
+pub(crate) use processes::host_memory_mib;
 pub(crate) use status::{Status, resume_all, status};
 pub(crate) use thresholds::{BUSY_BELOW_PCT, EXHAUSTED_BELOW_PCT, STOP_BELOW_PCT, available_pct};
 pub(crate) use watcher::watch;

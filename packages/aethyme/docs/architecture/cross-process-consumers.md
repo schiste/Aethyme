@@ -9392,3 +9392,22 @@ pauses the watch. Both outboxes follow the rule. A live claim and the queue of a
 watch paused by a person are left alone. Each batch records one event,
 `delivery.retired`, with `outbox`, `count` and `error_code`. `deliveries list`
 stops showing the retired rows; no schema or envelope changed.
+
+## Command costs and agent feedback (2026-12-30)
+
+- The memory watcher also measures every shell command an agent runs (macOS),
+  at each of its looks at the process table (1 to 3 s). A command that ended is
+  one line of `command-costs.jsonl` in the host state directory: `ended_ms`,
+  `repository` (main checkout), `command`, `largest`, `largest_mib`,
+  `peak_mib`, `processes`, `cpu_ms`, `wall_ms`, `queued`. Names are the program
+  and script only. A command under 256 MiB, 2 s of processor time and 10 s is
+  not recorded. The older half of the log goes at 4 MiB.
+- `command-feedback/<agent pid>` in the same directory holds up to two notes
+  for that agent. The hook after a tool call takes the file and adds it to the
+  agent's context. Phase span `hook_command_feedback`: a note waited for some
+  agent, so the process table was read.
+- New: `resources costs [<text>] [--days <n>] [--limit <n>] [--all] [--json]`,
+  a read view that records no command metric. JSON: `days`, `commands_total`,
+  `commands[]` with `command`, `repository`, `runs`, `queued_runs`,
+  `usual_peak_mib`, `highest_peak_mib`, `usual_cpu_ms`, `total_cpu_ms`,
+  `usual_wall_ms`, `last_ended_ms`, `largest`, `suggestions[]`.

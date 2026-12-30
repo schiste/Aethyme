@@ -51,7 +51,7 @@ pub(super) fn large_agent_processes(paused: &[Paused]) -> Vec<Candidate> {
 
 /// The memory installed in this host.
 #[cfg(unix)]
-pub(super) fn host_memory_mib() -> Option<u64> {
+pub(crate) fn host_memory_mib() -> Option<u64> {
     // SAFETY: `sysconf` takes no pointers and only reads configuration.
     let (pages, size) = unsafe {
         (
@@ -64,6 +64,6 @@ pub(super) fn host_memory_mib() -> Option<u64> {
 }
 
 #[cfg(not(unix))]
-pub(super) fn host_memory_mib() -> Option<u64> {
+pub(crate) fn host_memory_mib() -> Option<u64> {
     None
 }
