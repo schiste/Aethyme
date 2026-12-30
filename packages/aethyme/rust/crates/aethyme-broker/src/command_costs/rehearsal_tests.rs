@@ -60,6 +60,8 @@ fn a_rehearsal_is_scored_by_what_the_commands_used() {
     let mut queued = run("build", 4_000, 3 * hour);
     queued.queued = true;
     let costs = [
+        // Ran a minute before the first note, so nobody missed it.
+        run("other", 3_000, hour - 61_000),
         run("pytest", 2_000, hour),
         run("pytest", 500, 2 * hour),
         queued,
@@ -80,5 +82,5 @@ fn a_rehearsal_is_scored_by_what_the_commands_used() {
         already_queued: 1,
         pending: 1,
     };
-    assert_eq!(score(&rows, &costs, 9 * hour + 1), expected);
+    assert_eq!(score(&rows, &costs, hour - 1_000, 9 * hour + 1), expected);
 }

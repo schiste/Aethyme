@@ -7,6 +7,8 @@ use std::collections::BTreeSet;
 
 /// A run starts at most this long after its hook: a person may be asked first.
 const STARTS_WITHIN_MS: i64 = 120_000;
+/// The clock of a process start and ours may differ a little.
+const CLOCK_MS: i64 = 2_000;
 /// A younger command without a record may still run.
 const PENDING_MS: i64 = 30 * 60_000;
 
@@ -49,11 +51,11 @@ pub(crate) fn queue_rehearsal(days: i64, everywhere: bool) -> Option<QueueRehear
     let since = since.max(rows.first()?.at_ms);
     rows.retain(|row| row.at_ms >= since && wanted(&row.repository));
     let mut costs: Vec<CommandCost> = log::load(&directory, log::COSTS);
-    costs.retain(|run| started(run) >= since - STARTS_WITHIN_MS && wanted(&run.repository));
+    costs.retain(|run| wanted(&run.repository));
     let usual: Vec<Rehearsed> = rows.iter().filter(|row| row.usually).cloned().collect();
     Some(QueueRehearsal {
-        ever: score(&rows, &costs, now),
-        usually: score(&usual, &costs, now),
+        ever: score(&rows, &costs, since, now),
+        usually: score(&usual, &costs, since, now),
     })
 }
 
@@ -61,12 +63,12 @@ fn started(run: &CommandCost) -> i64 {
     run.ended_ms - i64::try_from(run.wall_ms).unwrap_or(0)
 }
 
-pub(super) fn score(rows: &[Rehearsed], costs: &[CommandCost], now: i64) -> Score {
+/// Runs from before `since` do not count: nothing was rehearsed for them.
+pub(super) fn score(rows: &[Rehearsed], costs: &[CommandCost], since: i64, now: i64) -> Score {
     let mut score = Score::default();
     let mut matched = BTreeSet::new();
     for row in rows {
-        // The clock of a process start and ours may differ a little.
-        let window = row.at_ms - 2_000..row.at_ms + STARTS_WITHIN_MS;
+        let window = row.at_ms - CLOCK_MS..row.at_ms + STARTS_WITHIN_MS;
         let run = costs.iter().enumerate().find(|(at, run)| {
             run.command == row.command
                 && run.repository == row.repository
@@ -90,7 +92,12 @@ pub(super) fn score(rows: &[Rehearsed], costs: &[CommandCost], now: i64) -> Scor
     score.missed = costs
         .iter()
         .enumerate()
-        .filter(|(at, run)| run.peak_mib >= HEAVY_MIB && !run.queued && !matched.contains(at))
+        .filter(|(at, run)| {
+            started(run) >= since - CLOCK_MS
+                && run.peak_mib >= HEAVY_MIB
+                && !run.queued
+                && !matched.contains(at)
+        })
         .count();
     score
 }
