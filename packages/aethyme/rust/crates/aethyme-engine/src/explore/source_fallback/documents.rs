@@ -18,7 +18,7 @@ pub struct DocumentPassage {
 /// The best passages among `ranked` files and their scores, compared with
 /// each other only: the weight that places documentation below source is
 /// divided out.
-pub(super) fn documents<'a>(
+pub(super) fn best_documents<'a>(
     ranked: impl Iterator<Item = (f64, &'a ScannedFile)>,
     wants: RoleWants,
     idf: &[f64],

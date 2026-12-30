@@ -45,7 +45,7 @@ mod scan;
 mod windows;
 use document::{document, field_lengths};
 pub use documents::DocumentPassage;
-use documents::documents;
+use documents::best_documents;
 use git_listing::{git_listing, visible, walk};
 pub(super) use inspect::inspect_with;
 use line_kind::{is_comment_line, is_definition_line, is_import_line, mask_weight};
@@ -372,7 +372,7 @@ fn rank(query: &QueryTerms, files: &[ScannedFile], max_hits: usize) -> Ranked {
         })
         .collect();
     let below = scored.iter().skip(max_hits);
-    let documents = documents(below.map(|(score, file, ..)| (*score, *file)), wants, idf);
+    let documents = best_documents(below.map(|(score, file, ..)| (*score, *file)), wants, idf);
     let more_files = scored
         .iter()
         .take(LISTED_FILES)
