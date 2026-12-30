@@ -227,7 +227,7 @@
       "id": "requirement_semantic-gate-boundary_MVS53PG3DW",
       "kind": "requirement",
       "language": "en",
-      "last": 149,
+      "last": 147,
       "path": "docs/aethyme-local-agent-broker.md",
       "references": [
         "broker-submit",
@@ -723,11 +723,21 @@
       "first": 7,
       "id": "document_area-gates-scripts_DWTRZCVYM8",
       "language": "en",
-      "last": 29,
+      "last": 27,
       "path": "packages/aethyme/docs/areas/ci-and-scripts.md",
       "references": [],
       "slug": "area-gates-scripts",
       "title": "Gates and local build scripts"
+    },
+    {
+      "first": 31,
+      "kind": "document",
+      "language": "en",
+      "last": 50,
+      "path": "packages/aethyme/docs/areas/ci-and-scripts.md",
+      "references": [],
+      "slug": "area-ci-triggers",
+      "title": "When GitHub runs the tests"
     },
     {
       "first": 11,
