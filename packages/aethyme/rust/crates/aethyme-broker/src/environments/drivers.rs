@@ -27,6 +27,7 @@ mod compose;
 mod compose_project;
 mod compose_resources;
 mod container;
+mod container_lookup;
 mod container_removal;
 mod context;
 mod context_hooks;

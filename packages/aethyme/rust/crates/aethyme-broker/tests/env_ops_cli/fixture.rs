@@ -262,7 +262,7 @@ impl Fixture {
             .filter(|call| {
                 let words: Vec<&str> = call.split(' ').collect();
                 match words[0] {
-                    "run" | "stop" | "rm" => true,
+                    "run" | "start" | "stop" | "rm" => true,
                     "compose" => ["up", "stop", "down"].iter().any(|v| words.contains(v)),
                     _ => false,
                 }

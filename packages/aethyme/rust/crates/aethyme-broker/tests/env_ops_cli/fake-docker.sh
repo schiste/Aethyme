@@ -1,6 +1,7 @@
 #!/bin/sh
 # A stand-in for `docker`: containers are files under `c/`, one per id, whose
-# content is the compose project that made them (empty for `run`). Every call
+# content is the compose project that made them (empty for `run`). `run` keeps
+# the container's name in `n/<name>` and its labels in `l/<id>`. Every call
 # is appended to `calls`. A `fail-<verb>` file makes that verb fail with its
 # text on stderr.
 d=$(dirname "$0")
@@ -19,15 +20,30 @@ new() {
 }
 case "$1" in
 run)
+    # `fail-half-run` fails after the container exists.
     fail run
+    name=
+    labels=
     while [ $# -gt 0 ]; do
         if [ "$1" = --env-file ]; then
             cp "$2" "$d/env-file"
             ls -l "$2" | cut -c1-10 >"$d/env-mode"
         fi
+        if [ "$1" = --name ]; then name=$2; fi
+        if [ "$1" = --label ]; then
+            labels="$labels${labels:+,}\"${2%%=*}\":\"${2#*=}\""
+        fi
         shift
     done
+    mkdir -p "$d/n" "$d/l"
+    if [ -f "$d/n/$name" ] && [ -f "$d/c/$(cat "$d/n/$name")" ]; then
+        echo "docker: Error response from daemon: Conflict. The container name \"/$name\" is already in use" >&2
+        exit 125
+    fi
     new ""
+    echo "$id" >"$d/n/$name"
+    echo "$labels" >"$d/l/$id"
+    fail half-run
     if [ -f "$d/run-output" ]; then cat "$d/run-output"; else echo "$id"; fi
     ;;
 ps)
@@ -48,6 +64,17 @@ ps)
             ;;
         esac
     done
+    ;;
+container)
+    # `container inspect <name>`
+    fail container-inspect
+    id=$(cat "$d/n/$3" 2>/dev/null)
+    [ -f "$d/c/${id:-none}" ] || { echo "Error response from daemon: No such container: $3" >&2; exit 1; }
+    printf '[{"Id":"%s","Config":{"Labels":{%s}}}]\n' "$id" "$(cat "$d/l/$id")"
+    ;;
+start)
+    fail start
+    [ -f "$d/c/$2" ] || { echo "Error: No such container: $2" >&2; exit 1; }
     ;;
 stop)
     fail stop

@@ -1,5 +1,6 @@
 //! The container runtime.
 
+use super::container_lookup::{find_owned, says_absent};
 use super::{
     ComponentIdentity, ContainerDriver, Driver, DriverContext, mismatched, remove_file_if_present,
 };
@@ -16,6 +17,25 @@ impl Driver for ContainerDriver {
         let image = ctx.component.image.as_deref().ok_or_else(|| {
             DriverError::Unsupported(format!("{} has no image", ctx.component.name))
         })?;
+        // A stopped container keeps its name and its data, so waking or
+        // restarting starts that one; `run` would be refused the name. A
+        // changed declaration destroys the container first.
+        if let Some(id) = find_owned(&engine, ctx)? {
+            append_log(
+                &ctx.log(),
+                &format!(
+                    "[aethyme] {}: {} start {id}\n",
+                    ctx.component.name,
+                    engine.engine.as_str()
+                ),
+            );
+            engine.run(&["start", &id], ctx.cwd(), &BTreeMap::new())?;
+            return Ok(ComponentIdentity::Containers {
+                engine: engine.engine,
+                project: None,
+                ids: vec![id],
+            });
+        }
         let name = ctx.container_name();
         let mut args: Vec<String> = vec!["run".into(), "-d".into(), "--name".into(), name];
         for (key, value) in ctx.labels() {
@@ -99,24 +119,44 @@ impl Driver for ContainerDriver {
         ctx: &DriverContext<'_>,
         identity: Option<&ComponentIdentity>,
     ) -> Result<(), DriverError> {
-        if let Some(ComponentIdentity::Containers { engine, ids, .. }) = identity {
-            let engine = resolve(Some(*engine))?;
-            for id in ids {
-                if self.observe(
-                    ctx,
-                    &ComponentIdentity::Containers {
-                        engine: engine.engine,
-                        project: None,
-                        ids: vec![id.clone()],
-                    },
-                ) != Observation::Gone
-                {
+        let env_file = ctx.directory.join(format!("{}.env", ctx.component.name));
+        let recorded = match identity {
+            Some(ComponentIdentity::Containers {
+                engine,
+                project: None,
+                ids,
+            }) => Some((*engine, ids.as_slice())),
+            // Not ours to act on: the labels below find the container.
+            _ => None,
+        };
+        // `start` writes the env file before it asks for a container, so
+        // without one and without a record there is none to look for, and no
+        // engine is needed to say so.
+        if identity.is_some() || env_file.is_file() {
+            let engine = resolve(recorded.map(|(engine, _)| engine).or(ctx.component.engine))?;
+            for id in recorded.map(|(_, ids)| ids).unwrap_or_default() {
+                let one = ComponentIdentity::Containers {
+                    engine: engine.engine,
+                    project: None,
+                    ids: vec![id.clone()],
+                };
+                if self.observe(ctx, &one) != Observation::Gone {
                     engine.run(&engine.remove_args(id), ctx.cwd(), &BTreeMap::new())?;
+                }
+            }
+            // A container nobody recorded, or one the engine kept.
+            if let Some(id) = find_owned(&engine, ctx)? {
+                engine.run(&engine.remove_args(&id), ctx.cwd(), &BTreeMap::new())?;
+                if find_owned(&engine, ctx)?.is_some() {
+                    return Err(DriverError::Engine(format!(
+                        "container {} still exists after its removal",
+                        ctx.container_name()
+                    )));
                 }
             }
         }
         let cleanup_result = remove_file_if_present(
-            &ctx.directory.join(format!("{}.env", ctx.component.name)),
+            &env_file,
             format!("remove environment secrets for {}", ctx.component.name),
         );
         let hook_result = match &ctx.component.commands.destroy {
@@ -148,9 +188,7 @@ impl Driver for ContainerDriver {
         for id in ids {
             match engine.run(&["inspect", id], ctx.cwd(), &BTreeMap::new()) {
                 Ok(_) => any = true,
-                Err(DriverError::Engine(message))
-                    if message.to_ascii_lowercase().contains("no such")
-                        || message.to_ascii_lowercase().contains("not found") => {}
+                Err(DriverError::Engine(message)) if says_absent(&message) => {}
                 Err(_) => return Observation::Unproven,
             }
         }
