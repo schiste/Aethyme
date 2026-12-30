@@ -205,6 +205,7 @@ pub fn graph_unavailable_response_with(
         answer,
         navigation_hints: hints,
         more_files: std::mem::take(&mut fallback.more_files),
+        documents: std::mem::take(&mut fallback.documents),
         excluded: Vec::new(),
         ambiguous: Vec::new(),
         subsystems,
