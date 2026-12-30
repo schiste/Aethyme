@@ -277,9 +277,15 @@ The CLI-only `--format brief` projection for knowledge search and
 search-batch returns a version 1 JSON object with operation, revision,
 advisory_only, safe_to_use_as_answer, ci_narrowing, cache, requested,
 completed, columns and results. Each result includes incomplete,
-timed_out and spans ordered as path, start_line, end_line, title and
-status. Null ranges or timings indicate unavailable information.
+timed_out and spans ordered as path, start_line, end_line, title, status
+and also. Null ranges or timings indicate unavailable information.
 The default response and public reader are unchanged.
+
+A citation of a native document in a `search` may carry `also`
+(`start_line`, `end_line`, `title`): the next best section of that document,
+never overlapping the cited one. It does not count towards the limit, and its
+text is not repeated. In the brief projection it is `[start_line, end_line]`
+or null. It is absent when no other section matches the request.
 
 ## Automatic knowledge delivery counts
 
@@ -3243,7 +3249,19 @@ loads a unit or replaces differing files. Explicit macOS `service activate` and
 `deactivate` require the installed digest; `status` is read-only. Their
 `aethyme.pr-watch-service-control/v1` result reports scheduler observations and
 optional generation-bound last-pass metadata. Unacknowledged actions exit
-nonzero and report unknown scheduler state; loaded is not a delivery proof. See
+nonzero and report unknown scheduler state; loaded is not a delivery proof.
+
+Changed 2026-12-30: the control result adds `broker_state` (`present` or
+`missing`, whether the binary the service names still exists). `aethyme update`
+now rebinds every installed PR-watch service of its installation to the version
+it selected, before old bundles are removed (span
+`pr_watch_service_refresh_for_update`). Each one appears in the update report's
+`gc_service_refresh` list with `service` (the launchd label),
+`repository_uuid`, `outcome` (`refreshed_and_reloaded`, `refreshed_not_loaded`,
+`refreshed_bootstrap_unconfirmed`, `refresh_failed` or `not_verifiable`),
+`previous_plan_digest`, and when they apply `plan_digest`, `error`,
+`next_action` and `kept_bundle`. The installed plan digest changes, so a caller
+that stored it must read it again before `activate` or `deactivate`. See
 `docs/guides/pr-watch-service.md` for fields, digest construction and limits.
 
 ## Direct-child helper observations (#713)
@@ -4282,6 +4300,7 @@ This setting is a user-facing broker config contract. Changes to its accepted va
 | Rust router `aethyme` (installed with the paired release archive or Homebrew; Cargo remains a contributor fallback) | **Every command is native; there is no delegation path.** Repository deployment and versioned `upgrade plan/apply` migrations use templates and migration logic embedded in the installed router, so they never resolve an Aethyme source root. Canonical deployment records a tracked repository schema; local-only deployment records an ignored schema. `root show/set` remains a legacy developer-compatibility surface, not an installation prerequisite. Explore auto-start spawns the sibling `aethyme-engine-cli` from the same install directory. | If the paired engine binary is missing or version-skewed, explore auto-start fails its sibling check. Broker use fails closed when an enrolled repository schema is missing, incomplete, or newer than the router. If the installed router is absent from PATH, deployed repository wrappers and hooks cannot invoke the product; repository policy itself remains clone-portable. |
 | `aethyme broker advanced resources run`, `aethyme broker advanced console run`, and readers/writers of the host-resource registry (supervised lifecycle hold, 2026-10-18; phase timings, 2026-10-29, #1226) | Request and report JSON stay at schema 1; writable opens atomically migrate the separate SQLite store from v1 to v2. Current read-only clients can still read v1 stores; older binaries fail closed when opening a v2 store. A run persists a generation-bound capacity hold before environment preparation or spawn, uses one-shot request IDs, and clears the hold only after its original and cleanup process groups are observed absent with successful cleanup, or after exact-generation operator reconciliation. Old v1 connections opened before migration remain fenced by SQLite triggers against releasing/reaping held allocations or overbooking held capacity; unused pool headroom remains available. Both run commands add `phase_timings_ms` to JSON reports and `phases_ms` to human output. The map contains wall-clock milliseconds for `resource_acquisition` (including lease wait), `environment_preparation`, `child_spawn`, `child_execution` (including supervision and lease renewal), optional `cleanup_execution`, and `lease_finalization`. Missing phases were not reached or were skipped. `.aethyme/logs/command-metrics.jsonl` records the growing phase map as phases finish, preserving partial timings if a later phase fails; its `duration_ms` remains end-to-end and need not equal their sum. | Consumers must tolerate the additive `phase_timings_ms` field and missing phases. A consumer that uses only the lease-holder PID to reclaim supervised capacity can start a second writer while the child group survives. A client must handle the store-version fence and retained hold by inspecting processes, cleaning exact owned resources, then reconciling the recorded generation. |
 | Waiters on `aethyme broker advanced resources acquire` and `run`, gates with `resource_wait_seconds`, readers of `resources explain --json`, contention JSON, and command metrics, and every binary sharing the host-resource store (fair resource queue, 2026-11-13) | Writable opens add a `resource_waiters` table with `CREATE TABLE IF NOT EXISTS`; the host store version stays 2, so older binaries keep opening and validating the store. A waiting request records one row on first ordinary contention and is served in ticket (arrival) order per capacity pool and exclusive key. A waiter reserves only resources that were contended for it, keeps them for the rest of its wait, and reserves nothing while a conflict is on a TCP port. A request is granted only if its pool has room for the units earlier live waiters reserved plus its own (against the smallest declared limit), and never takes a key an earlier waiter reserved. A request that does not wait is ordered after every live waiter. Rows are removed on grant, non-waitable refusal and timeout; rows whose process is gone, whose deadline passed or whose heartbeat is over two minutes old are ignored at once and deleted by the next acquirer. `explain --json` adds `queue` (schema `aethyme.host-resource-queue/v1`: `queued`, `position`, `enqueued_at`, `waited_ms`, `times_skipped`, `resources[]` with `kind`, `resource`, `waiters_ahead`, `waiters_behind`, `units_ahead`, `units_requested`, `units_allocated`, `limit`, `holders[]`). `acquire --json` and `run --json` contention output add the same `queue` object; `run` waiting events append the position. `list --json` is unchanged; human `list` prints waiters. `.aethyme/logs/command-metrics.jsonl` adds `resource_queue` (`waited_ms`, `attempts`, `poll_ticks`, `queued`, `position_at_enqueue`, `times_skipped`, `reaped_dead_waiters`). | Consumers must tolerate the additive `queue` and `resource_queue` fields. Preparation-cache root initialization and local execution admission now wait up to five seconds in the queue instead of making one attempt. A non-waiting acquire that used to succeed beside a waiter can now fail with retryable `resource_contention`. Older binaries neither read nor write waiter rows, so their polling acquire can still take units an earlier waiter reserved; fairness is complete only once every running process uses a current binary. |
+| Waiters on the host-resource queue and every binary sharing its store (passing, 2026-12-30) | Writable opens add a `resource_queue_passes` table (`ticket`, `lease_id`) with `CREATE TABLE IF NOT EXISTS`; the host store version stays 2. A request may take units an earlier waiter reserved when that waiter still fits in the pool beside the request and beside every running lease recorded as having passed it, and host memory pressure is normal. Request, report and metric schemas are unchanged; `times_skipped` also counts these grants. | A consumer must not read `units_ahead` as units that are certain to be granted first. Older binaries do not pass waiters and do not record their own grants as passes, so a mixed set of binaries can delay a waiter until those leases end. |
 | Readers of retained resource reap diagnostics (introduced 2026-10-21, #765) | `aethyme broker gc reap --json` preserves existing report fields and adds `not_reaped[]` entries with `lease_id` and typed `reason: "not_proven_gone"` when a quarantined candidate’s holder cannot be proven gone. Human output reports the same lease ID and reason. This is diagnostic only: the lease remains quarantined and its allocations stay held; no PID or host path is included. | Consumers must inspect `not_reaped[]` to explain retained candidates. `not_proven_gone` means the process check was inconclusive; it proves neither that the holder is live nor that it is gone. Legacy Rust report and method shapes stay unchanged; detailed callers can request the additive report. |
 | Readers of `aethyme broker gc reap --dry-run --json` (introduced 2026-10-24, #765) | The read-only preview has schema `aethyme.host-resource-reap-preview/v1`, `evaluated_at_ms`, `would_reclaim_capacity_units`, `candidates[]` with lease id, generation, holder PID, capacity units and projected state, and `not_reaped[]` with existing conservative diagnostics. Missing state returns empty without creating the registry; a retained host-resource schema-1 registry is refused without migration. Known managed-storage floors are read in place; schema-3 producer-linked capacity stays fenced. | A preview is observational and never grants removal or signalling authority. Actual reap rechecks live state. Named allocations stay quarantined, supervised holds and unresolved preparation stay fenced, and no process or container is stopped. Existing reap output is unchanged. |
 | Authors of host-resource request JSON and `[[gate.resources]]` tables, waiters on `resources acquire`/`run`, and readers of contention reasons (introduced 2026-11-16) | A `capacity` resource accepts an optional `pressure` field whose only value is `"memory"`. With it, planning reads host memory pressure once per attempt and admits `limit` units at normal, half of `limit` rounded up at warning and 1 unit at critical; a request into a pool with no holder is always admitted. The field is omitted from serialized requests when absent, so digests of existing requests are unchanged; request and report schemas stay version 1 and the store schema is unchanged. A request kept out by pressure is `resource_contention` (waitable) with a reason beginning `host memory pressure is <normal\|warning\|critical>`. | A binary older than the field ignores it and applies the declared limit. A consumer matching contention reasons by exact text sees a new reason for pools that opt in. Holders already running are never affected. |
@@ -9068,6 +9087,16 @@ process: it moves from a `rev_parse` child to the `symbolic_ref` and
 `head_commit` keys of `git_read`. The span `knowledge_branch_identity` and the
 variable `AETHYME_KNOWLEDGE_WARM_SCOPE`, which tried that, are gone.
 
+### Knowledge commands read which checkout they are in (2026-12-30)
+
+`aethyme knowledge` now answers `rev-parse --show-toplevel` and
+`--git-common-dir` from the checkout's own files, as the prompt hook does. A
+brief asked each of them four times: for the `[knowledge]` setting, for the
+metrics log, and for the reader. Below the root Git still answers, once per
+process; `knowledge mcp` does not remember answers. No field is new. Expected
+effect: `git_checkout_identity` appears on `knowledge.*` rows and `rev_parse`
+leaves their `git_child_by_subcommand`.
+
 ### The trash deleter no longer finds itself using an entry (2026-12-22)
 
 A single-threaded trash drain opened an entry and then listed the host's open
@@ -9373,3 +9402,34 @@ Measured on Mockup (19,500 cleaned sessions, 42 open) over 11.5 hours of 0.8.293
   because documentation can be out of date and shows no code. Absent when
   there is none. It needs no knowledge setting.
 - `--format brief` prints them under `Documentation (may be out of date):`.
+
+## Finish moves large caches instead of unlinking them (2026-12-30)
+
+Measured on Mockup (0.8.290 to 0.8.298, 353 finishes that kept the checkout):
+216 spent the whole 5 s sweep budget in `finish_kept_worktree_artifact_reclaim`,
+unlinking `node_modules` file by file under the lifecycle claim. In 72 of them
+the next step then renamed what was left into the trash in milliseconds.
+
+- A closed-session pass now unlinks for at most 250 ms in total, then renames
+  what remains of each proved cache into the pool's trash. The host deleter
+  unlinks it later, paced and outside the broker's locks. The proofs before the
+  removal are unchanged. A checkout outside a broker pool, or a refused rename,
+  is unlinked within the removal budget as before.
+- New span `artifact_sweep_closed_session_move` (one per directory moved or
+  refused) and counter `artifact_sweep_closed_session_move_refused`.
+- `artifact_bytes_reclaimed` in the finish report counts the bytes unlinked
+  during `finish` only. The bytes of a moved cache are counted by the deleter,
+  as for a stripped directory.
+- The unlinking itself is moved, not avoided: compare the system time of
+  `finish` rows and of the deleter's rows together.
+
+## Deliveries of a closed session are retired
+
+Changed 2026-12-30. A pending delivery, or one whose claim expired, becomes
+`failed` with `last_error_code: owner_session_closed` once the session that owns
+its watch is `closed` or `cleaned`. It happens in the transaction of the next
+`deliveries claim` or `deliveries dispatch` for any adapter, and when a poll
+pauses the watch. Both outboxes follow the rule. A live claim and the queue of a
+watch paused by a person are left alone. Each batch records one event,
+`delivery.retired`, with `outbox`, `count` and `error_code`. `deliveries list`
+stops showing the retired rows; no schema or envelope changed.

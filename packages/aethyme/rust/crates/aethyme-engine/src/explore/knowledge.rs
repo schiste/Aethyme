@@ -20,6 +20,7 @@ mod project;
 mod rank;
 pub(crate) use rank::automatic::run as automatic;
 pub mod replay;
+mod second;
 #[cfg(test)]
 mod scan_tests;
 #[cfg(test)]
@@ -45,6 +46,8 @@ struct Catalog {
     incomplete: bool,
     commits: usize,
     excluded: BTreeSet<String>,
+    /// The next best section of a document the index answered from.
+    seconds: BTreeMap<String, second::Section>,
 }
 
 pub(crate) use project::public_ids;

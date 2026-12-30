@@ -18,16 +18,23 @@
 //! the pool has room for what is allocated plus the units reserved by every
 //! earlier live waiter, plus its own (against the smallest limit any of them
 //! declared), and it takes no key an earlier live waiter has reserved.
+//!
+//! **Passing.** Units reserved for a waiter that cannot start yet would sit
+//! idle. A request may take them when every earlier waiter W on the pool still
+//! fits beside it and beside the running leases already granted past W, which
+//! `resource_queue_passes` records. It must also fit now, and host memory must
+//! be normal: under pressure a pool admits less, so W may need it empty.
+//!
 //! Requests that do not wait are ordered after every live waiter.
 //!
 //! **Starvation freedom** (for bundles of pools and keys). The oldest live
 //! waiter W has nobody ahead, so the queue never gates it. While W is not
 //! granted, some resource of its bundle is contended and becomes reserved;
 //! reservations only accumulate, so after at most one event per resource in
-//! its bundle every resource that blocks W is reserved. From then on no later
-//! grant can take a reserved unit or key: a reserved pool's allocation only
-//! falls until W fits and then keeps room for W, and a reserved key is not
-//! granted to anyone else. Holders end in finite time (release, TTL expiry, or
+//! its bundle every resource that blocks W is reserved. From then on the leases
+//! granted past W on a pool, counted together, always leave room for W, so
+//! only the leases that were there before can keep it out, and a reserved key
+//! is not granted to anyone else. Holders end in finite time (release, TTL expiry, or
 //! reclaim of a dead holder), so W is granted; the next waiter becomes the
 //! oldest, and by induction every waiter is served. A bundle that also needs a
 //! TCP port is outside this guarantee while the port is short, because the
@@ -46,6 +53,7 @@ use super::*;
 mod conflicts;
 mod demands;
 mod inventory;
+mod passing;
 mod registration;
 mod report_types;
 mod reservation;
@@ -95,6 +103,11 @@ CREATE TABLE IF NOT EXISTS resource_waiters (
  deadline_at INTEGER NOT NULL,
  heartbeat_at INTEGER NOT NULL,
  times_skipped INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS resource_queue_passes (
+ ticket INTEGER NOT NULL,
+ lease_id TEXT NOT NULL,
+ PRIMARY KEY (ticket, lease_id)
 );
 "#;
 
@@ -292,6 +305,73 @@ mod tests {
         release(&mut c, &big_grant);
         granted(&mut c, &small);
         assert!(waiter_rows(&c).is_empty());
+    }
+
+    fn six(id: &str, units: u32) -> HostResourceRequest {
+        bundle(id, vec![pool("slot", units, 6)])
+    }
+
+    fn with_memory(level: MemoryAdmission, body: impl FnOnce()) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                MEMORY_ADMISSION_OVERRIDE.with(|cell| cell.set(None));
+            }
+        }
+        let _reset = Reset;
+        MEMORY_ADMISSION_OVERRIDE.with(|cell| cell.set(Some(level)));
+        body();
+    }
+
+    #[test]
+    fn a_small_request_uses_idle_units_that_no_earlier_waiter_needs() {
+        with_memory(MemoryAdmission::Normal, || {
+            let temp = tempfile::tempdir().unwrap();
+            let mut c = HostResourceCoordinator::open(&temp.path().join("h.db")).unwrap();
+            let holder = c.acquire(&six("holder", 4)).unwrap();
+            contended(&mut c, &six("big", 4));
+            contended(&mut c, &six("big-too", 4));
+
+            granted(&mut c, &six("small", 2));
+            release(&mut c, &holder);
+            // The one that passed did not delay the first in line.
+            let big = granted(&mut c, &six("big", 4));
+            release(&mut c, &big);
+            granted(&mut c, &six("big-too", 4));
+        });
+    }
+
+    #[test]
+    fn those_that_pass_a_waiter_always_leave_it_room() {
+        with_memory(MemoryAdmission::Normal, || {
+            let temp = tempfile::tempdir().unwrap();
+            let mut c = HostResourceCoordinator::open(&temp.path().join("h.db")).unwrap();
+            let holder = c.acquire(&six("holder", 3)).unwrap();
+            contended(&mut c, &six("big", 4));
+
+            let first = granted(&mut c, &six("first", 2));
+            // One unit is idle, but with it the passers would hold three.
+            contended(&mut c, &six("second", 1));
+            // One that ended no longer counts.
+            release(&mut c, &first);
+            granted(&mut c, &six("second", 1));
+            granted(&mut c, &six("third", 1));
+            contended(&mut c, &six("fourth", 1));
+
+            release(&mut c, &holder);
+            granted(&mut c, &six("big", 4));
+        });
+    }
+
+    #[test]
+    fn nobody_passes_a_waiter_while_memory_is_short() {
+        with_memory(MemoryAdmission::Warning, || {
+            let temp = tempfile::tempdir().unwrap();
+            let mut c = HostResourceCoordinator::open(&temp.path().join("h.db")).unwrap();
+            c.acquire(&six("holder", 4)).unwrap();
+            contended(&mut c, &six("big", 4));
+            contended(&mut c, &six("small", 2));
+        });
     }
 
     #[test]

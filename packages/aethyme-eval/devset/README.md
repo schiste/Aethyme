@@ -1,6 +1,6 @@
 # Development navigation eval
 
-123 navigation questions a developer would ask about fifteen real repositories,
+165 navigation questions a developer would ask about seventeen real repositories,
 each with hand-verified ground truth. Explore is scored against three ripgrep
 baselines with `../heldout/run.py`.
 
@@ -20,8 +20,9 @@ The 25 questions from the first held-out eval (`../heldout/`) were read in full
 during the Phase 3 analysis, so they no longer measure generalization. They
 are included here with `"origin": "heldout-v1-spent"`. The 36 questions
 written with them carry `"origin": "devset-v1"`, and the 62 added on
-2026-09-24 over eight more repositories carry `"origin": "devset-v2"`
-(below).
+2026-09-24 over eight more repositories carry `"origin": "devset-v2"`, and
+the 42 added on 2026-12-30 on large repositories carry `"origin":
+"devset-v3"` (both below).
 
 ## Composition
 
@@ -32,7 +33,7 @@ written with them carry `"origin": "devset-v1"`, and the 62 added on
 | blybot | Python | 175 | 7 (spent) |
 | aerie | Python, shell | 1,108 | 9 |
 | aeptus-product-design | Python, many docs and YAML | 2,961 | 9 |
-| XeenRemastered | C++ (a ScummVM tree); a large-repo stress case | 23,915 | 9 |
+| XeenRemastered | C++ (a ScummVM tree); a large-repo stress case | 23,915 | 16 (7 v3) |
 | website | TypeScript, Astro | 713 | 9 |
 | map-generator | Rust | 130 | 7 (v2) |
 | citogenesis | Rust, YAML | 90 | 5 (v2) |
@@ -41,17 +42,19 @@ written with them carry `"origin": "devset-v1"`, and the 62 added on
 | aegowlg | TypeScript | 190 | 7 (v2) |
 | safeskills | TypeScript, Astro | 180 | 7 (v2) |
 | toolhub-evolved | Python and JavaScript | 607 | 9 (v2) |
-| Mockup | Python and TypeScript (React); a large monorepo | 9,708 | 9 (v2) |
-| **Total** | 15 repos | | **123** |
+| Mockup | Python and TypeScript (React); a large monorepo | 9,708 | 16 (9 v2, 7 v3) |
+| django | Python; public, tag `5.2` | 6,885 | 14 (v3) |
+| kubernetes | Go; public, tag `v1.34.0` | 27,597 | 14 (v3) |
+| **Total** | 17 repos | | **165** |
 
 Tracked-file counts are `git ls-files`; the devset-v2 ones are at the HEADs
 listed below.
 
-By kind over all 123: `where_implemented` 22, `where_change` 22,
-`config_read` 22, `which_file_handles` 21, `concept_to_code` 20, `callers` 16.
-`concept_to_code` is a product-language question whose answer is code. 46 of
-the 123 questions accept more than one file (27 of the first 61, 19 of the
-62 devset-v2 questions).
+By kind over all 165: `where_implemented` 29, `where_change` 29,
+`config_read` 29, `which_file_handles` 28, `concept_to_code` 27, `callers` 23.
+`concept_to_code` is a product-language question whose answer is code. 71 of
+the 165 questions accept more than one file (27 of the first 61, 19 of the
+62 devset-v2 questions, 25 of the 42 devset-v3 ones).
 
 The devset-v1 questions deliberately include three shapes, tagged in `notes`:
 
@@ -106,6 +109,33 @@ repository has moved, recheck the answers before trusting a result.
 
 The target repositories are read-only. The runner only reads them and audits
 `git status` and `.aethyme/` before and after each run.
+
+### devset-v3 (42 questions, 2026-12-30)
+
+Added so that changes on large repositories can be measured: 18 of the
+previous 123 questions were on repositories with more than 5,000 tracked
+files, and 60 of 165 are now. devset-v3 has 7 questions of each of the six
+kinds. One Claude agent wrote them from the source with `git grep` and `sed`;
+no Aethyme or ranking tool ran on them, and none was dropped. A script checked
+that every answer path exists at the pinned commit, that every range fits its
+file and that every question has a primary answer.
+
+The same agent then audited them in a second pass over every cited range, so
+unlike devset-v2 this audit was **not independent**. It changed 15 questions,
+recorded in each one's `audit` string: 7 rewordings (6 where a word matched an
+answer file stem, 1 that admitted answers it did not list), 7 added answers and
+1 range fix.
+
+Pinned commits: django `9e7cc2b628fe` (tag `5.2`), kubernetes `f28b4c9efbca`
+(tag `v1.34.0`), Mockup `5e4be5658cab`, XeenRemastered `139ca214990c`. The two
+public repositories are not expected to exist already; clone them at the pins:
+
+```bash
+git clone --depth=1 --branch 5.2 https://github.com/django/django.git ~/Repositories/django
+git clone --depth=1 --branch v1.34.0 https://github.com/kubernetes/kubernetes.git ~/Repositories/kubernetes
+```
+
+The baseline tables below predate devset-v3 and cover 123 questions.
 
 ## Schema
 
@@ -207,11 +237,11 @@ lines that match the most distinct query terms, for its first 8 files.
 **Comparing two runs.** Use `--compare`, not the unpaired intervals: it pairs
 questions by id and reports an exact McNemar test on the discordant questions
 for each recall, and a paired bootstrap of the reciprocal-rank difference for
-MRR. The minimal detectable paired difference on this set is about **13
-points** of recall at N = 123 (12.6 points: δ = (z₀.₉₇₅ + z₀.₈₀) · √(p_d / N)
-= 2.80 · √(0.25 / 123), for 80% power, α = 0.05, with about a quarter of the
+MRR. The minimal detectable paired difference on this set is about **11
+points** of recall at N = 165 (10.9 points: δ = (z₀.₉₇₅ + z₀.₈₀) · √(p_d / N)
+= 2.80 · √(0.25 / 165), for 80% power, α = 0.05, with about a quarter of the
 questions discordant, as seen here). The same formula gave the earlier ~18
-points at N = 61. On one origin alone it is about 18 points for devset-v2
+points at N = 61, and about 13 at N = 123. On one origin alone it is about 18 points for devset-v2
 (62) and larger for the smaller cuts. A change smaller than that will usually read as noise; do not
 claim it as progress.
 

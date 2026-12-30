@@ -267,6 +267,7 @@ impl Broker {
         }
         let mut removed = Vec::new();
         let mut entries_reclaimed = preparation_entries_reclaimed;
+        let mut direct_allowance_ends = None;
         let mut observed_logical_file_bytes = 0u64;
         let mut bytes_accounting_complete = preparation_bytes_accounting_complete;
         let mut eligible_worktree_seen = false;
@@ -1041,24 +1042,47 @@ impl Broker {
                 let deferrable =
                     artifact_witness_for_with_extras(&dir, &policy.artefact_directories)
                         .and_then(ArtifactWitness::deferrable_entry);
-                let removal_result = {
-                    let mut before_mutation = || {
-                        #[cfg(test)]
-                        {
-                            tests::before_gc_artifact_removal_mutation(&dir)
-                        }
-                        #[cfg(not(test))]
-                        {
-                            Ok(())
-                        }
-                    };
+                let mut before_mutation = || {
+                    #[cfg(test)]
+                    {
+                        tests::before_gc_artifact_removal_mutation(&dir)
+                    }
+                    #[cfg(not(test))]
+                    {
+                        Ok(())
+                    }
+                };
+                let mut remove_until = |tree_deadline: Instant| {
                     remove_condemned_tree_with_progress_and_observed_file_bytes_and_guard(
                         &dir,
                         deferrable,
-                        Some(removal_deadline),
+                        Some(tree_deadline),
                         &mut before_mutation,
                     )
                 };
+                let direct_deadline =
+                    direct_removal_deadline(scope, removal_deadline, &mut direct_allowance_ends);
+                let mut removal_result = remove_until(direct_deadline);
+                if direct_deadline < removal_deadline
+                    && let Ok((TreeRemoval::Interrupted, count, bytes)) = &removal_result
+                {
+                    let (count, bytes) = (*count, *bytes);
+                    removal_result = if self.move_closed_session_cache_to_trash(
+                        &current_session,
+                        &root,
+                        &relative,
+                    ) {
+                        Ok((TreeRemoval::Complete, count, bytes))
+                    } else {
+                        remove_until(removal_deadline).map(|(state, more, more_bytes)| {
+                            (
+                                state,
+                                count.saturating_add(more),
+                                bytes.saturating_add(more_bytes),
+                            )
+                        })
+                    };
+                }
                 match removal_result {
                     Ok((TreeRemoval::Complete, count, bytes)) => {
                         entries_reclaimed = entries_reclaimed.saturating_add(count);

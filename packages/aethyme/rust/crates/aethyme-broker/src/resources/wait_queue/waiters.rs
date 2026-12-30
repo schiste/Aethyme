@@ -18,6 +18,7 @@ pub(in super::super) fn load_waiters(
     if !waiters_table_exists(conn)? {
         return Ok(Vec::new());
     }
+    let mut passes = passing::load_passes(conn)?;
     let mut stmt = conn.prepare(
         "SELECT ticket,request_id,request_digest,repository,run_id,waiter_pid,demands,\
          enqueued_at,deadline_at,heartbeat_at,times_skipped,reserved \
@@ -27,8 +28,10 @@ pub(in super::super) fn load_waiters(
         .query_map([], |row| {
             let demands: String = row.get(6)?;
             let reserved: String = row.get(11)?;
+            let ticket = row.get(0)?;
             Ok(QueuedWaiter {
-                ticket: row.get(0)?,
+                ticket,
+                passed_by: passes.remove(&ticket).unwrap_or_default(),
                 request_id: row.get(1)?,
                 request_digest: row.get(2)?,
                 repository: row.get(3)?,

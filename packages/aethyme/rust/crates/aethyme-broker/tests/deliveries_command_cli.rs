@@ -17,7 +17,7 @@ use aethyme_broker::{
     Chau7Tab, DeliveryStatus, NewSession, PullRequestActivityKind, PullRequestActivityMetadata,
     PullRequestSnapshot, PullRequestWatchError, PullRequestWatchProvider, PullRequestWatchRequest,
     REPOSITORY_DELIVERY_ID_BASE, RepositoryDeliveryPolicy, RepositoryPullRequest,
-    RepositoryWatchOptions, RepositoryWatchProvider, SessionOrigin, dispatch_action,
+    RepositoryWatchOptions, RepositoryWatchProvider, SessionOrigin, SessionStatus, dispatch_action,
 };
 use common::{FixtureBroker, FixtureRepository, open_fixture_repository_broker};
 use serde_json::json;
@@ -319,6 +319,18 @@ impl Fixture {
                 }),
         );
         rows
+    }
+
+    fn close_session(&mut self) {
+        self.broker
+            .store()
+            .set_session_status(self.session, SessionStatus::Closed, None)
+            .unwrap();
+    }
+
+    fn sql(&self, statement: &str) {
+        let db = rusqlite::Connection::open(self.root.path().join(".aethyme/broker.db")).unwrap();
+        db.execute_batch(statement).unwrap();
     }
 
     fn context(&mut self) -> (Option<String>, Option<String>, Option<String>) {
@@ -1070,4 +1082,78 @@ fn complete_json_prints_the_stored_item() {
         succeeded(fixture.run(&["list", "--all"])).lines().count(),
         2
     );
+}
+
+const RETIRED: &str = "owner_session_closed";
+const CLAIM: [&str; 5] = ["claim", "--adapter", "chau7", "--worker", "w1"];
+
+/// A watch pauses when its session closes; what it queued before that must not
+/// reach the target afterwards.
+#[test]
+fn a_closed_session_retires_its_pending_deliveries_instead_of_sending_them() {
+    let mut fixture = Fixture::new();
+    fixture.pr_delivery("chau7");
+    fixture.repo_delivery("chau7");
+    fixture.close_session();
+    assert_eq!(
+        succeeded(fixture.run(&CLAIM)),
+        "No pending delivery for adapter chau7.\n"
+    );
+    let retired = (DeliveryStatus::Failed, 0, 0, Some(RETIRED.to_string()));
+    assert_eq!(fixture.rows(), [retired.clone(), retired]);
+}
+
+#[test]
+fn a_poll_that_finds_the_session_closed_retires_what_was_queued() {
+    let mut fixture = Fixture::new();
+    fixture.pr_delivery("chau7");
+    fixture.repo_delivery("chau7");
+    fixture.close_session();
+    let none = Snapshots(Mutex::new(VecDeque::new()));
+    let watch = fixture.broker.pull_request_watches(false).unwrap()[0].id;
+    fixture
+        .broker
+        .poll_pull_request_watch(watch, &none, 200_000)
+        .unwrap_err();
+    fixture
+        .broker
+        .tick_repository_watches(&Listing, &none, 9_000_000, 1)
+        .unwrap();
+    let retired = (DeliveryStatus::Failed, 0, 0, Some(RETIRED.to_string()));
+    assert_eq!(fixture.rows(), [retired.clone(), retired]);
+}
+
+/// Only a closed session retires: a paused watch keeps its queue, and a worker
+/// that already holds a delivery may finish it.
+#[test]
+fn a_paused_watch_and_a_held_claim_keep_their_deliveries() {
+    let mut fixture = Fixture::new();
+    fixture.pr_delivery("chau7");
+    fixture.repo_delivery("chau7");
+    fixture.sql(
+        "UPDATE pull_request_watches SET status = 'paused';
+         UPDATE repository_watches SET status = 'paused';",
+    );
+    assert!(succeeded(fixture.run(&CLAIM)).starts_with("Claimed delivery 1 "));
+    fixture.close_session();
+    succeeded(fixture.run(&CLAIM));
+    assert_eq!(
+        fixture.rows(),
+        [
+            (DeliveryStatus::Claimed, 1, 1, None),
+            (DeliveryStatus::Failed, 0, 0, Some(RETIRED.into())),
+        ]
+    );
+    succeeded(fixture.run(&[
+        "complete",
+        "--id",
+        "1",
+        "--worker",
+        "w1",
+        "--generation",
+        "1",
+        "--outcome",
+        "delivered",
+    ]));
+    assert_eq!(fixture.rows()[0].0, DeliveryStatus::Delivered);
 }
