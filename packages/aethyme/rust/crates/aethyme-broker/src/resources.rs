@@ -80,6 +80,7 @@ mod storage_types;
 mod storage_validation;
 mod store_preflight;
 mod supervise;
+mod unqueued;
 mod wait_queue;
 mod waiter;
 
@@ -211,6 +212,12 @@ use store_preflight::preflight_existing_store_versions_through;
 use store_preflight::preflight_managed_storage_schema_through;
 use supervise::spawn_resource_process;
 use supervise::supervise_process;
+#[cfg(test)]
+pub(crate) use unqueued::UNQUEUED_OVERRIDE;
+#[cfg(test)]
+pub(crate) use unqueued::published_units;
+pub(crate) use unqueued::{HOST_BUILD_POOL, publish_unqueued};
+use unqueued::{admitted_units, unqueued_units};
 
 pub const HOST_RESOURCE_SCHEMA_VERSION: u32 = 1;
 
@@ -2300,6 +2307,51 @@ mod tests {
                 },
             }],
         )
+    }
+
+    /// Script the work outside the queue for the current thread until dropped.
+    struct ScriptedUnqueued;
+
+    impl Drop for ScriptedUnqueued {
+        fn drop(&mut self) {
+            UNQUEUED_OVERRIDE.with(|cell| cell.set(None));
+        }
+    }
+
+    #[test]
+    fn work_outside_the_queue_leaves_less_room_but_never_blocks_an_empty_pool() {
+        let _memory = ScriptedMemory::set(MemoryAdmission::Normal);
+        let _unqueued = ScriptedUnqueued;
+        UNQUEUED_OVERRIDE.with(|cell| cell.set(Some(3)));
+        let temp = tempfile::tempdir().unwrap();
+        let mut c = HostResourceCoordinator::open(&temp.path().join("h.db")).unwrap();
+        let follows = |id, units| pressure_capacity(id, units, 6, Some(CapacityPressure::Memory));
+        // Nobody holds the pool, so even a request for all of it starts.
+        let whole = c.acquire(&follows("whole", 6)).unwrap();
+        c.release(
+            &whole.lease.lease_id,
+            whole.lease.generation,
+            &whole.ownership_token,
+        )
+        .unwrap();
+
+        c.acquire(&follows("first", 2)).unwrap();
+        let refused = c.acquire(&follows("second", 2)).unwrap_err().to_string();
+        assert!(refused.contains("outside the queue"), "{refused}");
+        c.acquire(&follows("small", 1)).unwrap();
+        UNQUEUED_OVERRIDE.with(|cell| cell.set(Some(0)));
+        c.acquire(&follows("second", 2)).unwrap();
+    }
+
+    #[test]
+    fn a_published_count_ends_with_its_watcher() {
+        let temp = tempfile::tempdir().unwrap();
+        publish_unqueued(temp.path(), 2, 100_000).unwrap();
+        assert_eq!(published_units(temp.path(), 103_000), 2);
+        assert_eq!(published_units(temp.path(), 116_000), 0);
+        publish_unqueued(temp.path(), 0, 104_000).unwrap();
+        publish_unqueued(temp.path(), 0, 104_000).unwrap();
+        assert_eq!(published_units(temp.path(), 104_000), 0);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Following commands from reading to reading.
 
 use super::readings::{Reading, running_commands};
-use super::{CommandCost, feedback, log, place};
+use super::{CommandCost, feedback, log, place, unqueued};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -25,7 +25,9 @@ impl Recorder {
             return;
         };
         let now = crate::clock::epoch_ms();
-        let ended = self.observe(running_commands(&table), now, |pid| {
+        let readings = running_commands(&table);
+        unqueued::publish(directory, &readings, host_mib, now);
+        let ended = self.observe(readings, now, |pid| {
             place::repository(&place::working_directory(pid)?)
                 .map(|path| path.to_string_lossy().into_owned())
         });

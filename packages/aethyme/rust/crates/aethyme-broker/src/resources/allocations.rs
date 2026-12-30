@@ -165,20 +165,26 @@ pub(super) fn plan_allocations(
                             && used.saturating_add(bundle.requested_units)
                                 <= u128::from(bundle.limit)
                             && used.saturating_add(bundle.requested_units)
-                                > u128::from(pressure_adjusted_limit(bundle.limit, memory))
+                                > u128::from(admitted_units(bundle.limit, memory, pool))
                         {
                             // Fits the declared limit, not the one this
                             // pressure allows. Ordinary contention: a holder
                             // finishing or the pressure easing both make room,
                             // and the wait loop re-plans on its bounded tick.
-                            let admitted = pressure_adjusted_limit(bundle.limit, memory);
+                            let admitted = admitted_units(bundle.limit, memory, pool);
+                            let outside = match unqueued_units(pool) {
+                                0 => String::new(),
+                                units => format!(
+                                    " and commands outside the queue use the memory of {units} unit(s)"
+                                ),
+                            };
                             conflicts.push(conflict(
                                 "resource_contention",
                                 &requirement.key,
                                 "capacity",
                                 format!("{pool}:{}/{limit}", bundle.requested_units),
                                 &format!(
-                                    "host memory pressure is {}, so this pool admits {admitted}/{limit} units; {used} are in use by {} running build/cache slot holder(s) and this bundle requests {} units",
+                                    "host memory pressure is {}{outside}, so this pool admits {admitted}/{limit} units; {used} are in use by {} running build/cache slot holder(s) and this bundle requests {} units",
                                     memory.as_str(),
                                     matching.len(),
                                     bundle.requested_units

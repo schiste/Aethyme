@@ -31,6 +31,7 @@ fn seen(shell: i64, mib: u64, cpu_ms: u64, command: &str) -> Reading {
         cpu_ms,
         processes: 2,
         queued: false,
+        pids: vec![shell, shell + 1],
         largest_pid: shell + 1,
         largest_mib: mib,
         names: Some((command.into(), command.into())),
@@ -234,4 +235,23 @@ fn a_worktree_belongs_to_its_main_checkout() {
     std::fs::write(folder.path().join("tree/.git"), link).unwrap();
     assert_eq!(place::repository(&tree), Some(main.clone()));
     assert_eq!(place::repository(&main), Some(main));
+}
+
+#[test]
+fn heavy_commands_without_a_slot_count_against_the_pool() {
+    let holders = |pids: &[i64]| pids.iter().copied().collect();
+    let light = seen(10, 900, 0, "a");
+    let heavy = seen(20, 1_500, 0, "b");
+    let other = seen(30, 2_000, 0, "c");
+    let mut queued = seen(40, 8_000, 0, "d");
+    queued.queued = true;
+    let count =
+        |readings: &[Reading], slots: &[i64]| unqueued::units(readings, &holders(slots), HOST_MIB);
+    assert_eq!(count(&[light.clone(), queued], &[]), 0);
+    // 1.5 GB of 16 GB is one unit of six; 3.5 GB are two.
+    assert_eq!(count(&[light, heavy.clone()], &[]), 1);
+    assert_eq!(count(&[heavy.clone(), other.clone()], &[]), 2);
+    // A script that took a slot by itself holds it in one of its processes.
+    assert_eq!(count(&[heavy, other], &[31]), 1);
+    assert_eq!(count(&[seen(50, 40_000, 0, "e")], &[]), 6);
 }
