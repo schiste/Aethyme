@@ -11,6 +11,7 @@ use std::ffi::OsString;
 use std::time::{Duration, Instant};
 
 /// Services not reached within this keep their runtime until the next update.
+#[cfg(target_os = "macos")]
 const REFRESH_BUDGET: Duration = Duration::from_secs(30);
 
 /// After an update selected `new_router`: rebind every service that names
