@@ -176,7 +176,7 @@ fn missing_or_conflicting_arguments_are_refused_in_order() {
     let cases: &[(&[&str], &str)] = &[
         (
             &[],
-            "resources requires plan, explain, memory, pressure, acquire, run, artifact-run, renew, release, list, or reconcile",
+            "resources requires plan, explain, costs, memory, pressure, acquire, run, artifact-run, renew, release, list, or reconcile",
         ),
         (
             &["pressure", "now", "--apply"],
@@ -228,7 +228,7 @@ fn missing_or_conflicting_arguments_are_refused_in_order() {
         ),
         (
             &["destroy"],
-            "unknown resources action \"destroy\"; expected plan, explain, memory, pressure, acquire, run, artifact-run, renew, release, list, reap, or reconcile",
+            "unknown resources action \"destroy\"; expected plan, explain, costs, memory, pressure, acquire, run, artifact-run, renew, release, list, reap, or reconcile",
         ),
     ];
     for (args, message) in cases {

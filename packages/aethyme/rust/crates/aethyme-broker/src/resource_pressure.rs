@@ -10,6 +10,9 @@ mod footprint;
 mod report;
 mod snapshot_parse;
 mod snapshot_totals;
+mod usage;
+
+pub(crate) use usage::{ProcessUsage, process_usage};
 
 #[cfg(target_os = "macos")]
 #[cfg(test)]

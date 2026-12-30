@@ -25,7 +25,10 @@ pub(super) fn decide(
     // and the store is opened for writing only when there is a note to hand
     // over.
     if event == HookEvent::PostToolUse {
-        return Some(on_post_tool_use(&cwd));
+        return Some(append_context(
+            on_post_tool_use(&cwd),
+            crate::command_costs::take_feedback(),
+        ));
     }
 
     if event == HookEvent::PreToolUse

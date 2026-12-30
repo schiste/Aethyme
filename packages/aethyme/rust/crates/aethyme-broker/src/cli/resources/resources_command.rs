@@ -3,6 +3,7 @@
 use super::*;
 
 mod acquire;
+mod costs;
 mod list;
 mod memory;
 mod plan;
@@ -15,6 +16,7 @@ mod run;
 mod run_report;
 
 use acquire::acquire_request;
+use costs::resources_costs;
 use list::resources_list;
 use memory::resources_memory;
 use plan::{explain_request, plan_request};
@@ -33,11 +35,12 @@ pub(in super::super) fn run_resources(parsed: Parsed) -> Result<(), UsageError> 
         .map(String::as_str)
         .ok_or_else(|| {
             UsageError::Message(
-            "resources requires plan, explain, memory, pressure, acquire, run, artifact-run, renew, release, list, or reconcile"
+            "resources requires plan, explain, costs, memory, pressure, acquire, run, artifact-run, renew, release, list, or reconcile"
                 .into(),
         )
         })?;
     match action {
+        "costs" => resources_costs(&parsed)?,
         "memory" => resources_memory(&parsed)?,
         "__memory-guard" => crate::memory_guard::watch(),
         "pressure" => resources_pressure(&parsed)?,
@@ -50,7 +53,7 @@ pub(in super::super) fn run_resources(parsed: Parsed) -> Result<(), UsageError> 
         "reconcile" => resources_reconcile(&parsed)?,
         other => {
             return Err(UsageError::Message(format!(
-                "unknown resources action {other:?}; expected plan, explain, memory, pressure, acquire, run, artifact-run, renew, release, list, reap, or reconcile"
+                "unknown resources action {other:?}; expected plan, explain, costs, memory, pressure, acquire, run, artifact-run, renew, release, list, reap, or reconcile"
             )));
         }
     }
