@@ -20,9 +20,9 @@ mod project;
 mod rank;
 pub(crate) use rank::automatic::run as automatic;
 pub mod replay;
-mod second;
 #[cfg(test)]
 mod scan_tests;
+mod second;
 #[cfg(test)]
 mod tests;
 mod walk;
