@@ -17,7 +17,7 @@ use aethyme_broker::{
     Chau7Tab, DeliveryStatus, NewSession, PullRequestActivityKind, PullRequestActivityMetadata,
     PullRequestSnapshot, PullRequestWatchError, PullRequestWatchProvider, PullRequestWatchRequest,
     REPOSITORY_DELIVERY_ID_BASE, RepositoryDeliveryPolicy, RepositoryPullRequest,
-    RepositoryWatchOptions, RepositoryWatchProvider, SessionOrigin, dispatch_action,
+    RepositoryWatchOptions, RepositoryWatchProvider, SessionOrigin, SessionStatus, dispatch_action,
 };
 use common::{FixtureBroker, FixtureRepository, open_fixture_repository_broker};
 use serde_json::json;
@@ -319,6 +319,13 @@ impl Fixture {
                 }),
         );
         rows
+    }
+
+    fn close_session(&mut self) {
+        self.broker
+            .store()
+            .set_session_status(self.session, SessionStatus::Closed, None)
+            .unwrap();
     }
 
     fn sql(&self, statement: &str) {
@@ -1087,7 +1094,7 @@ fn a_closed_session_retires_its_pending_deliveries_instead_of_sending_them() {
     let mut fixture = Fixture::new();
     fixture.pr_delivery("chau7");
     fixture.repo_delivery("chau7");
-    fixture.sql("UPDATE sessions SET status = 'closed'");
+    fixture.close_session();
     assert_eq!(
         succeeded(fixture.run(&CLAIM)),
         "No pending delivery for adapter chau7.\n"
@@ -1101,7 +1108,7 @@ fn a_poll_that_finds_the_session_closed_retires_what_was_queued() {
     let mut fixture = Fixture::new();
     fixture.pr_delivery("chau7");
     fixture.repo_delivery("chau7");
-    fixture.sql("UPDATE sessions SET status = 'cleaned'");
+    fixture.close_session();
     let none = Snapshots(Mutex::new(VecDeque::new()));
     let watch = fixture.broker.pull_request_watches(false).unwrap()[0].id;
     fixture
@@ -1128,7 +1135,7 @@ fn a_paused_watch_and_a_held_claim_keep_their_deliveries() {
          UPDATE repository_watches SET status = 'paused';",
     );
     assert!(succeeded(fixture.run(&CLAIM)).starts_with("Claimed delivery 1 "));
-    fixture.sql("UPDATE sessions SET status = 'closed'");
+    fixture.close_session();
     succeeded(fixture.run(&CLAIM));
     assert_eq!(
         fixture.rows(),
