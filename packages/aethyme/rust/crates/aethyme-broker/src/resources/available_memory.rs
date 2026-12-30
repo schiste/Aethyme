@@ -1,5 +1,6 @@
-//! The admission level that the share of available memory stands for.
+//! The admission level the host is at now.
 
+use super::memory_admission::MEMORY_ADMISSION_OVERRIDE;
 use super::*;
 
 impl MemoryAdmission {
@@ -14,4 +15,15 @@ impl MemoryAdmission {
             _ => Self::Normal,
         }
     }
+}
+
+/// The host's memory pressure now.
+pub(crate) fn host_memory_admission() -> MemoryAdmission {
+    if let Some(scripted) = MEMORY_ADMISSION_OVERRIDE.with(std::cell::Cell::get) {
+        return scripted;
+    }
+    use crate::gc::unattended_pacing::PressureSignal as _;
+    MemoryAdmission::from_sample(crate::gc::unattended_pacing::SystemPressure::new().sample()).max(
+        MemoryAdmission::from_available(crate::memory_guard::available_pct()),
+    )
 }

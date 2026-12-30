@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Set by a command that wants these answers, once, before it looks at a
-/// repository. Only the prompt, pre-tool and stop hooks do: they are waited
-/// for and neither remove a checkout nor close a session. Every other command
-/// asks Git.
+/// repository. Only the prompt, pre-tool and stop hooks and `aethyme
+/// knowledge` do: they are waited for and neither remove a checkout nor close
+/// a session. Every other command asks Git.
 pub static CHECKOUT_IDENTITY_FROM_FILES: AtomicBool = AtomicBool::new(false);
 
 /// The two answers, in the form Git gives them: physical, absolute paths.

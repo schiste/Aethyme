@@ -21,6 +21,11 @@ impl BrokerStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::outbox::retire_closed_session_deliveries(
+            &tx,
+            crate::outbox::OutboxTable::PullRequest,
+            now,
+        )?;
         let id = tx
             .query_row(
                 &format!(

@@ -91,6 +91,7 @@ use allocation_rows::conflict;
 use allocation_rows::host_resource_holder;
 use allocation_rows::leases_for_conflict;
 use allocations::plan_allocations;
+use available_memory::host_memory_admission;
 use child_exit::ProcessGroupObservation;
 use child_exit::ResourceChild;
 use child_exit::SupervisedProcessCompletion;

@@ -67,17 +67,20 @@ pub(in super::super) fn register_waiter(
     }
 }
 
-/// Count one skip on every earlier waiter this grant passed.
+/// Count one skip on every earlier waiter this grant passed, and remember the
+/// lease that did.
 pub(in super::super) fn record_skips(
     conn: &Connection,
     ahead: &[&QueuedWaiter],
     demands: &[WaiterDemand],
+    lease_id: &str,
 ) -> Result<(), HostResourceError> {
     for waiter in ahead.iter().filter(|waiter| waiter.shares_any(demands)) {
         conn.execute(
             "UPDATE resource_waiters SET times_skipped=times_skipped+1 WHERE ticket=?1",
             [waiter.ticket],
         )?;
+        passing::record_pass(conn, waiter.ticket, lease_id)?;
     }
     Ok(())
 }

@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) fn load(home: &Path, uuid: &str) -> io::Result<(Plan, Vec<u8>, Value)> {
+pub(in super::super) fn load(home: &Path, uuid: &str) -> io::Result<(Plan, Vec<u8>, Value)> {
     if uuid.len() != 36
         || !uuid.bytes().enumerate().all(|(i, c)| {
             if matches!(i, 8 | 13 | 18 | 23) {
