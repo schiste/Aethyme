@@ -196,7 +196,7 @@ fn the_report_groups_runs_and_says_what_changed() {
 fn a_full_log_keeps_its_newer_half_in_whole_lines() {
     let folder = tempfile::tempdir().unwrap();
     for n in 0..20 {
-        log::append(folder.path(), &cost("pytest", 1_000, n)).unwrap();
+        log::append(folder.path(), log::COSTS, &cost("pytest", 1_000, n)).unwrap();
     }
     let path = folder.path().join("command-costs.jsonl");
     log::trim(
@@ -204,10 +204,9 @@ fn a_full_log_keeps_its_newer_half_in_whole_lines() {
         usize::try_from(std::fs::metadata(&path).unwrap().len()).unwrap() - 1,
     )
     .unwrap();
-    let left = log::load(folder.path(), 0);
+    let left: Vec<CommandCost> = log::load(folder.path(), log::COSTS);
     assert!((9..=10).contains(&left.len()), "{}", left.len());
     assert_eq!(left.last().unwrap().ended_ms, 19);
-    assert_eq!(log::load(folder.path(), 19).len(), 1);
 }
 
 #[cfg(target_os = "macos")]

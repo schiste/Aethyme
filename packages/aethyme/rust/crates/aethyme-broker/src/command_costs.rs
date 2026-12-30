@@ -6,15 +6,20 @@
 //!
 //! - [`Recorder`] turns readings of the process table into finished commands;
 //! - [`feedback`] hands an agent a note when one of its commands was expensive;
-//! - [`report`] summarises the records by command.
+//! - [`report`] summarises the records by command;
+//! - [`measure`] runs one command and measures it closely, for a comparison
+//!   before and after a change.
 //!
 //! Records stay in the host state directory. They hold the program and script
 //! name only: no arguments, inline code or task text.
 
 mod advice;
+mod children;
 mod feedback;
 mod label;
 mod log;
+mod measure;
+mod measurements;
 mod place;
 mod readings;
 mod recorder;
@@ -22,9 +27,13 @@ mod report;
 pub(crate) mod words;
 
 #[cfg(test)]
+mod measure_tests;
+#[cfg(test)]
 mod tests;
 
 pub(crate) use feedback::take_for_caller as take_feedback;
+pub(crate) use measure::measure;
+pub(crate) use measurements::{Measurement, Phase, history, keep};
 pub(crate) use recorder::Recorder;
 pub(crate) use report::{CommandSummary, report};
 

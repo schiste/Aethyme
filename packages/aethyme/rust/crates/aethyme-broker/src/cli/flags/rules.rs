@@ -277,6 +277,7 @@ pub(in super::super) const FLAG_RULES: &[(&str, &[&str])] = &[
         &["--units", "--label", "--wait", "--cleanup-command", "--"],
     ),
     ("resources costs", &["--days", "--limit", "--all"]),
+    ("resources measure", &["--label", "--limit", "--"]),
     ("resources memory", &[]),
     ("resources __memory-guard", &[]),
     (

@@ -1,17 +1,18 @@
-//! `command-costs.jsonl`, written by the watcher only.
+//! Bounded logs of one JSON object per line.
 
-use super::CommandCost;
+use serde::{Serialize, de::DeserializeOwned};
 use std::io::Write as _;
 use std::path::Path;
 
-const FILE: &str = "command-costs.jsonl";
+/// What the watcher saw of agents' commands.
+pub(super) const COSTS: &str = "command-costs.jsonl";
 /// About 15,000 commands. The older half goes when it is reached.
 const LIMIT: usize = 4 * 1024 * 1024;
 
-pub(super) fn append(directory: &Path, cost: &CommandCost) -> std::io::Result<()> {
-    let path = directory.join(FILE);
+pub(super) fn append(directory: &Path, file: &str, record: &impl Serialize) -> std::io::Result<()> {
+    let path = directory.join(file);
     trim(&path, LIMIT)?;
-    let line = serde_json::to_string(cost)?;
+    let line = serde_json::to_string(record)?;
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -36,13 +37,11 @@ pub(super) fn trim(path: &Path, limit: usize) -> std::io::Result<()> {
     std::fs::rename(next, path)
 }
 
-/// The commands that ended after `since_ms`, oldest first. A line that cannot
-/// be read is left out.
-pub(super) fn load(directory: &Path, since_ms: i64) -> Vec<CommandCost> {
-    std::fs::read_to_string(directory.join(FILE))
+/// Every record, oldest first. A line that cannot be read is left out.
+pub(super) fn load<T: DeserializeOwned>(directory: &Path, file: &str) -> Vec<T> {
+    std::fs::read_to_string(directory.join(file))
         .unwrap_or_default()
         .lines()
-        .filter_map(|line| serde_json::from_str::<CommandCost>(line).ok())
-        .filter(|cost| cost.ended_ms >= since_ms)
+        .filter_map(|line| serde_json::from_str(line).ok())
         .collect()
 }

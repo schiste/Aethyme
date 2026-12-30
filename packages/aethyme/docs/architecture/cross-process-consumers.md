@@ -9371,3 +9371,10 @@ Measured on Mockup (19,500 cleaned sessions, 42 open) over 11.5 hours of 0.8.293
   `commands[]` with `command`, `repository`, `runs`, `queued_runs`,
   `usual_peak_mib`, `highest_peak_mib`, `usual_cpu_ms`, `total_cpu_ms`,
   `usual_wall_ms`, `last_ended_ms`, `largest`, `suggestions[]`.
+- New: `resources measure [--label <name>] -- <command>` runs a command, passes
+  its exit status on and appends one line to `command-measurements.jsonl` in
+  the host state directory: `label`, `repository`, `ended_ms`, `exit_code`,
+  `wall_ms`, `cpu_ms`, `peak_mib` (null outside macOS), `largest`, `processes`,
+  `phases[]` (`name`, `wall_ms`, `peak_mib`). Without a command it lists them;
+  `--json` gives `measurements[]`. Phase span `measured_command`. The command
+  gets `AETHYME_MEASURE_MARKS`, a file whose lines start phases.

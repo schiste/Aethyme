@@ -31,9 +31,14 @@ impl Recorder {
         });
         for (agent_pid, cost) in ended {
             let note = self.notes.about(agent_pid, &cost, host_mib, || {
-                log::load(directory, now - 7 * 86_400_000)
+                let mut runs: Vec<CommandCost> = log::load(directory, log::COSTS);
+                runs.retain(|run| run.ended_ms > now - 7 * 86_400_000);
+                runs
             });
-            crate::warn_unrecorded("record a command's cost", log::append(directory, &cost));
+            crate::warn_unrecorded(
+                "record a command's cost",
+                log::append(directory, log::COSTS, &cost),
+            );
             if let Some(note) = note {
                 let left = feedback::leave(directory, agent_pid, &note);
                 crate::warn_unrecorded("leave a note about a command's cost", left);

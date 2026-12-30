@@ -36,8 +36,9 @@ pub(crate) fn report(days: i64, everywhere: bool, filter: Option<&str>) -> Vec<C
         .ok()
         .and_then(|path| place::repository(&path))
         .map(|path| path.to_string_lossy().into_owned());
-    let runs = log::load(&directory, since)
+    let runs = log::load::<CommandCost>(&directory, log::COSTS)
         .into_iter()
+        .filter(|run| run.ended_ms >= since)
         .filter(|run| everywhere || (here.is_some() && run.repository == here))
         .filter(|run| filter.is_none_or(|text| run.command.contains(text)))
         .collect();
