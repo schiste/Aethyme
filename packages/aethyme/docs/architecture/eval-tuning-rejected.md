@@ -174,9 +174,14 @@ first or the first three places.
 | Skip reading files whose text cannot hold a request word | Same answers, but only 20% of files skipped and 10% to 20% less time on three of the four largest repositories, none on the fourth. 40% to 80% of their files do hold a word of the question, so a perfect filter would gain little more. |
 | Move results up when the main import map links them to other results | 2026-12-30, 117 questions on the 13 repositories the map can read, offline over the first 25 results. Right file first falls from 36% to 32% at the lightest weight tried and to 14% at the heaviest; no weight improves any figure beyond noise. |
 | Insert files that import the first results | Same questions, five settings: nothing gained, right file in 25 down 1 to 3 points. The first three results are imported by the right file in 1 of the 12 questions that miss it. |
+| Rank with commit messages as a third list | 2026-12-30, 200 questions, beside guessed names: right file first falls from 61% to 48-56% on 14 repositories, nothing gained elsewhere. |
+| Describe the first ten other files in one line each (opening comment or defined names) | Two models chose blind from 58 lists with and without the lines: right file first 92 and 89 times of 116, in two picks 107 and 107. About 800 characters per call for nothing. |
+| Tell the agent which words of the question match no file | The 28 of 200 questions with such a word are answered better than the others (first eight 93% and 67%): it is no sign of a weak search. |
+| Rank with the embedding model alone | Right file first 27% instead of 40%. It only helps as a vote on files the text search found. |
 
 **What to do instead.** Files that share few words with the question are not
-found by reweighting the same words. Showing a second section of a document
+found by reweighting the same words. Asking the agent to guess the names the code
+uses did find them (`explore --words`, right file first 40% to 61%). Showing a second section of a document
 already found did pass (+15 to +17 points); a random second section gained 2.4.
 The import map answers a different question, "what uses this file": read it
 with `aethyme graph related <path>` once a file is known.

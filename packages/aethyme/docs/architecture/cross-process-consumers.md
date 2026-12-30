@@ -9412,6 +9412,30 @@ Measured on Mockup (19,500 cleaned sessions, 42 open) over 11.5 hours of 0.8.293
   there is none. It needs no knowledge setting.
 - `--format brief` prints them under `Documentation (may be out of date):`.
 
+## Explore takes guessed names and orders files by meaning (2026-12-30)
+
+- New option `explore --words "<names>"`, repeatable: names the caller guesses
+  the code uses. They are searched beside the request in the same pass over the
+  files, and the rankings are merged by reciprocal rank. `--use-graph` does not
+  read them.
+- `answer-json`: `request.parameters.words` holds them when given; otherwise
+  `parameters` stays `{}`. No other field is new.
+- A small embedding model built into `aethyme` and `aethyme-engine-cli`
+  (4.5 MB, MIT, `aethyme-engine/src/explore/model/README.md`) has a third of
+  the votes on the order of the files the searches found. It adds no file,
+  keeps no index and uses no network.
+- `navigation_hints[]` is no longer sorted by `evidence.score`, which still
+  belongs to the one search that ranked the file higher.
+- `observability.source_fallback.answer_safety.rule` has the new value
+  `reordered` (never safe): the first file is not the one the rule describes.
+- `--format brief` ends with a line that asks for `--words` when none were given.
+- Phase span `explore_model_order`: the model's reading and ordering, inside
+  `explore_source_search`.
+- Measured on 121 questions in 14 repositories, right file among the two the
+  brief prints: 50% before, 58% with the model, 86% with the model and guessed
+  names. On four repositories of 100 to 20,000 files the model adds about
+  0.02 s and guessed names 0.03 to 0.3 s.
+
 ## Finish moves large caches instead of unlinking them (2026-12-30)
 
 Measured on Mockup (0.8.290 to 0.8.298, 353 finishes that kept the checkout):

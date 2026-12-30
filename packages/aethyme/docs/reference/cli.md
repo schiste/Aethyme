@@ -4601,19 +4601,21 @@ session, lease, or recovery contract required for authoritative fragments.
 
 `aethyme explore` is a ranked text search over the working tree (about 1-2 s). It does not read the symbol graph store; `--use-graph` opts the task and behavior intents into that experimental path, which measured worse and slower (`docs/architecture/main-graph.md`). Use `rg` for a name you already know.
 
-`aethyme explore --request "<keywords>" --format brief` is the one-call form
+`aethyme explore --request "<question>" --format brief` is the one-call form
 for "where is X" questions. It folds `explore` + `explore-summary` +
 `verify-targets` into one command: it prints the compact projection (trust
 policy, `safe_to_use_as_answer`, status, readiness, up to 3 subsystem lanes and
 2 verification steps) followed by the top 2 verified source spans, each capped
-at 80 lines, and the paths of up to 23 more ranked files. Its first line always
+at 80 lines, and the paths of up to 23 more ranked files. `--words "<names>"`
+adds names the caller guesses the code uses: they are searched beside the
+request and the two rankings are merged by rank. Its first line always
 says the result is a navigation aid, not an answer, and must be verified. The brief is text for an agent; `answer-json`
 stays the default format and the machine surface that `explore-summary`,
 `verify-targets`, and the eval runner read. `--format brief` implies
 `--show-observability` and, when neither `--depth` nor `--detail` is given,
 `--depth 0`. `--repo` defaults to the current directory for every format.
 
-- `aethyme explore --request "Where is the session start hook implemented?" --format brief`
+- `aethyme explore --request "Where is the session start hook implemented?" --words "SessionStart hook onSessionStart" --format brief`
 - `aethyme intents --request "Find public functions with no outside callers" --format compact-json`
 - `aethyme explore --repo /path/to/repo --intent behavior_localization_query --request "Find the files responsible for this behavior" --format answer-json --show-observability`
 - `aethyme explore --repo /path/to/repo --intent behavior_localization_query --request "Find the files responsible for this behavior" --format answer-json --show-observability --detail full`

@@ -133,18 +133,24 @@ const GROUP_TEXT: &[(&str, &str)] = &[
         r#"aethyme explore — ranked text search; prints answer-json or a brief
 
 Usage:
-  aethyme explore --request <text> --format brief
+  aethyme explore --request <text> --words "<likely names>" --format brief
       One call for "where is X" when you do not know the name (about 1-2 s;
       use `rg` for a name you know): a compact summary (trust, readiness,
       subsystems, verification steps) plus the top 2 verified source spans,
       at most 80 lines each. It ranks files by text match and does not read
       the symbol graph. A navigation aid, not an answer: verify the spans.
-  aethyme explore [--repo <path>] --request <text> [--format answer-json|brief]
+  aethyme explore [--repo <path>] --request <text> [--words <names>]
+                  [--format answer-json|brief]
                   [--intent auto|default|behavior|usage_boundary_query]
                   [--detail compact|standard|full] [--depth 0-3]
                   [--max-answer-items <n>] [--show-observability]
       --repo <path>           Repository directory (default: current directory).
       --request <text>        Task or question to localize (required).
+      --words <names>         Names you guess the code uses: functions, types,
+                              files, options (4 to 8 of them). Searched beside
+                              the request, and the two rankings are merged;
+                              finds the right file far more often. Repeatable.
+                              Not read by --use-graph.
       --format <format>       answer-json (default; the machine surface that
                               explore-summary and verify-targets read) or
                               brief (text; implies --show-observability and,

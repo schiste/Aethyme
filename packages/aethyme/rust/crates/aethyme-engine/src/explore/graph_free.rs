@@ -120,6 +120,7 @@ pub fn graph_unavailable_response(
     intent_source: &'static str,
     status: &'static str,
     reason: String,
+    words: &str,
 ) -> ExploreResponse {
     graph_unavailable_response_with(
         repo,
@@ -128,7 +129,10 @@ pub fn graph_unavailable_response(
         intent_source,
         status,
         reason,
-        &SourceSearchOptions::default(),
+        &SourceSearchOptions {
+            words: words.to_string(),
+            ..SourceSearchOptions::default()
+        },
     )
 }
 
@@ -194,7 +198,11 @@ pub fn graph_unavailable_response_with(
         status: "degraded",
         request: ExploreRequest {
             raw: request.to_string(),
-            parameters: serde_json::json!({}),
+            parameters: if options.words.is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::json!({"words": options.words})
+            },
         },
         confidence: Confidence {
             overall: answer.first().map(|item| item.confidence),

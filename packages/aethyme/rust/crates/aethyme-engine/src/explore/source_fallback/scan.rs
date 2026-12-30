@@ -1,83 +1,50 @@
-//! Line references in results.
+//! Searching the text of one file.
 
 use super::*;
 
+/// Search `path` for each of `queries`, one result per query.
 pub(super) fn scan_file(
     root: &Path,
     path: &str,
-    query: &QueryTerms,
+    queries: &[&QueryTerms],
     index: &SymbolIndex,
     deadline: Instant,
-) -> Scan {
-    if Instant::now() >= deadline {
-        return Scan::OutOfBudget;
-    }
-    let full = root.join(path);
-    // symlink_metadata: a symlink is never followed out of the repository.
-    let Ok(metadata) = full.symlink_metadata() else {
-        return Scan::Unavailable;
+) -> Vec<Scan> {
+    let source = match read_source(root, path, deadline) {
+        Ok(source) => source,
+        Err(scan) => return vec![scan],
     };
-    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
-        return Scan::Skipped;
-    }
-    let Ok(bytes) = std::fs::read(&full) else {
-        return Scan::Unavailable;
-    };
-    if bytes[..bytes.len().min(8_192)].contains(&0) {
-        return Scan::Skipped;
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    let classified = path_role::classify(path);
-    let role = if classified.role == PathRole::Source && path_role::has_generated_header(&text) {
-        PathRole::Generated
-    } else if classified.role == PathRole::Other && text.starts_with("#!") {
-        // An extensionless executable script (a Git hook, a `bin/` tool)
-        // is source code; its interpreter line says so.
-        PathRole::Source
-    } else {
-        classified.role
-    };
+    queries
+        .iter()
+        .map(|query| Scan::Searched(Box::new(scan_source(&source, query, index))))
+        .collect()
+}
+
+fn scan_source(source: &Source, query: &QueryTerms, index: &SymbolIndex) -> ScannedFile {
+    let (text, lowered, table) = (&source.text, &source.lowered, &source.lines);
     let mut file = ScannedFile {
-        path: path.to_string(),
-        role,
-        retired: classified.retired,
+        path: source.path.to_string(),
+        role: source.role,
+        retired: source.retired,
         tf: vec![[0; 2]; query.terms.len()],
-        tokens: [0; 2],
+        tokens: source.tokens,
         lines: Vec::new(),
         definitions: Vec::new(),
-        phrase_tf: Vec::new(),
+        phrase_tf: query
+            .phrases
+            .iter()
+            .map(|phrase| quoted_phrase::occurrences(lowered, phrase))
+            .collect(),
     };
-    // ASCII lowercasing keeps byte offsets, so line slices of `lowered` line
-    // up with the original lines.
-    let lowered = text.to_ascii_lowercase();
-    file.phrase_tf = query
-        .phrases
-        .iter()
-        .map(|phrase| quoted_phrase::occurrences(&lowered, phrase))
-        .collect();
     // Most files hold no request term at all: one substring pass each
     // settles that without per-line match work. Such a file still counts
-    // toward the collection's average field lengths (see `rank`), so its
-    // tokens are counted.
+    // toward the collection's average field lengths (see `rank`).
     if !query
         .terms
         .iter()
-        .any(|term| may_contain(&lowered, &term.stem))
+        .any(|term| may_contain(lowered, &term.stem))
     {
-        for raw in text.split_inclusive('\n') {
-            let (line, comment) = searched_line(raw);
-            file.tokens[usize::from(comment)] += token_count(line);
-        }
-        return Scan::Searched(Box::new(file));
-    }
-    // Line table: start offset, end of the searched prefix, comment flag.
-    let mut table = Vec::new();
-    let mut offset = 0;
-    for raw in text.split_inclusive('\n') {
-        let (line, comment) = searched_line(raw);
-        file.tokens[usize::from(comment)] += token_count(line);
-        table.push((offset, offset + line.len(), comment));
-        offset += raw.len();
+        return file;
     }
     // One whole-text pass per term; occurrences come in ascending order, so
     // the line cursor only moves forward.
@@ -85,7 +52,7 @@ pub(super) fn scan_file(
     for (bit, term) in query.terms.iter().enumerate() {
         let mut index = 0;
         let mut counted = (usize::MAX, 0u32);
-        for at in boundary_matches(&text, &lowered, &term.stem) {
+        for at in boundary_matches(text, lowered, &term.stem) {
             while index + 1 < table.len() && table[index + 1].0 <= at {
                 index += 1;
             }
@@ -120,26 +87,8 @@ pub(super) fn scan_file(
             import: is_import_line(line),
         });
     }
-    if !file.lines.is_empty() && symbol_index::supports(path) {
-        file.definitions = index.definitions(path, Stamp::of(&metadata), &text);
+    if !file.lines.is_empty() && symbol_index::supports(source.path) {
+        file.definitions = index.definitions(source.path, Stamp::of(&source.metadata), text);
     }
-    Scan::Searched(Box::new(file))
-}
-
-/// The searched prefix of one raw line (without its line ending) and
-/// whether it is a comment line.
-fn searched_line(raw: &str) -> (&str, bool) {
-    let line = truncate_at_char(raw.trim_end_matches(['\n', '\r']), MAX_LINE_BYTES);
-    (line, is_comment_line(line))
-}
-
-fn truncate_at_char(line: &str, max: usize) -> &str {
-    if line.len() <= max {
-        return line;
-    }
-    let mut end = max;
-    while !line.is_char_boundary(end) {
-        end -= 1;
-    }
-    &line[..end]
+    file
 }

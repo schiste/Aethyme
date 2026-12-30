@@ -5,10 +5,11 @@ use crate::explore;
 use crate::source_staleness::Probe;
 
 /// Print the graph-free envelope shaped for the caller's output profile
-/// (see [`explore::project_graph_free_output`]).
+/// (see [`explore::project_graph_free_output`]). `words` are the names the
+/// caller guesses the code uses.
 pub(super) fn print_graph_unavailable(
     probe: Probe,
-    request: &str,
+    (request, words): (&str, &str),
     (intent, intent_source): (&'static str, &'static str),
     (status, reason): (&'static str, String),
     detail: explore::Detail,
@@ -23,6 +24,7 @@ pub(super) fn print_graph_unavailable(
         intent_source,
         status,
         reason,
+        words,
     );
     drop(search);
     let response = explore::project_graph_free_output(response, detail, show_observability);

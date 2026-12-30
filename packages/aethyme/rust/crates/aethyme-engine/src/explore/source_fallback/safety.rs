@@ -76,6 +76,7 @@ impl Default for SourceSearchOptions {
             max_hits: DEFAULT_SOURCE_SEARCH_HITS,
             budget: DEFAULT_SOURCE_SEARCH_BUDGET,
             symbol_cache: SymbolCache::HostDefault,
+            words: String::new(),
         }
     }
 }

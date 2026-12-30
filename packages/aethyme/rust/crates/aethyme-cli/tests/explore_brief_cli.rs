@@ -89,3 +89,22 @@ fn an_unknown_format_is_a_usage_error() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn guessed_words_reach_the_search_and_a_search_without_them_asks_for_them() {
+    let tmp = fixture();
+    let question = [
+        "--request",
+        "what happens at the beginning of a conversation",
+    ];
+    let brief = |extra: &[&str]| {
+        let args = [&question[..], extra, &["--format", "brief"]].concat();
+        let output = explore(tmp.path(), &args);
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(brief(&[]).contains("--words"), "{}", brief(&[]));
+    let text = brief(&["--words", "SessionStart hook"]);
+    assert!(text.contains("── 1. src/session_hook.ts:"), "{text}");
+    assert!(!text.contains("Not here?"), "{text}");
+}
