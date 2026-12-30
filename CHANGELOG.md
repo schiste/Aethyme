@@ -4,6 +4,28 @@ All notable user-visible changes to Aethyme are documented here. Release
 artifacts and their exact source revision are recorded in each signed
 `release-manifest.json`.
 
+## [0.8.300] - 2026-12-30
+
+Explore finds CI pipelines and shared scripts, and the import map of main stays fresh without the pull request watch service.
+
+### Added
+
+- **`aethyme broker advanced resources costs` rehearses a queue rule**: how often sending known heavy commands to the queue would have been right, for nothing, or missed. (#2880) No command is refused.
+
+### Changed
+
+- **Explore searches shared tooling folders at the repository root**: `.github`, `.gitlab`, `.circleci`, `.buildkite`, `.devcontainer`, `.husky` and `.storybook`. (#2885) It skipped every folder starting with a dot before. Other hidden paths, such as `.env` files, stay out. CI pipelines now rank as code. On 24 new questions about these folders, a brief lists a right file for 92% instead of 17%, and puts it first for 54% instead of 4%. The 165 general questions do not change beyond noise.
+- **Command cost notes give builds fitting advice**: a smaller build or fewer jobs when a compiler uses the most memory, and how many queue slots to ask for. (#2882)
+
+### Fixed
+
+- **The import map of main also refreshes on `broker push` and from the background cleanup**, so it no longer depends on the pull request watch service. (#2884) `broker status` warns when that service's program is missing.
+- **On macOS, command costs include commands an agent starts without a shell**, as Codex does for single commands. (#2879)
+
+### Internal
+
+- The log of search ideas that did not help records the two uses of the import map that were tried. (#2883)
+
 ## [0.8.299] - 2026-12-30
 
 Explore shows agents the files its search ranked best, knowledge briefs are faster, and Aethyme measures what agents' commands cost.
