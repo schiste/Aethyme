@@ -20,6 +20,13 @@ pub enum BrokerOpError {
         head: String,
         unpushed_commits: u32,
     },
+    /// Closing now would release what a submission or gate still relies on.
+    #[error(
+        "session {session_id} was not closed: {running} still running for it; wait for that to \
+         end, then run `aethyme broker finish close --session {session_id} --abandon --reason \
+         \"<why>\"` again"
+    )]
+    AbandonWhileWorkRuns { session_id: i64, running: String },
     /// Another live agent process holds the session (#393).
     #[error(
         "session {session_id} is held by another live agent process: pid {holder_pid} \

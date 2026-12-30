@@ -2613,7 +2613,9 @@ anyway and records a `broker.session.abandoned_unpushed` event with the branch,
 head, count and reason. For `finish`, a last submission that was rejected,
 conflicted or deferred does not stop the abandon; one still in flight does, and
 the refusal says to wait for it, or to submit again when no submit is running
-for the session any more. `finish close` never reads the submissions.
+for the session any more. `finish close` never reads recorded submissions, but
+its `--abandon` is refused, with nothing recorded, while a submit or a gate is
+running for the session.
 `--abandon` without a reason, or a reason without
 `--abandon`, is refused. A repository with no remote is never refused: there
 is nowhere to push to.
