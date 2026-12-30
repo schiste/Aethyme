@@ -45,7 +45,9 @@ pub(in super::super) fn queue_conflicts(
                 .iter()
                 .map(|waiter| waiter.units_on(pool))
                 .fold(0, u64::saturating_add);
-            if used.saturating_add(reserved).saturating_add(requested) > limit {
+            if used.saturating_add(reserved).saturating_add(requested) > limit
+                && !passing::may_pass(demand, limit, occupied, &earlier)
+            {
                 conflicts.push(conflict(
                     "resource_contention",
                     key,
