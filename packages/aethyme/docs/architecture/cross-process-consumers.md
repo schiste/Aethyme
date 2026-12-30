@@ -646,14 +646,23 @@ map, not the symbol graph.
   256 MiB (`[budget] main_graphs_bytes`), `LruChildren` with a 24 h expiry
   over the `<uuid>` directories, so a repository nobody read or built for a
   day loses its map and the next build costs seconds.
-- **Trigger.** The per-repository PR-watch tick (`watch pr tick`) calls
-  `main_graph::request_build` next to the navigation warmup. It reads
+- **Trigger.** Three callers run `main_graph::request_build`: the
+  per-repository PR-watch tick (`watch pr tick`), next to the navigation
+  warmup; the detached cleanup worker, after its main-checkout timer may have
+  fetched the default branch (so a repository without the PR-watch service is
+  covered, and merges are picked up at the next fetch); and `broker push`,
+  once it has read the map for its own related files. It reads
   `CURRENT` and the tracking ref, and spawns the detached lane
   `aethyme broker advanced main-graph build` only when the ref moved, the last
   build is at least ten minutes old (earlier only when more than 400 files
   differ), no failure backoff is running and no request was made in the last
-  60 s. The tick never waits on the lane. The lane is not spawned from an
+  60 s. No caller waits on the lane. The lane is not spawned from an
   ephemeral path or from a binary under `target/`.
+- **Watch service without a program.** `broker status` (every repository-wide
+  form, macOS) warns with `pr-watch.service-program-missing` when the
+  installed PR-watch service names a binary that is gone. Such a service stops
+  at every pass while launchd reports it loaded. Span:
+  `status_pr_watch_service`.
 - **Lane.** One lane per repository (`build.lock`, a second returns
   `busy`). It takes one unit of the `aethyme-host-build` pool (memory
   pressure aware, limit 6), waits at most 5 s and otherwise skips,

@@ -21,6 +21,7 @@ pub(super) fn run_summary(
     brief
         .advice
         .extend(broker.gc_service_status_advice(true, gc_service_may_repair));
+    brief.advice.extend(broker.pr_watch_service_status_advice());
     brief.phase_timings_ms.insert("open".into(), open_ms);
     brief
         .phase_timings_ms
@@ -53,6 +54,9 @@ pub(super) fn run_full(
         status
             .advice
             .extend(broker.gc_service_status_advice(true, gc_service_may_repair));
+        status
+            .advice
+            .extend(broker.pr_watch_service_status_advice());
         status
     } else if parsed.refresh {
         broker.status(now_ms())?

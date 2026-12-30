@@ -44,6 +44,10 @@ impl Broker {
         // fast-forward attempt when a launcher claimed the slot.
         let main_root = self.main_root().to_path_buf();
         crate::main_checkout_sync::run_timer_lane(self.store(), &main_root, now_ms());
+        // The import map of the default branch, after the fetch above may
+        // have moved it. A repository without the PR-watch service has no
+        // other regular trigger.
+        crate::main_graph::request_build(&main_root);
         // Local branches of cleaned sessions whose work is merged: one
         // bounded slice per run.
         self.run_merged_branch_lane();

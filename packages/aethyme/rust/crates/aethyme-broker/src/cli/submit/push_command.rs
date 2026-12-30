@@ -126,6 +126,8 @@ pub(in super::super) fn run_push(parsed: Parsed) -> Result<(), UsageError> {
     let related_started = std::time::Instant::now();
     let related = crate::push_related::for_push(broker.main_root(), &report.pushed_oid);
     let related_ms = related_started.elapsed().as_millis() as u64;
+    // For the next push: this one has already read the map it found.
+    crate::main_graph::request_build(broker.main_root());
     let mut phases = report.phase_timings_ms.clone();
     phases.insert("related".into(), related_ms);
     phases.insert("broker_open".into(), open_ms);

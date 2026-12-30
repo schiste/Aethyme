@@ -10,6 +10,7 @@ mod claims;
 mod files;
 mod install;
 pub(crate) mod lifecycle;
+mod missing_program;
 mod publish;
 mod rebind;
 mod replace;
@@ -24,6 +25,7 @@ use files::private_file;
 pub(crate) use install::install;
 pub(crate) use install::install_exact_files;
 pub(crate) use install::install_exact_files_claimed;
+pub(crate) use missing_program::missing_program;
 use publish::publish;
 #[cfg(test)]
 use publish::publish_with_hook;
@@ -39,11 +41,11 @@ fn invalid(message: &str) -> io::Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    pub(super) fn fixture() -> (tempfile::TempDir, Plan) {
+    pub(crate) fn fixture() -> (tempfile::TempDir, Plan) {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("private home");
         let repo = root.path().join("repo '& < >");
