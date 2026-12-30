@@ -91,6 +91,7 @@ pub fn for_broker_error(error: &BrokerOpError) -> u8 {
         | E::CleanupSessionNotTerminal { .. }
         | E::WorktreeInUseByLiveSession { .. }
         | E::SessionHeldByAnotherAgent { .. }
+        | E::AbandonWhileWorkRuns { .. }
         | E::CleanupConfirmationNotSha256
         | E::CleanupConfirmationMismatch { .. }
         | E::GcConfirmationNotSha256

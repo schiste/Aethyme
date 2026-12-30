@@ -3,6 +3,7 @@ use sha2::{Digest, Sha256};
 #[cfg(test)]
 use std::time::Duration;
 
+mod abandon_guard;
 mod accessors;
 mod adopt_entry;
 mod adopt_session;

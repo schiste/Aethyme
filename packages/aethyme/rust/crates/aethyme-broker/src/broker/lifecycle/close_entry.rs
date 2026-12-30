@@ -31,13 +31,16 @@ impl Broker {
 
     /// [`Broker::close`] for a session whose unpushed commits the caller has
     /// decided to leave behind. The decision and its reason are recorded, so
-    /// the work is abandoned on the record rather than silently.
+    /// the work is abandoned on the record rather than silently. Refused, with
+    /// nothing recorded, while a submission or gate runs for the session.
     pub fn close_abandoning_unpushed(
         &mut self,
         session_id: i64,
         reason: &str,
     ) -> Result<(), BrokerOpError> {
         let session = self.store.session(session_id)?;
+        // Held through the close, so no submission starts under it.
+        let _submission_claim = self.refuse_abandon_while_work_runs(&session)?;
         let discard = self.guard_dirty_parked_close(&session, Some(reason))?;
         if let Some((head, unpushed_commits)) = self.unpushed_close_check(&session) {
             self.record_abandoned_unpushed(&session, &head, unpushed_commits, reason)?;
