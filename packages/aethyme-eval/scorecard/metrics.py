@@ -7,7 +7,8 @@ import statistics
 from aethyme_eval.stats import nearest_rank
 
 DEPTH = 25
-METRICS = ("hit1", "hit3", "hit8", "p3", "r8", "mrr", "ceil")
+# ``all3`` is ``all8`` for briefs, which return at most three citations.
+METRICS = ("hit1", "hit3", "hit8", "p3", "r8", "mrr", "ceil", "all8", "all3")
 
 
 def overlaps(spans: list, ranges: list) -> bool:
@@ -28,12 +29,14 @@ def scores(flags: list[bool], found: list[int], relevant: int, possible: int) ->
     }
 
 
-def judge(items: list, truth: dict, merge: bool = True) -> dict:
+def judge(items: list, truth: dict, merge: bool = True, primary: dict | None = None) -> dict:
     """File and line scores of ranked ``(path, spans)`` items against ``{path: ranges}``.
 
     With ``merge``, one path is one result and keeps every span returned for it.
     Without it, each passage is a result, as ``knowledge brief`` returns them.
+    ``all8``: every ``primary`` file (default: every accepted one) is in the first 8.
     """
+    primary = primary or truth
     merged: dict[str, list] = {}
     for path, spans in items:
         merged.setdefault(path, []).extend(spans)
@@ -48,6 +51,12 @@ def judge(items: list, truth: dict, merge: bool = True) -> dict:
             if right:
                 seen.add(path)
         out[level] = scores(flags, found, len(truth), len(truth))
+        reached = {
+            path
+            for path, spans in listed[:8]
+            if path in primary and (level == "file" or overlaps(spans, primary[path]))
+        }
+        out[level]["all8"] = int(len(reached) == len(primary))
     return out
 
 
@@ -65,5 +74,9 @@ def aggregate(records: list[dict]) -> dict:
         out["median_s"] = round(statistics.median(walls), 3)
         out["p90_s"] = round(nearest_rank(walls, 90), 3)
         for level in ("file", "lines"):
-            out[level] = {m: round(statistics.mean(r[level][m] for r in scored), 3) for m in METRICS}
+            out[level] = {
+                m: round(statistics.mean(r[level][m] for r in scored), 3)
+                for m in METRICS
+                if m in scored[0][level]
+            }
     return out

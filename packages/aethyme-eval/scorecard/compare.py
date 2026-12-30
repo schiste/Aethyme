@@ -1,4 +1,4 @@
-"""Paired bootstrap comparison of two engines, from one result file or two."""
+"""Paired bootstrap comparison of two engines, and the guards against invalid runs."""
 
 from __future__ import annotations
 
@@ -8,6 +8,22 @@ from .engines import load_heldout
 from .metrics import METRICS
 
 QUALITY = tuple(m for m in METRICS if m != "ceil")
+MAX_ERROR_SHARE = 0.1
+
+
+def invalid_runs(records: list[dict]) -> dict:
+    """``{(suite, engine): reason}`` where errors make the scores meaningless."""
+    groups: dict[tuple, list] = {}
+    for record in records:
+        groups.setdefault((record["suite"], record["label"]), []).append(record)
+    out = {}
+    for key, rows in groups.items():
+        if all(r["error"] == "unsupported" for r in rows):
+            continue  # the release lacks the feature, which the tables say
+        errors = sum(bool(r["error"]) for r in rows)
+        if errors > MAX_ERROR_SHARE * len(rows):
+            out[key] = f"{errors} of {len(rows)} questions failed for {key[1]}"
+    return out
 
 
 def pairs(old: list[dict], new: list[dict], old_label: str, new_label: str) -> dict:
@@ -43,16 +59,23 @@ def judge_metric(matched: list, level: str, metric: str, seed: str) -> dict:
 
 def compare(old: list[dict], new: list[dict], old_label: str, new_label: str) -> dict:
     """Per suite: every quality metric's verdict, the time difference and a headline flag."""
+    broken = [(invalid_runs(old), old_label), (invalid_runs(new), new_label)]
     out = {}
     for suite, matched in pairs(old, new, old_label, new_label).items():
         rows = [
             judge_metric(matched, level, metric, f"{suite}:{level}:{metric}")
             for level in ("file", "lines")
             for metric in QUALITY
-            if not (suite == "brief" and metric in ("hit8", "r8"))
+            if all(metric in old_r[level] and metric in new_r[level] for old_r, new_r in matched)
+            and not (suite == "brief" and metric in ("hit8", "r8"))
         ]
         fell = [f"{r['level']} {r['metric']}" for r in rows if r["verdict"] == "FELL"]
-        if fell:
+        reasons = [found[suite, label] for found, label in broken if (suite, label) in found]
+        if not any(record["file"]["mrr"] for pair in matched for record in pair):
+            reasons.append("neither engine found anything on any question")
+        if reasons:
+            flag = "INVALID: " + "; ".join(reasons)
+        elif fell:
             flag = "FELL SIGNIFICANTLY: " + ", ".join(fell)
         elif all(r["verdict"] == "same" for r in rows):
             flag = "NOTHING MOVED"

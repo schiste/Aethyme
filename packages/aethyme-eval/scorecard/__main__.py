@@ -28,6 +28,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     run.add_argument("--work", type=Path, required=True, help="clones and caches; needs several GB")
     run.add_argument("--pinned", type=Path, help="pinned clones (default: WORK/pinned)")
     run.add_argument("--doc-questions", type=Path, help="private; enables document and brief suites")
+    run.add_argument("--questions", type=Path, default=PACKAGE / "devset" / "questions.jsonl",
+                     help="code questions")
+    run.add_argument("--pins", action="append", type=Path, default=[],
+                     help="extra pins file, {\"heads\": {repo: commit}}, over pins.json")
     run.add_argument("--source", action="append", default=[], metavar="NAME=PATH")
     run.add_argument("--sources-root", action="append", type=Path, default=[])
     run.add_argument("--remote-base", default="", help="fetch a pin that no local repository holds")
@@ -49,7 +53,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def prepare_jobs(args: argparse.Namespace) -> tuple[list[dict], dict]:
     """Verify every clone before any run; build catalogues for the brief suite."""
-    code = [json.loads(line) for line in (PACKAGE / "devset" / "questions.jsonl").open(encoding="utf-8")]
+    code_raw = args.questions.read_bytes()
+    code = [json.loads(line) for line in code_raw.decode().splitlines() if line.strip()]
+    for extra in args.pins:
+        for key, value in json.loads(extra.read_text(encoding="utf-8")).items():
+            pins.PINS.setdefault(key, {}).update(value)
     documents, digest = [], ""
     if args.doc_questions:
         if not args.doc_questions.is_file():
@@ -64,6 +72,8 @@ def prepare_jobs(args: argparse.Namespace) -> tuple[list[dict], dict]:
     if unknown := set(args.repo) - set(names):
         raise SystemExit(f"unknown --repo: {', '.join(sorted(unknown))}")
     names = [n for n in names if not args.repo or n in args.repo]
+    if unpinned := [n for n in names if n not in pins.PINS["heads"]]:
+        raise SystemExit(f"no pin for {', '.join(unpinned)}: add the commit to pins.json or --pins")
     work = args.work.resolve()
     pinned = (args.pinned or work / "pinned").resolve()
     engines = [parse_engine(spec, work / "cache") for spec in args.engine]
@@ -101,6 +111,8 @@ def prepare_jobs(args: argparse.Namespace) -> tuple[list[dict], dict]:
         "brief_engines": [e.label for e in readers] if "brief" in suites else [],
         "publisher": publishers[-1].label if "brief" in suites else "",
         "doc_questions_sha256": digest, "jobs": args.jobs, "repos": files,
+        "code_questions_sha256": hashlib.sha256(code_raw).hexdigest()[:12],
+        "install": {suite: report.INSTALL[suite] for suite in suites},
         "catalogue_records": {j["name"]: len(j["catalogue"]) for j in jobs if j["catalogue"]},
     }
     return jobs, meta
@@ -108,7 +120,7 @@ def prepare_jobs(args: argparse.Namespace) -> tuple[list[dict], dict]:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
-    lines, fell = [], False
+    lines, flags = [], []
     if args.command == "run":
         jobs, result = prepare_jobs(args)
         with ThreadPoolExecutor(args.jobs) as pool:
@@ -118,12 +130,16 @@ def main(argv: list[str] | None = None) -> int:
         lines += [f"- {e['label']}: `{e['version']}`" for e in result["engines"]]
         lines += [f"- repositories: {len(result['repos'])}, at once: {args.jobs}", ""]
         lines += report.tables(result["summary"])
+        broken = compare.invalid_runs(result["records"])
+        lines += [f"**INVALID** {suite}: {reason}" for (suite, _), reason in broken.items()]
+        flags += ["INVALID"] * len(broken)
         labels = [e["label"] for e in result["engines"]]
         baselines = [(result, label, labels[-1]) for label in labels[:-1]]
         if args.compare:
             old = json.loads(args.compare.read_text(encoding="utf-8"))
-            if old["doc_questions_sha256"] != result["doc_questions_sha256"]:
-                lines += ["The document question set differs from the previous run.", ""]
+            for key in ("code_questions_sha256", "doc_questions_sha256"):
+                if old.get(key) != result[key]:
+                    lines += [f"Questions differ from the previous run ({key}); only shared ids pair.", ""]
             baselines.append((old, args.old_label or old["engines"][-1]["label"], labels[-1]))
     else:
         old, result = (json.loads(p.read_text(encoding="utf-8")) for p in (args.old, args.new))
@@ -132,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
     for old, old_label, new_label in baselines:
         outcome = compare.compare(old["records"], result["records"], old_label, new_label)
         lines += report.comparison(outcome, old_label, new_label)
-        fell = fell or any(d["flag"].startswith("FELL") for d in outcome.values())
+        flags += [d["flag"] for d in outcome.values()]
     text = "\n".join(lines)
     if args.command == "run":
         args.out.mkdir(parents=True, exist_ok=True)
@@ -140,7 +156,9 @@ def main(argv: list[str] | None = None) -> int:
         (args.out / f"{args.name}.json").write_text(compact + "\n", encoding="utf-8")
         (args.out / f"{args.name}.md").write_text(text, encoding="utf-8")
     print(text)
-    return int(fell)
+    if any(flag.startswith("INVALID") for flag in flags):
+        return 2
+    return int(any(flag.startswith("FELL") for flag in flags))
 
 
 if __name__ == "__main__":

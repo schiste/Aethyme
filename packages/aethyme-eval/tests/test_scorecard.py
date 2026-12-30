@@ -27,6 +27,11 @@ def test_judge_scores_files_and_lines() -> None:
     passages = metrics.judge(items, truth, merge=False)
     assert passages["lines"]["hit3"] == 0 and passages["lines"]["mrr"] == 0.25
 
+    assert merged["file"]["all8"] == 0  # c.md was never returned
+    wanted = {"a.md": truth["a.md"]}
+    assert metrics.judge(items, truth, primary=wanted)["lines"]["all8"] == 1
+    assert metrics.judge(items, truth, primary={**wanted, "b.md": [(1, 10)]})["lines"]["all8"] == 0
+
 
 def test_aggregate_excludes_uncovered_and_unsupported() -> None:
     hit = metrics.judge([("a", [[1, 1]])], {"a": [(1, 1)]})

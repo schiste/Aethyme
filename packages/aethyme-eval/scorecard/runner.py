@@ -30,8 +30,10 @@ def run_question(job: dict, suite: str, number: int, question: dict) -> list[dic
     """One record per engine. The starting engine rotates so drift hits all alike."""
     if suite == "code":
         truth = HELDOUT.answer_ranges(question["answers"], False)
+        # No primary marker means primary (heldout ``answer_is_primary``).
+        primary = HELDOUT.answer_ranges(question["answers"], True)
     else:
-        truth = {question["path"]: [(question["start"], question["end"])]}
+        truth = primary = {question["path"]: [(question["start"], question["end"])]}
     covering = 0
     if suite == "brief":
         covering = sum(
@@ -47,10 +49,12 @@ def run_question(job: dict, suite: str, number: int, question: dict) -> list[dic
         items, wall, error = ask(engine, suite, job["repo"], job["clone"], question["question"])
         record = {"suite": suite, "repo": job["name"], "large": job["large"], "id": question["id"]}
         record.update(label=engine.label, wall=round(wall, 3), error=error)
-        record.update(judge(items, truth, merge=suite != "brief"))
+        record.update(judge(items, truth, suite != "brief", primary))
         if suite == "brief":
             record["covered"] = covering > 0
             record["lines"]["ceil"] = min(3, covering) / 3  # several records may cover it
+            for level in ("file", "lines"):
+                record[level]["all3"] = record[level].pop("all8")
         records.append(record)
     return records
 

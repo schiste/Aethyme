@@ -36,7 +36,13 @@ python3 -B -m scorecard run \
   repositories at once and makes the times noisier.
 - `python3 -B -m scorecard compare OLD.json NEW.json [--old-label L]
   [--new-label L]` compares stored results without running anything.
-- The exit status is 1 when a quality metric fell significantly.
+- The exit status is 2 when a result is **INVALID**: neither engine of a
+  comparison found anything in a suite, or more than 10% of a suite's questions
+  failed for an engine. Otherwise it is 1 when a quality metric fell
+  significantly. A narrow `--repo` run can trip the first rule on `doc-explore`.
+- New questions or repositories need no code change: `--questions FILE`
+  replaces the devset, and each repository needs a commit in `pins.json` or in
+  an extra `--pins` file. Pass `--sources-root` or `--source` for new clones.
 
 Results hold scores, ids and versions only: no question text, answer paths or
 local paths.
@@ -45,11 +51,23 @@ local paths.
 
 | Suite | Questions | What is called |
 | --- | --- | --- |
-| `code` | 123 in `../devset` | `explore`, scored as `../heldout/run.py` does |
+| `code` | `../devset` | `explore`, scored as `../heldout/run.py` does |
 | `doc-explore` | private document set | the same `explore` |
 | `doc-scan` | private document set | `explore --knowledge search`, no index |
 | `doc-tracked` | private document set | the same with the tracked index |
 | `brief` | private document set | `knowledge brief` over a mechanical catalogue |
+
+### Default or optional
+
+`code` and `doc-explore` are **default**: plain `explore`. The other suites are
+**optional**. Knowledge reading is off unless a repository sets
+`[knowledge] enabled` (`aethyme-broker/src/knowledge_switch.rs`), and even then
+`explore --knowledge search` scans documents only with
+`AETHYME_KNOWLEDGE_K4_NATIVE=1` (`aethyme-engine/src/explore_cli.rs`) and uses
+the index only with `AETHYME_KNOWLEDGE_K4_INDEX`
+(`aethyme-engine/src/explore/knowledge.rs`). The scorecard times the engine
+binary; an install goes through the `aethyme` router, which adds some
+milliseconds per call.
 
 A release without `--knowledge search` or `knowledge brief` is reported as
 `unsupported` or left out; `brief_engines` in the JSON names the ones asked.
@@ -65,6 +83,9 @@ A result is right for "file" when its path is an accepted answer, and for
   exceed 0.333, so read P@3 against this column.
 - **R@8:** share of a question's accepted files found in the first eight.
 - **MRR:** mean of 1 / rank of the first right result, 0 if none in 25.
+- **all@8:** share of questions whose every primary file is in the first eight
+  (at lines level, each with right lines). An answer without a `primary` marker
+  is primary. Briefs return at most three citations: theirs is **all@3**.
 - **median s, p90 s:** wall time of one call, warm caches.
 - **large / rest:** repositories with more than 5,000 tracked files, and the others.
 
