@@ -77,6 +77,7 @@ impl Broker {
         self.push_unverified_runtime_probe_advice(&mut view);
         view.advice
             .extend(self.gc_service_status_advice(true, true));
+        view.advice.extend(self.pr_watch_service_status_advice());
         push_environment_minimum_advice(&mut view, deadline);
         self.store.record_advisories_shown(
             &view.outstanding_advisories,

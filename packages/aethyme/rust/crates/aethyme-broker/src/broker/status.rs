@@ -11,6 +11,7 @@ mod doctor_checks;
 mod full;
 mod gc_advice;
 mod handoff;
+mod pr_watch_advice;
 mod probe_advice;
 mod remote_default;
 mod representation;

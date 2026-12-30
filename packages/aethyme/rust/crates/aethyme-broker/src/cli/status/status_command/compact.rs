@@ -25,6 +25,7 @@ pub(super) fn run_compact(
     brief
         .advice
         .extend(broker.gc_service_status_advice(true, gc_service_may_repair));
+    brief.advice.extend(broker.pr_watch_service_status_advice());
     let context_started = std::time::Instant::now();
     let context = {
         let _span = crate::phase_telemetry::span("status_routine_context");

@@ -88,6 +88,7 @@ impl Broker {
             let _span = crate::phase_telemetry::span("status_gc_service_advice");
             view.advice
                 .extend(self.gc_service_status_advice(true, true));
+            view.advice.extend(self.pr_watch_service_status_advice());
         }
         {
             let _span = crate::phase_telemetry::span("status_environment_advice");
