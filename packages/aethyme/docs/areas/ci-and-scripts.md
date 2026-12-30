@@ -1,6 +1,6 @@
 # Area notes: gates, scripts and local builds
 
-Last Updated: 2026-12-24
+Last Updated: 2026-12-30
 
 ## Changing gates or build scripts
 
@@ -17,8 +17,6 @@ Area: `.aethyme/gates.toml`, `packages/aethyme/scripts/`.
   workflow changes run the whole workspace.
 - A trigger added to `cargo-test` must also be added to `fast-guards`.
 - Every trigger glob must match a tracked file.
-- `oss-ci.yml` runs only on request, so a merge does not show that the suite
-  passed. Dispatch it on your branch when you need that.
 - Gate commands that use a database must suffix it with
   `$AETHYME_TEST_DB_SUFFIX`.
 - Broker production code has a ratchet on discarded results (`let _ =`).
@@ -27,3 +25,26 @@ Area: `.aethyme/gates.toml`, `packages/aethyme/scripts/`.
 Proof: `aethyme-broker/tests/gate_policy.rs`,
 `aethyme-testkit/tests/ci_validation.rs` and `broker_discarded_results.rs`.
 Detail: `docs/guides/testing.md`.
+
+## When GitHub runs the tests
+
+A merge to `main` starts no test suite, so it does not show that the suite
+passed. A pull request into `main` that is ready for review runs only the tests
+routed from its changed paths; a draft or a stacked pull request runs none.
+
+Area: `.github/workflows/`.
+
+- `pr-regression.yml` selects those tests from the pull request's changed
+  files. Shared Rust inputs select the whole workspace; some paths, such as
+  most documentation, select nothing.
+- `oss-ci.yml`, the whole suite on Linux, starts by hand or when a release is
+  cut. Dispatch it on your branch when you need that proof before merging.
+- `aethyme-gates.yml` starts only by hand.
+- `macos-suite.yml` runs the workspace suite on macOS every night, without
+  doctests or examples. If its newest result on `main` failed, or there is none,
+  the next release is blocked.
+- None of these depends on `broker submit`, which runs the local gates.
+
+Proof: the `on:` block of each workflow and
+`.github/scripts/check-macos-suite.sh`.
+Detail: `docs/guides/testing.md`, "Where CI Runs".

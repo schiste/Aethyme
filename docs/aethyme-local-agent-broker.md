@@ -128,26 +128,27 @@ redb + committed fragments         events
 
 Broker state is **never** forced into the graph schema. The graph schema is a
 deliberately closed, append-ordered bincode contract for code entities; it is
-the wrong home for operational state. The broker consults the graph
-(read-only) for advisory signals — "these two diffs touch the same module",
-"this change's impact frontier includes X" — and must degrade gracefully when
-the graph is cold or stale.
+the wrong home for operational state. The broker reads graph data for signals
+such as "this change's impact frontier includes X", and must degrade gracefully
+when the graph is cold or stale. Those signals are advisory, with one opt-in
+exception: a `forbid_imports` rule in error mode can refuse a push.
 
 Semantic gate selection follows that same split. Path triggers in
 `.aethyme/gates.toml` remain the enforced selection surface for session submit
 and `broker advanced gates run`. A gate marked `explicit_only = true` is never
-selected by path; it runs only when named or under
-`broker advanced gates run --all`. In this repository that is every gate except
-`local-preflight`. GitHub runs [affected regression tests](../packages/aethyme/docs/guides/testing.md#where-ci-runs)
-on ready pull requests independently of broker submission. The gates workflow
-starts by hand. OSS CI starts by hand or when a release is cut.
-Caller-edge or impact-frontier data may only appear
-as advisory operator guidance. The `broker advanced gates semantic --session <id>`
-command is the intentionally separate read surface: it walks a deterministic,
-strictly bounded incoming `Calls` frontier and reports explainable
-changed-file → caller-file → suggested-gate chains. Missing, stale, corrupted,
-empty, or truncated graph results remain successful advisory reports and do
-not affect `broker advanced gates run` or submit-time merged-tree gates.
+selected by path; it runs when named, or under a command that runs every gate:
+`broker advanced gates run --all`, the train or the gate doctor's probe. In
+this repository that is every gate except `local-preflight`. Caller-edge or
+impact-frontier data may only appear as advisory guidance on which gates to
+run. The `broker advanced gates semantic --session <id>` command is the
+intentionally separate read surface: it walks a deterministic, strictly bounded
+incoming `Calls` frontier and reports explainable changed-file → caller-file →
+suggested-gate chains. Missing, stale, corrupted, empty, or truncated graph
+results remain successful advisory reports and do not affect `broker advanced
+gates run` or submit-time merged-tree gates.
+
+GitHub workflows start independently of broker submission; see
+[where CI runs](../packages/aethyme/docs/guides/testing.md#where-ci-runs).
 
 ## v0 scope
 
