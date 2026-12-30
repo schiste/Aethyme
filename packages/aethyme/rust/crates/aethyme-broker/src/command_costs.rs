@@ -24,6 +24,7 @@ mod place;
 mod readings;
 mod recorder;
 mod report;
+mod unqueued;
 pub(crate) mod words;
 
 #[cfg(test)]

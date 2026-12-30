@@ -15,6 +15,7 @@ pub(super) struct Reading {
     pub(super) cpu_ms: u64,
     pub(super) processes: u32,
     pub(super) queued: bool,
+    pub(super) pids: Vec<i64>,
     pub(super) largest_pid: i64,
     pub(super) largest_mib: u64,
     /// The names of the step and of its largest process; `None` while only
@@ -110,6 +111,7 @@ pub(super) fn reading(
         cpu_ms: tree.iter().map(|(_, usage)| usage.cpu_ms).sum(),
         processes: u32::try_from(tree.len()).unwrap_or(u32::MAX),
         queued: tree.iter().any(|(lineage, _)| queued(&lineage[0])),
+        pids: tree.iter().map(|(lineage, _)| lineage[0].pid).collect(),
         largest_pid: lineage[0].pid,
         largest_mib: largest.footprint_bytes / MIB,
         names: step.zip(program),

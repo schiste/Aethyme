@@ -186,6 +186,19 @@ memory signal the declared limit applies. In request JSON the field is
 `"pressure":"memory"`; an Aethyme older than this field ignores it and applies
 the declared limit.
 
+#### Work Outside The Queue
+
+Agents also run heavy commands without a slot. On macOS the memory watcher adds
+up the commands above 1 GB that hold no slot and turns their memory into units
+of the shared `aethyme-host-build` pool, of which the whole computer has 6. A
+request that follows memory then finds that many fewer units. The commands
+themselves are never stopped or refused by this.
+
+A pool that nobody holds still admits any request, so unqueued work cannot
+block the queue. The count lapses after 15 seconds without a watcher, and other
+pools are not affected. The reason of a waiting request says how many units
+such commands use.
+
 Resource keys become normalized environment variables. The example above
 receives `AETHYME_RESOURCE_DOCKER_PROJECT`,
 `AETHYME_RESOURCE_POSTGRES_PORT`, `AETHYME_RESOURCE_DATABASE`, and

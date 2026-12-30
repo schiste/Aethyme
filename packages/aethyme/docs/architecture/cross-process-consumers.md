@@ -9461,3 +9461,15 @@ stops showing the retired rows; no schema or envelope changed.
   `phases[]` (`name`, `wall_ms`, `peak_mib`). Without a command it lists them;
   `--json` gives `measurements[]`. Phase span `measured_command`. The command
   gets `AETHYME_MEASURE_MARKS`, a file whose lines start phases.
+
+## Work outside the queue counts against the build pool
+
+- New host state file `unqueued-work.json`: `at_ms`, `units`. Writer: the
+  memory watcher, on each reading, while agents' commands above 1 GB run
+  without a slot; it removes the file when there are none. Reader: admission to
+  the `aethyme-host-build` pool, for requests with `"pressure":"memory"`. A
+  count older than 15 seconds is ignored, so an older watcher, a stopped one or
+  another platform means zero.
+- The `resource_contention` reason of such a request can add "commands outside
+  the queue use the memory of N unit(s)". No code, field or stored lease
+  changes, and an older `aethyme` ignores the file.
