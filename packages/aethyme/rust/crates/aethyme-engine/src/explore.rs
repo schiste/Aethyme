@@ -108,6 +108,10 @@ pub struct ExploreResponse {
     pub request: ExploreRequest,
     pub answer: Vec<AnswerItem>,
     pub navigation_hints: Vec<AnswerItem>,
+    /// Paths ranked below the hints by the graph-free source search, best
+    /// first: names to open or rule out, without a span or a reason.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub more_files: Vec<String>,
     pub excluded: Vec<serde_json::Value>,
     pub ambiguous: Vec<serde_json::Value>,
     pub subsystems: Vec<ExploreSubsystem>,

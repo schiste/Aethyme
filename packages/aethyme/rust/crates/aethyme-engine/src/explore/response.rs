@@ -278,6 +278,7 @@ pub(super) fn build_response_with_surface_flow(
         },
         answer: answers,
         navigation_hints: nav_hints,
+        more_files: Vec::new(),
         excluded: Vec::new(),
         // `ambiguous` and `subsystems` stay in the envelope because
         // cross-process readers (`explore-summary`, `verify-targets`, the

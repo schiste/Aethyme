@@ -78,10 +78,11 @@ pub(in crate::explore) fn inspect_with(
     result.complete = incomplete_reason.is_none();
     result.incomplete_reason = incomplete_reason;
 
-    let (ranked, signals) = rank(&query, &files, options.max_hits);
+    let (ranked, more_files, signals) = rank(&query, &files, options.max_hits);
     result.answer_safety = answer_safety(&signals, result.complete);
     result.truncated = !result.complete || signals.len() > options.max_hits;
     result.hints = ranked;
+    result.more_files = more_files;
     if !result.hints.is_empty() {
         result.subsystems.push(ExploreSubsystem {
             rank: 1,

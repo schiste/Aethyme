@@ -1001,3 +1001,20 @@ fn a_named_file_is_found_without_listing_everything() {
         ["Guide.md", "new.txt"]
     );
 }
+
+#[test]
+fn files_ranked_below_the_hints_are_listed_by_path() {
+    let repo = fixture();
+    let all = inspect_with(repo.path(), "retry delay", &options());
+    let one = inspect_with(
+        repo.path(),
+        "retry delay",
+        &SourceSearchOptions {
+            max_hits: 1,
+            ..options()
+        },
+    );
+    assert!(all.hints.len() > 1 && all.more_files.is_empty());
+    assert_eq!(targets(&one), targets(&all)[..1]);
+    assert_eq!(one.more_files, targets(&all)[1..]);
+}
