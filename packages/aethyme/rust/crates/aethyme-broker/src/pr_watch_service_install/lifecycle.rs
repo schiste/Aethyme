@@ -21,7 +21,7 @@ pub(crate) use control::control;
 #[cfg(test)]
 use control::control_with;
 use health::health;
-use load::load;
+pub(super) use load::load;
 
 #[cfg(test)]
 mod tests {

@@ -11,6 +11,9 @@ mod files;
 mod install;
 pub(crate) mod lifecycle;
 mod publish;
+mod rebind;
+mod replace;
+mod update_refresh;
 
 pub(crate) use claims::claim_installer;
 pub(crate) use claims::claim_service_directory;
@@ -24,6 +27,8 @@ pub(crate) use install::install_exact_files_claimed;
 use publish::publish;
 #[cfg(test)]
 use publish::publish_with_hook;
+#[cfg(target_os = "macos")]
+pub(crate) use update_refresh::refresh_for_update;
 
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 

@@ -3243,7 +3243,19 @@ loads a unit or replaces differing files. Explicit macOS `service activate` and
 `deactivate` require the installed digest; `status` is read-only. Their
 `aethyme.pr-watch-service-control/v1` result reports scheduler observations and
 optional generation-bound last-pass metadata. Unacknowledged actions exit
-nonzero and report unknown scheduler state; loaded is not a delivery proof. See
+nonzero and report unknown scheduler state; loaded is not a delivery proof.
+
+Changed 2026-12-30: the control result adds `broker_state` (`present` or
+`missing`, whether the binary the service names still exists). `aethyme update`
+now rebinds every installed PR-watch service of its installation to the version
+it selected, before old bundles are removed (span
+`pr_watch_service_refresh_for_update`). Each one appears in the update report's
+`gc_service_refresh` list with `service` (the launchd label),
+`repository_uuid`, `outcome` (`refreshed_and_reloaded`, `refreshed_not_loaded`,
+`refreshed_bootstrap_unconfirmed`, `refresh_failed` or `not_verifiable`),
+`previous_plan_digest`, and when they apply `plan_digest`, `error`,
+`next_action` and `kept_bundle`. The installed plan digest changes, so a caller
+that stored it must read it again before `activate` or `deactivate`. See
 `docs/guides/pr-watch-service.md` for fields, digest construction and limits.
 
 ## Direct-child helper observations (#713)
@@ -9352,3 +9364,14 @@ Measured on Mockup (19,500 cleaned sessions, 42 open) over 11.5 hours of 0.8.293
   pool admits nothing. The code stays `resource_contention`.
 - On macOS, unattended deletion pauses below 20% of memory available, counted
   as `memory_pause_ms` like critical pressure before.
+
+## Deliveries of a closed session are retired
+
+Changed 2026-12-30. A pending delivery, or one whose claim expired, becomes
+`failed` with `last_error_code: owner_session_closed` once the session that owns
+its watch is `closed` or `cleaned`. It happens in the transaction of the next
+`deliveries claim` or `deliveries dispatch` for any adapter, and when a poll
+pauses the watch. Both outboxes follow the rule. A live claim and the queue of a
+watch paused by a person are left alone. Each batch records one event,
+`delivery.retired`, with `outbox`, `count` and `error_code`. `deliveries list`
+stops showing the retired rows; no schema or envelope changed.

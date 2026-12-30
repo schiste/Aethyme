@@ -23,7 +23,12 @@ impl Broker {
                 id,
                 PullRequestWatchStatus::Paused,
                 now_ms,
-                Some("owner_session_closed"),
+                Some(crate::outbox::OWNER_SESSION_CLOSED),
+            )?;
+            crate::outbox::retire_closed_session_deliveries(
+                self.store().connection(),
+                crate::outbox::OutboxTable::PullRequest,
+                now_ms,
             )?;
             return Err(PullRequestWatchError::Invalid(format!(
                 "owner session {} is closed; watch {id} was paused",

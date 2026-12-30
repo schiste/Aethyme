@@ -111,7 +111,7 @@ pub(super) fn activate_payload_with_completion(
     Ok((final_bundle, rollback_bundle, gc_service_refresh))
 }
 
-/// Refresh the macOS GC sweep services and the host janitor service bound to
+/// Refresh the macOS GC sweep, host janitor and PR watch services bound to
 /// this installation; never fails the update. Returns the bundles cleanup
 /// must keep and each outcome.
 #[cfg(target_os = "macos")]
@@ -134,6 +134,13 @@ fn refresh_gc_services(
     );
     protected.extend(janitor_protected);
     outcomes.extend(janitor_outcome);
+    // So is each repository's PR watch service.
+    let (watch_protected, watch_outcomes) = crate::pr_watch_service_install::refresh_for_update(
+        &receipt.managed_root,
+        &bundle.join("aethyme"),
+    );
+    protected.extend(watch_protected);
+    outcomes.extend(watch_outcomes);
     (protected, outcomes)
 }
 
