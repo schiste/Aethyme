@@ -75,6 +75,10 @@ const ANSWER_MIN_COVERAGE: f64 = 0.8;
 const ANSWER_MIN_MARGIN: f64 = 1.5;
 
 pub const DEFAULT_SOURCE_SEARCH_HITS: usize = 8;
+/// Ranked files named in all, the hints included. On 165 development
+/// questions the file asked for is among the first 8 for 74% and among the
+/// first 25 for 86%; the 17 further paths take about 760 bytes.
+const LISTED_FILES: usize = 25;
 pub const DEFAULT_SOURCE_SEARCH_BUDGET: Duration = Duration::from_millis(2_000);
 
 /// Where the on-demand symbol index is cached.
@@ -103,6 +107,8 @@ pub struct SourceSearchOptions {
 #[derive(Default)]
 pub(super) struct SourceFallback {
     pub hints: Vec<AnswerItem>,
+    /// Paths ranked after the hints, up to [`LISTED_FILES`] in all.
+    pub more_files: Vec<String>,
     pub subsystems: Vec<ExploreSubsystem>,
     /// Files whose full content was searched.
     pub scanned_files: usize,
@@ -263,7 +269,7 @@ fn rank(
     query: &QueryTerms,
     files: &[ScannedFile],
     max_hits: usize,
-) -> (Vec<AnswerItem>, Vec<HitSignal>) {
+) -> (Vec<AnswerItem>, Vec<String>, Vec<HitSignal>) {
     // Field-length averages and idf come from every searched file, not
     // only the ones that match a term (the only ones ranked). Reuse these
     // lengths for matching documents instead of calculating them twice.
@@ -355,6 +361,12 @@ fn rank(
                 .filter(|symbol| symbol.exact)
                 .map(|symbol| split_identifier(&symbol.definition.name).concat()),
         })
+        .collect();
+    let more_files = scored
+        .iter()
+        .take(LISTED_FILES)
+        .skip(max_hits)
+        .map(|(_, file, ..)| file.path.clone())
         .collect();
     let items = scored
         .into_iter()
@@ -453,7 +465,7 @@ fn rank(
             }
         })
         .collect();
-    (items, signals)
+    (items, more_files, signals)
 }
 
 mod bm25f;
