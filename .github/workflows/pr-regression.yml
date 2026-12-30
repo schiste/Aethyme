@@ -150,7 +150,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -170,7 +170,7 @@ jobs:
           selection=$(cat "$RUNNER_TEMP/pr-tests/selection.txt")
           test -n "$selection"
           packages/aethyme/scripts/test-like-ci.sh --from-archive "$RUNNER_TEMP/pr-tests/pr-tests.tar.zst" \
-            --partition "hash:${{ matrix.shard }}/6" --selection "$selection" -- --test-threads 4
+            --partition "hash:${{ matrix.shard }}/8" --selection "$selection" -- --test-threads 4
 
   windows:
     needs: scope
