@@ -8,12 +8,15 @@ license by Minish Lab.
 - `vocabulary.txt`: the 62,500 WordPiece tokens, one per line. The line number
   is the token's row in `vectors.bin`. Line 61,610, forty counting digits, is
   replaced by `##[removed]` because secret scanners take it for an access token.
-- `vectors.bin`: the first 128 of 256 dimensions, each value divided by
-  `2.5 * std / 7`, rounded, clipped to -7..7, stored plus 8 in 4 bits. Two
-  values per byte, the first in the low half.
+- `vectors.bin`: the first 128 of 256 dimensions, each value divided by 0.75
+  times the root mean square of all values, rounded, clipped to -2..2, stored
+  plus 8 in 4 bits. Two values per byte, the first in the low half. Five levels
+  instead of fifteen compress to 2.4 MB instead of 3.7 MB, and each archive
+  holds two programs with a copy.
 
-On 200 questions the reduced vectors order files as well as the full ones
-(right file in the first two: 85% and 84% on 14 repositories).
+Right file in the first two, 121 questions in 14 repositories, without and with
+guessed names: fifteen levels 58% and 86%, five levels 57% and 86%, three levels
+55% and 82%, fifteen levels in 64 dimensions 54% and 83%.
 
 ## MIT License
 

@@ -1186,7 +1186,7 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
     assert!(!linux_build.contains("apple-darwin"));
     // A tag takes the Linux and Windows archives a `builds_only` dispatch made
     // on its commit, and builds what is missing. That dispatch does nothing else.
-    for (job, steps) in [("  build:", 1), ("  build-windows:", 5)] {
+    for (job, steps) in [("  build:", 1), ("  build-windows:", 6)] {
         let body = block(&release, job).join("\n");
         assert!(body.contains("take-early-archive.sh \"$RELEASE_TAG\""));
         assert!(body.contains("id: early\n        if: ${{ github.ref_type == 'tag' }}"));
@@ -1194,6 +1194,9 @@ fn release_builds_overlap_the_gates_and_publication_requires_them() {
         assert_eq!(body.matches(built).count(), steps, "{job}");
         assert!(!body.contains("!inputs.builds_only"), "{job}");
     }
+    // The size check that runs before a tag exists (v0.8.301).
+    let windows = block(&release, "  build-windows:").join("\n");
+    assert!(windows.contains("check-release-size.sh"));
     for job in [
         "  fast-gates:",
         "  cosign-installer-smoke:",
