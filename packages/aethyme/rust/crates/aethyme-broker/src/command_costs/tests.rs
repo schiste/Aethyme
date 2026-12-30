@@ -194,6 +194,20 @@ fn the_report_groups_runs_and_says_what_changed() {
 }
 
 #[test]
+fn a_queued_build_is_told_its_slots_and_not_to_split_its_data() {
+    let mut build = cost("cargo test", 8_659, 0);
+    build.largest = "rustc".into();
+    build.queued = true;
+    let found = advice::suggestions(&build, &[], HOST_MIB);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found[0].contains("A compiler (rustc)"), "{found:?}");
+    assert!(found[1].contains("--units 4"), "{found:?}");
+    // Two slots hold 5.3 GB of a 16 GB computer.
+    build.peak_mib = 5_000;
+    assert_eq!(advice::suggestions(&build, &[], HOST_MIB).len(), 1);
+}
+
+#[test]
 fn a_full_log_keeps_its_newer_half_in_whole_lines() {
     let folder = tempfile::tempdir().unwrap();
     for n in 0..20 {
