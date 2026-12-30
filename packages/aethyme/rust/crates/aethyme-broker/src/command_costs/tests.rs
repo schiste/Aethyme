@@ -1,6 +1,6 @@
 use super::feedback::{Notes, leave, take};
 use super::label::label;
-use super::readings::{Reading, reading};
+use super::readings::{Reading, reading, root_of};
 use super::report::summarise;
 use super::*;
 use crate::resource_pressure::ProcessUsage;
@@ -221,6 +221,32 @@ fn processor_time_includes_finished_children() {
     let after = crate::resource_pressure::process_usage(i64::from(std::process::id())).unwrap();
     assert!(after.footprint_bytes > 0);
     assert!(after.cpu_ms >= before.cpu_ms + 50, "{before:?} {after:?}");
+}
+
+#[test]
+fn a_command_that_replaced_its_shell_is_still_a_command() {
+    let line = |commands: &[&str]| -> Vec<AgentProcess> {
+        let processes = commands.iter().zip(1..);
+        processes
+            .map(|(command, pid)| AgentProcess {
+                pid,
+                started: String::new(),
+                command: (*command).into(),
+            })
+            .collect()
+    };
+    let root = |commands: &[&str], later: bool| {
+        let agent = i64::try_from(commands.len()).unwrap();
+        root_of(&line(commands), &[agent].into(), |_, _| later)
+    };
+    assert_eq!(root(&["pytest", "/bin/zsh -lc x", "codex"], false), Some(2));
+    assert_eq!(root(&["worker", "pytest -q", "codex"], true), Some(2));
+    // What starts with the agent is one of its helpers.
+    assert_eq!(root(&["helper --serve", "codex"], false), None);
+    for helper in ["caffeinate -i", "node_repl", "(python3)", "npx some-mcp"] {
+        assert_eq!(root(&[helper, "codex"], true), None, "{helper}");
+    }
+    assert_eq!(root(&["codex"], true), None);
 }
 
 #[test]

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// A command and what it uses now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Reading {
-    /// The shell the agent started for it, and when.
+    /// The process the agent started for it, usually a shell, and when.
     pub(super) shell: (i64, u64),
     pub(super) agent_pid: i64,
     pub(super) mib: u64,
@@ -32,7 +32,7 @@ pub(super) fn running_commands(table: &ProcessTable) -> Vec<Reading> {
         let Some(lineage) = table.lineage_to_agent_root(pid) else {
             continue;
         };
-        let Some(shell) = shell_of(&lineage, &agents) else {
+        let Some(shell) = root_of(&lineage, &agents, started_later) else {
             continue;
         };
         if let Some(usage) = process_usage(pid) {
@@ -48,9 +48,16 @@ pub(super) fn running_commands(table: &ProcessTable) -> Vec<Reading> {
         .collect()
 }
 
-/// The shell an agent started, above or at the first process of `lineage`.
-/// `None` for an agent's servers and helpers, which are no commands.
-fn shell_of(lineage: &[AgentProcess], agents: &BTreeSet<i64>) -> Option<i64> {
+/// The process an agent started for a command, above or at the first process
+/// of `lineage`. A shell given one simple command replaces itself with it, so
+/// this need not be a shell. `None` for an agent's servers and helpers, which
+/// are no commands; `later` tells whether a process started well after the
+/// agent, as helpers do not.
+pub(super) fn root_of(
+    lineage: &[AgentProcess],
+    agents: &BTreeSet<i64>,
+    later: impl Fn(i64, i64) -> bool,
+) -> Option<i64> {
     let at = lineage
         .iter()
         .position(|process| agents.contains(&process.pid))?
@@ -60,7 +67,21 @@ fn shell_of(lineage: &[AgentProcess], agents: &BTreeSet<i64>) -> Option<i64> {
     let server = lineage[..=at]
         .iter()
         .any(|process| crate::mcp_processes::classify_server(&process.command).is_some());
-    (matches!(name, "sh" | "bash" | "zsh" | "fish") && !server).then_some(lineage[at].pid)
+    let command = match name {
+        "sh" | "bash" | "zsh" | "fish" => true,
+        "caffeinate" | "node_repl" => false,
+        // An ended process that nobody has waited for.
+        _ if name.starts_with('(') => false,
+        _ => later(lineage[at].pid, lineage[at + 1].pid),
+    };
+    (command && !server).then_some(lineage[at].pid)
+}
+
+/// Whether `pid` started more than half a minute after `agent`.
+fn started_later(pid: i64, agent: i64) -> bool {
+    let start = |pid| crate::gates::process_start_time(i32::try_from(pid).ok()?);
+    // Microseconds on macOS, the only platform with readings.
+    matches!((start(pid), start(agent)), (Some(own), Some(agent)) if own > agent + 30_000_000)
 }
 
 /// Add one command's processes up. `tree` holds each with its ancestors.

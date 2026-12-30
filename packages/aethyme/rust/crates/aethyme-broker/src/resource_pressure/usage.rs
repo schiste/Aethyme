@@ -40,12 +40,12 @@ pub(crate) fn process_usage(_pid: i64) -> Option<ProcessUsage> {
 /// The kernel counts processor time in ticks of the host's clock: 125/3 ns
 /// each on Apple silicon, 1 ns on Intel.
 #[cfg(target_os = "macos")]
+#[allow(deprecated)] // `libc` points to another crate for these.
 fn ticks_to_ms(ticks: u64) -> u64 {
     static SCALE: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     let (numer, denom) = *SCALE.get_or_init(|| {
         let mut info = libc::mach_timebase_info { numer: 0, denom: 0 };
         // SAFETY: `info` is a live, writable `mach_timebase_info`.
-        #[allow(deprecated)]
         let status = unsafe { libc::mach_timebase_info(&raw mut info) };
         if status == 0 && info.denom != 0 {
             (u64::from(info.numer), u64::from(info.denom))

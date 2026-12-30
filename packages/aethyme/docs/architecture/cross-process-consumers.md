@@ -9442,7 +9442,9 @@ stops showing the retired rows; no schema or envelope changed.
   `repository` (main checkout), `command`, `largest`, `largest_mib`,
   `peak_mib`, `processes`, `cpu_ms`, `wall_ms`, `queued`. Names are the program
   and script only. A command under 256 MiB, 2 s of processor time and 10 s is
-  not recorded. The older half of the log goes at 4 MiB.
+  not recorded. The older half of the log goes at 4 MiB. A command is what an
+  agent starts through a shell, or directly more than 30 seconds after the
+  agent itself; servers and helpers are left out.
 - `command-feedback/<agent pid>` in the same directory holds up to two notes
   for that agent. The hook after a tool call takes the file and adds it to the
   agent's context. Phase span `hook_command_feedback`: a note waited for some
