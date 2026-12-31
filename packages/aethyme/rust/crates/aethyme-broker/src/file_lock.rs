@@ -31,6 +31,7 @@ mod operation_locks;
 mod paths;
 mod promotion;
 mod queue_view;
+mod queued_waiter;
 mod run_directory;
 mod session_lock;
 mod shared;
@@ -81,6 +82,7 @@ use queue_view::LifecycleQueueView;
 use queue_view::existing_lifecycle_waiters_directory;
 use queue_view::lifecycle_waiters_directory;
 use queue_view::scan_lifecycle_queue;
+pub(crate) use queued_waiter::lifecycle_foreground_waiting;
 pub(crate) use run_directory::ensure_task_context_cache;
 pub(crate) use run_directory::repository_run_directory;
 pub(crate) use session_lock::SessionOperationGuard;
@@ -692,6 +694,19 @@ mod tests {
                 .attachments()
                 .contains_key("lifecycle_lock_background_long_holders")
         );
+    }
+
+    #[test]
+    fn a_queued_waiter_reads_as_foreground_waiting() {
+        let repository = tempfile::tempdir().unwrap();
+        let root = repository.path().canonicalize().unwrap();
+        assert!(!lifecycle_foreground_waiting(&root));
+        let directory = lifecycle_waiters_directory(&root).unwrap();
+        let ticket =
+            LifecycleTicket::create(directory, far_deadline_key(), own_process_start()).unwrap();
+        assert!(lifecycle_foreground_waiting(&root));
+        drop(ticket);
+        assert!(!lifecycle_foreground_waiting(&root));
     }
 
     #[test]

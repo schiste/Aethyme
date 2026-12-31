@@ -79,7 +79,8 @@ impl Broker {
                 break TrashCatchupEnd::Cap;
             }
             let rows = self.checkout_trash_rows();
-            let foreground_active = crate::foreground_io::active_on(&trash_row_devices(&rows));
+            let foreground_active = crate::foreground_io::active_on(&trash_row_devices(&rows))
+                || crate::file_lock::lifecycle_foreground_waiting(self.main_root());
             if foreground_active {
                 crate::phase_telemetry::add(
                     "checkout_trash_catchup_yielded_to_foreground",
